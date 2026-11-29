@@ -154,7 +154,11 @@ func EvaluateVerification(in VerificationInput) VerificationReport {
 		if len(matched) == 0 {
 			continue
 		}
-		checkKind, _ := classifyReviewArgv(r.Argv)
+		checkKind, runner := classifyReviewArgv(r.Argv, r.GoTestPassObserved || r.Status == verifyreceipt.StatusFail)
+		if checkKind == reviewEvidenceTest && runner == "go" && r.Status == verifyreceipt.StatusPass &&
+			goReviewUsesFocusedFilter(r.Argv) && !r.GoTestPassObserved {
+			checkKind = ""
+		}
 		item := EvidenceItem{
 			checkKind: checkKind,
 			Kind:      "receipt",
@@ -475,7 +479,15 @@ func (r VerificationReport) Markdown() string {
 	b.WriteString("The reviewer does not run build or test commands. Evidence below comes from verification receipts bound to the reviewed tree and from CI checks on the reviewed head.\n\n")
 	fmt.Fprintf(&b, "- Policy: `%s` (set by %s)\n", orNone(string(r.Mode)), r.sourceLabel())
 	fmt.Fprintf(&b, "- Verification: **%s**\n", r.Qualifier())
-	fmt.Fprintf(&b, "- Supported review statuses: Build **%s**; Tests **%s**\n\n", r.checkStatus(reviewEvidenceBuild), r.checkStatus(reviewEvidenceTest))
+	fmt.Fprintf(&b, "- Supported review statuses: Build **%s**; Tests **%s**\n", r.checkStatus(reviewEvidenceBuild), r.checkStatus(reviewEvidenceTest))
+	for _, phase := range []string{reviewEvidenceBuild, reviewEvidenceTest} {
+		covered, gaps := r.checkCoverage(phase)
+		if covered > 0 && len(gaps) > 0 {
+			fmt.Fprintf(&b, "- Passing %s evidence covers %d/%d required paths. Missing %s evidence: %s.\n",
+				phase, covered, covered+len(gaps), phase, strings.Join(limitList(gaps, 6), ", "))
+		}
+	}
+	b.WriteString("\n")
 	if len(r.Covered) > 0 {
 		b.WriteString("### Covered\n\n")
 		for _, c := range r.Covered {
@@ -531,6 +543,6 @@ func orNone(s string) string {
 const ReviewPromptGuidance = `VERIFICATION POLICY:
 - This policy supersedes instructions above to execute verification or require passing tests for approval. You do not run build or test commands, and run_verification is not available.
 - Copy the supported Build and Tests statuses from Verification Evidence; they account for command kind and changed-path coverage. A test receipt cannot prove a build-check result, or vice versa. Opaque scripts and CI checks still cover declared paths but do not prove a specific build/test status.
-- Missing check-specific verification is not a defect and does not lower the grade. Keep unsupported statuses UNAVAILABLE and use the report's overall verified/unverified qualifier in the verdict.
+- Report partial build or test coverage with the supported UNAVAILABLE status. Passing aggregate CI and partial receipts can coexist. Missing check-specific coverage alone does not lower the grade or require NEEDS DISCUSSION. Apply any separate review or approval rules, and use the overall verified/unverified qualifier when discussing evidence.
 - Failing evidence is a finding: report it, and do not approve while it stands.
 - Cite each receipt or CI check you rely on by its label.`

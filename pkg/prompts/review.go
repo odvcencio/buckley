@@ -115,6 +115,7 @@ Brief non-blocking observations, or "None."
 
 ## Verdict
 - **Recommendation**: APPROVE / REQUEST CHANGES / NEEDS DISCUSSION
+On the recommendation line, write exactly one of these three values after the label. Put the explanation in Remarks.
 - **Blockers**: finding IDs or NONE
 - **Suggestions**: finding IDs or NONE
 - Use NEEDS DISCUSSION with Blockers NONE when required verification is unavailable and no product defect is proved.

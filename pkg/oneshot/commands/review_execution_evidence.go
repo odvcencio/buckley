@@ -53,7 +53,7 @@ func classifyReviewCommandEvidenceDetails(evidence model.CommandExecutionEvidenc
 	if !ok {
 		return reviewCommandEvidenceDetails{}, false
 	}
-	kind, runner := classifyReviewArgv(argv)
+	kind, runner := classifyReviewArgv(argv, false)
 	if kind == "" {
 		return reviewCommandEvidenceDetails{}, false
 	}
@@ -333,7 +333,7 @@ func splitReviewShellWords(command string) ([]string, bool) {
 	return words, true
 }
 
-func classifyReviewArgv(argv []string) (kind, runner string) {
+func classifyReviewArgv(argv []string, allowGoTestTags bool) (kind, runner string) {
 	var environmentOK bool
 	argv, environmentOK = stripReviewEnvironment(argv)
 	if !environmentOK || len(argv) == 0 || hasReviewNonExecutionFlag(argv) {
@@ -346,21 +346,11 @@ func classifyReviewArgv(argv []string) (kind, runner string) {
 		if !ok {
 			return "", ""
 		}
-		switch invocation.Subcommand {
-		case "build":
-			if validateGoBuildArgs(invocation.Args) {
-				return reviewEvidenceBuild, "go"
+		if invocation.Subcommand == "build" || invocation.Subcommand == "test" {
+			kind := validateGoArgs(invocation.Args, invocation.Subcommand == "test", allowGoTestTags)
+			if kind != "" {
+				return kind, "go"
 			}
-			return "", ""
-		case "test":
-			buildOnly, safe := validateGoTestArgs(invocation.Args)
-			if !safe {
-				return "", ""
-			}
-			if buildOnly {
-				return reviewEvidenceBuild, "go"
-			}
-			return reviewEvidenceTest, "go"
 		}
 	case "cargo", "cargo.exe":
 		if len(argv) < 2 {
@@ -492,16 +482,19 @@ func hasReviewNonExecutionFlag(argv []string) bool {
 	return false
 }
 
-func validateGoBuildArgs(args []string) bool {
-	return validateGoArgs(args, false) == reviewEvidenceBuild
+func validGoTestTags(value string) bool {
+	fields := strings.FieldsFunc(value, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	for _, field := range fields {
+		if strings.ContainsFunc(field, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '_' && r != '.'
+		}) {
+			return false
+		}
+	}
+	return len(fields) > 0
 }
 
-func validateGoTestArgs(args []string) (bool, bool) {
-	kind := validateGoArgs(args, true)
-	return kind == reviewEvidenceBuild, kind != ""
-}
-
-func validateGoArgs(args []string, test bool) string {
+func validateGoArgs(args []string, test, allowGoTestTags bool) string {
 	kind := reviewEvidenceBuild
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
@@ -518,7 +511,19 @@ func validateGoArgs(args []string, test bool) string {
 				return ""
 			}
 		case "-tags":
-			return ""
+			if !test || !allowGoTestTags {
+				return ""
+			}
+			if !hasValue {
+				index++
+				if index >= len(args) {
+					return ""
+				}
+				value = args[index]
+			}
+			if !validGoTestTags(value) {
+				return ""
+			}
 		case "-mod", "-p":
 			if !hasValue {
 				index++

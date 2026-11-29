@@ -72,6 +72,9 @@ type Receipt struct {
 	LogTruncated bool        `json:"log_truncated,omitempty"`
 	Env          Environment `json:"environment"`
 	Recorder     string      `json:"recorder"`
+
+	// GoTestPassObserved is derived from the checked log at load time.
+	GoTestPassObserved bool `json:"-"`
 }
 
 // Command renders the argv for display.
@@ -278,9 +281,22 @@ func Load(ctx context.Context, store *evidence.SQLiteStore, tree string) (Loaded
 			out.Rejected = append(out.Rejected, fmt.Sprintf("%s: log digest does not match the receipt", summary.ID))
 			continue
 		}
+		if receipt.Status == StatusPass && receipt.ExitCode == 0 && !receipt.LogTruncated {
+			receipt.GoTestPassObserved = goTestPassObserved(logObj.InlineBody)
+		}
 		out.Receipts = append(out.Receipts, receipt)
 	}
 	return out, nil
+}
+
+func goTestPassObserved(log []byte) bool {
+	for line := range bytes.SplitSeq(log, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if bytes.HasPrefix(line, []byte("--- PASS: Test")) {
+			return true
+		}
+	}
+	return false
 }
 
 func short(s string) string {

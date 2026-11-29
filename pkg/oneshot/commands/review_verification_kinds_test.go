@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/oneshot"
@@ -108,5 +109,58 @@ func TestSuppliedEvidence_OpaqueCIChecksDoNotProvePhases(t *testing.T) {
 				t.Fatalf("aggregate CI evidence lost: %v", err)
 			}
 		})
+	}
+}
+
+func TestSuppliedEvidence_TaggedGoReceiptsRequireObservedTestPass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		observed bool
+		want     VerificationState
+	}{
+		{"tagged test passed", []string{"-tags", "cgo treesitter_c_parity", "-v", "-run", "^TestParity$"}, true, VerificationPass},
+		{"tagged test skipped", []string{"-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$"}, false, VerificationUnavailable},
+		{"focused test skipped", []string{"-v", "-run", "^TestParity$"}, false, VerificationUnavailable},
+		{"empty tags", []string{"-tags=", "-v", "-run", "^TestParity$"}, true, VerificationUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receipt("ev_tagged", verifyreceipt.StatusPass, 0, "harness/parity_test.go")
+			r.Argv = append([]string{"go", "-C", "harness", "test", "."}, tc.args...)
+			r.GoTestPassObserved = tc.observed
+			report := EvaluateVerification(VerificationInput{Mode: VerifyReceipt, Files: []string{"harness/parity_test.go"}, Receipts: []verifyreceipt.Receipt{r}})
+			if got := report.checkStatus(reviewEvidenceTest); got != tc.want {
+				t.Fatalf("test status = %s, want %s", got, tc.want)
+			}
+			if got := report.checkStatus(reviewEvidenceBuild); got != VerificationUnavailable {
+				t.Fatalf("build status = %s, want UNAVAILABLE", got)
+			}
+		})
+	}
+}
+
+func TestVerificationReport_PartialTypedCoverageWithExactHeadCI(t *testing.T) {
+	build := receipt("ev_build", verifyreceipt.StatusPass, 0, "parser.go")
+	build.Argv = []string{"go", "build", "."}
+	tests := receipt("ev_tests", verifyreceipt.StatusPass, 0, "harness/parity_test.go")
+	tests.Argv = []string{"go", "-C", "harness", "test", "-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$", "."}
+	tests.GoTestPassObserved = true
+	report := EvaluateVerification(VerificationInput{
+		Mode: VerifyReceiptOrCI, Files: []string{"parser.go", "fixtures/table.json", "harness/parity_test.go", "README.md"},
+		Receipts: []verifyreceipt.Receipt{build, tests}, ChecksOnHead: true,
+		Checks: []CICheck{{Name: "build", State: CICheckPass}, {Name: "focused_tests", State: CICheckPass}},
+	})
+	if got := report.Qualifier(); got != "verified" {
+		t.Fatalf("overall evidence = %s", got)
+	}
+	markdown := report.Markdown()
+	for _, line := range []string{
+		"Build **UNAVAILABLE**; Tests **UNAVAILABLE**",
+		"Passing build evidence covers 1/3 required paths. Missing build evidence: fixtures/table.json, harness/parity_test.go.",
+		"Passing test evidence covers 1/3 required paths. Missing test evidence: fixtures/table.json, parser.go.",
+	} {
+		if !strings.Contains(markdown, line) {
+			t.Errorf("missing %q in report:\n%s", line, markdown)
+		}
 	}
 }

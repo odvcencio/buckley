@@ -66,6 +66,40 @@ func TestRecordAndLoadBindsReceiptToTree(t *testing.T) {
 	}
 }
 
+func TestLoad_GoTestPassObservedFromLog(t *testing.T) {
+	repo, store, ctx := newRepo(t), newStore(t), context.Background()
+	for _, tc := range []struct {
+		name string
+		log  string
+		want bool
+	}{
+		{"passed", "=== RUN   TestParity\n--- PASS: TestParity (0.00s)\nPASS", true},
+		{"skipped", "=== RUN   TestParity\n--- SKIP: TestParity (0.00s)\nPASS", false},
+		{"unmatched", "testing: warning: no tests to run\nPASS", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record, err := Record(ctx, store, RecordOptions{Dir: repo, Argv: []string{"printf", "%s", tc.log}, Paths: []string{"**"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := Load(ctx, store, record.Tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, actual := range loaded.Receipts {
+				if actual.ID != record.ID {
+					continue
+				}
+				if actual.GoTestPassObserved != tc.want {
+					t.Fatalf("loaded test pass = %v, want %v", actual.GoTestPassObserved, tc.want)
+				}
+				return
+			}
+			t.Fatalf("missing receipt %q", record.ID)
+		})
+	}
+}
+
 func TestRecordFailingCommandStoresFailReceipt(t *testing.T) {
 	repo, store, ctx := newRepo(t), newStore(t), context.Background()
 	receipt, err := Record(ctx, store, RecordOptions{Dir: repo, Argv: []string{"sh", "-c", "echo boom; exit 3"}, Paths: []string{"**"}, Recorder: "record"})
