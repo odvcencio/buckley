@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -155,6 +156,9 @@ func EvaluateVerification(in VerificationInput) VerificationReport {
 			continue
 		}
 		checkKind, runner := classifyReviewArgv(r.Argv, r.GoTestPassObserved || r.Status == verifyreceipt.StatusFail)
+		if (r.GoTestCompileObserved || r.Status == verifyreceipt.StatusFail) && recordedGoCompileCovers(r.Argv, matched) {
+			checkKind = reviewEvidenceBuild
+		}
 		if checkKind == reviewEvidenceTest && runner == "go" && r.Status == verifyreceipt.StatusPass &&
 			goReviewUsesFocusedFilter(r.Argv) && !r.GoTestPassObserved {
 			checkKind = ""
@@ -215,6 +219,78 @@ func EvaluateVerification(in VerificationInput) VerificationReport {
 		}
 	}
 	return rep
+}
+
+// recordedGoCompileCovers is only for supplied receipts. A compile-only Go
+// invocation with an explicit output covers changed Go paths in one package.
+func recordedGoCompileCovers(argv []string, paths []string) bool {
+	if len(argv) == 0 || hasReviewNonExecutionFlag(argv) {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
+	case "go", "go.exe":
+	default:
+		return false
+	}
+	invocation, ok := parseGoReviewInvocation(argv)
+	if !ok || invocation.Subcommand != "test" {
+		return false
+	}
+	var buildArgs []string
+	var compile, output bool
+	args := invocation.Args
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, value, assigned := strings.Cut(arg, "=")
+		switch name {
+		case "-c":
+			if assigned || compile {
+				return false
+			}
+			compile = true
+		case "-o", "-tags", "-mod", "-p":
+			start := i
+			if !assigned {
+				i++
+				if i >= len(args) {
+					return false
+				}
+				value = args[i]
+			}
+			if name == "-o" {
+				if output || strings.TrimSpace(value) == "" || strings.HasPrefix(value, "-") {
+					return false
+				}
+				output = true
+			} else {
+				buildArgs = append(buildArgs, args[start:i+1]...)
+			}
+		default:
+			buildArgs = append(buildArgs, arg)
+		}
+	}
+	if !compile || !output || validateGoArgs(buildArgs, false, true) != reviewEvidenceBuild {
+		return false
+	}
+	target := "."
+	packages := goReviewPackageTargets(buildArgs)
+	switch len(packages) {
+	case 0:
+	case 1:
+		target = packages[0]
+		if strings.Contains(target, "...") {
+			return false
+		}
+	default:
+		return false
+	}
+	packageDir := filepath.ToSlash(filepath.Join(invocation.Directory, target))
+	for _, file := range paths {
+		if !strings.HasSuffix(file, ".go") || filepath.ToSlash(filepath.Dir(file)) != packageDir {
+			return false
+		}
+	}
+	return true
 }
 
 // evaluateUnmappedCI applies the lenient default when no ci_checks mapping is

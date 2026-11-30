@@ -164,3 +164,52 @@ func TestVerificationReport_PartialTypedCoverageWithExactHeadCI(t *testing.T) {
 		}
 	}
 }
+
+func TestSuppliedEvidence_RecordedGoCompileCoversOnlyItsPackage(t *testing.T) {
+	files := []string{"harness/clean_c_test.go", "harness/clean_chunks_test.go"}
+	compile := []string{"-c", "-tags", "cgo treesitter_c_parity", "-o", "/tmp/harness.test", "."}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		files    []string
+		observed bool
+		status   verifyreceipt.Status
+		want     VerificationState
+	}{
+		{"compile only", compile, files, true, verifyreceipt.StatusPass, VerificationPass},
+		{"compile failed", compile, files, false, verifyreceipt.StatusFail, VerificationFail},
+		{"no eligible tests or complete log", compile, files, false, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"wrong package", compile, []string{"other/check_test.go"}, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"uncompiled asset", compile, []string{"harness/fixture.json"}, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"compile output omitted", []string{"-c", "-tags=cgo,treesitter_c_parity", "."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"test filter is separate evidence", []string{"-c", "-run", "^TestOne$", "-o", "/tmp/harness.test", "."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"recursive targets rejected", []string{"-c", "-o", "/tmp/output", "./..."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receipt("ev_compile", tc.status, 0, tc.files...)
+			if tc.status == verifyreceipt.StatusFail {
+				r.ExitCode = 1
+			}
+			r.Argv = append([]string{"go", "-C", "harness", "test"}, tc.args...)
+			r.GoTestCompileObserved = tc.observed
+			input := VerificationInput{Mode: VerifyReceipt, Files: tc.files, Receipts: []verifyreceipt.Receipt{r}}
+			report := EvaluateVerification(input)
+			if got := report.checkStatus(reviewEvidenceBuild); got != tc.want {
+				t.Fatalf("compile status = %s, want %s", got, tc.want)
+			}
+			if got := report.checkStatus(reviewEvidenceTest); got != VerificationUnavailable {
+				t.Fatalf("compile-only receipt gave test status %s", got)
+			}
+			if tc.want == VerificationPass {
+				tested := receipt("ev_tagged_tests", verifyreceipt.StatusPass, 0, files...)
+				tested.Argv = []string{"go", "-C", "harness", "test", "-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$", "."}
+				tested.GoTestPassObserved = true
+				input.Receipts = append(input.Receipts, tested)
+				paired := EvaluateVerification(input)
+				if paired.checkStatus(reviewEvidenceBuild) != VerificationPass || paired.checkStatus(reviewEvidenceTest) != VerificationPass {
+					t.Fatalf("separate compile and test receipts did not prove both statuses: %s", paired.Markdown())
+				}
+			}
+		})
+	}
+}

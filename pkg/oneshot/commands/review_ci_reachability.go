@@ -175,8 +175,8 @@ func verifyPRCIContract(run prCommandRunner, pr *PRInfo, mergeSHA string) error 
 		path string
 		sha  string
 	}{
-		{"scripts/test.sh", buckleyCITestScriptSHA256},
 		{".github/workflows/ci.yml", buckleyCIWorkflowSHA256},
+		{"scripts/test.sh", buckleyCITestScriptSHA256},
 	} {
 		content, err := readPRSnapshotRawFile(run, pr, mergeSHA, item.path)
 		if err != nil {

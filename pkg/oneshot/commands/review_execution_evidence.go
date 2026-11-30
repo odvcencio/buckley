@@ -347,7 +347,8 @@ func classifyReviewArgv(argv []string, allowGoTestTags bool) (kind, runner strin
 			return "", ""
 		}
 		if invocation.Subcommand == "build" || invocation.Subcommand == "test" {
-			kind := validateGoArgs(invocation.Args, invocation.Subcommand == "test", allowGoTestTags)
+			test := invocation.Subcommand == "test"
+			kind := validateGoArgs(invocation.Args, test, test && allowGoTestTags)
 			if kind != "" {
 				return kind, "go"
 			}
@@ -511,7 +512,7 @@ func validateGoArgs(args []string, test, allowGoTestTags bool) string {
 				return ""
 			}
 		case "-tags":
-			if !test || !allowGoTestTags {
+			if !allowGoTestTags {
 				return ""
 			}
 			if !hasValue {

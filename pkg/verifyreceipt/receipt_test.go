@@ -69,13 +69,17 @@ func TestRecordAndLoadBindsReceiptToTree(t *testing.T) {
 func TestLoad_GoTestPassObservedFromLog(t *testing.T) {
 	repo, store, ctx := newRepo(t), newStore(t), context.Background()
 	for _, tc := range []struct {
-		name string
-		log  string
-		want bool
+		name     string
+		log      string
+		passed   bool
+		compiled bool
 	}{
-		{"passed", "=== RUN   TestParity\n--- PASS: TestParity (0.00s)\nPASS", true},
-		{"skipped", "=== RUN   TestParity\n--- SKIP: TestParity (0.00s)\nPASS", false},
-		{"unmatched", "testing: warning: no tests to run\nPASS", false},
+		{"passed", "=== RUN   TestParity\n--- PASS: TestParity (0.00s)\nPASS", true, true},
+		{"skipped", "=== RUN   TestParity\n--- SKIP: TestParity (0.00s)\nPASS", false, true},
+		{"unmatched", "testing: warning: no tests to run\nPASS", false, true},
+		{"quiet compile", "", false, true},
+		{"no test files", "?   example.test/harness [no test files]\n", false, false},
+		{"no packages", "go: warning: \"./...\" matched no packages\n", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			record, err := Record(ctx, store, RecordOptions{Dir: repo, Argv: []string{"printf", "%s", tc.log}, Paths: []string{"**"}})
@@ -90,8 +94,9 @@ func TestLoad_GoTestPassObservedFromLog(t *testing.T) {
 				if actual.ID != record.ID {
 					continue
 				}
-				if actual.GoTestPassObserved != tc.want {
-					t.Fatalf("loaded test pass = %v, want %v", actual.GoTestPassObserved, tc.want)
+				if actual.GoTestPassObserved != tc.passed || actual.GoTestCompileObserved != tc.compiled {
+					t.Fatalf("loaded log evidence pass=%v compile=%v, want pass=%v compile=%v",
+						actual.GoTestPassObserved, actual.GoTestCompileObserved, tc.passed, tc.compiled)
 				}
 				return
 			}
