@@ -25,6 +25,7 @@ import (
 	"m31labs.dev/buckley/pkg/execmode"
 	"m31labs.dev/buckley/pkg/goalloop"
 	"m31labs.dev/buckley/pkg/model"
+	"m31labs.dev/buckley/pkg/oneshot"
 	"m31labs.dev/buckley/pkg/ralph"
 	"m31labs.dev/buckley/pkg/replay"
 	"m31labs.dev/buckley/pkg/runledger"
@@ -378,7 +379,7 @@ func floatFrom(v any) float64 {
 // the next `goal run` resumes from durable state.
 func runGoalRun(args []string) error {
 	fs := flag.NewFlagSet("goal run", flag.ContinueOnError)
-	backendName := fs.String("backend", "", "delegate whole tasks to an external CLI backend (claude, codex) instead of the internal engine")
+	backendName := fs.String("backend", "", "delegate whole tasks to an external CLI backend (claude, codex, antigravity/agy) instead of the internal engine")
 	execProgram := fs.Bool("exec-program", false, "offer the exec_program code-mode tool (read-only jailed capabilities, fully audited); internal engine only")
 	execCaps := fs.String("exec-caps", "readonly", "capability grant for exec_program: readonly (read, list, search) | minimal (read, list)")
 	durableFlag := fs.String("durable-backend", "", "override execution.durable_backend for this run: local | dapr")
@@ -391,7 +392,7 @@ func runGoalRun(args []string) error {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: buckley goal run [--backend claude|codex] <run-id>")
+		return errors.New("usage: buckley goal run [--backend claude|codex|antigravity|agy] <run-id>")
 	}
 	runID := strings.TrimSpace(fs.Arg(0))
 
@@ -447,7 +448,7 @@ func runGoalRun(args []string) error {
 			ledger:       stores.ledger,
 			policyEngine: policyEngine,
 			workDir:      workDir,
-			providerID:   "external/" + strings.ToLower(strings.TrimSpace(*backendName)),
+			providerID:   "external/" + oneshot.NormalizeCLIBackend(*backendName),
 		}
 	} else {
 		var mgr *model.Manager
@@ -1029,11 +1030,13 @@ func runGoalList(args []string) error {
 var goalBackendForFn = goalBackendFor
 
 func goalBackendFor(name string) (ralph.Backend, error) {
-	switch name {
-	case "claude":
-		return ralph.NewExternalBackend("claude", "claude", []string{"-p", "{prompt}"}, nil), nil
-	case "codex":
-		return ralph.NewExternalBackend("codex", "codex", []string{"exec", "{prompt}"}, nil), nil
+	switch oneshot.NormalizeCLIBackend(name) {
+	case oneshot.CLIBackendClaude:
+		return ralph.NewExternalBackend(oneshot.CLIBackendClaude, cliCommandForBackend(oneshot.CLIBackendClaude), []string{"-p", "{prompt}"}, nil), nil
+	case oneshot.CLIBackendCodex:
+		return ralph.NewExternalBackend(oneshot.CLIBackendCodex, cliCommandForBackend(oneshot.CLIBackendCodex), []string{"exec", "{prompt}"}, nil), nil
+	case oneshot.CLIBackendAntigravity:
+		return ralph.NewExternalBackend(oneshot.CLIBackendAntigravity, cliCommandForBackend(oneshot.CLIBackendAntigravity), []string{"-p", "{prompt}", "--disable-slash-commands"}, nil), nil
 	default:
 		name = strings.TrimSpace(name)
 		if name == "" {

@@ -81,6 +81,109 @@ func TestCLICommandForBackendUsesEnvOverride(t *testing.T) {
 	}
 }
 
+func TestResolveOneshotBackendAntigravityAndAgyAlias(t *testing.T) {
+	t.Setenv(envOneshotBackend, "")
+	t.Setenv(envCommitBackend, "")
+	t.Setenv(envPRBackend, "")
+
+	for _, raw := range []string{"antigravity", "agy", " AGY ", "Antigravity"} {
+		got, err := resolveOneshotBackend("commit", raw)
+		if err != nil {
+			t.Fatalf("resolveOneshotBackend(commit, %q): %v", raw, err)
+		}
+		if got != oneshot.CLIBackendAntigravity {
+			t.Fatalf("resolveOneshotBackend(commit, %q) = %q, want %q", raw, got, oneshot.CLIBackendAntigravity)
+		}
+	}
+
+	t.Setenv(envOneshotBackend, "agy")
+	got, err := resolveOneshotBackend("pr", "")
+	if err != nil || got != oneshot.CLIBackendAntigravity {
+		t.Fatalf("BUCKLEY_ONESHOT_BACKEND=agy -> %q, %v", got, err)
+	}
+
+	t.Setenv(envCommitBackend, "antigravity")
+	got, err = resolveOneshotBackend("commit", "")
+	if err != nil || got != oneshot.CLIBackendAntigravity {
+		t.Fatalf("BUCKLEY_COMMIT_BACKEND=antigravity -> %q, %v", got, err)
+	}
+
+	t.Setenv(envPRBackend, "agy")
+	got, err = resolveOneshotBackend("pr", "")
+	if err != nil || got != oneshot.CLIBackendAntigravity {
+		t.Fatalf("BUCKLEY_PR_BACKEND=agy -> %q, %v", got, err)
+	}
+}
+
+func TestAntigravityCommandAndModelResolution(t *testing.T) {
+	t.Setenv(envAgyCommand, "")
+	t.Setenv(envAntigravityCommand, "")
+	if got := cliCommandForBackend(oneshot.CLIBackendAntigravity); got != "agy" {
+		t.Fatalf("default antigravity command = %q, want agy", got)
+	}
+	if got := cliCommandForBackend(oneshot.CLIBackendAgy); got != "agy" {
+		t.Fatalf("default agy alias command = %q, want agy", got)
+	}
+
+	t.Setenv(envAntigravityCommand, "/opt/bin/antigravity-cli")
+	if got := cliCommandForBackend(oneshot.CLIBackendAntigravity); got != "/opt/bin/antigravity-cli" {
+		t.Fatalf("BUCKLEY_ANTIGRAVITY_COMMAND = %q, want /opt/bin/antigravity-cli", got)
+	}
+
+	t.Setenv(envAgyCommand, "/opt/bin/agy")
+	if got := cliCommandForBackend(oneshot.CLIBackendAntigravity); got != "/opt/bin/agy" {
+		t.Fatalf("BUCKLEY_AGY_COMMAND precedence = %q, want /opt/bin/agy", got)
+	}
+
+	t.Setenv("BUCKLEY_MODEL_COMMIT", "")
+	t.Setenv("BUCKLEY_MODEL_PR", "")
+	cfg := config.DefaultConfig()
+	cfg.Models.Utility.Commit = "openai/gpt-test"
+	cfg.Models.Utility.PR = "openai/gpt-pr"
+
+	if got := resolveCommitModelID("", cfg, oneshot.CLIBackendAntigravity); got != "" {
+		t.Fatalf("default antigravity commit model = %q, want empty (agy default)", got)
+	}
+	if got := resolvePRModelID("", cfg, oneshot.CLIBackendAntigravity); got != "" {
+		t.Fatalf("default antigravity PR model = %q, want empty (agy default)", got)
+	}
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{in: "antigravity/gemini-4-neon-high", want: "gemini-4-neon-high"},
+		{in: "agy/gemini-4-hydrogen-medium", want: "gemini-4-hydrogen-medium"},
+		{in: "google/gemini-3.8-flash-medium", want: "gemini-3.8-flash-medium"},
+		{in: "gemini-4-carbon-high", want: "gemini-4-carbon-high"},
+	} {
+		if got := resolveCommitModelID(tc.in, cfg, oneshot.CLIBackendAntigravity); got != tc.want {
+			t.Fatalf("resolveCommitModelID(%q, antigravity) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := resolvePRModelID(tc.in, cfg, oneshot.CLIBackendAntigravity); got != tc.want {
+			t.Fatalf("resolvePRModelID(%q, antigravity) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	cfg.Models.Reasoning = "auto"
+	if got := cliReasoningEffort(cfg, oneshot.CLIBackendAntigravity); got != "" {
+		t.Fatalf("auto effort for antigravity = %q, want empty", got)
+	}
+	cfg.Models.Reasoning = "high"
+	if got := cliReasoningEffort(cfg, oneshot.CLIBackendAntigravity); got != "high" {
+		t.Fatalf("explicit effort for antigravity = %q, want high", got)
+	}
+
+	for _, backend := range []string{oneshot.CLIBackendAntigravity, oneshot.CLIBackendAgy} {
+		inv, err := newOneshotToolInvoker(backend, "commit", "gemini-4-hydrogen-medium", cfg, nil, nil)
+		if err != nil {
+			t.Fatalf("newOneshotToolInvoker(%q): %v", backend, err)
+		}
+		if _, ok := inv.(*oneshot.CLIInvoker); !ok {
+			t.Fatalf("newOneshotToolInvoker(%q) = %T, want *oneshot.CLIInvoker", backend, inv)
+		}
+	}
+}
+
 func TestResolveOneshotRequestProfileCommit(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Models.Reasoning = "auto"

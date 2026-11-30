@@ -191,3 +191,25 @@ func TestCommitDefinition(t *testing.T) {
 		t.Fatalf("scoped paths = %#v, want [a]", scoped.paths)
 	}
 }
+
+func TestParseCommitCommandOptionsAntigravityBackend(t *testing.T) {
+	t.Setenv(envCommitBackend, "")
+	t.Setenv(envOneshotBackend, "")
+
+	opts, err := parseCommitCommandOptions([]string{"-backend", "agy"})
+	if err != nil {
+		t.Fatalf("parseCommitCommandOptions(-backend agy): %v", err)
+	}
+	if opts.backend != oneshot.CLIBackendAntigravity {
+		t.Fatalf("backend = %q, want %q", opts.backend, oneshot.CLIBackendAntigravity)
+	}
+
+	t.Setenv(envCommitBackend, "antigravity")
+	opts, err = parseCommitCommandOptions(nil)
+	if err != nil {
+		t.Fatalf("parseCommitCommandOptions(env): %v", err)
+	}
+	if opts.backend != oneshot.CLIBackendAntigravity {
+		t.Fatalf("env backend = %q, want %q", opts.backend, oneshot.CLIBackendAntigravity)
+	}
+}

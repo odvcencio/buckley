@@ -27,7 +27,7 @@ func runEvalCommitCommand(args []string) error {
 	only := fs.String("case", "", "run only the case with this name")
 	live := fs.Bool("live", false, "also generate a message per diff with a model and hard-check it")
 	modelFlag := fs.String("model", "", "model for --live (default: the commit model)")
-	backendFlag := fs.String("backend", "", "backend for --live: api, codex, or claude")
+	backendFlag := fs.String("backend", "", "backend for --live: api, codex, claude, or antigravity (agy)")
 	asJSON := fs.Bool("json", false, "print the report as JSON")
 	timeout := fs.Duration("timeout", 2*time.Minute, "timeout per live case")
 	if err := fs.Parse(args); err != nil {

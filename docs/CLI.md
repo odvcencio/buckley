@@ -284,7 +284,7 @@ buckley commit [OPTIONS]
 | `--minimal-output` | Minimize terminal output |
 | `--trace` | Show context audit and model reasoning after generation |
 | `--model <id>` | Override the commit-message model |
-| `--backend <api\|codex\|claude>` | Select the one-shot backend |
+| `--backend <api\|codex\|claude\|antigravity\|agy>` | Select the one-shot backend |
 | `--effort <level>` | Override reasoning effort. No effect for a model that cannot reason and answer a required tool call in one request (`qwen/qwen3.8-flash` on OpenRouter); stderr then says so |
 | `--timeout <duration>` | Time limit for generating the message, retries included. Default: `BUCKLEY_TIMEOUT_COMMIT`, then `BUCKLEY_ONESHOT_TIMEOUT`, then `5m` |
 | `--squash <base>` | Squash every commit since the merge-base with `<base>` into one commit |
@@ -435,7 +435,7 @@ buckley pr [OPTIONS]
 | `--template=false` | Skip repository template enforcement for `--body-file`, or keep Buckley's own generated sections. See [Pull request template](#pull-request-template) |
 | `--strict` | Fail, and create nothing, when the generated text states a decision or a number that has no source (a command that has no source only warns), when the body is out of the pull request template's shape, or when an author checkbox line or section has no place. Default: warn. See [Checks against the sources](#checks-against-the-sources) |
 | `--model <id>` | Override the PR model |
-| `--backend <api\|codex\|claude>` | Select the one-shot backend |
+| `--backend <api\|codex\|claude\|antigravity\|agy>` | Select the one-shot backend |
 | `--effort <level>` | Override reasoning effort. No effect for a model that cannot reason and answer a required tool call in one request (`qwen/qwen3.8-flash` on OpenRouter); stderr then says so |
 | `--timeout <duration>` | Time limit for generating the text, retries included. Default: `BUCKLEY_TIMEOUT_PR`, then `BUCKLEY_ONESHOT_TIMEOUT`, then `5m` |
 
@@ -818,7 +818,7 @@ The evidence that buckley gathers for the PR text comes from commits. The diff,
 commit log, file list, `AGENTS.md` and `.gitattributes` are read from the head
 branch's git objects, not from the working tree, so uncommitted edits and the
 checked-out branch do not reach it. That covers what buckley collects. With
-`--backend codex` or `--backend claude`, the agent CLI runs in the directory
+`--backend codex`, `--backend claude`, or `--backend antigravity` (`--backend agy`), the agent CLI runs in the directory
 where buckley runs (the `-C` target, when given) and has read tools of its own,
 so it can still read the checked-out branch and uncommitted files. Reading
 `.gitattributes` from the head commit needs git 2.40 or newer; an older git makes
@@ -888,7 +888,7 @@ and `--subject`/`--body` are not passed.
 | `--delete-branch` | Delete the local and remote branch after merge |
 | `--dry-run` | Print the generated title and body without merging |
 | `--yes` | Skip confirmation and merge |
-| `--model <id>` / `--backend <api\|codex\|claude>` / `--effort <level>` / `--timeout <duration>` | Same as `buckley pr` |
+| `--model <id>` / `--backend <api\|codex\|claude\|antigravity\|agy>` / `--effort <level>` / `--timeout <duration>` | Same as `buckley pr` |
 
 Before merging, buckley runs `gh pr checks <number>` and refuses, listing
 every check that is not passing, when any required check is failing or
@@ -911,12 +911,18 @@ The `codex` backend passes effort as `-c model_reasoning_effort="<value>"` to
 `codex exec`. Without `--model`, `BUCKLEY_MODEL_COMMIT`, or `BUCKLEY_MODEL_PR`,
 it omits the model argument so the Codex CLI selects its configured default.
 Utility model config applies to the `api` backend. The `claude` backend ignores
-effort and logs a debug note. API requests use the existing reasoning capability
-checks and compatibility rules; choose an effort supported by the selected model.
+effort and logs a debug note. The `antigravity` backend (alias `agy`) invokes
+`agy --input-format stream-json --output-format stream-json --json-schema <file> --disable-slash-commands`,
+reads the prompt over stdin as a `user` stream event, forwards `--model` when
+explicitly set and `--effort` (`low`, `medium`, `high`, `xhigh`, or `max`), and
+honors `BUCKLEY_AGY_COMMAND` (falling back to `BUCKLEY_ANTIGRAVITY_COMMAND`, then
+`agy`). API requests use the existing reasoning capability checks and
+compatibility rules; choose an effort supported by the selected model.
 
 ```bash
 buckley commit --backend codex --effort xhigh
 buckley pr --backend codex --model gpt-6.1-sol --effort high
+buckley commit --backend agy --model gemini-4-hydrogen-medium
 ```
 
 Both `commit` and `pr` use the `api` one-shot backend by default (OpenRouter, or
@@ -1417,9 +1423,11 @@ When running in interactive mode, use `/` prefix for commands:
 | `BUCKLEY_MODEL_REVIEW` | Override review model |
 | `BUCKLEY_MODEL_COMMIT` | Override model for `buckley commit` |
 | `BUCKLEY_MODEL_PR` | Override model for `buckley pr` |
-| `BUCKLEY_ONESHOT_BACKEND` | Default one-shot backend: `api`, `codex`, or `claude` |
+| `BUCKLEY_ONESHOT_BACKEND` | Default one-shot backend: `api`, `codex`, `claude`, or `antigravity` (`agy`) |
 | `BUCKLEY_COMMIT_BACKEND` | Override backend for `commit` |
 | `BUCKLEY_PR_BACKEND` | Override backend for `pr` |
+| `BUCKLEY_AGY_COMMAND` | Override Antigravity CLI (`agy`) command path |
+| `BUCKLEY_ANTIGRAVITY_COMMAND` | Fallback override for Antigravity CLI (`agy`) command path |
 | `BUCKLEY_EFFORT_COMMIT` | Reasoning effort for `commit` |
 | `BUCKLEY_EFFORT_PR` | Reasoning effort for `pr` and `pr merge` |
 | `BUCKLEY_EFFORT_REVIEW` | Reasoning effort for `review`, `review-pr`, and `buckbot` |

@@ -657,3 +657,44 @@ func TestNewDurableGoalRunners_WorkerResolvesConcurrentRun(t *testing.T) {
 		t.Fatalf("resolved concurrent batch = %+v", batch)
 	}
 }
+
+func TestGoalBackendForAntigravityAndAgyAlias(t *testing.T) {
+	t.Setenv(envAgyCommand, "")
+	t.Setenv(envAntigravityCommand, "")
+
+	for _, name := range []string{"antigravity", "agy", " AGY "} {
+		backend, err := goalBackendFor(name)
+		if err != nil {
+			t.Fatalf("goalBackendFor(%q): %v", name, err)
+		}
+		ext, ok := backend.(*ralph.ExternalBackend)
+		if !ok {
+			t.Fatalf("goalBackendFor(%q) = %T, want *ralph.ExternalBackend", name, backend)
+		}
+		if ext.Name() != "antigravity" {
+			t.Fatalf("Name() = %q, want antigravity", ext.Name())
+		}
+		if ext.Command() != "agy" {
+			t.Fatalf("Command() = %q, want agy", ext.Command())
+		}
+		wantArgs := []string{"-p", "{prompt}", "--disable-slash-commands"}
+		gotArgs := ext.Args()
+		if len(gotArgs) != len(wantArgs) {
+			t.Fatalf("Args() = %v, want %v", gotArgs, wantArgs)
+		}
+		for i := range wantArgs {
+			if gotArgs[i] != wantArgs[i] {
+				t.Fatalf("Args()[%d] = %q, want %q (full=%v)", i, gotArgs[i], wantArgs[i], gotArgs)
+			}
+		}
+	}
+
+	t.Setenv(envAgyCommand, "/opt/bin/agy")
+	backend, err := goalBackendFor("agy")
+	if err != nil {
+		t.Fatalf("goalBackendFor(agy with override): %v", err)
+	}
+	if ext := backend.(*ralph.ExternalBackend); ext.Command() != "/opt/bin/agy" {
+		t.Fatalf("Command() with BUCKLEY_AGY_COMMAND = %q, want /opt/bin/agy", ext.Command())
+	}
+}

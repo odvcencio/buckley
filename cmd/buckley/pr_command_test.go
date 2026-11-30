@@ -1695,3 +1695,33 @@ func TestExecGhCommand_ErrorNamesTheCommandNotItsArguments(t *testing.T) {
 		t.Errorf("error %q should name the command and carry gh's message", err)
 	}
 }
+
+func TestParsePROptionsAntigravityBackend(t *testing.T) {
+	t.Setenv(envPRBackend, "")
+	t.Setenv(envOneshotBackend, "")
+
+	opts, err := parsePRCommandOptions([]string{"-backend=agy"})
+	if err != nil {
+		t.Fatalf("parsePRCommandOptions(-backend=agy): %v", err)
+	}
+	if opts.backend != oneshot.CLIBackendAntigravity {
+		t.Fatalf("pr backend = %q, want %q", opts.backend, oneshot.CLIBackendAntigravity)
+	}
+
+	mergeOpts, err := parsePRMergeOptions([]string{"-backend=agy", "42"})
+	if err != nil {
+		t.Fatalf("parsePRMergeOptions(-backend=agy): %v", err)
+	}
+	if mergeOpts.backend != oneshot.CLIBackendAntigravity {
+		t.Fatalf("pr merge backend = %q, want %q", mergeOpts.backend, oneshot.CLIBackendAntigravity)
+	}
+
+	t.Setenv(envPRBackend, "antigravity")
+	opts, err = parsePRCommandOptions(nil)
+	if err != nil {
+		t.Fatalf("parsePRCommandOptions(env): %v", err)
+	}
+	if opts.backend != oneshot.CLIBackendAntigravity {
+		t.Fatalf("env pr backend = %q, want %q", opts.backend, oneshot.CLIBackendAntigravity)
+	}
+}

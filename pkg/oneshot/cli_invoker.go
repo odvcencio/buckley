@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -17,8 +18,10 @@ import (
 )
 
 const (
-	CLIBackendCodex  = "codex"
-	CLIBackendClaude = "claude"
+	CLIBackendCodex       = "codex"
+	CLIBackendClaude      = "claude"
+	CLIBackendAntigravity = "antigravity"
+	CLIBackendAgy         = "agy"
 )
 
 // CLICommand describes one non-interactive agent CLI invocation.
@@ -51,7 +54,7 @@ type CLIInvokerConfig struct {
 	TempDir   string
 }
 
-// CLIInvoker adapts Codex CLI and Claude Code into Buckley's tool-shaped one-shot pipeline.
+// CLIInvoker adapts Codex CLI, Claude Code, and Antigravity CLI into Buckley's tool-shaped one-shot pipeline.
 type CLIInvoker struct {
 	backend   string
 	command   string
@@ -67,14 +70,14 @@ type CLIInvoker struct {
 func NewCLIInvoker(cfg CLIInvokerConfig) (*CLIInvoker, error) {
 	backend := NormalizeCLIBackend(cfg.Backend)
 	switch backend {
-	case CLIBackendCodex, CLIBackendClaude:
+	case CLIBackendCodex, CLIBackendClaude, CLIBackendAntigravity:
 	default:
 		return nil, fmt.Errorf("unsupported CLI backend %q", cfg.Backend)
 	}
 
 	command := strings.TrimSpace(cfg.Command)
 	if command == "" {
-		command = backend
+		command = defaultCLICommand(backend)
 	}
 
 	runner := cfg.Runner
@@ -96,7 +99,21 @@ func NewCLIInvoker(cfg CLIInvokerConfig) (*CLIInvoker, error) {
 
 // NormalizeCLIBackend canonicalizes user-facing CLI backend names.
 func NormalizeCLIBackend(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
+	switch normalized := strings.ToLower(strings.TrimSpace(value)); normalized {
+	case CLIBackendAgy, CLIBackendAntigravity:
+		return CLIBackendAntigravity
+	default:
+		return normalized
+	}
+}
+
+func defaultCLICommand(backend string) string {
+	switch NormalizeCLIBackend(backend) {
+	case CLIBackendAntigravity:
+		return CLIBackendAgy
+	default:
+		return NormalizeCLIBackend(backend)
+	}
 }
 
 // Invoke runs an external agent CLI and adapts its JSON output into a tool call.
@@ -127,7 +144,7 @@ func (inv *CLIInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt stri
 	}
 
 	promptSchema := schemaJSON
-	if inv.backend == CLIBackendCodex {
+	if inv.backend == CLIBackendCodex || inv.backend == CLIBackendAntigravity {
 		promptSchema = nil
 	}
 	prompt := buildCLIPrompt(systemPrompt, userPrompt, tool, promptSchema)
@@ -142,12 +159,20 @@ func (inv *CLIInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt stri
 
 	output, err := inv.runner(ctx, cmd)
 	if err != nil {
-		wrapped := formatCLIError(inv.backend, err, output)
+		wrapped := formatCLIError(inv.backend, cmd.Name, err, output)
 		builder.WithError(wrapped)
 		return nil, builder.Build(), wrapped
 	}
 
-	arguments, err := parseCLIJSON(output.Stdout)
+	var (
+		arguments     json.RawMessage
+		reportedUsage *transparency.TokenUsage
+	)
+	if inv.backend == CLIBackendAntigravity {
+		arguments, reportedUsage, err = parseAntigravityCLIOutput(output.Stdout)
+	} else {
+		arguments, err = parseCLIJSON(output.Stdout)
+	}
 	if err != nil {
 		wrapped := fmt.Errorf("parse %s CLI JSON output: %w", inv.backend, err)
 		builder.WithError(wrapped)
@@ -168,6 +193,9 @@ func (inv *CLIInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt stri
 		Output:    estimateTokens(string(output.Stdout)),
 		Estimated: true,
 	}
+	if reportedUsage != nil {
+		tokens = *reportedUsage
+	}
 	builder.WithCostUnknown(true)
 	trace := builder.Complete(tokens, 0)
 
@@ -180,6 +208,8 @@ func (inv *CLIInvoker) buildCommand(tool tools.Definition, prompt string, schema
 		return inv.buildCodexCommand(tool, prompt, schemaJSON)
 	case CLIBackendClaude:
 		return inv.buildClaudeCommand(prompt, schemaJSON)
+	case CLIBackendAntigravity:
+		return inv.buildAntigravityCommand(tool, prompt, schemaJSON)
 	default:
 		return CLICommand{}, nil, fmt.Errorf("unsupported CLI backend %q", inv.backend)
 	}
@@ -256,6 +286,109 @@ func (inv *CLIInvoker) buildClaudeCommand(prompt string, schemaJSON []byte) (CLI
 		Stdin: prompt,
 		Dir:   inv.workDir,
 	}, nil, nil
+}
+
+// buildAntigravityCommand invokes Antigravity CLI (`agy`) in headless
+// stream-json mode over stdin/stdout so large commit/PR diffs avoid OS argv
+// length limits and never appear in process command lines. Closing stdin after
+// writing one `user` event tells `agy` to finish the single turn, emit a
+// terminal `result` event containing `structured_output`, and exit 0.
+func (inv *CLIInvoker) buildAntigravityCommand(tool tools.Definition, prompt string, schemaJSON []byte) (CLICommand, func(), error) {
+	for _, arg := range inv.extraArgs {
+		if flagName, reserved := antigravityReservedExtraArg(arg); reserved {
+			return CLICommand{}, nil, fmt.Errorf("antigravity extra argument %q conflicts with reserved %s", arg, flagName)
+		}
+	}
+
+	tmp, err := os.CreateTemp(inv.tempDir, "buckley-"+tool.Name+"-schema-*.json")
+	if err != nil {
+		return CLICommand{}, nil, fmt.Errorf("create Antigravity output schema: %w", err)
+	}
+	schemaPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(schemaPath) }
+	if _, err := tmp.Write(schemaJSON); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return CLICommand{}, nil, fmt.Errorf("write Antigravity output schema: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return CLICommand{}, nil, fmt.Errorf("close Antigravity output schema: %w", err)
+	}
+
+	stdin, err := encodeAntigravityStreamInput(prompt)
+	if err != nil {
+		cleanup()
+		return CLICommand{}, nil, fmt.Errorf("encode Antigravity stream input: %w", err)
+	}
+
+	args := []string{
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--json-schema", schemaPath,
+		"--disable-slash-commands",
+	}
+	if inv.model != "" {
+		args = append(args, "--model", inv.model)
+	}
+	if effort := antigravityEffortArg(inv.reasoning); effort != "" {
+		args = append(args, "--effort", effort)
+	} else if inv.reasoning != "" {
+		slog.Debug("Antigravity one-shot backend ignores unsupported reasoning effort", "effort", inv.reasoning)
+	}
+	args = append(args, inv.extraArgs...)
+
+	return CLICommand{
+		Name:  inv.command,
+		Args:  args,
+		Stdin: stdin,
+		Dir:   inv.workDir,
+	}, cleanup, nil
+}
+
+func antigravityReservedExtraArg(arg string) (string, bool) {
+	for _, flagName := range []string{
+		"--json-schema",
+		"--input-format",
+		"--output-format",
+		"-p",
+		"--print",
+		"--prompt",
+	} {
+		if arg == flagName || strings.HasPrefix(arg, flagName+"=") {
+			return flagName, true
+		}
+	}
+	return "", false
+}
+
+func antigravityEffortArg(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(strings.TrimSpace(effort))
+	default:
+		return ""
+	}
+}
+
+func encodeAntigravityStreamInput(prompt string) (string, error) {
+	type streamMessage struct {
+		Content string `json:"content"`
+	}
+	type streamEvent struct {
+		Event   string        `json:"event"`
+		Message streamMessage `json:"message"`
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(streamEvent{
+		Event:   "user",
+		Message: streamMessage{Content: prompt},
+	}); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
 }
 
 func buildCLIPrompt(systemPrompt, userPrompt string, tool tools.Definition, schemaJSON []byte) string {
@@ -389,9 +522,24 @@ func runCLICommand(ctx context.Context, req CLICommand) (CLICommandResult, error
 	}, err
 }
 
-func formatCLIError(backend string, err error, output CLICommandResult) error {
+func formatCLIError(backend, command string, err error, output CLICommandResult) error {
+	if backend == CLIBackendAntigravity && (errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
+		return fmt.Errorf(
+			"%s CLI command %q not found on PATH: %w (install Antigravity CLI with `curl -fsSL https://antigravity.google/cli/install.sh | bash` or set BUCKLEY_AGY_COMMAND / BUCKLEY_ANTIGRAVITY_COMMAND)",
+			backend, command, err,
+		)
+	}
+
 	stderr := strings.TrimSpace(string(output.Stderr))
 	stdout := strings.TrimSpace(string(output.Stdout))
+	if backend == CLIBackendAntigravity {
+		if detail := extractAntigravityErrorMessage(output.Stdout); detail != "" {
+			if stderr != "" {
+				return fmt.Errorf("%s CLI failed (%s): %w\nstderr:\n%s", backend, detail, err, stderr)
+			}
+			return fmt.Errorf("%s CLI failed (%s): %w", backend, detail, err)
+		}
+	}
 	switch {
 	case stderr != "" && stdout != "":
 		return fmt.Errorf("%s CLI failed: %w\nstdout:\n%s\nstderr:\n%s", backend, err, stdout, stderr)
@@ -402,6 +550,256 @@ func formatCLIError(backend string, err error, output CLICommandResult) error {
 	default:
 		return fmt.Errorf("%s CLI failed: %w", backend, err)
 	}
+}
+
+type antigravityUsagePayload struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
+type antigravityResultEnvelope struct {
+	ConversationID   string                   `json:"conversation_id"`
+	Status           string                   `json:"status"`
+	Response         string                   `json:"response"`
+	Error            string                   `json:"error"`
+	FinishedReason   string                   `json:"finished_reason"`
+	StructuredOutput json.RawMessage          `json:"structured_output"`
+	Usage            *antigravityUsagePayload `json:"usage"`
+}
+
+func parseAntigravityCLIOutput(stdout []byte) (json.RawMessage, *transparency.TokenUsage, error) {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return nil, nil, fmt.Errorf("empty output")
+	}
+
+	if resultRaw, sawStream, err := extractAntigravityStreamResult(trimmed); sawStream {
+		if err != nil {
+			return nil, nil, err
+		}
+		return unwrapAntigravityResultEnvelope(resultRaw)
+	}
+
+	if trimmed[0] == '[' {
+		raw, err := parseCLIJSON(trimmed)
+		return raw, nil, err
+	}
+
+	raw, err := extractJSONObject(trimmed)
+	if err != nil {
+		return nil, nil, err
+	}
+	if isAntigravityResultEnvelope(raw) {
+		return unwrapAntigravityResultEnvelope(raw)
+	}
+	if nested, ok := unwrapCLIResult(raw); ok {
+		return nested, nil, nil
+	}
+	return raw, nil, nil
+}
+
+func extractAntigravityStreamResult(trimmed []byte) (json.RawMessage, bool, error) {
+	var (
+		sawStreamEvent bool
+		sawResultEvent bool
+		lastResult     json.RawMessage
+	)
+	for _, line := range bytes.Split(trimmed, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var ev struct {
+			Event  string          `json:"event"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(line, &ev); err != nil {
+			continue
+		}
+		switch ev.Event {
+		case "init", "step_update":
+			sawStreamEvent = true
+		case "result":
+			sawStreamEvent = true
+			sawResultEvent = true
+			if trimmedResult := bytes.TrimSpace(ev.Result); len(trimmedResult) > 0 {
+				lastResult = append(json.RawMessage(nil), trimmedResult...)
+			}
+		}
+	}
+	if !sawStreamEvent {
+		return nil, false, nil
+	}
+	if !sawResultEvent || len(lastResult) == 0 {
+		return nil, true, fmt.Errorf("stream-json output contains no terminal result event")
+	}
+	return lastResult, true, nil
+}
+
+func isAntigravityResultEnvelope(raw json.RawMessage) bool {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return false
+	}
+	if _, ok := obj["structured_output"]; ok {
+		return true
+	}
+	hasEnvelopeKey := false
+	for _, key := range []string{
+		"conversation_id",
+		"response",
+		"error",
+		"usage",
+		"finished_reason",
+		"num_turns",
+		"duration_seconds",
+		"json_schema",
+	} {
+		if _, ok := obj[key]; ok {
+			hasEnvelopeKey = true
+			break
+		}
+	}
+	if !hasEnvelopeKey {
+		return false
+	}
+	if statusRaw, ok := obj["status"]; ok {
+		var status string
+		if err := json.Unmarshal(statusRaw, &status); err == nil && isAntigravityStatus(status) {
+			return true
+		}
+	}
+	if _, hasConv := obj["conversation_id"]; hasConv {
+		if _, hasResp := obj["response"]; hasResp {
+			return true
+		}
+		if _, hasErr := obj["error"]; hasErr {
+			return true
+		}
+		if _, hasUsage := obj["usage"]; hasUsage {
+			return true
+		}
+	}
+	return false
+}
+
+func isAntigravityStatus(status string) bool {
+	switch status {
+	case "SUCCESS", "ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING":
+		return true
+	default:
+		return false
+	}
+}
+
+func unwrapAntigravityResultEnvelope(raw json.RawMessage) (json.RawMessage, *transparency.TokenUsage, error) {
+	var env antigravityResultEnvelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return nil, nil, fmt.Errorf("decode Antigravity result envelope: %w", err)
+	}
+	if errMsg := antigravityEnvelopeError(env); errMsg != "" {
+		return nil, nil, errors.New(errMsg)
+	}
+
+	usage := parseAntigravityUsage(env.Usage)
+
+	if so := bytes.TrimSpace(env.StructuredOutput); len(so) > 0 && !bytes.Equal(so, []byte("null")) {
+		if !json.Valid(so) || so[0] != '{' {
+			return nil, nil, fmt.Errorf("Antigravity structured_output is not a JSON object")
+		}
+		return json.RawMessage(append([]byte(nil), so...)), usage, nil
+	}
+
+	if strings.TrimSpace(env.Response) == "" {
+		return nil, nil, fmt.Errorf("empty response in Antigravity result envelope")
+	}
+	extracted, err := extractJSONObject([]byte(env.Response))
+	if err != nil {
+		return nil, nil, fmt.Errorf("extract JSON object from Antigravity response: %w", err)
+	}
+	return extracted, usage, nil
+}
+
+func antigravityEnvelopeError(env antigravityResultEnvelope) string {
+	status := strings.TrimSpace(env.Status)
+	finishedReason := strings.TrimSpace(env.FinishedReason)
+	errText := strings.TrimSpace(env.Error)
+
+	failedStatus := status != "" && !strings.EqualFold(status, "SUCCESS")
+	if !failedStatus && finishedReason == "" && errText == "" {
+		return ""
+	}
+
+	var parts []string
+	if failedStatus {
+		parts = append(parts, "status="+status)
+	}
+	if finishedReason != "" {
+		parts = append(parts, "finished_reason="+finishedReason)
+	}
+	if errText != "" {
+		if len(parts) > 0 {
+			return strings.Join(parts, ", ") + ": " + errText
+		}
+		return errText
+	}
+	return strings.Join(parts, ", ")
+}
+
+func extractAntigravityErrorMessage(stdout []byte) string {
+	trimmed := bytes.TrimSpace(stdout)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if resultRaw, sawStream, err := extractAntigravityStreamResult(trimmed); sawStream {
+		if err != nil {
+			return ""
+		}
+		var env antigravityResultEnvelope
+		if json.Unmarshal(resultRaw, &env) == nil {
+			return antigravityEnvelopeError(env)
+		}
+		return ""
+	}
+	raw, err := extractJSONObject(trimmed)
+	if err != nil || !isAntigravityResultEnvelope(raw) {
+		return ""
+	}
+	var env antigravityResultEnvelope
+	if json.Unmarshal(raw, &env) != nil {
+		return ""
+	}
+	return antigravityEnvelopeError(env)
+}
+
+func parseAntigravityUsage(payload *antigravityUsagePayload) *transparency.TokenUsage {
+	if payload == nil {
+		return nil
+	}
+	if payload.InputTokens <= 0 && payload.OutputTokens <= 0 && payload.TotalTokens <= 0 && payload.ThinkingTokens <= 0 && payload.CacheReadTokens <= 0 {
+		return nil
+	}
+	usage := &transparency.TokenUsage{
+		Input:                max(0, payload.InputTokens),
+		Output:               max(0, payload.OutputTokens),
+		ReportedTotal:        max(0, payload.TotalTokens),
+		UsageEvidencePresent: true,
+	}
+	if usage.Input == 0 && usage.Output == 0 && usage.ReportedTotal > 0 {
+		usage.Unclassified = usage.ReportedTotal
+	}
+	if payload.ThinkingTokens > 0 {
+		thinking := payload.ThinkingTokens
+		usage.ReportedReasoning = &thinking
+	}
+	if payload.CacheReadTokens > 0 {
+		cached := payload.CacheReadTokens
+		usage.ReportedCachedInput = &cached
+	}
+	return usage
 }
 
 func parseCLIJSON(stdout []byte) (json.RawMessage, error) {
