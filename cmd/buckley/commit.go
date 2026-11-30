@@ -152,7 +152,7 @@ func parseCommitCommandOptions(args []string) (commitCommandOptions, error) {
 	contextTrailer := fs.Bool("context-trailer", true, "append an opaque change digest and aggregate stats trailer")
 	modelFlag := fs.String("model", "", "model to use (default: BUCKLEY_MODEL_COMMIT or models.utility.commit for API backend)")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, xhigh, or max (default: BUCKLEY_EFFORT_COMMIT, BUCKLEY_ONESHOT_EFFORT, or config)")
-	backendFlag := fs.String("backend", "", "backend to use: api, codex, or claude (default: BUCKLEY_COMMIT_BACKEND, BUCKLEY_ONESHOT_BACKEND, or api)")
+	backendFlag := fs.String("backend", "", "backend to use: api, codex, claude, or antigravity (agy) (default: BUCKLEY_COMMIT_BACKEND, BUCKLEY_ONESHOT_BACKEND, or api)")
 	timeout := fs.Duration("timeout", 0, "time limit for generating the text, retries included (default: BUCKLEY_TIMEOUT_COMMIT, BUCKLEY_ONESHOT_TIMEOUT, or 5m)")
 	var pathsFlag []string
 	fs.Func("paths", "scope commit to these literal file or directory paths (repeatable); preserves filename whitespace and leaves other staged files staged", func(value string) error {

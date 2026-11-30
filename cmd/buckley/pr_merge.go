@@ -62,7 +62,7 @@ func parsePRMergeOptions(args []string) (prMergeCommandOptions, error) {
 	yes := fs.Bool("yes", false, "skip confirmation and merge")
 	modelFlag := fs.String("model", "", "model to use for the merge message (default: BUCKLEY_MODEL_PR or models.utility.pr)")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, xhigh, or max (default: BUCKLEY_EFFORT_PR, BUCKLEY_ONESHOT_EFFORT, or config)")
-	backendFlag := fs.String("backend", "", "backend to use: api, codex, or claude")
+	backendFlag := fs.String("backend", "", "backend to use: api, codex, claude, or antigravity (agy)")
 	timeout := fs.Duration("timeout", 0, "time limit for generating the text, retries included (default: BUCKLEY_TIMEOUT_PR, BUCKLEY_ONESHOT_TIMEOUT, or 5m)")
 
 	if err := fs.Parse(args); err != nil {

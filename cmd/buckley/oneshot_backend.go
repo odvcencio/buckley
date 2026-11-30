@@ -17,11 +17,13 @@ import (
 const (
 	oneshotBackendAPI = "api"
 
-	envOneshotBackend = "BUCKLEY_ONESHOT_BACKEND"
-	envCommitBackend  = "BUCKLEY_COMMIT_BACKEND"
-	envPRBackend      = "BUCKLEY_PR_BACKEND"
-	envCodexCommand   = "BUCKLEY_CODEX_COMMAND"
-	envClaudeCommand  = "BUCKLEY_CLAUDE_COMMAND"
+	envOneshotBackend     = "BUCKLEY_ONESHOT_BACKEND"
+	envCommitBackend      = "BUCKLEY_COMMIT_BACKEND"
+	envPRBackend          = "BUCKLEY_PR_BACKEND"
+	envCodexCommand       = "BUCKLEY_CODEX_COMMAND"
+	envClaudeCommand      = "BUCKLEY_CLAUDE_COMMAND"
+	envAgyCommand         = "BUCKLEY_AGY_COMMAND"
+	envAntigravityCommand = "BUCKLEY_ANTIGRAVITY_COMMAND"
 )
 
 func resolveOneshotBackend(commandName, flagValue string) (string, error) {
@@ -42,11 +44,15 @@ func resolveOneshotBackend(commandName, flagValue string) (string, error) {
 	}
 
 	value = strings.ToLower(value)
+	if value == oneshotBackendAPI {
+		return oneshotBackendAPI, nil
+	}
+	value = oneshot.NormalizeCLIBackend(value)
 	switch value {
-	case oneshotBackendAPI, oneshot.CLIBackendCodex, oneshot.CLIBackendClaude:
+	case oneshot.CLIBackendCodex, oneshot.CLIBackendClaude, oneshot.CLIBackendAntigravity:
 		return value, nil
 	default:
-		return "", fmt.Errorf("unsupported backend %q (use api, codex, or claude)", value)
+		return "", fmt.Errorf("unsupported backend %q (use api, codex, claude, or antigravity/agy)", value)
 	}
 }
 
@@ -107,6 +113,9 @@ func explicitModelID(flagValue, envName string) string {
 }
 
 func newOneshotToolInvoker(backend, commandName, modelID string, cfg *config.Config, mgr *model.Manager, ledger *transparency.CostLedger) (oneshot.ToolInvoker, error) {
+	if backend != oneshotBackendAPI {
+		backend = oneshot.NormalizeCLIBackend(backend)
+	}
 	switch backend {
 	case oneshotBackendAPI:
 		if mgr == nil {
@@ -139,7 +148,7 @@ func newOneshotToolInvoker(backend, commandName, modelID string, cfg *config.Con
 			PricingUnknown: pricingUnknown,
 			Ledger:         ledger,
 		}), nil
-	case oneshot.CLIBackendCodex, oneshot.CLIBackendClaude:
+	case oneshot.CLIBackendCodex, oneshot.CLIBackendClaude, oneshot.CLIBackendAntigravity:
 		return oneshot.NewCLIInvoker(oneshot.CLIInvokerConfig{
 			Backend:         backend,
 			Command:         cliCommandForBackend(backend),
@@ -483,15 +492,25 @@ func cliReasoningEffort(cfg *config.Config, backend string) string {
 }
 
 func cliCommandForBackend(backend string) string {
-	switch backend {
+	switch oneshot.NormalizeCLIBackend(backend) {
 	case oneshot.CLIBackendCodex:
 		if command := strings.TrimSpace(os.Getenv(envCodexCommand)); command != "" {
 			return command
 		}
+		return oneshot.CLIBackendCodex
 	case oneshot.CLIBackendClaude:
 		if command := strings.TrimSpace(os.Getenv(envClaudeCommand)); command != "" {
 			return command
 		}
+		return oneshot.CLIBackendClaude
+	case oneshot.CLIBackendAntigravity:
+		if command := strings.TrimSpace(os.Getenv(envAgyCommand)); command != "" {
+			return command
+		}
+		if command := strings.TrimSpace(os.Getenv(envAntigravityCommand)); command != "" {
+			return command
+		}
+		return oneshot.CLIBackendAgy
 	}
 	return backend
 }
@@ -500,12 +519,16 @@ func normalizeCLIModelID(modelID, backend string) string {
 	if normalized, _ := config.SplitReasoningSuffix(modelID); normalized != "" {
 		modelID = normalized
 	}
-	switch backend {
+	switch oneshot.NormalizeCLIBackend(backend) {
 	case oneshot.CLIBackendCodex:
 		modelID = strings.TrimPrefix(modelID, "openai/")
 		return strings.TrimPrefix(modelID, "codex/")
 	case oneshot.CLIBackendClaude:
 		return strings.TrimPrefix(modelID, "anthropic/")
+	case oneshot.CLIBackendAntigravity:
+		modelID = strings.TrimPrefix(modelID, "antigravity/")
+		modelID = strings.TrimPrefix(modelID, "agy/")
+		return strings.TrimPrefix(modelID, "google/")
 	default:
 		return modelID
 	}
