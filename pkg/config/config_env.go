@@ -73,6 +73,7 @@ var envStrategies = map[string]envStrategy{
 	"providers.openai_compatible": envOpenAICompatibleProvider,
 	"providers.litellm":           envLegacyLiteLLMProvider,
 	"providers.codex":             envCodexProvider,
+	"providers.agy":               envAgyProvider,
 
 	"experiment.max_concurrent":     envExperimentMaxConcurrent,
 	"experiment.default_timeout":    envExperimentDefaultTimeout,
@@ -385,6 +386,53 @@ func normalizeCodexModel(modelID string) string {
 		return modelID
 	}
 	return "codex/" + modelID
+}
+
+// envAgyProvider applies BUCKLEY_AGY_ENABLED, BUCKLEY_AGY_COMMAND (which also
+// enables the provider), BUCKLEY_AGY_MODE, BUCKLEY_AGY_SANDBOX, and
+// BUCKLEY_AGY_MODEL, mirroring envCodexProvider.
+func envAgyProvider(ctx envCtx, field reflect.Value, path []string) {
+	cfg := ctx.cfg
+	p := field.Addr().Interface().(*AgyConfig)
+
+	agyModel := normalizeAgyModel(os.Getenv("BUCKLEY_AGY_MODEL"))
+	if v, ok := envBool("BUCKLEY_AGY_ENABLED"); ok {
+		p.Enabled = v
+	}
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_AGY_COMMAND")); v != "" {
+		p.Command = v
+		p.Enabled = true
+	}
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_AGY_MODE")); v != "" {
+		p.Mode = v
+	}
+	if v, ok := envBool("BUCKLEY_AGY_SANDBOX"); ok {
+		p.Sandbox = v
+	}
+	if agyModel != "" {
+		p.Models = []string{agyModel}
+		p.Enabled = true
+		if cfg.Models.Execution == "" || isOpenRouterDefaultModel(cfg.Models.Execution) {
+			cfg.Models.Execution = agyModel
+		}
+		if cfg.Models.Planning == "" || isOpenRouterDefaultModel(cfg.Models.Planning) {
+			cfg.Models.Planning = agyModel
+		}
+		if cfg.Models.Review == "" || isOpenRouterDefaultModel(cfg.Models.Review) {
+			cfg.Models.Review = agyModel
+		}
+	}
+}
+
+func normalizeAgyModel(modelID string) string {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return ""
+	}
+	if strings.HasPrefix(modelID, "agy/") {
+		return modelID
+	}
+	return "agy/" + modelID
 }
 
 // envExperimentMaxConcurrent applies BUCKLEY_EXPERIMENT_MAX_CONCURRENT

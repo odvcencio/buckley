@@ -62,6 +62,9 @@ func (c *Config) normalizeReasoningModelIDs() {
 	for i := range c.Providers.Codex.Models {
 		c.normalizeModelID(&c.Providers.Codex.Models[i])
 	}
+	for i := range c.Providers.Agy.Models {
+		c.normalizeModelID(&c.Providers.Agy.Models[i])
+	}
 }
 
 func (c *Config) normalizeModelID(modelID *string) {
@@ -82,6 +85,8 @@ func (c *Config) applyProviderReasoningDefaults() {
 	switch {
 	case c.usesCodexProvider():
 		c.Models.Reasoning = providerDefaultReasoning["codex"]
+	case c.usesAgyProvider():
+		c.Models.Reasoning = providerDefaultReasoning["agy"]
 	case c.usesOpenAIReasoningProvider():
 		c.Models.Reasoning = providerDefaultReasoning["openai"]
 	}

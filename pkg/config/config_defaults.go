@@ -238,6 +238,11 @@ func DefaultConfig() *Config {
 				Command: "codex",
 				Models:  []string{defaultCodexModel},
 			},
+			Agy: AgyConfig{
+				Enabled: false,
+				Command: "agy",
+				Models:  []string{defaultAgyModel},
+			},
 			ModelRouting: map[string]string{
 				"openai/":            "openai",
 				"anthropic/":         "anthropic",
@@ -248,6 +253,7 @@ func DefaultConfig() *Config {
 				"openai_compatible/": "openai_compatible",
 				"litellm/":           "litellm",
 				"codex/":             "codex",
+				"agy/":               "agy",
 				"gpt-":               "openai",
 				"claude-":            "anthropic",
 				"gemini-":            "google",

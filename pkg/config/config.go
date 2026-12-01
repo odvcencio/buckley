@@ -39,6 +39,8 @@ const (
 	defaultCodexExecutionModel  = "codex/gpt-5.4"
 	defaultCodexReviewModel     = "codex/gpt-5.5"
 	defaultCodexModel           = "codex/gpt-5.4-mini"
+	defaultAgyModel             = "agy/gemini-4-neon-high"
+	defaultAgyReasoning         = "high"
 
 	// MinTokenLength is the minimum recommended length for IPC authentication tokens
 	MinTokenLength = 32
@@ -70,6 +72,7 @@ const (
 	DefaultMaxSelfHeal       = 3
 	DefaultMaxReviewCycles   = 3
 	DefaultCodexModel        = defaultCodexModel
+	DefaultAgyModel          = defaultAgyModel
 )
 
 type providerModelDefaults struct {
@@ -112,11 +115,13 @@ var providerDefaultModels = map[string]providerModelDefaults{
 		UtilityCompaction: defaultCodexModel,
 		UtilityTodoPlan:   defaultCodexModel,
 	},
+	"agy": providerDefaults(defaultAgyModel),
 }
 
 var providerDefaultReasoning = map[string]string{
 	"openai": defaultOpenAIReasoning,
 	"codex":  defaultOpenAIReasoning,
+	"agy":    defaultAgyReasoning,
 }
 
 func providerDefaults(modelID string) providerModelDefaults {
@@ -251,7 +256,7 @@ type ModelConfig struct {
 	Curated         []string            `yaml:"curated"`
 	VisionFallback  []string            `yaml:"vision_fallback"` // Ordered list of vision models to try
 	FallbackChains  map[string][]string `yaml:"fallback_chains"`
-	DefaultProvider string              `yaml:"default_provider"` // Default provider (openrouter, openai, anthropic, google, codex)
+	DefaultProvider string              `yaml:"default_provider"` // Default provider (openrouter, openai, anthropic, google, codex, agy)
 	// Reasoning level: "off", "minimal", "low", "medium", "high", "xhigh", "max",
 	// or "" for auto-detect. BUCKLEY_MODEL_REASONING and its legacy
 	// fallback BUCKLEY_REASONING are handled by the envReasoning hook
@@ -317,7 +322,7 @@ func (c *Config) GetUtilityTodoPlanModel() string {
 // below is hook-owned in config_env.go (envOpenRouterProvider,
 // envOpenAIProvider, envAnthropicProvider, envGoogleProvider,
 // envOllamaProvider, envOpenAICompatibleProvider, envLegacyLiteLLMProvider,
-// envCodexProvider) instead of
+// envCodexProvider, envAgyProvider) instead of
 // tag-dispatched: ProviderSettings is reused across five providers with
 // different env var names and different implicit-enable rules per
 // provider, so a struct tag on the shared type can't express it.
@@ -330,6 +335,7 @@ type ProviderConfig struct {
 	OpenAICompatible OpenAICompatibleConfig `yaml:"openai_compatible"`
 	LiteLLM          LiteLLMConfig          `yaml:"litellm"`
 	Codex            CodexConfig            `yaml:"codex"`
+	Agy              AgyConfig              `yaml:"agy"`
 	ModelRouting     map[string]string      `yaml:"model_routing"` // Maps model prefix to provider
 }
 
@@ -402,6 +408,15 @@ type CodexConfig struct {
 	Enabled bool     `yaml:"enabled"`
 	Command string   `yaml:"command"`
 	Models  []string `yaml:"models"`
+}
+
+// AgyConfig configures Google Antigravity CLI as a chat provider.
+type AgyConfig struct {
+	Enabled bool     `yaml:"enabled"`
+	Command string   `yaml:"command"`
+	Models  []string `yaml:"models"`
+	Mode    string   `yaml:"mode"`
+	Sandbox bool     `yaml:"sandbox"`
 }
 
 // OpenAICompatibleRouterConfig defines routing behavior for compatible proxies.

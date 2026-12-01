@@ -61,6 +61,20 @@ func TestProviderFactory(t *testing.T) {
 			expectError:   false,
 		},
 		{
+			name: "agy_provider",
+			cfg: &config.Config{
+				Providers: config.ProviderConfig{
+					Agy: config.AgyConfig{
+						Enabled: true,
+						Command: "agy",
+					},
+				},
+			},
+			expectedCount: 1,
+			expectedIDs:   []string{"agy"},
+			expectError:   false,
+		},
+		{
 			name: "all_providers",
 			cfg: &config.Config{
 				Providers: config.ProviderConfig{
@@ -170,6 +184,12 @@ func TestNormalizeModelForProvider(t *testing.T) {
 			modelID:    "anthropic/claude-3",
 			providerID: "anthropic",
 			expected:   "claude-3",
+		},
+		{
+			name:       "agy_model",
+			modelID:    "agy/gemini-4-neon-high",
+			providerID: "agy",
+			expected:   "gemini-4-neon-high",
 		},
 		{
 			name:       "empty_model",

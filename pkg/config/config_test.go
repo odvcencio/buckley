@@ -567,13 +567,146 @@ func TestReadyProvidersOrdering(t *testing.T) {
 	cfg.Providers.Anthropic.Enabled = true
 	cfg.Providers.Anthropic.APIKey = "k2"
 	cfg.Providers.Codex.Enabled = true
+	cfg.Providers.Agy.Enabled = true
 
 	providers := cfg.Providers.ReadyProviders()
-	if len(providers) != 3 || providers[0] != "openai" || providers[1] != "anthropic" || providers[2] != "codex" {
+	if len(providers) != 4 || providers[0] != "openai" || providers[1] != "anthropic" || providers[2] != "codex" || providers[3] != "agy" {
 		t.Fatalf("unexpected ready providers: %v", providers)
 	}
 	if !cfg.Providers.HasReadyProvider() {
 		t.Fatalf("expected HasReadyProvider to be true")
+	}
+}
+
+func TestEnvOverridesConfigureAgyProvider(t *testing.T) {
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("BUCKLEY_AGY_ENABLED", "1")
+	t.Setenv("BUCKLEY_AGY_MODEL", "gemini-4-neon-xhigh")
+	t.Setenv("BUCKLEY_AGY_COMMAND", "/opt/bin/agy")
+	t.Setenv("BUCKLEY_AGY_MODE", "accept-edits")
+	t.Setenv("BUCKLEY_AGY_SANDBOX", "true")
+
+	cfg := config.DefaultConfig()
+	config.ApplyEnvOverridesForTest(cfg)
+
+	if !cfg.Providers.Agy.Enabled {
+		t.Fatalf("agy provider should be enabled: %+v", cfg.Providers.Agy)
+	}
+	if cfg.Providers.Agy.Command != "/opt/bin/agy" {
+		t.Fatalf("agy command=%q want /opt/bin/agy", cfg.Providers.Agy.Command)
+	}
+	if cfg.Providers.Agy.Mode != "accept-edits" {
+		t.Fatalf("agy mode=%q want accept-edits", cfg.Providers.Agy.Mode)
+	}
+	if !cfg.Providers.Agy.Sandbox {
+		t.Fatalf("agy sandbox should be true")
+	}
+	if len(cfg.Providers.Agy.Models) != 1 || cfg.Providers.Agy.Models[0] != "agy/gemini-4-neon-xhigh" {
+		t.Fatalf("agy models=%v want agy/gemini-4-neon-xhigh", cfg.Providers.Agy.Models)
+	}
+	if cfg.Models.DefaultProvider != "agy" {
+		t.Fatalf("default provider=%q want agy", cfg.Models.DefaultProvider)
+	}
+	if cfg.Models.Execution != "agy/gemini-4-neon-xhigh" || cfg.Models.Planning != "agy/gemini-4-neon-xhigh" || cfg.Models.Review != "agy/gemini-4-neon-xhigh" {
+		t.Fatalf("models=%q/%q/%q want agy/gemini-4-neon-xhigh", cfg.Models.Planning, cfg.Models.Execution, cfg.Models.Review)
+	}
+	if cfg.Models.Reasoning != "high" {
+		t.Fatalf("reasoning=%q want high", cfg.Models.Reasoning)
+	}
+}
+
+func TestLoadEnablesAgyFromDefaultProviderConfig(t *testing.T) {
+	home := t.TempDir()
+	project := t.TempDir()
+
+	t.Setenv("HOME", home)
+	t.Setenv("OPENROUTER_API_KEY", "test-openrouter")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	projectCfgDir := filepath.Join(project, ".buckley")
+	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir project config: %v", err)
+	}
+	projectCfg := `
+models:
+  default_provider: agy
+`
+	if err := os.WriteFile(filepath.Join(projectCfgDir, "config.yaml"), []byte(projectCfg), 0o644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+
+	t.Chdir(project)
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load returned error: %v", err)
+	}
+
+	if !cfg.Providers.Agy.Enabled {
+		t.Fatalf("agy provider should be enabled from models.default_provider")
+	}
+	if cfg.Models.DefaultProvider != "agy" {
+		t.Fatalf("default provider=%q want agy", cfg.Models.DefaultProvider)
+	}
+	if cfg.Models.Planning != "agy/gemini-4-neon-high" || cfg.Models.Execution != "agy/gemini-4-neon-high" || cfg.Models.Review != "agy/gemini-4-neon-high" {
+		t.Fatalf("agy defaults=%q/%q/%q want agy/gemini-4-neon-high", cfg.Models.Planning, cfg.Models.Execution, cfg.Models.Review)
+	}
+	if cfg.Models.Reasoning != "high" {
+		t.Fatalf("reasoning=%q want high", cfg.Models.Reasoning)
+	}
+	if cfg.Providers.ModelRouting["agy/"] != "agy" {
+		t.Fatalf("model routing for agy/ = %q want agy", cfg.Providers.ModelRouting["agy/"])
+	}
+}
+
+func TestLoadEnablesAgyFromExecutionModelConfig(t *testing.T) {
+	home := t.TempDir()
+	project := t.TempDir()
+
+	t.Setenv("HOME", home)
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+
+	projectCfgDir := filepath.Join(project, ".buckley")
+	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir project config: %v", err)
+	}
+	projectCfg := `
+models:
+  execution: agy/claude-opus-5-5-high
+`
+	if err := os.WriteFile(filepath.Join(projectCfgDir, "config.yaml"), []byte(projectCfg), 0o644); err != nil {
+		t.Fatalf("write project config: %v", err)
+	}
+
+	t.Chdir(project)
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load returned error: %v", err)
+	}
+
+	if !cfg.Providers.Agy.Enabled {
+		t.Fatalf("agy provider should be enabled from models.execution")
+	}
+	if cfg.Models.DefaultProvider != "agy" {
+		t.Fatalf("default provider=%q want agy", cfg.Models.DefaultProvider)
+	}
+	if cfg.Models.Execution != "agy/claude-opus-5-5-high" {
+		t.Fatalf("execution model=%q want agy/claude-opus-5-5-high", cfg.Models.Execution)
+	}
+	if cfg.Models.Planning != "agy/gemini-4-neon-high" || cfg.Models.Review != "agy/gemini-4-neon-high" {
+		t.Fatalf("planning/review=%q/%q want agy/gemini-4-neon-high", cfg.Models.Planning, cfg.Models.Review)
+	}
+	if cfg.Models.Reasoning != "high" {
+		t.Fatalf("reasoning=%q want high", cfg.Models.Reasoning)
 	}
 }
 

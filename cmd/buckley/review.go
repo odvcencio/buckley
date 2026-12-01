@@ -410,20 +410,32 @@ func applyReviewCriticModelOverride(cfg *config.Config, modelID string) {
 	}
 
 	normalized, _ := config.SplitReasoningSuffix(modelID)
-	if !strings.HasPrefix(normalized, "codex/") {
-		return
-	}
-	cfg.Providers.Codex.Enabled = true
-	if cfg.Providers.ModelRouting == nil {
-		cfg.Providers.ModelRouting = make(map[string]string)
-	}
-	cfg.Providers.ModelRouting["codex/"] = "codex"
-	for _, configured := range cfg.Providers.Codex.Models {
-		if strings.TrimSpace(configured) == normalized {
-			return
+	switch {
+	case strings.HasPrefix(normalized, "codex/"):
+		cfg.Providers.Codex.Enabled = true
+		if cfg.Providers.ModelRouting == nil {
+			cfg.Providers.ModelRouting = make(map[string]string)
 		}
+		cfg.Providers.ModelRouting["codex/"] = "codex"
+		for _, configured := range cfg.Providers.Codex.Models {
+			if strings.TrimSpace(configured) == normalized {
+				return
+			}
+		}
+		cfg.Providers.Codex.Models = append(cfg.Providers.Codex.Models, normalized)
+	case strings.HasPrefix(normalized, "agy/"):
+		cfg.Providers.Agy.Enabled = true
+		if cfg.Providers.ModelRouting == nil {
+			cfg.Providers.ModelRouting = make(map[string]string)
+		}
+		cfg.Providers.ModelRouting["agy/"] = "agy"
+		for _, configured := range cfg.Providers.Agy.Models {
+			if strings.TrimSpace(configured) == normalized {
+				return
+			}
+		}
+		cfg.Providers.Agy.Models = append(cfg.Providers.Agy.Models, normalized)
 	}
-	cfg.Providers.Codex.Models = append(cfg.Providers.Codex.Models, normalized)
 }
 
 func newReviewCommandRuntime(ctx context.Context, cfg *config.Config, mgr *model.Manager, store *storage.Store, effort string) (*reviewCommandRuntime, error) {

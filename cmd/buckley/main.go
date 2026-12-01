@@ -690,6 +690,7 @@ var knownProviderLockIDs = [...]string{
 	"openai_compatible",
 	"litellm",
 	"codex",
+	"agy",
 }
 
 func providerLockFromModel(modelID string) string {
@@ -730,6 +731,8 @@ func applyAgentProviderLock(cfg *config.Config) {
 		locked.LiteLLM = providers.LiteLLM
 	case "codex":
 		locked.Codex = providers.Codex
+	case "agy":
+		locked.Agy = providers.Agy
 	default:
 		return
 	}
@@ -951,6 +954,11 @@ func printHelp() {
 	fmt.Println("  BUCKLEY_CODEX_ENABLED            Enable Codex CLI as a chat provider")
 	fmt.Println("  BUCKLEY_CODEX_MODEL              Override Codex CLI chat model")
 	fmt.Println("  BUCKLEY_CODEX_COMMAND            Override Codex CLI command path")
+	fmt.Println("  BUCKLEY_AGY_ENABLED              Enable Google Antigravity CLI as a chat provider")
+	fmt.Println("  BUCKLEY_AGY_MODEL                Override Antigravity CLI chat model")
+	fmt.Println("  BUCKLEY_AGY_COMMAND              Override Antigravity CLI command path")
+	fmt.Println("  BUCKLEY_AGY_MODE                 Override Antigravity CLI mode (accept-edits, auto, plan)")
+	fmt.Println("  BUCKLEY_AGY_SANDBOX              Enable Antigravity CLI terminal sandbox")
 	fmt.Println("  BUCKLEY_CLAUDE_COMMAND           Override Claude CLI command path")
 	fmt.Println("  BUCKLEY_AGY_COMMAND              Override Antigravity CLI (`agy`) command path")
 	fmt.Println("  BUCKLEY_ANTIGRAVITY_COMMAND      Alias for BUCKLEY_AGY_COMMAND")
@@ -974,6 +982,7 @@ func printHelp() {
 	fmt.Println("  User config:    ~/.buckley/config.yaml")
 	fmt.Println("  Project config: ./.buckley/config.yaml")
 	fmt.Println("  Codex chat:     set models.execution: codex/gpt-5.4 and models.reasoning: xhigh")
+	fmt.Println("  Agy chat:       set models.execution: agy/gemini-4-neon-high and models.reasoning: high")
 	fmt.Println("  Run 'buckley config check' to validate your setup")
 	fmt.Println()
 	fmt.Println("GETTING STARTED:")
@@ -2055,6 +2064,18 @@ func applyStartupModelOverride(cfg *config.Config, modelID string) {
 		cfg.Models.DefaultProvider = "codex"
 		if strings.TrimSpace(cfg.Models.Reasoning) == "" {
 			cfg.Models.Reasoning = "xhigh"
+		}
+		if cfg.Models.Planning == "" || cfg.Models.Planning == config.DefaultPlanningModel {
+			cfg.Models.Planning = modelID
+		}
+		if cfg.Models.Review == "" || cfg.Models.Review == config.DefaultReviewModel {
+			cfg.Models.Review = modelID
+		}
+	} else if strings.HasPrefix(modelID, "agy/") {
+		cfg.Providers.Agy.Enabled = true
+		cfg.Models.DefaultProvider = "agy"
+		if strings.TrimSpace(cfg.Models.Reasoning) == "" {
+			cfg.Models.Reasoning = "high"
 		}
 		if cfg.Models.Planning == "" || cfg.Models.Planning == config.DefaultPlanningModel {
 			cfg.Models.Planning = modelID

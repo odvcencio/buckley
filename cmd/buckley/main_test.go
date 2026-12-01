@@ -1003,6 +1003,77 @@ func TestApplyStartupModelOverrideEnablesCodex(t *testing.T) {
 	}
 }
 
+func TestApplyStartupModelOverrideEnablesAgy(t *testing.T) {
+	cfg := config.DefaultConfig()
+
+	applyStartupModelOverride(cfg, "agy/gemini-4-neon-xhigh")
+
+	if !cfg.Providers.Agy.Enabled {
+		t.Fatalf("agy provider should be enabled")
+	}
+	if cfg.Models.DefaultProvider != "agy" {
+		t.Fatalf("default provider=%q want agy", cfg.Models.DefaultProvider)
+	}
+	if cfg.Models.Execution != "agy/gemini-4-neon-xhigh" {
+		t.Fatalf("execution=%q want agy/gemini-4-neon-xhigh", cfg.Models.Execution)
+	}
+	if cfg.Models.Planning != "agy/gemini-4-neon-xhigh" || cfg.Models.Review != "agy/gemini-4-neon-xhigh" {
+		t.Fatalf("planning/review=%q/%q want agy/gemini-4-neon-xhigh", cfg.Models.Planning, cfg.Models.Review)
+	}
+	if cfg.Models.Reasoning != "high" {
+		t.Fatalf("reasoning=%q want high", cfg.Models.Reasoning)
+	}
+}
+
+func TestApplyReviewCriticModelOverrideEnablesAgy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	applyReviewCriticModelOverride(cfg, "agy/claude-opus-5-5-high")
+
+	if !cfg.Providers.Agy.Enabled {
+		t.Fatalf("agy provider should be enabled for agy critic model")
+	}
+	if cfg.Providers.ModelRouting["agy/"] != "agy" {
+		t.Fatalf("model routing for agy/ = %q, want agy", cfg.Providers.ModelRouting["agy/"])
+	}
+	found := false
+	for _, m := range cfg.Providers.Agy.Models {
+		if m == "agy/claude-opus-5-5-high" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("agy models = %v, want agy/claude-opus-5-5-high", cfg.Providers.Agy.Models)
+	}
+}
+
+func TestInspectProvidersIncludesAgy(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Providers.Agy.Enabled = true
+	cfg.Providers.Agy.Command = "/usr/local/bin/agy"
+
+	providers := inspectProviders(cfg)
+	var found *infoProvider
+	for i := range providers {
+		if providers[i].Name == "agy" {
+			found = &providers[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("inspectProviders omitted agy: %+v", providers)
+	}
+	if !found.Enabled || !found.Ready || found.Command != "/usr/local/bin/agy" {
+		t.Fatalf("unexpected agy provider info: %+v", *found)
+	}
+}
+
+func TestProviderLockFromModel_Agy(t *testing.T) {
+	if got := providerLockFromModel("agy/gemini-4-neon-high"); got != "agy" {
+		t.Fatalf("providerLockFromModel = %q, want agy", got)
+	}
+}
+
 func TestApplyStartupModelOverrideDisablesConfiguredFallbacks(t *testing.T) {
 	cfg := config.DefaultConfig()
 	if len(cfg.Models.FallbackChains["z-ai/glm-5.2"]) == 0 {

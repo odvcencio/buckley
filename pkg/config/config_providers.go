@@ -5,7 +5,7 @@ import "strings"
 // ReadyProviders returns identifiers for providers that have usable configuration.
 func (p *ProviderConfig) ReadyProviders() []string {
 	var providers []string
-	for _, providerID := range []string{"openrouter", "openai", "anthropic", "google", "ollama", "openai_compatible", "litellm", "codex"} {
+	for _, providerID := range []string{"openrouter", "openai", "anthropic", "google", "ollama", "openai_compatible", "litellm", "codex", "agy"} {
 		if p.ready(providerID) {
 			providers = append(providers, providerID)
 		}
@@ -24,6 +24,9 @@ func (c *Config) applyConfiguredProviderHints() {
 	}
 	if c.usesCodexProvider() {
 		c.Providers.Codex.Enabled = true
+	}
+	if c.usesAgyProvider() {
+		c.Providers.Agy.Enabled = true
 	}
 }
 
@@ -45,6 +48,8 @@ func (p *ProviderConfig) ready(providerID string) bool {
 		return p.LiteLLM.Enabled
 	case "codex":
 		return p.Codex.Enabled
+	case "agy":
+		return p.Agy.Enabled
 	default:
 		return false
 	}
@@ -83,7 +88,7 @@ func (c *Config) preferredReadyProvider() string {
 		return providerID
 	}
 
-	for _, providerID := range []string{"openai", "anthropic", "google", "openai_compatible", "litellm", "ollama", "codex"} {
+	for _, providerID := range []string{"openai", "anthropic", "google", "openai_compatible", "litellm", "ollama", "codex", "agy"} {
 		if c.Providers.ready(providerID) {
 			return providerID
 		}
@@ -138,6 +143,29 @@ func (c *Config) usesCodexProvider() bool {
 		c.Models.Utility.TodoPlan,
 	} {
 		if strings.HasPrefix(strings.TrimSpace(modelID), "codex/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Config) usesAgyProvider() bool {
+	if c == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(c.Models.DefaultProvider), "agy") {
+		return true
+	}
+	for _, modelID := range []string{
+		c.Models.Planning,
+		c.Models.Execution,
+		c.Models.Review,
+		c.Models.Utility.Commit,
+		c.Models.Utility.PR,
+		c.Models.Utility.Compaction,
+		c.Models.Utility.TodoPlan,
+	} {
+		if strings.HasPrefix(strings.TrimSpace(modelID), "agy/") {
 			return true
 		}
 	}

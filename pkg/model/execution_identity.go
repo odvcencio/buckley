@@ -82,7 +82,7 @@ func stampStreamChunkExecutionIdentity(chunk *StreamChunk, requested, selected, 
 
 func legacyObservedResponseFields(providerID, responseID, responseModel string) (string, string) {
 	switch strings.TrimSpace(providerID) {
-	case "anthropic", "codex", "google":
+	case "anthropic", "codex", "agy", "google":
 		return "", ""
 	default:
 		return responseID, responseModel

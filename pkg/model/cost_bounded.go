@@ -49,6 +49,8 @@ func (m *Manager) NormalizeCostBoundedRequest(req ChatRequest) (ChatRequest, err
 		req.MaxCompletionTokens = 0
 	case "codex":
 		return req, fmt.Errorf("cost-bounded requests are unavailable for native Codex: provider pricing is not observable")
+	case "agy":
+		return req, fmt.Errorf("cost-bounded requests are unavailable for native Agy: provider pricing is not observable")
 	default:
 		return req, fmt.Errorf("cost-bounded requests are unavailable for provider %q: output cap semantics are unknown", providerID)
 	}
@@ -105,6 +107,8 @@ func (m *Manager) CalculateBoundedCost(modelID string, usage Usage) (float64, er
 	case "openrouter", "openai_compatible", "litellm", "openai", "anthropic", "ollama", "google":
 	case "codex":
 		return 0, fmt.Errorf("cost-bounded requests are unavailable for native Codex: provider pricing is not observable")
+	case "agy":
+		return 0, fmt.Errorf("cost-bounded requests are unavailable for native Agy: provider pricing is not observable")
 	default:
 		return 0, fmt.Errorf("cost-bounded requests are unavailable for provider %q: pricing semantics are unknown", providerID)
 	}

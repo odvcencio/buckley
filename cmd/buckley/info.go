@@ -360,6 +360,13 @@ func inspectProviders(cfg *config.Config) []infoProvider {
 			Credential: "not-required",
 			Command:    cfg.Providers.Codex.Command,
 		},
+		{
+			Name:       "agy",
+			Enabled:    cfg.Providers.Agy.Enabled,
+			Ready:      ready["agy"],
+			Credential: "not-required",
+			Command:    cfg.Providers.Agy.Command,
+		},
 	}
 	if cfg.Providers.LiteLLM.Enabled {
 		providers = append(providers, infoProvider{

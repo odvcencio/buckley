@@ -1,0 +1,1004 @@
+package model
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"m31labs.dev/buckley/pkg/config"
+	"m31labs.dev/buckley/pkg/telemetry"
+)
+
+const (
+	agyProviderID          = "agy"
+	defaultAgyCommand      = "agy"
+	defaultAgyModelID      = "agy/default"
+	defaultAgyCatalogTTL   = 5 * time.Minute
+	defaultAgyCatalogWait  = 5 * time.Second
+	maxAgyStdoutBytes      = 16 * 1024 * 1024
+	maxAgyStderrBytes      = 64 * 1024
+	maxAgyDiagnosticBytes  = 8 * 1024
+)
+
+// AgyCLICommand describes one Google Antigravity CLI invocation.
+type AgyCLICommand struct {
+	Name  string
+	Args  []string
+	Stdin string
+	Dir   string
+	Env   []string
+	// OnStdoutLine receives complete NDJSON records while agy is running.
+	OnStdoutLine func([]byte)
+}
+
+// AgyCLICommandResult captures Google Antigravity CLI output.
+type AgyCLICommandResult struct {
+	Stdout []byte
+	Stderr []byte
+}
+
+// AgyCLICommandRunner executes a Google Antigravity CLI command.
+type AgyCLICommandRunner func(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error)
+
+// AgyCLIProvider adapts Google Antigravity CLI (`agy`) to Buckley's chat provider interface.
+type AgyCLIProvider struct {
+	mu               sync.RWMutex
+	command          string
+	mode             string
+	agySandbox       bool
+	configuredModels []string
+	sandbox          config.SandboxConfig
+	approval         config.ApprovalConfig
+	runner           AgyCLICommandRunner
+	catalogTTL       time.Duration
+	now              func() time.Time
+	cachedCatalog    []ModelInfo
+	cachedCatalogAt  time.Time
+	sessionThreads   map[string]string
+	threadStore      ProviderThreadStore
+	telemetry        *telemetry.Hub
+}
+
+// NewAgyCLIProvider builds an Antigravity CLI-backed chat provider.
+func NewAgyCLIProvider(cfg config.AgyConfig, sandboxCfg config.SandboxConfig, approvalCfg config.ApprovalConfig) *AgyCLIProvider {
+	command := strings.TrimSpace(cfg.Command)
+	if command == "" {
+		command = defaultAgyCommand
+	}
+	return &AgyCLIProvider{
+		command:          command,
+		mode:             normalizeAgyMode(cfg.Mode),
+		agySandbox:       cfg.Sandbox,
+		configuredModels: append([]string(nil), cfg.Models...),
+		sandbox:          sandboxCfg,
+		approval:         approvalCfg,
+		runner:           runAgyCLICommand,
+		catalogTTL:       defaultAgyCatalogTTL,
+		now:              time.Now,
+		sessionThreads:   make(map[string]string),
+	}
+}
+
+// SetTelemetry enables live Agy telemetry wiring.
+func (p *AgyCLIProvider) SetTelemetry(hub *telemetry.Hub) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.telemetry = hub
+	p.mu.Unlock()
+}
+
+// SetProviderThreadStore enables durable Buckley-session to Agy-conversation mapping.
+func (p *AgyCLIProvider) SetProviderThreadStore(store ProviderThreadStore) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.threadStore = store
+	p.mu.Unlock()
+}
+
+// ID returns provider identifier.
+func (p *AgyCLIProvider) ID() string {
+	return agyProviderID
+}
+
+// FetchCatalog discovers models from `agy models` (cached with short TTL) and
+// falls back to a built-in catalog when the CLI is unavailable.
+func (p *AgyCLIProvider) FetchCatalog() (*ModelCatalog, error) {
+	if p == nil {
+		return &ModelCatalog{Data: agyFallbackCatalog(nil)}, nil
+	}
+
+	nowFn := p.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ttl := p.catalogTTL
+	if ttl <= 0 {
+		ttl = defaultAgyCatalogTTL
+	}
+
+	p.mu.RLock()
+	if len(p.cachedCatalog) > 0 && nowFn().Sub(p.cachedCatalogAt) < ttl {
+		cached := append([]ModelInfo(nil), p.cachedCatalog...)
+		p.mu.RUnlock()
+		return &ModelCatalog{Data: cached}, nil
+	}
+	runner := p.runner
+	command := p.command
+	configured := append([]string(nil), p.configuredModels...)
+	p.mu.RUnlock()
+
+	var models []ModelInfo
+	if runner != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultAgyCatalogWait)
+		res, err := runner(ctx, AgyCLICommand{
+			Name: command,
+			Args: []string{"models"},
+		})
+		cancel()
+		if err == nil {
+			discovered := parseAgyModelsOutput(res.Stdout)
+			if len(discovered) > 0 {
+				models = mergeAgyCatalogModels(discovered, configured)
+			}
+		}
+	}
+	if len(models) == 0 {
+		models = agyFallbackCatalog(configured)
+	}
+
+	p.mu.Lock()
+	p.cachedCatalog = append([]ModelInfo(nil), models...)
+	p.cachedCatalogAt = nowFn()
+	p.mu.Unlock()
+
+	return &ModelCatalog{Data: models}, nil
+}
+
+// GetModelInfo returns metadata for an Agy CLI model identifier.
+func (p *AgyCLIProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
+	catalog, _ := p.FetchCatalog()
+	for _, info := range catalog.Data {
+		for _, candidate := range []string{modelID, agyModelID(modelID)} {
+			if info.ID == candidate {
+				return &info, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("agy model not found: %s", modelID)
+}
+
+// ChatCompletion runs a non-streaming Antigravity CLI chat turn.
+func (p *AgyCLIProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	if p == nil {
+		return nil, fmt.Errorf("agy provider is nil")
+	}
+	turn, err := p.executeTurn(ctx, req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return turn.response, nil
+}
+
+// ChatCompletionStream runs `agy --output-format stream-json` and emits
+// `text_delta` chunks in real time as they arrive.
+func (p *AgyCLIProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	chunkChan := make(chan StreamChunk, 16)
+	errChan := make(chan error, 1)
+	go func() {
+		defer close(chunkChan)
+		defer close(errChan)
+
+		if p == nil {
+			errChan <- fmt.Errorf("agy provider is nil")
+			return
+		}
+
+		sendChunk := func(chunk StreamChunk) bool {
+			select {
+			case chunkChan <- chunk:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+
+		turn, err := p.executeTurn(ctx, req, sendChunk)
+		if err != nil {
+			errChan <- err
+			return
+		}
+		if turn.response == nil || len(turn.response.Choices) == 0 {
+			errChan <- fmt.Errorf("agy: empty response choices")
+			return
+		}
+
+		finish := turn.response.Choices[0].FinishReason
+		finalDelta := MessageDelta{}
+		if !turn.streamedAnyText {
+			finalDelta.Role = "assistant"
+			finalDelta.Content = messageContentToText(turn.response.Choices[0].Message.Content)
+		}
+		usageCopy := turn.response.Usage
+		sendChunk(StreamChunk{
+			ID:    turn.response.ID,
+			Model: turn.response.Model,
+			Choices: []StreamChoice{
+				{
+					Index:        0,
+					Delta:        finalDelta,
+					FinishReason: &finish,
+				},
+			},
+			Usage: &usageCopy,
+		})
+	}()
+	return chunkChan, errChan
+}
+
+type agyTurnResult struct {
+	response        *ChatResponse
+	streamedAnyText bool
+}
+
+type agyStreamEvent struct {
+	Event          string          `json:"event"`
+	ConversationID string          `json:"conversation_id"`
+	Init           *agyInitPayload `json:"init,omitempty"`
+	StepUpdate     *agyStepUpdate  `json:"step_update,omitempty"`
+	Result         *agyResultEvent `json:"result,omitempty"`
+	Error          json.RawMessage `json:"error,omitempty"`
+	Message        string          `json:"message,omitempty"`
+}
+
+type agyInitPayload struct {
+	Model          string   `json:"model"`
+	Cwd            string   `json:"cwd"`
+	Tools          []string `json:"tools"`
+	PermissionMode string   `json:"permission_mode"`
+}
+
+type agyUsagePayload struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+	TotalTokens     int `json:"total_tokens"`
+}
+
+type agyStepUpdate struct {
+	ConversationID  string           `json:"conversation_id"`
+	StepIndex       int              `json:"step_index"`
+	State           string           `json:"state"`
+	StepType        string           `json:"step_type"`
+	TextDelta       string           `json:"text_delta"`
+	DurationSeconds float64          `json:"duration_seconds"`
+	Usage           *agyUsagePayload `json:"usage,omitempty"`
+}
+
+type agyResultEvent struct {
+	ConversationID   string           `json:"conversation_id"`
+	Status           string           `json:"status"`
+	Response         string           `json:"response"`
+	DurationSeconds  float64          `json:"duration_seconds"`
+	NumTurns         int              `json:"num_turns"`
+	StructuredOutput json.RawMessage  `json:"structured_output,omitempty"`
+	Usage            *agyUsagePayload `json:"usage,omitempty"`
+	Error            json.RawMessage  `json:"error,omitempty"`
+	Message          string           `json:"message,omitempty"`
+}
+
+type agyTurnState struct {
+	sawCallbackLine  bool
+	sawEvent         bool
+	conversationID   string
+	resultStatus     string
+	resultResponse   string
+	resultError      string
+	structuredOutput json.RawMessage
+	deltaText        strings.Builder
+	streamedAnyText  bool
+	streamAborted    bool
+	hasUsage         bool
+	usage            Usage
+}
+
+func (s *agyTurnState) isFailedStatus() bool {
+	status := strings.ToUpper(strings.TrimSpace(s.resultStatus))
+	return status != "" && status != "SUCCESS"
+}
+
+func (s *agyTurnState) consumeLine(line []byte, fallbackID, responseModel string, durableChat bool, sessionID string, onThread func(string), emitChunk func(StreamChunk) bool) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return
+	}
+	var event agyStreamEvent
+	if err := json.Unmarshal(trimmed, &event); err != nil {
+		return
+	}
+	if event.Event == "" && event.Init == nil && event.StepUpdate == nil && event.Result == nil {
+		return
+	}
+	s.sawEvent = true
+
+	if id := strings.TrimSpace(event.ConversationID); id != "" {
+		s.conversationID = id
+		if durableChat && onThread != nil {
+			onThread(id)
+		}
+	}
+	if msg := extractAgyErrorText(event.Error, event.Message); msg != "" {
+		s.resultError = msg
+	}
+
+	switch event.Event {
+	case "step_update":
+		if event.StepUpdate == nil {
+			return
+		}
+		if id := strings.TrimSpace(event.StepUpdate.ConversationID); id != "" {
+			s.conversationID = id
+			if durableChat && onThread != nil {
+				onThread(id)
+			}
+		}
+		if event.StepUpdate.Usage != nil {
+			s.usage = agyUsageToModelUsage(event.StepUpdate.Usage)
+			s.hasUsage = true
+		}
+		if event.StepUpdate.TextDelta != "" {
+			delta := event.StepUpdate.TextDelta
+			s.deltaText.WriteString(delta)
+			if emitChunk != nil && !s.streamAborted {
+				chunk := StreamChunk{
+					ID:    defaultIfBlank(s.conversationID, fallbackID),
+					Model: responseModel,
+					Choices: []StreamChoice{
+						{
+							Index: 0,
+							Delta: MessageDelta{
+								Role:    "assistant",
+								Content: delta,
+							},
+						},
+					},
+				}
+				if !emitChunk(chunk) {
+					s.streamAborted = true
+				} else {
+					s.streamedAnyText = true
+				}
+			}
+		}
+	case "result":
+		if event.Result == nil {
+			return
+		}
+		if id := strings.TrimSpace(event.Result.ConversationID); id != "" {
+			s.conversationID = id
+			if durableChat && onThread != nil {
+				onThread(id)
+			}
+		}
+		if status := strings.TrimSpace(event.Result.Status); status != "" {
+			s.resultStatus = status
+		}
+		if event.Result.Response != "" {
+			s.resultResponse = event.Result.Response
+		}
+		if len(event.Result.StructuredOutput) > 0 {
+			s.structuredOutput = append(json.RawMessage(nil), event.Result.StructuredOutput...)
+		}
+		if event.Result.Usage != nil {
+			s.usage = agyUsageToModelUsage(event.Result.Usage)
+			s.hasUsage = true
+		}
+		if msg := extractAgyErrorText(event.Result.Error, event.Result.Message); msg != "" {
+			s.resultError = msg
+		}
+	}
+}
+
+func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitChunk func(StreamChunk) bool) (*agyTurnResult, error) {
+	if p.runner == nil {
+		return nil, fmt.Errorf("agy CLI runner is unavailable")
+	}
+
+	workDir, _ := os.Getwd()
+	durableChat := strings.TrimSpace(req.SessionID) != "" && req.ReviewSnapshot == nil
+	threadID := ""
+	if durableChat {
+		threadID = p.threadForSession(req.SessionID)
+	}
+
+	fallbackID := fmt.Sprintf("agy-%d", time.Now().UnixNano())
+	responseModel := agyModelID(req.Model)
+	onThread := func(convID string) {
+		p.setSessionThread(req.SessionID, convID)
+	}
+
+	runOnce := func(resumeThread string) (AgyCLICommandResult, *agyTurnState, error) {
+		var prompt string
+		if resumeThread == "" {
+			prompt = buildAgyChatPrompt(req.Messages)
+		} else {
+			prompt = buildAgyResumePrompt(req.Messages)
+		}
+		args := p.buildExecArgs(req, prompt, resumeThread)
+		state := &agyTurnState{}
+		res, err := p.runner(ctx, AgyCLICommand{
+			Name: p.command,
+			Args: args,
+			Dir:  workDir,
+			OnStdoutLine: func(line []byte) {
+				state.sawCallbackLine = true
+				state.consumeLine(line, fallbackID, responseModel, durableChat, req.SessionID, onThread, emitChunk)
+			},
+		})
+		if !state.sawCallbackLine && len(res.Stdout) > 0 {
+			scanner := bufio.NewScanner(bytes.NewReader(res.Stdout))
+			scanner.Buffer(make([]byte, 64*1024), maxAgyStdoutBytes)
+			for scanner.Scan() {
+				state.consumeLine(scanner.Bytes(), fallbackID, responseModel, durableChat, req.SessionID, onThread, emitChunk)
+			}
+		}
+		return res, state, err
+	}
+
+	result, state, err := runOnce(threadID)
+	if (err != nil || state.isFailedStatus()) && threadID != "" && !state.streamedAnyText && agyResumeUnavailable(result, state) {
+		p.clearSessionThread(req.SessionID, threadID)
+		threadID = ""
+		result, state, err = runOnce("")
+	}
+	if state.streamAborted && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, formatAgyCLIError(err, result, state)
+	}
+	if state.isFailedStatus() {
+		return nil, formatAgyStatusError(state, result)
+	}
+
+	finalThreadID := defaultIfBlank(state.conversationID, threadID)
+	if durableChat && finalThreadID != "" {
+		p.setSessionThread(req.SessionID, finalThreadID)
+	}
+
+	content := selectAgyContent(req, state, result.Stdout)
+	if content == "" && !state.streamedAnyText {
+		return nil, fmt.Errorf("agy CLI returned an empty response")
+	}
+
+	usage := state.usage
+	usagePresent := state.hasUsage
+	if !usagePresent {
+		usage = estimateAgyUsage(req.Messages, content)
+	}
+
+	return &agyTurnResult{
+		response: &ChatResponse{
+			ID:           defaultIfBlank(finalThreadID, fallbackID),
+			Model:        responseModel,
+			Usage:        usage,
+			UsagePresent: usagePresent,
+			Choices: []Choice{
+				{
+					Index: 0,
+					Message: Message{
+						Role:    "assistant",
+						Content: content,
+					},
+					FinishReason: "stop",
+				},
+			},
+		},
+		streamedAnyText: state.streamedAnyText,
+	}, nil
+}
+
+func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread string) []string {
+	args := []string{
+		"--print", prompt,
+		"--output-format", "stream-json",
+		"--disable-slash-commands",
+	}
+	if modelArg := agyCLIModelArg(req.Model); modelArg != "" {
+		args = append(args, "--model", modelArg)
+	}
+	args = append(args, agyEffortArgs(req.Reasoning)...)
+
+	readOnly := requestRequiresReadOnly(req)
+	mode := p.resolveMode(readOnly)
+	if mode != "" {
+		args = append(args, "--mode", mode)
+	}
+	if p.agySandbox {
+		args = append(args, "--sandbox")
+	}
+	if !readOnly && strings.EqualFold(strings.TrimSpace(p.approval.Mode), "yolo") {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+	if resumeThread = strings.TrimSpace(resumeThread); resumeThread != "" {
+		args = append(args, "--conversation", resumeThread)
+	}
+	if schema := agyJSONSchemaArg(req.ResponseFormat); schema != "" {
+		args = append(args, "--json-schema", schema)
+	}
+	return args
+}
+
+func (p *AgyCLIProvider) resolveMode(readOnly bool) string {
+	if readOnly {
+		return "plan"
+	}
+	if p.mode != "" {
+		return p.mode
+	}
+	switch strings.ToLower(strings.TrimSpace(p.sandbox.Mode)) {
+	case "readonly", "read-only", "strict":
+		return "plan"
+	default:
+		return ""
+	}
+}
+
+func (p *AgyCLIProvider) threadForSession(sessionID string) string {
+	if p == nil {
+		return ""
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	p.mu.RLock()
+	threadID := p.sessionThreads[sessionID]
+	store := p.threadStore
+	p.mu.RUnlock()
+	if threadID != "" || sessionID == "" || store == nil {
+		return threadID
+	}
+	stored, err := store.LoadProviderThread(sessionID, agyProviderID)
+	if err != nil || strings.TrimSpace(stored) == "" {
+		return ""
+	}
+	p.mu.Lock()
+	p.sessionThreads[sessionID] = strings.TrimSpace(stored)
+	threadID = p.sessionThreads[sessionID]
+	p.mu.Unlock()
+	return threadID
+}
+
+func (p *AgyCLIProvider) setSessionThread(sessionID, threadID string) {
+	if p == nil {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	threadID = strings.TrimSpace(threadID)
+	if sessionID == "" || threadID == "" {
+		return
+	}
+	p.mu.Lock()
+	p.sessionThreads[sessionID] = threadID
+	store := p.threadStore
+	p.mu.Unlock()
+	if store != nil {
+		_ = store.SaveProviderThread(sessionID, agyProviderID, threadID)
+	}
+}
+
+func (p *AgyCLIProvider) clearSessionThread(sessionID, threadID string) {
+	if p == nil {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	p.mu.Lock()
+	if p.sessionThreads[sessionID] == strings.TrimSpace(threadID) {
+		delete(p.sessionThreads, sessionID)
+	}
+	store := p.threadStore
+	p.mu.Unlock()
+	if store != nil {
+		_ = store.DeleteProviderThread(sessionID, agyProviderID)
+	}
+}
+
+func agyUsageToModelUsage(u *agyUsagePayload) Usage {
+	if u == nil {
+		return Usage{}
+	}
+	total := u.TotalTokens
+	if total == 0 {
+		total = u.InputTokens + u.OutputTokens
+	}
+	usage := Usage{
+		PromptTokens:     u.InputTokens,
+		CompletionTokens: u.OutputTokens,
+		TotalTokens:      total,
+	}
+	if u.CacheReadTokens > 0 {
+		usage.PromptTokensDetails = &PromptTokensDetails{
+			CachedTokens: u.CacheReadTokens,
+		}
+	}
+	if u.ThinkingTokens > 0 {
+		usage.CompletionTokenDetails = &CompletionTokenDetails{
+			ReasoningTokens: u.ThinkingTokens,
+		}
+	}
+	return usage
+}
+
+func selectAgyContent(req ChatRequest, state *agyTurnState, stdout []byte) string {
+	if len(req.ResponseFormat) > 0 && hasValidAgyStructuredOutput(state.structuredOutput) {
+		return strings.TrimSpace(string(state.structuredOutput))
+	}
+	if text := strings.TrimSpace(state.resultResponse); text != "" {
+		return text
+	}
+	if text := strings.TrimSpace(state.deltaText.String()); text != "" {
+		return text
+	}
+	if hasValidAgyStructuredOutput(state.structuredOutput) {
+		return strings.TrimSpace(string(state.structuredOutput))
+	}
+	if !state.sawEvent {
+		return strings.TrimSpace(string(stdout))
+	}
+	return ""
+}
+
+func hasValidAgyStructuredOutput(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && json.Valid(trimmed)
+}
+
+func parseAgyModelsOutput(stdout []byte) []ModelInfo {
+	var models []ModelInfo
+	seen := make(map[string]struct{})
+	scanner := bufio.NewScanner(bytes.NewReader(stdout))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		rawID := strings.TrimSpace(parts[0])
+		if rawID == "" || strings.ContainsAny(rawID, " \t") {
+			continue
+		}
+		displayName := strings.TrimSpace(parts[1])
+		if displayName == "" {
+			displayName = rawID
+		}
+		fullID := agyModelID(rawID)
+		if _, exists := seen[fullID]; exists {
+			continue
+		}
+		seen[fullID] = struct{}{}
+		models = append(models, newAgyModelInfo(fullID, displayName))
+	}
+	return models
+}
+
+func mergeAgyCatalogModels(discovered []ModelInfo, configured []string) []ModelInfo {
+	seen := make(map[string]struct{}, len(discovered)+len(configured)+1)
+	out := make([]ModelInfo, 0, len(discovered)+len(configured)+1)
+
+	add := func(info ModelInfo) {
+		if info.ID == "" {
+			return
+		}
+		if _, exists := seen[info.ID]; exists {
+			return
+		}
+		seen[info.ID] = struct{}{}
+		out = append(out, info)
+	}
+
+	add(newAgyModelInfo(defaultAgyModelID, "Default"))
+	for _, info := range discovered {
+		add(info)
+	}
+	for _, modelID := range configured {
+		modelID = agyModelID(modelID)
+		if modelID == "" {
+			continue
+		}
+		add(newAgyModelInfo(modelID, strings.TrimPrefix(modelID, "agy/")))
+	}
+	return out
+}
+
+func agyFallbackCatalog(configured []string) []ModelInfo {
+	defaults := []ModelInfo{
+		newAgyModelInfo("agy/default", "Default"),
+		newAgyModelInfo("agy/gemini-4-neon-high", "Gemini 4 Neon (High)"),
+		newAgyModelInfo("agy/gemini-4-neon-xhigh", "Gemini 4 Neon (Extra High)"),
+		newAgyModelInfo("agy/gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+		newAgyModelInfo("agy/gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+		newAgyModelInfo("agy/claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+		newAgyModelInfo("agy/claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+	}
+	return mergeAgyCatalogModels(defaults, configured)
+}
+
+func newAgyModelInfo(id, name string) ModelInfo {
+	return ModelInfo{
+		ID:            id,
+		Name:          name,
+		ContextLength: 200000,
+		Architecture:  Architecture{Modality: "text"},
+		SupportedParameters: []string{
+			"reasoning",
+		},
+	}
+}
+
+func agyModelsFromConfig(models config.ModelConfig) []string {
+	candidates := []string{
+		models.Planning,
+		models.Execution,
+		models.Review,
+		models.Utility.Commit,
+		models.Utility.PR,
+		models.Utility.Compaction,
+		models.Utility.TodoPlan,
+	}
+	out := make([]string, 0, len(candidates))
+	for _, modelID := range candidates {
+		modelID = strings.TrimSpace(modelID)
+		switch {
+		case strings.HasPrefix(modelID, "agy/"):
+			out = append(out, modelID)
+		case models.DefaultProvider == agyProviderID && modelID != "" && !strings.Contains(modelID, "/"):
+			out = append(out, agyModelID(modelID))
+		}
+	}
+	return out
+}
+
+func agyModelID(modelID string) string {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return defaultAgyModelID
+	}
+	if strings.HasPrefix(modelID, "agy/") {
+		return modelID
+	}
+	return "agy/" + modelID
+}
+
+func agyCLIModelArg(modelID string) string {
+	modelID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(modelID), "agy/"))
+	switch strings.ToLower(modelID) {
+	case "", "default", "auto":
+		return ""
+	default:
+		return modelID
+	}
+}
+
+func normalizeAgyMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "accept-edits", "auto", "plan":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return ""
+	}
+}
+
+func agyEffortArgs(reasoning *ReasoningConfig) []string {
+	if reasoning == nil {
+		return nil
+	}
+	if reasoning.Enabled != nil && !*reasoning.Enabled {
+		return nil
+	}
+	switch effort := strings.ToLower(strings.TrimSpace(reasoning.Effort)); effort {
+	case "", "auto", "off", "none":
+		return nil
+	case "minimal":
+		return []string{"--effort", "low"}
+	case "low", "medium", "high", "xhigh", "max":
+		return []string{"--effort", effort}
+	default:
+		return nil
+	}
+}
+
+func agyJSONSchemaArg(responseFormat map[string]any) string {
+	if len(responseFormat) == 0 {
+		return ""
+	}
+	formatType, _ := responseFormat["type"].(string)
+	switch strings.ToLower(strings.TrimSpace(formatType)) {
+	case "json_schema":
+		if rawSchema, ok := responseFormat["json_schema"]; ok && rawSchema != nil {
+			switch v := rawSchema.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			case map[string]any:
+				target := any(v)
+				if inner, hasInner := v["schema"]; hasInner && inner != nil {
+					target = inner
+				}
+				if encoded, err := json.Marshal(target); err == nil {
+					return string(encoded)
+				}
+			}
+		}
+		if inner, ok := responseFormat["schema"]; ok && inner != nil {
+			if encoded, err := json.Marshal(inner); err == nil {
+				return string(encoded)
+			}
+		}
+	case "json_object":
+		return `{"type":"object"}`
+	}
+	return ""
+}
+
+func agyResumeUnavailable(result AgyCLICommandResult, state *agyTurnState) bool {
+	var parts []string
+	if state != nil {
+		parts = append(parts, state.resultError, state.resultResponse)
+	}
+	parts = append(parts, string(result.Stdout), string(result.Stderr))
+	text := strings.ToLower(strings.Join(parts, "\n"))
+	for _, marker := range []string{
+		"conversation not found",
+		"session not found",
+		"thread not found",
+		"invalid conversation",
+		"unknown conversation",
+		"no such conversation",
+		"could not find conversation",
+		"failed to resume",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractAgyErrorText(rawError json.RawMessage, fallbackMessage string) string {
+	if len(rawError) > 0 {
+		var detail struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(rawError, &detail) == nil && strings.TrimSpace(detail.Message) != "" {
+			return strings.TrimSpace(detail.Message)
+		}
+		var plain string
+		if json.Unmarshal(rawError, &plain) == nil && strings.TrimSpace(plain) != "" {
+			return strings.TrimSpace(plain)
+		}
+	}
+	return strings.TrimSpace(fallbackMessage)
+}
+
+func formatAgyCLIError(err error, result AgyCLICommandResult, state *agyTurnState) error {
+	stderr := boundedAgyDiagnostic(strings.TrimSpace(string(result.Stderr)))
+	detail := ""
+	if state != nil {
+		detail = strings.TrimSpace(state.resultError)
+		if detail == "" && state.isFailedStatus() {
+			detail = strings.TrimSpace(state.resultResponse)
+		}
+	}
+	if detail == "" {
+		detail = strings.TrimSpace(string(result.Stdout))
+	}
+	detail = boundedAgyDiagnostic(detail)
+
+	switch {
+	case detail != "" && stderr != "":
+		return fmt.Errorf("agy CLI failed: %w: %s\nagy CLI stderr: %s", err, detail, stderr)
+	case detail != "":
+		return fmt.Errorf("agy CLI failed: %w: %s", err, detail)
+	case stderr != "":
+		return fmt.Errorf("agy CLI failed: %w: %s", err, stderr)
+	default:
+		return fmt.Errorf("agy CLI failed: %w", err)
+	}
+}
+
+func formatAgyStatusError(state *agyTurnState, result AgyCLICommandResult) error {
+	status := strings.ToUpper(strings.TrimSpace(state.resultStatus))
+	detail := strings.TrimSpace(state.resultError)
+	if detail == "" {
+		detail = strings.TrimSpace(state.resultResponse)
+	}
+	if detail == "" {
+		detail = strings.TrimSpace(string(result.Stderr))
+	}
+	detail = boundedAgyDiagnostic(detail)
+	if detail != "" {
+		return fmt.Errorf("agy CLI returned status %s: %s", status, detail)
+	}
+	return fmt.Errorf("agy CLI returned status %s", status)
+}
+
+func estimateAgyUsage(messages []Message, output string) Usage {
+	promptTokens := 0
+	for _, msg := range messages {
+		promptTokens += len(messageContentToText(msg.Content)) / 4
+		for _, call := range msg.ToolCalls {
+			promptTokens += len(call.Function.Name)/4 + len(call.Function.Arguments)/4 + 10
+		}
+	}
+	completionTokens := len(output) / 4
+	return Usage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		TotalTokens:      promptTokens + completionTokens,
+		Estimated:        true,
+	}
+}
+
+func buildAgyChatPrompt(messages []Message) string {
+	return buildCodexChatPrompt(messages)
+}
+
+func buildAgyResumePrompt(messages []Message) string {
+	return buildCodexResumePrompt(messages)
+}
+
+func boundedAgyDiagnostic(text string) string {
+	if len(text) <= maxAgyDiagnosticBytes {
+		return text
+	}
+	const marker = "\n... diagnostic truncated ...\n"
+	half := (maxAgyDiagnosticBytes - len(marker)) / 2
+	return text[:half] + marker + text[len(text)-half:]
+}
+
+func runAgyCLICommand(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+	execCmd := exec.CommandContext(ctx, cmd.Name, cmd.Args...)
+	if strings.TrimSpace(cmd.Dir) != "" {
+		execCmd.Dir = cmd.Dir
+	}
+	if cmd.Stdin != "" {
+		execCmd.Stdin = strings.NewReader(cmd.Stdin)
+	}
+	if cmd.Env != nil {
+		execCmd.Env = append([]string(nil), cmd.Env...)
+	}
+
+	stdout := &codexLineWriter{all: codexCaptureBuffer{limit: maxAgyStdoutBytes}, onLine: cmd.OnStdoutLine}
+	stderr := codexCaptureBuffer{limit: maxAgyStderrBytes}
+	execCmd.Stdout = stdout
+	execCmd.Stderr = &stderr
+
+	err := execCmd.Run()
+	stdout.Flush()
+	if stdout.all.truncated || stdout.lineTruncated {
+		captureErr := fmt.Errorf("agy stdout exceeded the %d-byte capture limit; response is incomplete", maxAgyStdoutBytes)
+		err = errors.Join(err, captureErr)
+	}
+	stderrBytes := stderr.buf.Bytes()
+	if stderr.truncated {
+		stderrBytes = append(stderrBytes, []byte("\n[stderr truncated]")...)
+	}
+	return AgyCLICommandResult{
+		Stdout: stdout.all.buf.Bytes(),
+		Stderr: stderrBytes,
+	}, err
+}

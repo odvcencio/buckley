@@ -90,8 +90,14 @@ func providerFactory(cfg *config.Config) (map[string]Provider, error) {
 		providers["codex"] = NewCodexCLIProvider(codexCfg, cfg.Sandbox, cfg.Approval)
 	}
 
+	if cfg.Providers.Agy.Enabled {
+		agyCfg := cfg.Providers.Agy
+		agyCfg.Models = append(agyCfg.Models, agyModelsFromConfig(cfg.Models)...)
+		providers["agy"] = NewAgyCLIProvider(agyCfg, cfg.Sandbox, cfg.Approval)
+	}
+
 	if len(providers) == 0 {
-		return nil, fmt.Errorf("no providers configured; set an API key (OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY) or enable BUCKLEY_OLLAMA_ENABLED/BUCKLEY_OPENAI_COMPATIBLE_ENABLED/BUCKLEY_CODEX_ENABLED")
+		return nil, fmt.Errorf("no providers configured; set an API key (OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY) or enable BUCKLEY_OLLAMA_ENABLED/BUCKLEY_OPENAI_COMPATIBLE_ENABLED/BUCKLEY_CODEX_ENABLED/BUCKLEY_AGY_ENABLED")
 	}
 
 	applyEnvProviderRateLimits(providers)
