@@ -253,3 +253,61 @@ func TestTokenCountingSpecialCharacters(t *testing.T) {
 		}
 	}
 }
+
+func TestCountTokensForMessages_AccountsForToolCallsAndReasoning(t *testing.T) {
+	emptyAssistant := []Message{
+		{Role: "assistant", Content: ""},
+	}
+	baseCount := CountTokensForMessages(emptyAssistant)
+
+	withToolCalls := []Message{
+		{
+			Role:    "assistant",
+			Content: "",
+			ToolCalls: []model.ToolCall{
+				{
+					ID:   "call_abc123",
+					Type: "function",
+					Function: model.FunctionCall{
+						Name:      "edit_file",
+						Arguments: `{"path":"pkg/conversation/compaction.go","target":"old code","replacement":"new code with tool boundary checks"}`,
+					},
+				},
+			},
+		},
+	}
+	toolCallCount := CountTokensForMessages(withToolCalls)
+	if toolCallCount <= baseCount+10 {
+		t.Fatalf("tool-call message count = %d, want substantially greater than empty message count %d", toolCallCount, baseCount)
+	}
+
+	withReasoning := []Message{
+		{
+			Role:      "assistant",
+			Content:   "Done.",
+			Reasoning: "I need to inspect all callers of Compact, preserve tool-call boundaries, and ensure retry backoff respects context cancellation.",
+		},
+	}
+	withoutReasoning := []Message{
+		{
+			Role:    "assistant",
+			Content: "Done.",
+		},
+	}
+	reasoningCount := CountTokensForMessages(withReasoning)
+	plainCount := CountTokensForMessages(withoutReasoning)
+	if reasoningCount <= plainCount+10 {
+		t.Fatalf("reasoning message count = %d, want substantially greater than plain count %d", reasoningCount, plainCount)
+	}
+
+	// Verify UpdateMessageTokens and UpdateAllTokens also account for ToolCalls and Reasoning.
+	conv := New("token-test")
+	conv.Messages = []Message{withToolCalls[0], withReasoning[0]}
+	conv.UpdateAllTokens()
+	if conv.Messages[0].Tokens == 0 {
+		t.Fatal("UpdateAllTokens() left tool-call-only message with 0 tokens")
+	}
+	if conv.Messages[1].Tokens <= CountTokens("Done.") {
+		t.Fatalf("UpdateAllTokens() ignored reasoning tokens: got %d", conv.Messages[1].Tokens)
+	}
+}

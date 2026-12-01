@@ -1,10 +1,20 @@
 package conversation
 
 import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"m31labs.dev/buckley/pkg/config"
+	"m31labs.dev/buckley/pkg/model"
+	"m31labs.dev/buckley/pkg/rules"
+	"m31labs.dev/buckley/pkg/types"
 )
 
 // TestCompactionManager_ShouldCompact_EdgeCases tests edge cases for compaction decision
@@ -448,4 +458,324 @@ func TestShouldCompact_ConfigurableThreshold(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSelectCompactionSegments_PreservesToolCallBoundaries(t *testing.T) {
+	t.Run("advances past trailing tool results when keep messages remain", func(t *testing.T) {
+		msgs := []Message{
+			{Role: "user", Content: "check file"},
+			{
+				Role: "assistant",
+				ToolCalls: []model.ToolCall{
+					{ID: "call-1", Type: "function", Function: model.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
+					{ID: "call-2", Type: "function", Function: model.FunctionCall{Name: "read_file", Arguments: `{"path":"b.go"}`}},
+				},
+			},
+			{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: "a content"},
+			{Role: "tool", ToolCallID: "call-2", Name: "read_file", Content: "b content"},
+			{Role: "assistant", Content: "all done"},
+			{Role: "user", Content: "thanks"},
+		}
+		// 40% of 6 = 2, which lands on call-1 tool result. Should advance to 4.
+		toSummarize, toKeep, err := selectCompactionSegments(msgs)
+		if err != nil {
+			t.Fatalf("selectCompactionSegments() error = %v", err)
+		}
+		if len(toSummarize) != 4 {
+			t.Fatalf("len(toSummarize) = %d, want 4 (including both tool results)", len(toSummarize))
+		}
+		if len(toKeep) != 2 || toKeep[0].Role != "assistant" {
+			t.Fatalf("toKeep starts with %+v, must not start with orphaned tool result", toKeep)
+		}
+	})
+
+	t.Run("pulls back before tool call group when group reaches end of conversation", func(t *testing.T) {
+		msgs := []Message{
+			{Role: "user", Content: "hello"},
+			{Role: "assistant", Content: "hi"},
+			{
+				Role: "assistant",
+				ToolCalls: []model.ToolCall{
+					{ID: "call-1", Type: "function", Function: model.FunctionCall{Name: "run_tests", Arguments: `{}`}},
+				},
+			},
+			{Role: "tool", ToolCallID: "call-1", Name: "run_tests", Content: "ok"},
+		}
+		// preserveRecent=1 targets cutoff=3 (lands on tool result at end).
+		// Must pull back to cutoff=2 so assistant(tool_call)+tool stay together in toKeep.
+		toSummarize, toKeep, err := selectCompactionSegmentsWithPreserve(msgs, 1)
+		if err != nil {
+			t.Fatalf("selectCompactionSegmentsWithPreserve() error = %v", err)
+		}
+		if len(toSummarize) != 2 {
+			t.Fatalf("len(toSummarize) = %d, want 2", len(toSummarize))
+		}
+		if len(toKeep) != 2 || len(toKeep[0].ToolCalls) != 1 || toKeep[1].Role != "tool" {
+			t.Fatalf("toKeep = %+v, want intact assistant(tool_call)+tool pair", toKeep)
+		}
+	})
+
+	t.Run("rejects indivisible single tool-call group", func(t *testing.T) {
+		msgs := []Message{
+			{
+				Role: "assistant",
+				ToolCalls: []model.ToolCall{
+					{ID: "c1", Type: "function", Function: model.FunctionCall{Name: "t", Arguments: `{}`}},
+				},
+			},
+			{Role: "tool", ToolCallID: "c1", Content: "r1"},
+			{Role: "tool", ToolCallID: "c1", Content: "r2"},
+			{Role: "tool", ToolCallID: "c1", Content: "r3"},
+		}
+		if _, _, err := selectCompactionSegments(msgs); err == nil {
+			t.Fatal("expected error when compacting would split an indivisible tool-call group")
+		}
+	})
+}
+
+func TestFormatMessagesForSummary_SerializesToolCalls(t *testing.T) {
+	bigArg := `{"path":"pkg/main.go","content":"` + strings.Repeat("x", 300) + `"}`
+	msgs := []Message{
+		{
+			Role:    "assistant",
+			Content: "",
+			ToolCalls: []model.ToolCall{
+				{
+					ID:   "call-1",
+					Type: "function",
+					Function: model.FunctionCall{
+						Name:      "edit_file",
+						Arguments: bigArg,
+					},
+				},
+			},
+		},
+		{
+			Role:       "tool",
+			Name:       "edit_file",
+			ToolCallID: "call-1",
+			Content:    "updated pkg/main.go",
+		},
+	}
+
+	got := formatMessagesForSummary(msgs)
+	for _, want := range []string{
+		"Tool call: edit_file(",
+		`"path":"pkg/main.go"`,
+		"...",
+		"[Message 2 - tool (edit_file)]",
+		"updated pkg/main.go",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("formatMessagesForSummary() missing %q\ngot:\n%s", want, got)
+		}
+	}
+}
+
+func newTestCompactionModelManager(t *testing.T, serverURL string) *model.Manager {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Models.DefaultProvider = "openai_compatible"
+	cfg.Models.Utility.Compaction = "openai_compatible/summary-model"
+	cfg.Providers.OpenRouter.Enabled = false
+	cfg.Providers.OpenAI.Enabled = false
+	cfg.Providers.Anthropic.Enabled = false
+	cfg.Providers.Google.Enabled = false
+	cfg.Providers.Ollama.Enabled = false
+	cfg.Providers.LiteLLM.Enabled = false
+	cfg.Providers.Codex.Enabled = false
+	cfg.Providers.OpenAICompatible = config.OpenAICompatibleConfig{
+		Enabled: true,
+		BaseURL: serverURL,
+		Models:  []string{"summary-model"},
+	}
+
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("model.NewManager(): %v", err)
+	}
+	return mgr
+}
+
+func TestCompactionManager_CompactFailureDoesNotOverwriteConversation(t *testing.T) {
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"summarizer unavailable"}}`)
+	}))
+	defer server.Close()
+
+	mgr := newTestCompactionModelManager(t, server.URL)
+	cfg := config.DefaultConfig()
+	cfg.Models.Utility.Compaction = "openai_compatible/summary-model"
+	cm := NewCompactionManager(mgr, cfg)
+	cm.retryBaseDelay = time.Millisecond
+
+	conv := New("session-fail-safe")
+	conv.AddUserMessage("first message")
+	conv.AddAssistantMessage("first reply")
+	conv.AddUserMessage("second message")
+	conv.AddAssistantMessage("second reply")
+	origCount := len(conv.Messages)
+	origTokens := conv.TokenCount
+
+	err := cm.CompactContext(context.Background(), conv)
+	if err == nil {
+		t.Fatal("expected CompactContext to return error when summarization fails")
+	}
+	if attempts.Load() != defaultCompactionMaxRetries {
+		t.Fatalf("attempts = %d, want %d", attempts.Load(), defaultCompactionMaxRetries)
+	}
+	if len(conv.Messages) != origCount || conv.TokenCount != origTokens || conv.CompactionCount != 0 {
+		t.Fatalf("conversation was mutated on failed compaction: len=%d tokens=%d compactions=%d",
+			len(conv.Messages), conv.TokenCount, conv.CompactionCount)
+	}
+	if conv.Messages[0].Content != "first message" {
+		t.Fatalf("original message was lost: %+v", conv.Messages[0])
+	}
+}
+
+func TestCompactionManager_CompactContextCancelsDuringBackoff(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"fail first attempt"}}`)
+		// Cancel caller context immediately after first failure while retry backoff sleeps.
+		go func() {
+			time.Sleep(15 * time.Millisecond)
+			cancel()
+		}()
+	}))
+	defer server.Close()
+
+	mgr := newTestCompactionModelManager(t, server.URL)
+	cfg := config.DefaultConfig()
+	cfg.Models.Utility.Compaction = "openai_compatible/summary-model"
+	cm := NewCompactionManager(mgr, cfg)
+	cm.retryBaseDelay = 5 * time.Second // Would take 5s+ if not ctx-cancellable
+
+	conv := New("session-cancel")
+	conv.AddUserMessage("m1")
+	conv.AddAssistantMessage("m2")
+	conv.AddUserMessage("m3")
+	conv.AddAssistantMessage("m4")
+
+	start := time.Now()
+	err := cm.CompactContext(ctx, conv)
+	elapsed := time.Since(start)
+	if err == nil || !strings.Contains(err.Error(), "canceled") {
+		t.Fatalf("CompactContext() error = %v, want context cancellation", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("CompactContext() took %v to cancel during backoff, want < 1s", elapsed)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (should stop retrying after ctx cancel)", attempts.Load())
+	}
+	if len(conv.Messages) != 4 {
+		t.Fatalf("conversation mutated on cancel: len=%d", len(conv.Messages))
+	}
+}
+
+type mockCompactionEvaluator struct {
+	params map[string]any
+	called bool
+}
+
+func (m *mockCompactionEvaluator) EvalStrategy(domain, name string, facts map[string]any) (types.StrategyResult, error) {
+	m.called = true
+	return types.StrategyResult{Params: m.params}, nil
+}
+
+func TestCompactionManager_StrategyWiredToSessionCompactionArb(t *testing.T) {
+	t.Run("heuristic strategy from real arbiter skips LLM and honors preserve_recent", func(t *testing.T) {
+		engine, err := rules.NewEngine()
+		if err != nil {
+			t.Fatalf("rules.NewEngine(): %v", err)
+		}
+		adapter := rules.NewEngineAdapter(engine)
+
+		// AggressiveCompact triggers when token_util > 0.9 and pending_work_count == 0
+		// -> strategy: "heuristic", preserve_recent: 2
+		cm := NewCompactionManager(nil, nil) // nil modelManager proves no LLM call happens
+		cm.SetEvaluator(adapter)
+
+		conv := New("session-heuristic")
+		for i := 0; i < 6; i++ {
+			conv.AddUserMessage("user turn working on pkg/model/client.go")
+			conv.AddAssistantMessage("assistant response finished cleanly")
+		}
+		conv.TokenCount = 9500
+
+		strategy, preserve := cm.CompactionStrategy(conv, 10000)
+		if strategy != "heuristic" || preserve != 2 {
+			t.Fatalf("CompactionStrategy() = %q, %d; want heuristic, 2", strategy, preserve)
+		}
+
+		if err := cm.CompactWithMaxTokens(context.Background(), conv, 10000); err != nil {
+			t.Fatalf("CompactWithMaxTokens() error = %v", err)
+		}
+		// 1 summary + 2 preserved recent messages = 3
+		if len(conv.Messages) != 3 {
+			t.Fatalf("len(conv.Messages) = %d, want 3 (1 summary + 2 preserved)", len(conv.Messages))
+		}
+		if !conv.Messages[0].IsSummary {
+			t.Fatalf("first message should be summary, got %+v", conv.Messages[0])
+		}
+		if conv.CompactionCount != 1 {
+			t.Fatalf("CompactionCount = %d, want 1", conv.CompactionCount)
+		}
+	})
+
+	t.Run("llm strategy passes focus hints and preserves requested count", func(t *testing.T) {
+		var receivedSystem string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req model.ChatRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if len(req.Messages) > 0 {
+				receivedSystem, _ = req.Messages[0].Content.(string)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"sum-1","model":"summary-model","choices":[{"index":0,"message":{"role":"assistant","content":"Concise LLM summary."},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":5,"total_tokens":25}}`)
+		}))
+		defer server.Close()
+
+		mgr := newTestCompactionModelManager(t, server.URL)
+		cfg := config.DefaultConfig()
+		cfg.Models.Utility.Compaction = "openai_compatible/summary-model"
+		cm := NewCompactionManager(mgr, cfg)
+		eval := &mockCompactionEvaluator{params: map[string]any{
+			"strategy":              "llm",
+			"preserve_recent":       float64(4),
+			"include_pending_work":  true,
+			"include_files":         true,
+			"include_tool_timeline": true,
+		}}
+		cm.SetEvaluator(eval)
+
+		conv := New("session-llm-strategy")
+		for i := 0; i < 8; i++ {
+			conv.AddUserMessage("turn")
+		}
+		conv.TokenCount = 8800
+
+		if err := cm.CompactWithMaxTokens(context.Background(), conv, 10000); err != nil {
+			t.Fatalf("CompactWithMaxTokens() error = %v", err)
+		}
+		if !eval.called {
+			t.Fatal("expected strategy evaluator to be invoked")
+		}
+		// 1 summary + 4 preserved = 5
+		if len(conv.Messages) != 5 {
+			t.Fatalf("len(conv.Messages) = %d, want 5", len(conv.Messages))
+		}
+		if !strings.Contains(receivedSystem, "pending") || !strings.Contains(receivedSystem, "file paths") || !strings.Contains(receivedSystem, "tool calls") {
+			t.Fatalf("expected LLM summary prompt to include arbiter focus hints, got %q", receivedSystem)
+		}
+	})
 }

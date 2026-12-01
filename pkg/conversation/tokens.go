@@ -24,6 +24,9 @@ func initTokenEncoder() error {
 
 // CountTokens counts the number of tokens in a text using tiktoken
 func CountTokens(text string) int {
+	if text == "" {
+		return 0
+	}
 	if err := initTokenEncoder(); err != nil {
 		// Fallback to estimation if tiktoken fails
 		return estimateTokens(text)
@@ -33,54 +36,77 @@ func CountTokens(text string) int {
 	return len(tokens)
 }
 
-// CountTokensForMessages counts tokens for a list of messages
-// This accounts for message formatting overhead
-func CountTokensForMessages(messages []Message) int {
-	if err := initTokenEncoder(); err != nil {
-		// Fallback to the same conservative message envelope used by the
-		// tokenizer path. This keeps offline/sandbox evidence comparable to a
-		// network-enabled run instead of silently dropping role and framing
-		// overhead.
-		total := 2 // overall message-list framing
-		for _, msg := range messages {
-			total += 4 // per-message framing
-			total += estimateTokens(msg.Role)
-			total += estimateTokens(GetContentAsString(msg.Content))
+func countTextTokens(text string, useEncoder bool) int {
+	if text == "" {
+		return 0
+	}
+	if !useEncoder {
+		return estimateTokens(text)
+	}
+	return len(tokenEncoder.Encode(text, nil, nil))
+}
+
+func countMessagePayloadTokens(msg Message, useEncoder bool) int {
+	total := countTextTokens(GetContentAsString(msg.Content), useEncoder)
+
+	if msg.Name != "" {
+		total += countTextTokens(msg.Name, useEncoder)
+	}
+	if msg.ToolCallID != "" {
+		total += countTextTokens(msg.ToolCallID, useEncoder)
+	}
+	if msg.Reasoning != "" {
+		total += countTextTokens(msg.Reasoning, useEncoder)
+	} else if len(msg.ReasoningDetails) > 0 {
+		for _, detail := range msg.ReasoningDetails {
+			total += countTextTokens(detail.Text, useEncoder)
+			total += countTextTokens(detail.Summary, useEncoder)
 		}
-		return total
 	}
+	for _, tc := range msg.ToolCalls {
+		total += 4 // per-tool-call JSON framing overhead
+		total += countTextTokens(tc.ID, useEncoder)
+		total += countTextTokens(tc.Type, useEncoder)
+		total += countTextTokens(tc.Function.Name, useEncoder)
+		total += countTextTokens(tc.Function.Arguments, useEncoder)
+	}
+	return total
+}
 
-	total := 0
+// CountTokensForMessages counts tokens for a list of messages.
+// This accounts for message formatting overhead, plain/multimodal text content,
+// tool call declarations, tool metadata, and reasoning content.
+func CountTokensForMessages(messages []Message) int {
+	useEncoder := initTokenEncoder() == nil
 
-	// Each message has overhead: role, content markers, etc.
-	// Based on OpenAI's token counting documentation
+	// Overall message-list framing (2 tokens) + per-message framing (4 tokens).
+	// Both the tiktoken path and the offline fallback use the same envelope so
+	// offline/sandbox accounting remains comparable to a network-enabled run.
+	total := 2
 	for _, msg := range messages {
-		// Message overhead: approximately 4 tokens per message
 		total += 4
-
-		// Role tokens
-		total += len(tokenEncoder.Encode(msg.Role, nil, nil))
-
-		// Content tokens
-		total += len(tokenEncoder.Encode(GetContentAsString(msg.Content), nil, nil))
+		total += countTextTokens(msg.Role, useEncoder)
+		total += countMessagePayloadTokens(msg, useEncoder)
 	}
-
-	// Add 2 tokens for the overall structure
-	total += 2
 
 	return total
 }
 
 // UpdateMessageTokens updates the token count for a message
 func UpdateMessageTokens(msg *Message) {
-	msg.Tokens = CountTokens(GetContentAsString(msg.Content))
+	if msg == nil {
+		return
+	}
+	useEncoder := initTokenEncoder() == nil
+	msg.Tokens = countMessagePayloadTokens(*msg, useEncoder)
 }
 
 // UpdateAllTokens updates token counts for all messages in a conversation
 func (c *Conversation) UpdateAllTokens() {
+	useEncoder := initTokenEncoder() == nil
 	total := 0
 	for i := range c.Messages {
-		c.Messages[i].Tokens = CountTokens(GetContentAsString(c.Messages[i].Content))
+		c.Messages[i].Tokens = countMessagePayloadTokens(c.Messages[i], useEncoder)
 		total += c.Messages[i].Tokens
 	}
 	c.TokenCount = total
