@@ -141,6 +141,7 @@ type ModelDispatchCall struct {
 	StepID          string
 	Kind            string
 	Round           int
+	StreamSink      StreamSink
 }
 
 // ContextualModelCaller is an additive extension used by adapters that must
@@ -583,6 +584,11 @@ type ControllerConfig struct {
 	ObserveToolOutcome ToolOutcomeObserver
 	// History is optional.
 	History HistorySink
+	// StreamSink optionally receives incremental content, reasoning, and
+	// tool-call deltas while each model round executes. When CallModel
+	// implements StreamingModelCaller, Controller streams live through
+	// CallStream; otherwise completed text/reasoning is emitted once per round.
+	StreamSink StreamSink
 	// OnModelRetry observes a bounded, redacted recovery notice. It must not retry the turn.
 	OnModelRetry func(string)
 
@@ -2765,17 +2771,29 @@ func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatR
 	var response *model.ChatResponse
 	var callErr error
 	responseToolsOffered := requestOffersTools(req)
+	var trackedSink *trackingStreamSink
+	var dispatchSink StreamSink
+	if c.cfg.StreamSink != nil {
+		trackedSink = &trackingStreamSink{inner: c.cfg.StreamSink}
+		dispatchSink = trackedSink
+	}
 	call := ModelDispatchCall{
 		Request: req, UseContinuation: useContinuation,
 		RunID: c.cfg.RunID, TaskID: c.cfg.TaskID, TurnID: c.cfg.TurnID,
 		StepID: step.StepID, Kind: stepKind, Round: round,
+		StreamSink: dispatchSink,
 	}
 	if offerAware, ok := c.cfg.CallModel.(ResponseToolOfferModelCaller); ok {
 		response, responseToolsOffered, callErr = offerAware.CallWithResponseToolOffer(ctx, call)
+	} else if streaming, ok := c.cfg.CallModel.(StreamingModelCaller); ok && dispatchSink != nil {
+		response, callErr = streaming.CallStream(ctx, call, dispatchSink)
 	} else if contextual, ok := c.cfg.CallModel.(ContextualModelCaller); ok {
 		response, callErr = contextual.CallWithContext(ctx, call)
 	} else {
 		response, callErr = c.cfg.CallModel.Call(ctx, req, useContinuation)
+	}
+	if trackedSink != nil && !trackedSink.emitted.Load() && response != nil {
+		emitCompletedStreamDelta(trackedSink, call, response)
 	}
 	persistedProviderError := modelstep.NormalizeError(callErr)
 	if callErr != nil && response == nil {
