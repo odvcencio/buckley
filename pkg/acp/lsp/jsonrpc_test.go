@@ -116,6 +116,22 @@ func TestReadMessage_InvalidHeader(t *testing.T) {
 			name:  "malformed header line",
 			input: "InvalidHeaderLine\r\n\r\n{}",
 		},
+		{
+			name:  "negative content-length",
+			input: "Content-Length: -1\r\n\r\n{}",
+		},
+		{
+			name:  "large negative content-length",
+			input: "Content-Length: -1024\r\n\r\n{}",
+		},
+		{
+			name:  "content-length exceeds max bound",
+			input: "Content-Length: 16777217\r\n\r\n{}",
+		},
+		{
+			name:  "huge content-length rejected before allocation",
+			input: "Content-Length: 999999999999\r\n\r\n{}",
+		},
 	}
 
 	for _, tt := range tests {

@@ -206,6 +206,83 @@ func TestEnvSlice(t *testing.T) {
 	}
 }
 
+func TestBuildProcessEnv_ScrubsAmbientSecrets(t *testing.T) {
+	ambient := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/home/tester",
+		"TMPDIR=/tmp",
+		"LANG=C.UTF-8",
+		"TERM=xterm-256color",
+		"OPENAI_API_KEY=sk-secret-openai",
+		"ANTHROPIC_API_KEY=sk-ant-secret",
+		"OPENROUTER_API_KEY=sk-or-secret",
+		"AWS_SECRET_ACCESS_KEY=aws-secret",
+		"GITHUB_TOKEN=ghp_secret",
+	}
+	explicit := map[string]string{
+		"MCP_SERVER_TOKEN": "explicit-ok",
+		"HOME":             "/override/home",
+	}
+
+	got := buildProcessEnv(ambient, explicit)
+	envMap := make(map[string]string, len(got))
+	for _, entry := range got {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		envMap[k] = v
+	}
+
+	for _, leaked := range []string{"OPENAI_API_KEY", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN"} {
+		if _, exists := envMap[leaked]; exists {
+			t.Errorf("ambient secret %s leaked into MCP child env", leaked)
+		}
+	}
+	if envMap["PATH"] != "/usr/bin:/bin" {
+		t.Errorf("PATH = %q, want /usr/bin:/bin", envMap["PATH"])
+	}
+	if envMap["HOME"] != "/override/home" {
+		t.Errorf("HOME = %q, want /override/home", envMap["HOME"])
+	}
+	if envMap["TMPDIR"] != "/tmp" || envMap["LANG"] != "C.UTF-8" || envMap["TERM"] != "xterm-256color" {
+		t.Errorf("missing expected safe base env vars: %+v", envMap)
+	}
+	if envMap["MCP_SERVER_TOKEN"] != "explicit-ok" {
+		t.Errorf("MCP_SERVER_TOKEN = %q, want explicit-ok", envMap["MCP_SERVER_TOKEN"])
+	}
+}
+
+func TestNewClient_ScrubsChildProcessEnv(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-do-not-leak")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-do-not-leak")
+
+	cfg := fakeConfig(t, "normal", "-tools=0")
+	cfg.Env = map[string]string{"EXPLICIT_MCP_VAR": "allowed"}
+
+	client, err := NewClient(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	envMap := make(map[string]string, len(client.cmd.Env))
+	for _, entry := range client.cmd.Env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if _, leaked := envMap["OPENAI_API_KEY"]; leaked {
+		t.Fatal("OPENAI_API_KEY leaked to MCP server process")
+	}
+	if _, leaked := envMap["ANTHROPIC_API_KEY"]; leaked {
+		t.Fatal("ANTHROPIC_API_KEY leaked to MCP server process")
+	}
+	if envMap["EXPLICIT_MCP_VAR"] != "allowed" {
+		t.Fatalf("EXPLICIT_MCP_VAR = %q, want allowed", envMap["EXPLICIT_MCP_VAR"])
+	}
+}
+
 func TestNewClient_ContextCanceledBeforeConnect(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

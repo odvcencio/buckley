@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -40,7 +41,7 @@ type Config struct {
 	// Args are passed to Command.
 	Args []string
 	// Env supplies additional environment variables for the server
-	// process, merged over the ambient environment.
+	// process, layered on top of a scrubbed safe base environment.
 	Env map[string]string
 	// Timeout bounds the initialize handshake and a complete discovery operation.
 	Timeout time.Duration
@@ -87,9 +88,7 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	}
 
 	cmd := exec.Command(cfg.Command, cfg.Args...)
-	if len(cfg.Env) > 0 {
-		cmd.Env = append(os.Environ(), envSlice(cfg.Env)...)
-	}
+	cmd.Env = buildProcessEnv(os.Environ(), cfg.Env)
 
 	sdk := sdkmcp.NewClient(&sdkmcp.Implementation{
 		Name:    "buckley",
@@ -112,11 +111,70 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 	return &Client{cfg: cfg, sdk: sdk, transport: transport, session: session}, nil
 }
 
+// safeBaseEnvKeys are the non-secret ambient environment variables forwarded
+// to MCP stdio child processes by default so API keys and tokens in Buckley's
+// process environment are not leaked unless explicitly configured in Config.Env.
+var safeBaseEnvKeys = map[string]bool{
+	"PATH":            true,
+	"HOME":            true,
+	"USER":            true,
+	"LOGNAME":         true,
+	"SHELL":           true,
+	"TMPDIR":          true,
+	"TMP":             true,
+	"TEMP":            true,
+	"LANG":            true,
+	"LC_ALL":          true,
+	"LC_CTYPE":        true,
+	"TERM":            true,
+	"COLORTERM":       true,
+	"NO_COLOR":        true,
+	"TZ":              true,
+	"XDG_CONFIG_HOME": true,
+	"XDG_CACHE_HOME":  true,
+	"XDG_DATA_HOME":   true,
+	"XDG_STATE_HOME":  true,
+	"XDG_RUNTIME_DIR": true,
+	"SSL_CERT_FILE":   true,
+	"SSL_CERT_DIR":    true,
+	"SystemRoot":      true,
+	"COMSPEC":         true,
+	"USERPROFILE":     true,
+	"APPDATA":         true,
+	"LOCALAPPDATA":    true,
+	"PATHEXT":         true,
+}
+
+// buildProcessEnv constructs a scrubbed child environment from ambient
+// variables, keeping only safeBaseEnvKeys plus explicitly configured overrides.
+func buildProcessEnv(ambient []string, explicit map[string]string) []string {
+	merged := make(map[string]string, len(safeBaseEnvKeys)+len(explicit))
+	for _, entry := range ambient {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || !safeBaseEnvKeys[key] {
+			continue
+		}
+		merged[key] = val
+	}
+	for k, v := range explicit {
+		if strings.TrimSpace(k) == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	return envSlice(merged)
+}
+
 // envSlice renders a map of environment variables as KEY=VALUE entries.
 func envSlice(env map[string]string) []string {
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	out := make([]string, 0, len(env))
-	for k, v := range env {
-		out = append(out, fmt.Sprintf("%s=%s", k, v))
+	for _, k := range keys {
+		out = append(out, fmt.Sprintf("%s=%s", k, env[k]))
 	}
 	return out
 }

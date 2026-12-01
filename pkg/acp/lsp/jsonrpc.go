@@ -40,6 +40,9 @@ const (
 	InternalError  = -32603
 )
 
+// MaxJSONRPCMessageBytes bounds the maximum Content-Length accepted by ReadMessage.
+const MaxJSONRPCMessageBytes = 16 * 1024 * 1024 // 16 MiB
+
 // ReadMessage reads a JSON-RPC message from the reader
 func ReadMessage(reader *bufio.Reader) (*JSONRPCMessage, error) {
 	// Read headers
@@ -72,6 +75,12 @@ func ReadMessage(reader *bufio.Reader) (*JSONRPCMessage, error) {
 	contentLength, err := strconv.Atoi(contentLengthStr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid Content-Length: %w", err)
+	}
+	if contentLength < 0 {
+		return nil, fmt.Errorf("invalid Content-Length %d: must be non-negative", contentLength)
+	}
+	if contentLength > MaxJSONRPCMessageBytes {
+		return nil, fmt.Errorf("Content-Length %d exceeds maximum allowed size %d", contentLength, MaxJSONRPCMessageBytes)
 	}
 
 	// Read body

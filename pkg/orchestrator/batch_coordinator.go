@@ -277,6 +277,10 @@ func (b *BatchCoordinator) buildJob(jobName string, vars map[string]string) (*ba
 		})
 	}
 
+	runAsNonRoot := true
+	allowPrivilegeEscalation := false
+	automountServiceAccountToken := false
+
 	container := corev1.Container{
 		Name:            "buckley-task",
 		Image:           template.Image,
@@ -284,6 +288,16 @@ func (b *BatchCoordinator) buildJob(jobName string, vars map[string]string) (*ba
 		Command:         command,
 		Args:            args,
 		Env:             envVars,
+		SecurityContext: &corev1.SecurityContext{
+			RunAsNonRoot:             &runAsNonRoot,
+			AllowPrivilegeEscalation: &allowPrivilegeEscalation,
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+			},
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			},
+		},
 	}
 	if workspaceConfigured {
 		container.WorkingDir = workspaceMountPath
@@ -389,9 +403,16 @@ func (b *BatchCoordinator) buildJob(jobName string, vars map[string]string) (*ba
 	}
 
 	podSpec := corev1.PodSpec{
-		Containers:         []corev1.Container{container},
-		RestartPolicy:      corev1.RestartPolicyNever,
-		ServiceAccountName: template.ServiceAccount,
+		Containers:                   []corev1.Container{container},
+		RestartPolicy:                corev1.RestartPolicyNever,
+		ServiceAccountName:           template.ServiceAccount,
+		AutomountServiceAccountToken: &automountServiceAccountToken,
+		SecurityContext: &corev1.PodSecurityContext{
+			RunAsNonRoot: &runAsNonRoot,
+			SeccompProfile: &corev1.SeccompProfile{
+				Type: corev1.SeccompProfileTypeRuntimeDefault,
+			},
+		},
 	}
 	if len(volumes) > 0 {
 		podSpec.Volumes = volumes

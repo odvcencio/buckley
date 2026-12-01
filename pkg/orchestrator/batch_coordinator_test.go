@@ -149,3 +149,62 @@ func TestBatchCoordinatorRemoteBranchDisabled(t *testing.T) {
 		t.Fatalf("expected remote branch to be empty, got %s", branch)
 	}
 }
+
+func TestBatchCoordinatorBuildJob_RestrictedSecurityContext(t *testing.T) {
+	bc := &BatchCoordinator{
+		cfg: config.BatchConfig{
+			Enabled:   true,
+			Namespace: "default",
+			JobTemplate: config.BatchJobTemplateConfig{
+				Image:          "registry.example.com/buckley:latest",
+				ServiceAccount: "buckley",
+				Command:        []string{"buckley"},
+			},
+		},
+		namespace: "default",
+		client:    fake.NewSimpleClientset(),
+	}
+
+	plan := &Plan{ID: "plan-sec", FeatureName: "Security"}
+	task := &Task{ID: "task-sec", Title: "Harden", Type: TaskTypeImplementation}
+	vars := bc.templateVars(plan, task, "")
+
+	job, err := bc.buildJob("buckley-sec-job", vars)
+	if err != nil {
+		t.Fatalf("buildJob: %v", err)
+	}
+
+	podSpec := job.Spec.Template.Spec
+	if podSpec.AutomountServiceAccountToken == nil || *podSpec.AutomountServiceAccountToken {
+		t.Fatalf("AutomountServiceAccountToken = %v, want false", podSpec.AutomountServiceAccountToken)
+	}
+	if podSpec.SecurityContext == nil {
+		t.Fatal("expected pod SecurityContext to be set")
+	}
+	if podSpec.SecurityContext.RunAsNonRoot == nil || !*podSpec.SecurityContext.RunAsNonRoot {
+		t.Fatalf("pod SecurityContext.RunAsNonRoot = %v, want true", podSpec.SecurityContext.RunAsNonRoot)
+	}
+	if podSpec.SecurityContext.SeccompProfile == nil || podSpec.SecurityContext.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("pod SecurityContext.SeccompProfile = %+v, want RuntimeDefault", podSpec.SecurityContext.SeccompProfile)
+	}
+
+	if len(podSpec.Containers) != 1 {
+		t.Fatalf("expected 1 container, got %d", len(podSpec.Containers))
+	}
+	sc := podSpec.Containers[0].SecurityContext
+	if sc == nil {
+		t.Fatal("expected container SecurityContext to be set")
+	}
+	if sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+		t.Fatalf("container RunAsNonRoot = %v, want true", sc.RunAsNonRoot)
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Fatalf("container AllowPrivilegeEscalation = %v, want false", sc.AllowPrivilegeEscalation)
+	}
+	if sc.Capabilities == nil || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
+		t.Fatalf("container Capabilities = %+v, want Drop: [ALL]", sc.Capabilities)
+	}
+	if sc.SeccompProfile == nil || sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Fatalf("container SeccompProfile = %+v, want RuntimeDefault", sc.SeccompProfile)
+	}
+}
