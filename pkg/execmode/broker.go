@@ -30,6 +30,8 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/net/netutil"
+
+	"m31labs.dev/buckley/pkg/secretsafety"
 )
 
 const (
@@ -361,6 +363,9 @@ func (b *Broker) openReadFile(path string) (*os.File, fs.FileInfo, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if secretsafety.CredentialPath(path) || secretsafety.CredentialPath(rel) {
+		return nil, nil, fmt.Errorf("access to credential file %q is denied", path)
+	}
 	f, err := root.OpenFile(rel, brokerReadFlags, 0)
 	if err != nil {
 		return nil, nil, err
@@ -559,6 +564,9 @@ func (b *Broker) searchText(ctx context.Context, params map[string]any) (any, er
 			if err != nil {
 				return nil
 			}
+		}
+		if secretsafety.CredentialPath(rel) || secretsafety.CredentialPath(readName) {
+			return nil
 		}
 		f, err := root.OpenFile(readName, brokerReadFlags, 0)
 		if err != nil {
