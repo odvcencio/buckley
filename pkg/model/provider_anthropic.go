@@ -294,7 +294,6 @@ func isStaleThinkingError(err error) bool {
 	return strings.Contains(apiErr.Message, "Invalid signature in thinking block") ||
 		strings.Contains(apiErr.Message, "prefix_mismatch_behavior")
 }
-
 func dropThinkingBlocks(messages []anthropicMessage) {
 	for i := range messages {
 		var kept []anthropicContent
@@ -315,7 +314,8 @@ func (p *AnthropicProvider) setAuthHeaders(req *http.Request) {
 	req.Header.Set("anthropic-version", p.version)
 }
 
-// ChatCompletionStream falls back to non-streaming implementation for now.
+// ChatCompletionStream delivers native Messages events. A forced tool may
+// require a corrective turn, so its provisional answer stays buffered.
 func (p *AnthropicProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
 	chunkChan := make(chan StreamChunk, 1)
 	errChan := make(chan error, 1)
@@ -324,6 +324,12 @@ func (p *AnthropicProvider) ChatCompletionStream(ctx context.Context, req ChatRe
 		defer close(chunkChan)
 		defer close(errChan)
 
+		if req.ToolChoice == "" || req.ToolChoice == "auto" || req.ToolChoice == "none" {
+			if err := p.streamMessages(ctx, req, chunkChan); err != nil {
+				errChan <- err
+			}
+			return
+		}
 		resp, err := p.ChatCompletion(ctx, req)
 		if err != nil {
 			errChan <- err
@@ -524,7 +530,6 @@ func (r *anthropicRequest) bindThinking() {
 		}
 	}
 }
-
 func replaysThinking(messages []anthropicMessage) bool {
 	for _, msg := range messages {
 		for _, block := range msg.Content {
