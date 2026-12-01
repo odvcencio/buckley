@@ -149,6 +149,16 @@ type Server struct {
 	durableEvidence     evidence.Store
 	hudTaskMarkerKey    [32]byte
 	grpcService         *GRPCService
+	mcpHandler          http.Handler
+}
+
+// SetMCPHandler attaches an optional read-only MCP Streamable HTTP handler
+// mounted at /mcp behind the server's authentication middleware.
+func (s *Server) SetMCPHandler(handler http.Handler) {
+	if s == nil {
+		return
+	}
+	s.mcpHandler = handler
 }
 
 // NewServer constructs a server bound to the provided store.
@@ -329,6 +339,9 @@ func (s *Server) Start(ctx context.Context) error {
 		r.Use(s.authMiddleware)
 		r.Mount("/", api)
 	})
+	if s.mcpHandler != nil {
+		router.With(s.authMiddleware).Handle("/mcp", s.mcpHandler)
+	}
 
 	router.Get("/healthz", s.handleHealthz)
 	router.Get("/ws/pty", s.handlePTY) // Interactive terminal (WebSocket for PTY I/O)

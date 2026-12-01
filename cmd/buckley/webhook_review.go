@@ -419,33 +419,35 @@ func (h *PRWebhookHandler) enqueue(job webhookJob) bool {
 	if h.closed {
 		return false
 	}
-	if h.activeWorkers >= h.maxConcurrency && len(h.queue) >= h.maxQueue {
-		return false
-	}
-	h.queue = append(h.queue, job)
 	if h.activeWorkers < h.maxConcurrency {
 		h.activeWorkers++
 		h.wg.Add(1)
-		go h.runWorker()
+		go h.runWorker(job)
+		return true
 	}
+	if len(h.queue) >= h.maxQueue {
+		return false
+	}
+	h.queue = append(h.queue, job)
 	return true
 }
 
-func (h *PRWebhookHandler) runWorker() {
+func (h *PRWebhookHandler) runWorker(initial webhookJob) {
 	defer h.wg.Done()
+	job := initial
 	for {
+		h.executeJob(job)
+
 		h.workMu.Lock()
 		if len(h.queue) == 0 {
 			h.activeWorkers--
 			h.workMu.Unlock()
 			return
 		}
-		job := h.queue[0]
+		job = h.queue[0]
 		h.queue[0] = nil
 		h.queue = h.queue[1:]
 		h.workMu.Unlock()
-
-		h.executeJob(job)
 	}
 }
 

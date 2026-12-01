@@ -274,6 +274,11 @@ func runServeCommand(args []string) error {
 
 	cfg := buildServeIPCConfig(appCfg, opts, agentPromptSection(agentProfile))
 	server := serveNewServerFn(cfg, store, telemetryHub, commandGateway, planStore, appCfg, nil, models)
+	cleanupIntegrations, err := attachServeIntegrations(server, store, appCfg)
+	if err != nil {
+		return fmt.Errorf("initialize serve integrations: %w", err)
+	}
+	defer cleanupIntegrations()
 	if durableServer, ok := server.(interface {
 		SetDurableStores(runledger.Store, evidence.Store) error
 	}); ok {

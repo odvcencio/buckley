@@ -202,6 +202,7 @@ func serveMCPHTTP(ctx context.Context, addr string, srv *mcp.Server, stderr io.W
 
 	httpServer := &http.Server{
 		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -226,7 +227,9 @@ func serveMCPHTTP(ctx context.Context, addr string, srv *mcp.Server, stderr io.W
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			_ = httpServer.Close()
+		}
 		return <-errCh
 	case err := <-errCh:
 		return err

@@ -873,8 +873,10 @@ func printHelp() {
 	fmt.Println("  goal <start|run|status|report>   Record, run, and inspect durable goals (run drives the live model; list shows recent)")
 	fmt.Println("  remote <subcommand>              Remote session operations (attach, sessions, tokens, login, console)")
 	fmt.Println("  batch prune-workspaces           Garbage-collect stale batch workspaces (k8s/CI)")
-	fmt.Println("  git-webhook                      Listen for merge webhooks and run regression/release commands")
+	fmt.Println("  git-webhook                      Listen for merge/PR webhooks and run regression or review workflows")
 	fmt.Println("  buckbot [review|repo|pr] ...      Buckley's general-purpose review agent")
+	fmt.Println("  mcp serve [--stdio|--http addr]  Start read-only MCP server over reviews, findings, ledger & evidence")
+	fmt.Println("  runner <exec|schema> [flags]     Run an isolated single-job worker or emit dual-role Postgres DDL")
 	fmt.Println("  agent init [path]                Create a filesystem-first agent/ layout")
 	fmt.Println("  agent list                       List discovered project agent profiles")
 	fmt.Println("  agent check [--project|path]     Validate a Buckley agent profile")
@@ -1636,6 +1638,10 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runAgentServerCommand, args[1:])
 	case "lsp":
 		return true, runCommand(runLSPCommand, args[1:])
+	case "mcp":
+		return true, runMCPCommand(args[1:])
+	case "runner":
+		return true, runRunnerCommand(args[1:])
 	case "acp":
 		return true, runCommand(runACPCommand, args[1:])
 	case "hunt":
