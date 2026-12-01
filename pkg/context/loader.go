@@ -18,6 +18,7 @@ type ProjectContext struct {
 	TechStack  map[string]string
 	Loaded     bool
 	RawContent string // Full content for fallback when parsing yields empty
+	SourcePath string // Canonical path to the loaded AGENTS.md file
 }
 
 // SubAgentSpec defines a sub-agent from AGENTS.md
@@ -60,9 +61,24 @@ func (l *Loader) Load() (*ProjectContext, error) {
 		SubAgents:  make(map[string]*SubAgentSpec),
 		TechStack:  make(map[string]string),
 		RawContent: string(content), // Store raw content for fallback
+		SourcePath: canonicalContextPath(agentsPath),
 	}
 
 	return l.parseContent(string(content), ctx)
+}
+
+func canonicalContextPath(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(path)
 }
 
 // parseContent extracts structured information from markdown
@@ -87,13 +103,33 @@ func extractValue(line, label string) string {
 
 // InjectIntoConversation adds project context to the conversation as a system message
 func (l *Loader) InjectIntoConversation(conv *conversation.Conversation, ctx *ProjectContext) {
-	if !ctx.Loaded {
+	if conv == nil || ctx == nil || !ctx.Loaded {
 		return
 	}
 
 	message := buildContextSystemMessage(ctx)
-	if strings.TrimSpace(message) == "" {
+	trimmedMsg := strings.TrimSpace(message)
+	if trimmedMsg == "" {
 		return
+	}
+
+	// Avoid double-injecting the same AGENTS.md content if already present in a
+	// system message (e.g. via runtime prompt instruction discovery).
+	trimmedRaw := strings.TrimSpace(ctx.RawContent)
+	for _, existing := range conv.Messages {
+		if existing.Role != "system" {
+			continue
+		}
+		existingText := strings.TrimSpace(conversation.GetContentAsString(existing.Content))
+		if existingText == "" {
+			continue
+		}
+		if existingText == trimmedMsg || strings.Contains(existingText, trimmedMsg) {
+			return
+		}
+		if trimmedRaw != "" && strings.Contains(existingText, trimmedRaw) {
+			return
+		}
 	}
 
 	// Add as system message at start of conversation

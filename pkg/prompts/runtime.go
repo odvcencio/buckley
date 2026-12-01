@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/types"
 )
@@ -19,16 +20,17 @@ const CodeModeSystemPrompt = `CODE MODE: prefer one exec_program run over a chai
 
 // RuntimePromptInput describes the runtime context used to assemble a system prompt.
 type RuntimePromptInput struct {
-	Evaluator         types.RuleEvaluator
-	BasePrompt        string
-	AgentProfile      string
-	ProjectContext    string
-	KnowledgeContext  string
-	WorkDir           string
-	RootDir           string
-	SkillsDescription string
-	TaskType          string
-	GTSAvailable      bool
+	Evaluator            types.RuleEvaluator
+	BasePrompt           string
+	AgentProfile         string
+	ProjectContext       string
+	ProjectContextSource string // Optional source path (e.g., AGENTS.md) for canonical-path dedup
+	KnowledgeContext     string
+	WorkDir              string
+	RootDir              string
+	SkillsDescription    string
+	TaskType             string
+	GTSAvailable         bool
 }
 
 // BuildRuntimeSystemPrompt assembles the Buckley runtime prompt with instruction discovery.
@@ -65,8 +67,10 @@ func BuildRuntimeSystemPrompt(input RuntimePromptInput) string {
 	}
 
 	projectContext := strings.TrimSpace(input.ProjectContext)
-	if projectContext != "" && !containsInstructionContent(instructionFiles, projectContext) {
+	projectContextAdded := false
+	if projectContext != "" && !isDuplicateProjectContext(instructionFiles, projectContext, input.ProjectContextSource) {
 		builder.AddSection("project_context", "Project Context:\n"+projectContext, true)
+		projectContextAdded = true
 	}
 
 	knowledgeContext := strings.TrimSpace(input.KnowledgeContext)
@@ -82,9 +86,15 @@ func BuildRuntimeSystemPrompt(input RuntimePromptInput) string {
 	if skills != "" {
 		builder.AddSection("skills", skills, true)
 	}
+
+	instructionChars := utf8.RuneCountInString(instructionsSection)
+	if projectContextAdded {
+		instructionChars += utf8.RuneCountInString(projectContext)
+	}
+
 	sections := builder.Build(PromptContext{
 		TaskType:         defaultString(input.TaskType, "coding"),
-		InstructionChars: len(agentProfile) + len(instructionsSection) + len(projectContext) + len(knowledgeContext),
+		InstructionChars: instructionChars,
 		GTSAvailable:     input.GTSAvailable,
 	})
 
@@ -116,13 +126,36 @@ func renderInstructionFiles(files []InstructionFile) string {
 	return strings.TrimSpace(b.String())
 }
 
-func containsInstructionContent(files []InstructionFile, content string) bool {
-	content = strings.TrimSpace(content)
-	if content == "" {
+// isDuplicateProjectContext reports whether projectContext duplicates a
+// discovered instruction file, preferring canonical file-path comparison when
+// projectContextSource is known and falling back to raw/rendered content checks.
+func isDuplicateProjectContext(files []InstructionFile, projectContext, projectContextSource string) bool {
+	if len(files) == 0 {
+		return false
+	}
+
+	if srcCanon := canonicalInstructionPath(projectContextSource); srcCanon != "" {
+		for _, file := range files {
+			fileCanon := file.canonicalPath
+			if fileCanon == "" {
+				fileCanon = canonicalInstructionPath(file.Path)
+			}
+			if fileCanon != "" && fileCanon == srcCanon {
+				return true
+			}
+		}
+	}
+
+	trimmed := strings.TrimSpace(projectContext)
+	if trimmed == "" {
 		return false
 	}
 	for _, file := range files {
-		if strings.TrimSpace(file.Content) == content {
+		raw := strings.TrimSpace(file.rawContent)
+		if raw != "" && (trimmed == raw || strings.Contains(trimmed, raw)) {
+			return true
+		}
+		if strings.TrimSpace(file.Content) == trimmed {
 			return true
 		}
 	}

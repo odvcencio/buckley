@@ -165,3 +165,39 @@ func TestSummaryTrimsWhitespace(t *testing.T) {
 		t.Fatalf("unexpected summary: %q (want %q)", ctx.Summary, want)
 	}
 }
+
+func TestLoaderRecordsCanonicalSourcePathAndAvoidsDoubleInjection(t *testing.T) {
+	root := t.TempDir()
+	agentsPath := filepath.Join(root, "AGENTS.md")
+	raw := "Follow repository conventions."
+	if err := os.WriteFile(agentsPath, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+
+	loader := NewLoader(root)
+	ctx, err := loader.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	wantPath, err := filepath.EvalSymlinks(agentsPath)
+	if err != nil {
+		wantPath = filepath.Clean(agentsPath)
+	}
+	if ctx.SourcePath != filepath.Clean(wantPath) {
+		t.Fatalf("SourcePath = %q, want %q", ctx.SourcePath, filepath.Clean(wantPath))
+	}
+
+	conv := conversation.New("session-dedup")
+	loader.InjectIntoConversation(conv, ctx)
+	loader.InjectIntoConversation(conv, ctx)
+	if len(conv.Messages) != 1 {
+		t.Fatalf("expected repeated InjectIntoConversation to add only 1 message, got %d", len(conv.Messages))
+	}
+
+	convWithPrompt := conversation.New("session-runtime-dedup")
+	convWithPrompt.AddSystemMessage("Repository Instructions:\n\n## AGENTS.md\n" + raw)
+	loader.InjectIntoConversation(convWithPrompt, ctx)
+	if len(convWithPrompt.Messages) != 1 {
+		t.Fatalf("expected InjectIntoConversation to skip when AGENTS.md already in system prompt, got %d", len(convWithPrompt.Messages))
+	}
+}

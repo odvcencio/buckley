@@ -101,3 +101,60 @@ func TestBuildRuntimeSystemPrompt_DedupesProjectContextFromInstructionFile(t *te
 		t.Fatalf("expected duplicate project context to be omitted\nfull prompt:\n%s", prompt)
 	}
 }
+
+func TestBuildRuntimeSystemPrompt_DedupesAgentsMDByCanonicalSourcePath(t *testing.T) {
+	root := t.TempDir()
+	agentsPath := filepath.Join(root, "AGENTS.md")
+	if err := os.WriteFile(agentsPath, []byte("## Project Summary\nOriginal AGENTS text."), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	// Simulate context.Loader passing a differently formatted summary derived
+	// from the exact same AGENTS.md via symlink/relative path.
+	symlinkPath := filepath.Join(root, "AGENTS-link.md")
+	if err := os.Symlink(agentsPath, symlinkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	prompt := BuildRuntimeSystemPrompt(RuntimePromptInput{
+		BasePrompt:           "Base prompt",
+		ProjectContext:       "# Project Context\n\n**Summary:** Original AGENTS text.",
+		ProjectContextSource: symlinkPath,
+		WorkDir:              root,
+		RootDir:              root,
+		SkillsDescription:    "Skills:\n- review",
+	})
+
+	if strings.Contains(prompt, "Project Context:\n# Project Context") {
+		t.Fatalf("expected AGENTS.md sourced project_context to be deduplicated by canonical path:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Original AGENTS text.") {
+		t.Fatalf("expected AGENTS.md instructions to remain included:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Working Directory: "+root) || !strings.Contains(prompt, "Skills:\n- review") {
+		t.Fatalf("expected working_directory and skills to be preserved:\n%s", prompt)
+	}
+}
+
+func TestBuildRuntimeSystemPrompt_DedupesLargeTruncatedAgentsMD(t *testing.T) {
+	root := t.TempDir()
+	largeAgents := "UNIQUE_AGENTS_MARKER " + strings.Repeat("x", MaxInstructionFileChars+500)
+	if err := os.WriteFile(filepath.Join(root, "AGENTS.md"), []byte(largeAgents), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	prompt := BuildRuntimeSystemPrompt(RuntimePromptInput{
+		BasePrompt:        "Base prompt",
+		ProjectContext:    largeAgents,
+		WorkDir:           root,
+		RootDir:           root,
+		SkillsDescription: "Skills:\n- test",
+	})
+
+	if got := strings.Count(prompt, "UNIQUE_AGENTS_MARKER"); got != 1 {
+		t.Fatalf("expected large AGENTS.md to appear once even after per-file truncation, got %d", got)
+	}
+	if !strings.Contains(prompt, "Working Directory: "+root) || !strings.Contains(prompt, "Skills:\n- test") {
+		t.Fatalf("expected working_directory and skills to survive large instructions")
+	}
+}
