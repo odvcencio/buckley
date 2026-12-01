@@ -29,6 +29,7 @@ import (
 	"m31labs.dev/buckley/pkg/prompts"
 	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/runtime"
 	"m31labs.dev/buckley/pkg/session"
 	"m31labs.dev/buckley/pkg/skill"
 	"m31labs.dev/buckley/pkg/storage"
@@ -385,27 +386,11 @@ func configureSessionSubagentPolicy(session *SessionState, evaluator types.RuleE
 }
 
 // configureSessionPermissions installs the same layered posture/project/user
-// permission middleware used by headless sessions, with the TUI's bounded
+// permission middleware used across Buckley runtimes, with the TUI's bounded
 // approval broker as the interactive Ask surface.
 func (c *Controller) configureSessionPermissions(sess *SessionState) {
 	if c == nil || sess == nil || sess.ToolRegistry == nil || sess.permissionsReady {
 		return
-	}
-	posture := policy.PostureInteractive
-	var postureCfg config.PostureConfig
-	var permissions config.PermissionsConfig
-	if c.cfg != nil {
-		posture = policy.SelectPosture(c.cfg.Postures.Default)
-		postureCfg = c.cfg.Postures.Layers[posture]
-		permissions = c.cfg.Permissions
-	}
-	workspaceRoot := strings.TrimSpace(c.workDir)
-	if c.cfg != nil && strings.TrimSpace(c.cfg.Sandbox.WorkspacePath) != "" {
-		configuredRoot := strings.TrimSpace(c.cfg.Sandbox.WorkspacePath)
-		if !filepath.IsAbs(configuredRoot) {
-			configuredRoot = filepath.Join(workspaceRoot, configuredRoot)
-		}
-		workspaceRoot = configuredRoot
 	}
 	if c.approvalRouter == nil {
 		c.approvalRouter = newTUIApprovalRouter()
@@ -414,21 +399,13 @@ func (c *Controller) configureSessionPermissions(sess *SessionState) {
 	broker.bindApp(c.app)
 	sess.permissionBroker = broker
 	sess.parkedDecisions = policy.NewParkedDecisionLog()
-	sess.ToolRegistry.Use(tool.NewPermissionMiddleware(&tool.PermissionGate{
-		Layers: []policy.PermissionLayer{
-			{Name: "posture:" + posture, Rules: postureCfg.Rules},
-			{Name: "project", Rules: permissions.Project},
-			{Name: "user", Rules: permissions.User},
-		},
-		WorkspaceRoot:     workspaceRoot,
-		Posture:           posture,
-		ParkAskDecisions:  postureCfg.ParkAskDecisions,
-		Evaluator:         c.evaluator,
-		ParkedSink:        sess.parkedDecisions,
-		ApprovalHandler:   broker.Request,
-		RequireApproval:   true,
-		AllowAgentHarness: permissions.AllowAgentHarness,
-	}))
+	runtime.InstallPermissionMiddleware(sess.ToolRegistry, c.cfg, runtime.PermissionOptions{
+		WorkDir:         c.workDir,
+		Evaluator:       c.evaluator,
+		ParkedSink:      sess.parkedDecisions,
+		ApprovalHandler: broker.Request,
+		RequireApproval: true,
+	})
 	sess.permissionsReady = true
 }
 
@@ -1484,57 +1461,34 @@ const defaultTUIToolModelMaxBytes = 24 * 1024
 // buildRegistry creates the tool registry with all available tools.
 func buildRegistry(cfg *config.Config, store *storage.Store, workDir string, hub *telemetry.Hub, sessionID string) (*tool.Registry, io.Closer) {
 	registry := tool.NewRegistry()
-	tool.ApplyToolMiddlewareConfig(registry, cfg)
-	if cfg == nil || cfg.ToolMiddleware.MaxResultBytes <= 0 {
-		registry.SetMaxOutputBytes(defaultTUIMaxOutputBytes)
-	}
 
-	// Configure container execution if enabled
-	if cfg != nil && workDir != "" {
-		registry.ConfigureContainers(cfg, workDir)
-	}
-
-	// Enable todo tracking
+	// Enable todo tracking and code index before runtime configuration.
 	if store != nil {
 		registry.SetTodoStore(&todoStoreAdapter{store: store})
 		registry.EnableCodeIndex(store)
 	}
 
-	// Enable telemetry
-	if hub != nil && sessionID != "" {
-		registry.EnableTelemetry(hub, sessionID)
+	// Permission middleware is installed in Controller.configureSessionPermissions
+	// once the interactive approval broker and rules evaluator are bound.
+	handles, err := runtime.ConfigureToolRegistry(context.Background(), registry, runtime.RegistryOptions{
+		Config:           cfg,
+		WorkDir:          workDir,
+		SessionID:        sessionID,
+		Telemetry:        hub,
+		DefaultMaxOutput: defaultTUIMaxOutputBytes,
+		SkipPermissions:  true,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: failed to configure runtime tools: %v\n", err)
+		return registry, nil
 	}
-
-	// Load user plugins from ~/.buckley/plugins/ and ./.buckley/plugins/
-	if err := registry.LoadDefaultPlugins(); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
+	for _, warning := range handles.Warnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
 	}
-	var hooks io.Closer
-	hooksEnabled := false
-	hooksTimeout := time.Duration(0)
-	if cfg != nil {
-		hooksEnabled = cfg.Hooks.Enabled
-		hooksTimeout = time.Duration(cfg.Hooks.DefaultTimeoutMs) * time.Millisecond
+	if handles.Hooks == nil && handles.MCPManager == nil {
+		return registry, nil
 	}
-	if hookCloser, hookErr := registry.EnableConfiguredHooks(hooksEnabled, hooksTimeout); hookErr != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to start plugin hooks: %v\n", hookErr)
-	} else if hookCloser != nil {
-		hooks = hookCloser
-	}
-
-	// Set working directory for file tools
-	if workDir != "" {
-		registry.SetWorkDir(workDir)
-		if cfg != nil {
-			registry.SetDeniedReadPaths(append(append([]string(nil), cfg.Approval.DeniedPaths...), cfg.Sandbox.DeniedPaths...))
-			if roots, err := config.ResolveReadRoots(workDir, cfg.Tools.ReadRoots); err == nil {
-				registry.SetReadRoots(roots)
-			}
-		}
-	}
-	registry.EnableDynamicDiscovery(nil)
-
-	return registry, hooks
+	return registry, handles
 }
 
 // listSessions shows persisted sessions for this project, including completed

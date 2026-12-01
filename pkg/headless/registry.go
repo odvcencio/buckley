@@ -19,6 +19,7 @@ import (
 	"m31labs.dev/buckley/pkg/ipc/command"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/runtime"
 	"m31labs.dev/buckley/pkg/session"
 	"m31labs.dev/buckley/pkg/sessionexec"
 	"m31labs.dev/buckley/pkg/storage"
@@ -186,7 +187,6 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 		maxIdleTime:     maxIdleTime,
 		stopChan:        make(chan struct{}),
 		stopDone:        make(chan struct{}),
-		prepareHooks:    prepareConfiguredHooks,
 		activateRunner:  func(runner *Runner) error { return runner.activate() },
 	}
 	r.buildDrain = sync.NewCond(&r.mu)
@@ -405,9 +405,6 @@ func (r *Registry) ensureLifecycleLocked() {
 	}
 	if r.buildDrain == nil {
 		r.buildDrain = sync.NewCond(&r.mu)
-	}
-	if r.prepareHooks == nil {
-		r.prepareHooks = prepareConfiguredHooks
 	}
 	if r.activateRunner == nil {
 		r.activateRunner = func(runner *Runner) error { return runner.activate() }
@@ -919,67 +916,98 @@ func (r *Registry) EnsureSession(sessionID string) (*Runner, error) {
 	return runner, nil
 }
 
+type combinedHookPlan struct {
+	handles *runtime.RegistryHandles
+	custom  configuredHookPlan
+}
+
+func (c *combinedHookPlan) Activate() error {
+	if c == nil {
+		return nil
+	}
+	if c.handles != nil {
+		if err := c.handles.Activate(); err != nil {
+			return err
+		}
+	}
+	if c.custom != nil {
+		return c.custom.Activate()
+	}
+	return nil
+}
+
+func (c *combinedHookPlan) Close() error {
+	if c == nil {
+		return nil
+	}
+	var errs []error
+	if c.custom != nil {
+		if err := c.custom.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if c.handles != nil {
+		if err := c.handles.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (r *Registry) buildToolRegistry(sessionID string, project string, ledger runledger.Store, evidenceStore evidence.Store) (*tool.Registry, configuredHookPlan, error) {
 	tools := tool.NewRegistry()
-	tool.ApplyToolMiddlewareConfig(tools, r.config)
-	if r.config == nil || r.config.ToolMiddleware.MaxResultBytes <= 0 {
-		tools.SetMaxOutputBytes(defaultHeadlessMaxOutputBytes)
-	}
-	if strings.TrimSpace(project) != "" && r.config != nil {
-		tools.ConfigureContainers(r.config, project)
-	}
 	if r.store != nil {
 		tools.SetTodoStore(&todoStoreAdapter{store: r.store})
 		tools.EnableCodeIndex(r.store)
 	}
-	// Runner owns the durable approval gate for headless sessions. Installing
-	// the legacy Mission middleware here would create a second, client-invisible
-	// approval after Runner has already approved the same tool call.
-	if err := tools.LoadDefaultPlugins(); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
-	}
-	if strings.TrimSpace(sessionID) != "" {
-		// Apply session lineage after plugin registration so a plugin cannot
-		// replace the configured builtin with an unscoped spawn tool.
-		tools.EnableTelemetry(r.telemetry, sessionID)
-	}
-	hooksEnabled := false
-	hooksTimeout := time.Duration(0)
-	if r.config != nil {
-		hooksEnabled = r.config.Hooks.Enabled
-		hooksTimeout = time.Duration(r.config.Hooks.DefaultTimeoutMs) * time.Millisecond
-	}
-	if strings.TrimSpace(project) != "" {
-		tools.SetWorkDir(project)
-		if r.config != nil {
-			tools.SetDeniedReadPaths(append(append([]string(nil), r.config.Approval.DeniedPaths...), r.config.Sandbox.DeniedPaths...))
-			// Roots come from user and project config only; a bad entry is
-			// skipped rather than stopping the session.
-			if roots, err := config.ResolveReadRoots(project, r.config.Tools.ReadRoots); err == nil {
-				tools.SetReadRoots(roots)
-			}
-		}
-	}
-	tools.EnableDynamicDiscovery(nil)
-	if err := configureSubagentDurability(tools, ledger, evidenceStore); err != nil {
+	customPrepareHooks := r.prepareHooks
+	// Runner installs the per-session layered permission middleware with
+	// evaluator and parked-decision sink in newInertRunner; skip duplicating it
+	// here while delegating middleware config, containers, trust-gated plugins
+	// and hooks, MCP servers, workdir, and dynamic discovery to pkg/runtime.
+	handles, err := runtime.ConfigureToolRegistry(context.Background(), tools, runtime.RegistryOptions{
+		Config:              r.config,
+		WorkDir:             project,
+		SessionID:           sessionID,
+		Telemetry:           r.telemetry,
+		DefaultMaxOutput:    defaultHeadlessMaxOutputBytes,
+		SkipPermissions:     true,
+		SkipHooks:           customPrepareHooks != nil,
+		DeferHookActivation: true,
+	})
+	if err != nil {
 		return nil, nil, err
 	}
-	prepareHooks := r.prepareHooks
-	if prepareHooks == nil {
-		prepareHooks = prepareConfiguredHooks
+	for _, warning := range handles.Warnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
 	}
-	hooks, err := prepareHooks(tools, hooksEnabled, hooksTimeout)
-	if err != nil {
-		return nil, nil, fmt.Errorf("prepare plugin hooks: %w", err)
+	if err := configureSubagentDurability(tools, ledger, evidenceStore); err != nil {
+		_ = handles.Close()
+		return nil, nil, err
 	}
-	return tools, hooks, nil
-}
 
-func prepareConfiguredHooks(tools *tool.Registry, enabled bool, timeout time.Duration) (configuredHookPlan, error) {
-	if tools == nil {
-		return nil, fmt.Errorf("tool registry unavailable")
+	if customPrepareHooks != nil {
+		hooksEnabled := false
+		hooksTimeout := time.Duration(0)
+		if r.config != nil {
+			hooksEnabled = r.config.Hooks.Enabled
+			hooksTimeout = time.Duration(r.config.Hooks.DefaultTimeoutMs) * time.Millisecond
+		}
+		customHooks, err := customPrepareHooks(tools, hooksEnabled, hooksTimeout)
+		if err != nil {
+			_ = handles.Close()
+			return nil, nil, fmt.Errorf("prepare plugin hooks: %w", err)
+		}
+		if customHooks == nil && handles.MCPManager == nil {
+			return tools, nil, nil
+		}
+		return tools, &combinedHookPlan{handles: handles, custom: customHooks}, nil
 	}
-	return tools.PrepareConfiguredHooks(enabled, timeout)
+
+	if handles.Hooks == nil && handles.MCPManager == nil {
+		return tools, nil, nil
+	}
+	return tools, handles, nil
 }
 
 func configureSubagentDurability(tools *tool.Registry, ledger runledger.Store, store evidence.Store) error {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -17,7 +18,9 @@ import (
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/agentspec"
 	artifactv1 "m31labs.dev/buckley/pkg/artifact/v1"
+	"m31labs.dev/buckley/pkg/config"
 	projectcontext "m31labs.dev/buckley/pkg/context"
+	"m31labs.dev/buckley/pkg/runtime"
 	"m31labs.dev/buckley/pkg/subagent"
 	"m31labs.dev/buckley/pkg/tool"
 )
@@ -1728,11 +1731,41 @@ func previewAgentRunToolFilter(profile *agentspec.RuntimeProfile) string {
 	return summarizeAgentRunAllowedTools(agentRunAllowedTools(profile))
 }
 
+func buildAgentToolRegistry(ctx context.Context, cfg *config.Config, workDir string, configure ...func(*runtime.RegistryOptions)) (*tool.Registry, *runtime.RegistryHandles, error) {
+	registry := tool.NewRegistry()
+	opts := runtime.RegistryOptions{
+		Config:  cfg,
+		WorkDir: workDir,
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	handles, err := runtime.ConfigureToolRegistry(ctx, registry, opts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure agent tool registry: %w", err)
+	}
+	return registry, handles, nil
+}
+
 func agentRunAllowedTools(profile *agentspec.RuntimeProfile) []string {
 	if profile == nil || profile.Spec == nil {
 		return nil
 	}
-	allowed := resolveOneShotToolFilter(profile, tool.NewRegistry(), append([]string(nil), profile.Spec.Tools.Allow...))
+	cwd, _ := os.Getwd()
+	registry, handles, err := buildAgentToolRegistry(context.Background(), nil, cwd, func(opts *runtime.RegistryOptions) {
+		opts.SkipPlugins = true
+		opts.SkipHooks = true
+		opts.SkipMCP = true
+		opts.SkipDynamicDiscovery = true
+	})
+	if err != nil {
+		registry = tool.NewRegistry()
+	} else if handles != nil {
+		_ = handles.Close()
+	}
+	allowed := resolveOneShotToolFilter(profile, registry, append([]string(nil), profile.Spec.Tools.Allow...))
 	if allowed != nil {
 		sort.Strings(allowed)
 	}

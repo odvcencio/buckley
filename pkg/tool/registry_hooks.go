@@ -81,10 +81,16 @@ func (c *ConfiguredHooks) Close() error {
 // PrepareConfiguredHooks discovers and validates hook manifests without
 // starting external processes or subscriptions.
 func (r *Registry) PrepareConfiguredHooks(enabled bool, defaultVetoTimeout time.Duration) (*ConfiguredHooks, error) {
-	if r == nil || !enabled {
+	return r.PrepareConfiguredHooksFromDirs(enabled, defaultVetoTimeout, defaultPluginDirs())
+}
+
+// PrepareConfiguredHooksFromDirs discovers and validates hook manifests from
+// the supplied directories without starting external processes.
+func (r *Registry) PrepareConfiguredHooksFromDirs(enabled bool, defaultVetoTimeout time.Duration, dirs []string) (*ConfiguredHooks, error) {
+	if r == nil || !enabled || len(dirs) == 0 {
 		return nil, nil
 	}
-	refs := external.DiscoverHookManifests(defaultPluginDirs())
+	refs := external.DiscoverHookManifests(dirs)
 	if len(refs) == 0 {
 		return nil, nil
 	}

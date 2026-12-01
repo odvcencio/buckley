@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"m31labs.dev/buckley/pkg/tool/external"
 )
@@ -41,22 +42,37 @@ func (r *Registry) LoadDefaultPlugins() error {
 	return r.LoadExternalFromMultipleDirs(defaultPluginDirs())
 }
 
+// UserPluginDirs returns user-level plugin directories outside any repository.
+func UserPluginDirs() []string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(homeDir) == "" {
+		return nil
+	}
+	return []string{filepath.Join(homeDir, ".buckley", "plugins")}
+}
+
+// ProjectPluginDirs returns repository-local plugin directories for workDir.
+// Callers must gate these on explicit project trust before auto-loading.
+func ProjectPluginDirs(workDir string) []string {
+	workDir = strings.TrimSpace(workDir)
+	if workDir == "" {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return nil
+		}
+		workDir = cwd
+	}
+	return []string{
+		filepath.Join(workDir, ".buckley", "plugins"),
+		filepath.Join(workDir, "plugins"),
+	}
+}
+
 // defaultPluginDirs returns the standard plugin locations: user
 // (~/.buckley/plugins), project (./.buckley/plugins), and built-in
 // (./plugins).
 func defaultPluginDirs() []string {
-	dirs := []string{}
-
-	homeDir, err := os.UserHomeDir()
-	if err == nil {
-		dirs = append(dirs, filepath.Join(homeDir, ".buckley", "plugins"))
-	}
-
-	cwd, err := os.Getwd()
-	if err == nil {
-		dirs = append(dirs, filepath.Join(cwd, ".buckley", "plugins"))
-		dirs = append(dirs, filepath.Join(cwd, "plugins"))
-	}
-
+	dirs := append([]string{}, UserPluginDirs()...)
+	dirs = append(dirs, ProjectPluginDirs("")...)
 	return dirs
 }

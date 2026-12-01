@@ -28,10 +28,13 @@ import (
 	"m31labs.dev/buckley/pkg/oneshot"
 	"m31labs.dev/buckley/pkg/ralph"
 	"m31labs.dev/buckley/pkg/replay"
+	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/runtime"
 	"m31labs.dev/buckley/pkg/storage"
 	"m31labs.dev/buckley/pkg/taskstate"
 	"m31labs.dev/buckley/pkg/tool"
+	"m31labs.dev/buckley/pkg/types"
 )
 
 // runGoalCommand implements `buckley goal <start|status|list>` (goal-loop
@@ -102,10 +105,11 @@ func runGoalWorker(args []string) error {
 		return fmt.Errorf("configure goal storage budget: %w", err)
 	}
 
-	registry := tool.NewRegistry()
-	tool.ApplyToolMiddlewareConfig(registry, cfg)
-	registry.ConfigureContainers(cfg, workDir)
-	registry.SetWorkDir(workDir)
+	registry, handles, err := buildGoalToolRegistry(context.Background(), cfg, workDir, "goal-worker")
+	if err != nil {
+		return err
+	}
+	defer handles.Close()
 	engine, err := newGoalTurnEngine(cfg, mgr, registry, stores.ledger, stores.evidence, workDir, "goal-worker")
 	if err != nil {
 		return err
@@ -461,10 +465,11 @@ func runGoalRun(args []string) error {
 		if err := storage.ConfigureStorageBudget(ctx, stores.evidence.DB(), cfg.Resources.StorageBytes); err != nil {
 			return fmt.Errorf("configure goal storage budget: %w", err)
 		}
-		registry := tool.NewRegistry()
-		tool.ApplyToolMiddlewareConfig(registry, cfg)
-		registry.ConfigureContainers(cfg, workDir)
-		registry.SetWorkDir(workDir)
+		registry, handles, err := buildGoalToolRegistry(ctx, cfg, workDir, "goal-cli")
+		if err != nil {
+			return err
+		}
+		defer handles.Close()
 		if *execProgram {
 			capabilities := execmode.ReadOnlySet
 			if *execCaps == "minimal" {
@@ -1149,6 +1154,30 @@ type staticGoalPlanner struct {
 
 func (p staticGoalPlanner) Decompose(context.Context, goalloop.Goal) ([]goalloop.TaskSpec, error) {
 	return p.specs, nil
+}
+
+func buildGoalToolRegistry(ctx context.Context, cfg *config.Config, workDir, sessionID string) (*tool.Registry, *runtime.RegistryHandles, error) {
+	registry := tool.NewRegistry()
+	var evaluator types.RuleEvaluator
+	if engine, err := rules.NewDefaultEngine(); err == nil {
+		evaluator = rules.NewEngineAdapter(engine)
+	}
+	handles, err := runtime.ConfigureToolRegistry(ctx, registry, runtime.RegistryOptions{
+		Config:    cfg,
+		WorkDir:   workDir,
+		SessionID: sessionID,
+		Permissions: runtime.PermissionOptions{
+			WorkDir:   workDir,
+			Evaluator: evaluator,
+		},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("configure goal tool registry: %w", err)
+	}
+	for _, warning := range handles.Warnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	}
+	return registry, handles, nil
 }
 
 // resolveLedgerDBPath locates the run ledger database, following the same
