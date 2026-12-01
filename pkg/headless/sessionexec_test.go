@@ -952,28 +952,30 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 				if staleReceipt.StartedAt == nil {
 					t.Fatalf("stale command StartedAt is nil: %+v", staleReceipt)
 				}
-				expiry := time.NewTimer(time.Until(staleReceipt.StartedAt.Add(tc.lease)))
-				select {
-				case <-expiry.C:
-				case <-time.After(5 * time.Second):
-					expiry.Stop()
-					t.Fatal("lease did not reach expiry")
-				}
-				expiry.Stop()
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, claimErr := store.ClaimNext(ctx, sessionexec.ClaimRequest{
-					SessionID: sessionID, Lane: sessionexec.LaneWork, Owner: "expiry-observer", LeaseDuration: time.Minute,
-				})
-				cancel()
-				if !errors.Is(claimErr, sessionexec.ErrEffectAmbiguous) && !errors.Is(claimErr, sessionexec.ErrNotFound) {
-					t.Fatalf("ClaimNext after lease expiry = %v, want no reclaim", claimErr)
-				}
-				expiredReceipt, err := store.Get(context.Background(), sessionID, commandID)
-				if err != nil {
-					t.Fatalf("Get expired command: %v", err)
-				}
-				if expiredReceipt.State != sessionexec.StateBlocked || expiredReceipt.ErrorCode != "ambiguous_effect" {
-					t.Fatalf("expired command = %+v, want blocked/ambiguous_effect", expiredReceipt)
+				// Wait until the actual DB lease (which may have been renewed once by a
+				// pre-stall heartbeat) expires and ClaimNext marks the command blocked.
+				expiryDeadline := time.Now().Add(5 * time.Second)
+				var expiredReceipt sessionexec.Receipt
+				for {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					_, claimErr := store.ClaimNext(ctx, sessionexec.ClaimRequest{
+						SessionID: sessionID, Lane: sessionexec.LaneWork, Owner: "expiry-observer", LeaseDuration: time.Minute,
+					})
+					cancel()
+					if !errors.Is(claimErr, sessionexec.ErrEffectAmbiguous) && !errors.Is(claimErr, sessionexec.ErrNotFound) {
+						t.Fatalf("ClaimNext after lease expiry = %v, want no reclaim", claimErr)
+					}
+					expiredReceipt, err = store.Get(context.Background(), sessionID, commandID)
+					if err != nil {
+						t.Fatalf("Get expired command: %v", err)
+					}
+					if expiredReceipt.State == sessionexec.StateBlocked && expiredReceipt.ErrorCode == "ambiguous_effect" {
+						break
+					}
+					if time.Now().After(expiryDeadline) {
+						t.Fatalf("expired command = %+v, want blocked/ambiguous_effect", expiredReceipt)
+					}
+					time.Sleep(25 * time.Millisecond)
 				}
 			}
 			if !releaseClosed {
