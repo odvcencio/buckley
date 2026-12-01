@@ -1,7 +1,6 @@
 package embeddings
 
 import (
-	"container/heap"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -13,9 +12,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -28,6 +27,11 @@ type EmbeddingProvider interface {
 type Searcher struct {
 	provider EmbeddingProvider
 	db       *sql.DB
+
+	cacheMu         sync.Mutex
+	vectorIndex     *VectorIndex
+	bm25Index       *BM25Index
+	bm25SyncVersion atomic.Int64
 
 	indexMu            sync.Mutex
 	indexInProgress    bool
@@ -101,9 +105,76 @@ var (
 // NewSearcher creates a new semantic searcher.
 func NewSearcher(provider EmbeddingProvider, db *sql.DB) *Searcher {
 	return &Searcher{
-		provider: provider,
-		db:       db,
+		provider:    provider,
+		db:          db,
+		vectorIndex: NewVectorIndex(),
+		bm25Index:   NewBM25Index(),
 	}
+}
+
+func (s *Searcher) ensureIndexesInitialized() {
+	s.cacheMu.Lock()
+	if s.vectorIndex == nil {
+		s.vectorIndex = NewVectorIndex()
+	}
+	if s.bm25Index == nil {
+		s.bm25Index = NewBM25Index()
+	}
+	s.cacheMu.Unlock()
+}
+
+func (s *Searcher) ensureIndexesSynced(ctx context.Context) error {
+	s.ensureIndexesInitialized()
+	if _, err := s.vectorIndex.SyncFromSQLite(ctx, s.db); err != nil {
+		return err
+	}
+
+	curVersion := s.vectorIndex.ReloadCount()
+	if s.bm25SyncVersion.Load() != curVersion {
+		s.cacheMu.Lock()
+		curVersion = s.vectorIndex.ReloadCount()
+		if s.bm25SyncVersion.Load() != curVersion {
+			s.bm25Index.Rebuild(s.vectorIndex.SnapshotDocuments())
+			s.bm25SyncVersion.Store(curVersion)
+		}
+		s.cacheMu.Unlock()
+	}
+	return nil
+}
+
+func (s *Searcher) invalidateIndexes() {
+	if s == nil {
+		return
+	}
+	s.cacheMu.Lock()
+	vi := s.vectorIndex
+	s.cacheMu.Unlock()
+	if vi != nil {
+		vi.Invalidate()
+	}
+}
+
+// ReloadCount returns how many times the in-memory index has performed a full reload from SQLite.
+func (s *Searcher) ReloadCount() int64 {
+	if s == nil {
+		return 0
+	}
+	s.cacheMu.Lock()
+	vi := s.vectorIndex
+	s.cacheMu.Unlock()
+	if vi == nil {
+		return 0
+	}
+	return vi.ReloadCount()
+}
+
+// VectorIndex returns the underlying in-memory VectorIndex.
+func (s *Searcher) VectorIndex() *VectorIndex {
+	if s == nil {
+		return nil
+	}
+	s.ensureIndexesInitialized()
+	return s.vectorIndex
 }
 
 // StartIndex runs indexing in the background. Returns false if indexing is already running.
@@ -313,94 +384,76 @@ func (s *Searcher) IndexFile(ctx context.Context, filePath, content string) erro
 	return err
 }
 
-// Search performs semantic search.
+// Search performs semantic search using the in-memory normalized VectorIndex.
 func (s *Searcher) Search(ctx context.Context, query string, limit int) (SearchResults, error) {
+	if s == nil {
+		return nil, errors.New("searcher not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	queryEmbedding, err := s.provider.Embed(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate query embedding: %w", err)
 	}
 
-	// Keep ranking and payload reads in the same snapshot during index refreshes.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin semantic search: %w", err)
-	}
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `SELECT file_path, embedding FROM embeddings`)
-	if err != nil {
+	if err := s.ensureIndexesSynced(ctx); err != nil {
 		return nil, fmt.Errorf("failed to query embeddings: %w", err)
 	}
-	defer rows.Close()
 
-	var candidates searchCandidates
-	var embedding []float64
-	for rows.Next() {
-		var filePath string
-		var embeddingBytes sql.RawBytes
-		if err := rows.Scan(&filePath, &embeddingBytes); err != nil {
-			continue
-		}
-		decoded, err := deserializeEmbedding(embeddingBytes, embedding)
-		if err != nil {
-			continue
-		}
-		embedding = decoded
-		similarity, err := CosineSimilarity(queryEmbedding, embedding)
-		if err != nil {
-			continue
-		}
-
-		candidate := SearchResult{ID: filePath, Similarity: similarity}
-		if limit <= 0 {
-			candidates = append(candidates, candidate)
-		} else if len(candidates) < limit {
-			heap.Push(&candidates, candidate)
-		} else if similarity > candidates[0].Similarity {
-			candidates[0] = candidate
-			heap.Fix(&candidates, 0)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
+	results := s.vectorIndex.Search(queryEmbedding, 0)
+	if len(results) == 0 {
+		return results, nil
 	}
 
-	var results SearchResults
-	if len(candidates) > 0 {
-		sort.Sort(SearchResults(candidates))
-		stmt, err := tx.PrepareContext(ctx, `SELECT content, metadata FROM embeddings WHERE file_path = ?`)
-		if err != nil {
-			return nil, fmt.Errorf("failed to prepare search result lookup: %w", err)
+	selected := make(SearchResults, 0, len(results))
+	for i, result := range results {
+		if i > 0 && result.Similarity < similarityThreshold {
+			if limit > 0 && len(selected) >= limit {
+				break
+			}
+			continue
 		}
-		defer stmt.Close()
-		results = make(SearchResults, 0, len(candidates))
-		for i, candidate := range candidates {
-			if i > 0 && candidate.Similarity < similarityThreshold {
-				continue
-			}
-			var metadata sql.NullString
-			if err := stmt.QueryRowContext(ctx, candidate.ID).Scan(&candidate.Content, &metadata); err != nil {
-				return nil, fmt.Errorf("failed to load search result %q: %w", candidate.ID, err)
-			}
-			candidate.Metadata = parseMetadata(metadata.String)
-			if candidate.Metadata["file"] == "" {
-				candidate.Metadata["file"] = normalizeDisplayPath(candidate.ID)
-			}
-			results = append(results, candidate)
+		selected = append(selected, result)
+		if limit > 0 && len(selected) >= limit {
+			break
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, fmt.Errorf("failed to finish semantic search: %w", err)
+
+	if len(selected) == 0 {
+		if limit > 0 && len(results) > limit {
+			return results[:limit], nil
+		}
+		return results, nil
 	}
-	return results, nil
+
+	return selected, nil
+}
+
+// DeleteFile removes a single indexed file and invalidates the in-memory cache.
+func (s *Searcher) DeleteFile(ctx context.Context, filePath string) error {
+	if s == nil {
+		return errors.New("searcher not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := normalizeStoragePath(filePath)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM embeddings WHERE file_path = ?`, normalized); err != nil {
+		return fmt.Errorf("delete embedding %s: %w", normalized, err)
+	}
+	s.invalidateIndexes()
+	return nil
 }
 
 // ClearIndex removes all indexed embeddings.
 func (s *Searcher) ClearIndex(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM embeddings")
-	return err
+	if err != nil {
+		return err
+	}
+	s.invalidateIndexes()
+	return nil
 }
 
 // GetIndexCount returns the number of indexed items.
@@ -567,6 +620,7 @@ func (s *Searcher) indexContent(ctx context.Context, input indexContentInput) (b
 		return false, fmt.Errorf("failed to store embedding: %w", err)
 	}
 
+	s.invalidateIndexes()
 	return true, nil
 }
 
@@ -679,7 +733,7 @@ func serializeEmbedding(embedding []float64) ([]byte, error) {
 }
 
 // deserializeEmbedding converts bytes back to float64 slice.
-func deserializeEmbedding(data []byte, embedding []float64) ([]float64, error) {
+func deserializeEmbedding(data []byte) ([]float64, error) {
 	if len(data) < 4 {
 		return nil, fmt.Errorf("invalid embedding data")
 	}
@@ -688,11 +742,7 @@ func deserializeEmbedding(data []byte, embedding []float64) ([]float64, error) {
 	if len(data) != expected {
 		return nil, fmt.Errorf("invalid embedding length")
 	}
-	if cap(embedding) < int(length) {
-		embedding = make([]float64, length)
-	} else {
-		embedding = embedding[:length]
-	}
+	embedding := make([]float64, length)
 	for i := 0; i < int(length); i++ {
 		offset := 4 + i*8
 		embedding[i] = math.Float64frombits(binary.BigEndian.Uint64(data[offset : offset+8]))
@@ -708,10 +758,12 @@ func computeHash(content string) string {
 
 // SearchResult represents a search result with similarity score.
 type SearchResult struct {
-	ID         string
-	Content    string
-	Similarity float64
-	Metadata   map[string]string
+	ID          string
+	Content     string
+	Similarity  float64
+	VectorScore float64
+	BM25Score   float64
+	Metadata    map[string]string
 }
 
 // SearchResults is a slice of search results with sorting capabilities.
