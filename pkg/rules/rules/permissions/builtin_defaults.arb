@@ -46,6 +46,16 @@ strategy builtin_defaults_policy returns PermissionOutcome {
     }
 
     when {
+        arg matches "(^|/)\.git-credentials$"
+    } then DenyGitCredentials {
+        action: "deny",
+        rule_id: "builtin.deny-git-credentials",
+        tool_pattern: "*",
+        arg_pattern: "**/.git-credentials",
+        outside_workspace_only: false,
+    }
+
+    when {
         arg matches "(^|/)[^/]*credentials[^/]*$"
     } then DenyCredentials {
         action: "deny",
@@ -64,6 +74,76 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         tool_pattern: "*",
         arg_pattern: "**/id_rsa*",
         command_class: "",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)id_ed25519[^/]*$"
+    } then DenyIDEd25519 {
+        action: "deny",
+        rule_id: "builtin.deny-id-ed25519",
+        tool_pattern: "*",
+        arg_pattern: "**/id_ed25519*",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)[^/]*\.pem$"
+    } then DenyPEM {
+        action: "deny",
+        rule_id: "builtin.deny-pem",
+        tool_pattern: "*",
+        arg_pattern: "**/*.pem",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)[^/]*\.key$"
+    } then DenyKey {
+        action: "deny",
+        rule_id: "builtin.deny-key",
+        tool_pattern: "*",
+        arg_pattern: "**/*.key",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)\.kube/config$"
+    } then DenyKubeConfig {
+        action: "deny",
+        rule_id: "builtin.deny-kube-config",
+        tool_pattern: "*",
+        arg_pattern: "**/.kube/config",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)\.docker/config\.json$"
+    } then DenyDockerConfig {
+        action: "deny",
+        rule_id: "builtin.deny-docker-config",
+        tool_pattern: "*",
+        arg_pattern: "**/.docker/config.json",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)\.npmrc$"
+    } then DenyNpmrc {
+        action: "deny",
+        rule_id: "builtin.deny-npmrc",
+        tool_pattern: "*",
+        arg_pattern: "**/.npmrc",
+        outside_workspace_only: false,
+    }
+
+    when {
+        arg matches "(^|/)\.netrc$"
+    } then DenyNetrc {
+        action: "deny",
+        rule_id: "builtin.deny-netrc",
+        tool_pattern: "*",
+        arg_pattern: "**/.netrc",
         outside_workspace_only: false,
     }
 

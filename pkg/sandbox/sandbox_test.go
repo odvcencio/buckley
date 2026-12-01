@@ -350,11 +350,56 @@ func TestSandbox_isReadOnlyCommand(t *testing.T) {
 		"echo data > file.txt",
 		"git commit -m 'test'",
 		"git push",
+		"python3 -c 'import os'",
+		"unknown-binary arg",
+		"find . -print -delete",
+		"find . -exec rm {} + -print",
+		"ls -la; rm -rf /tmp/x",
+		"",
+		"   ",
 	}
 
 	for _, cmd := range notReadOnly {
 		if sandbox.isReadOnlyCommand(cmd) {
 			t.Errorf("isReadOnlyCommand(%q) = true, want false", cmd)
+		}
+	}
+}
+
+func TestSandbox_Validate_WorkspacePrefixBoundary(t *testing.T) {
+	parent := t.TempDir()
+	workspace := filepath.Join(parent, "foo")
+	siblingEvil := filepath.Join(parent, "foo-evil")
+	if err := os.MkdirAll(workspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(siblingEvil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.Mode = ModeWorkspace
+	cfg.WorkspacePath = workspace
+	cfg.AllowedPaths = []string{workspace}
+	sb := New(cfg)
+
+	if err := sb.Validate("cat " + filepath.Join(workspace, "ok.txt")); err != nil {
+		t.Fatalf("expected workspace file to be allowed, got: %v", err)
+	}
+	if err := sb.Validate("cat " + filepath.Join(siblingEvil, "secret.txt")); err == nil {
+		t.Fatalf("prefix sibling %s bypassed workspace bounds for %s", siblingEvil, workspace)
+	}
+}
+
+func TestSandbox_Validate_StrictModeEmptyAndWhitespace(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = ModeStrict
+	cfg.AllowedCommands = []string{"ls", "cat"}
+	sb := New(cfg)
+
+	for _, cmd := range []string{"", "   ", "\t\n", "lsblk"} {
+		if err := sb.Validate(cmd); err == nil {
+			t.Errorf("Validate(%q) in strict mode should fail, got nil", cmd)
 		}
 	}
 }

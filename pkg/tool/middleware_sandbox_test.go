@@ -3,9 +3,11 @@ package tool
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
@@ -245,3 +247,178 @@ func TestDockerSandboxMiddleware_EmptyCommand(t *testing.T) {
 		t.Error("next should be called when command is empty (passthrough)")
 	}
 }
+
+func TestDockerSandboxMiddleware_RunTestsStructuredParams(t *testing.T) {
+	var captured SandboxRequest
+	executor := &mockSandboxExecutor{
+		execFunc: func(_ context.Context, req SandboxRequest) (*SandboxResult, error) {
+			captured = req
+			return &SandboxResult{ExitCode: 0, Stdout: "PASS"}, nil
+		},
+	}
+
+	nextCalled := false
+	mw := DockerSandboxMiddleware(executor, func(string) string { return "execute" })
+	handler := mw(func(ctx *ExecutionContext) (*builtin.Result, error) {
+		nextCalled = true
+		return &builtin.Result{Success: true}, nil
+	})
+
+	result, err := handler(&ExecutionContext{
+		Context:  context.Background(),
+		ToolName: "run_tests",
+		Params: map[string]any{
+			"path":            "pkg/tool",
+			"pattern":         "TestFoo'; touch /tmp/pwn",
+			"coverage":        true,
+			"verbose":         true,
+			"timeout_seconds": float64(45),
+		},
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nextCalled {
+		t.Fatal("run_tests fell back to host execution despite active Docker sandbox")
+	}
+	if !result.Success {
+		t.Fatalf("expected success, got error: %s", result.Error)
+	}
+	if captured.ToolName != "run_tests" {
+		t.Errorf("ToolName = %q, want run_tests", captured.ToolName)
+	}
+	if captured.Timeout != 45*time.Second {
+		t.Errorf("Timeout = %v, want 45s", captured.Timeout)
+	}
+	if !strings.Contains(captured.Command, "go test -cover -v -run 'TestFoo'\\''") {
+		t.Errorf("expected safely single-quoted pattern in synthesized command, got %q", captured.Command)
+	}
+	if !strings.Contains(captured.Command, "'./pkg/tool'") {
+		t.Errorf("expected workspace test path in synthesized command, got %q", captured.Command)
+	}
+}
+
+func TestDockerSandboxMiddleware_RunTestsEmptyAndUnsafeParamsNeverFallback(t *testing.T) {
+	t.Run("empty params route to sandbox", func(t *testing.T) {
+		calledSandbox := false
+		executor := &mockSandboxExecutor{
+			execFunc: func(_ context.Context, req SandboxRequest) (*SandboxResult, error) {
+				calledSandbox = true
+				if req.Command == "" {
+					t.Error("expected synthesized command for empty run_tests params")
+				}
+				return &SandboxResult{ExitCode: 0, Stdout: "ok"}, nil
+			},
+		}
+		nextCalled := false
+		handler := DockerSandboxMiddleware(executor, nil)(func(ctx *ExecutionContext) (*builtin.Result, error) {
+			nextCalled = true
+			return &builtin.Result{Success: true}, nil
+		})
+		res, err := handler(&ExecutionContext{
+			Context:  context.Background(),
+			ToolName: "run_tests",
+			Params:   map[string]any{},
+		})
+		if err != nil || !res.Success || !calledSandbox || nextCalled {
+			t.Fatalf("empty run_tests params: res=%+v err=%v calledSandbox=%v nextCalled=%v", res, err, calledSandbox, nextCalled)
+		}
+	})
+
+	t.Run("escaping path fails closed", func(t *testing.T) {
+		nextCalled := false
+		handler := DockerSandboxMiddleware(&mockSandboxExecutor{}, nil)(func(ctx *ExecutionContext) (*builtin.Result, error) {
+			nextCalled = true
+			return &builtin.Result{Success: true}, nil
+		})
+		res, err := handler(&ExecutionContext{
+			Context:  context.Background(),
+			ToolName: "run_tests",
+			Params:   map[string]any{"path": "../../etc"},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if nextCalled || res.Success {
+			t.Fatalf("expected fail-closed result for escaping path, got nextCalled=%v res=%+v", nextCalled, res)
+		}
+	})
+
+	t.Run("invalid run_code fails closed", func(t *testing.T) {
+		nextCalled := false
+		handler := DockerSandboxMiddleware(&mockSandboxExecutor{}, nil)(func(ctx *ExecutionContext) (*builtin.Result, error) {
+			nextCalled = true
+			return &builtin.Result{Success: true}, nil
+		})
+		res, err := handler(&ExecutionContext{
+			Context:  context.Background(),
+			ToolName: "run_code",
+			Params:   map[string]any{},
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if nextCalled || res.Success {
+			t.Fatalf("expected fail-closed result for invalid run_code, got nextCalled=%v res=%+v", nextCalled, res)
+		}
+	})
+}
+
+func TestConfigureDockerSandbox_FailsClosedWhenUnavailable(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
+	reg := NewEmptyRegistry()
+	hostCalled := false
+	reg.Register(&stubTool{
+		name: "run_shell",
+		exec: func(map[string]any) (*builtin.Result, error) {
+			hostCalled = true
+			return &builtin.Result{Success: true}, nil
+		},
+	})
+	reg.Register(&stubTool{
+		name: "run_tests",
+		exec: func(map[string]any) (*builtin.Result, error) {
+			hostCalled = true
+			return &builtin.Result{Success: true}, nil
+		},
+	})
+
+	cfg := config.DefaultConfig()
+	cfg.Sandbox.DockerSandbox.Enabled = true
+	cfg.Sandbox.DockerSandbox.Image = "ubuntu:24.04"
+
+	err := reg.ConfigureDockerSandbox(cfg, t.TempDir())
+	if err == nil {
+		t.Fatal("expected ConfigureDockerSandbox to return error when docker is unavailable")
+	}
+
+	for _, call := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{"run_shell", map[string]any{"command": "echo should-not-run"}},
+		{"run_tests", map[string]any{"path": "."}},
+	} {
+		res, execErr := reg.ExecuteWithContext(context.Background(), call.name, call.params)
+		if execErr != nil {
+			t.Fatalf("%s returned error: %v", call.name, execErr)
+		}
+		if res.Success || !strings.Contains(res.Error, "docker sandbox") {
+			t.Fatalf("%s expected fail-closed docker sandbox error, got %+v", call.name, res)
+		}
+	}
+	if hostCalled {
+		t.Fatal("tool executed on host after Docker sandbox failed to initialize")
+	}
+}
+
+type stubTool struct {
+	name string
+	exec func(map[string]any) (*builtin.Result, error)
+}
+
+func (s *stubTool) Name() string                                        { return s.name }
+func (s *stubTool) Description() string                                 { return "stub" }
+func (s *stubTool) Parameters() builtin.ParameterSchema                 { return builtin.ParameterSchema{Type: "object"} }
+func (s *stubTool) Execute(params map[string]any) (*builtin.Result, error) { return s.exec(params) }

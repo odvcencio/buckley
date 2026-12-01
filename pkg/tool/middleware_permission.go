@@ -6,7 +6,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -101,13 +103,24 @@ func NewPermissionMiddleware(gate *PermissionGate) Middleware {
 			if gate == nil || ctx == nil {
 				return next(ctx)
 			}
-			req, ok := derivePermissionRequest(ctx.ToolName, ctx.Params, gate.WorkspaceRoot, gate.Posture)
-			if !ok {
+			reqs := derivePermissionRequests(ctx.ToolName, ctx.Params, gate.WorkspaceRoot, gate.Posture)
+			if len(reqs) == 0 {
 				return next(ctx)
 			}
 			req.AllowAgentHarness = gate.AllowAgentHarness
 
-			dec := policy.EvaluatePermissionLayersWithBuiltins(gate.Evaluator, req, gate.Layers...)
+			req := reqs[0]
+			var dec policy.PermissionDecision
+			for _, candidate := range reqs {
+				candidateDec := policy.EvaluatePermissionLayersWithBuiltins(gate.Evaluator, candidate, gate.Layers...)
+				if !candidateDec.Matched {
+					continue
+				}
+				if !dec.Matched || policy.PermissionActionSeverity(candidateDec.Action) > policy.PermissionActionSeverity(dec.Action) {
+					dec = candidateDec
+					req = candidate
+				}
+			}
 			switch dec.Action {
 			case policy.PermissionDeny:
 				return &builtin.Result{
@@ -231,10 +244,20 @@ func permissionApprovalScope(ctx *ExecutionContext, req policy.PermissionRequest
 	return "permission-scope:v1:" + hex.EncodeToString(hash.Sum(nil))
 }
 
-// derivePermissionRequest builds a policy.PermissionRequest from a tool
-// call, or returns ok=false when the tool carries no argument relevant to
+// derivePermissionRequest builds the primary policy.PermissionRequest from a
+// tool call, or returns ok=false when the tool carries no argument relevant to
 // glob-permission evaluation (command string or file path).
 func derivePermissionRequest(toolName string, params map[string]any, workspaceRoot, posture string) (policy.PermissionRequest, bool) {
+	reqs := derivePermissionRequests(toolName, params, workspaceRoot, posture)
+	if len(reqs) == 0 {
+		return policy.PermissionRequest{}, false
+	}
+	return reqs[0], true
+}
+
+// derivePermissionRequests extracts all policy.PermissionRequests for a tool
+// call, including multi-target tools such as apply_patch and commit_changes.
+func derivePermissionRequests(toolName string, params map[string]any, workspaceRoot, posture string) []policy.PermissionRequest {
 	toolName = strings.TrimSpace(toolName)
 
 	switch toolName {
@@ -242,42 +265,234 @@ func derivePermissionRequest(toolName string, params map[string]any, workspaceRo
 		rawCmd, _ := params["command"].(string)
 		cmd := strings.TrimSpace(rawCmd)
 		if cmd == "" {
-			return policy.PermissionRequest{}, false
+			return nil
 		}
-		return policy.PermissionRequest{
+		return []policy.PermissionRequest{{
 			Tool:              toolName,
 			Category:          "shell",
 			Arg:               cmd,
 			CommandClass:      policy.ClassifyShellCommand(rawCmd),
 			WorkspaceRelative: isShellCommandWorkspaceRelative(rawCmd, workspaceRoot),
 			Posture:           posture,
-		}, true
+		}}
 	case "run_code":
 		rawCmd, err := builtin.DynamicCodeCommand(params)
 		cmd := strings.TrimSpace(rawCmd)
 		if err != nil || cmd == "" {
-			return policy.PermissionRequest{}, false
+			return nil
 		}
-		return policy.PermissionRequest{
+		return []policy.PermissionRequest{{
 			Tool:              toolName,
 			Category:          "shell",
 			Arg:               cmd,
 			WorkspaceRelative: isShellCommandWorkspaceRelative(rawCmd, workspaceRoot),
 			Posture:           posture,
-		}, true
+		}}
+	case "apply_patch":
+		paths := extractPatchTargetPaths(params)
+		if len(paths) == 0 {
+			return nil
+		}
+		reqs := make([]policy.PermissionRequest, 0, len(paths))
+		for _, p := range paths {
+			reqs = append(reqs, policy.PermissionRequest{
+				Tool:              toolName,
+				Category:          string(policy.CategoryFileWrite),
+				Arg:               p,
+				WorkspaceRelative: isWorkspaceRelative(p, workspaceRoot),
+				Posture:           posture,
+			})
+		}
+		return reqs
+	case "commit_changes":
+		paths := extractCommitTargetPaths(params)
+		if len(paths) == 0 {
+			return nil
+		}
+		reqs := make([]policy.PermissionRequest, 0, len(paths))
+		for _, p := range paths {
+			reqs = append(reqs, policy.PermissionRequest{
+				Tool:              toolName,
+				Category:          string(policy.CategoryFileWrite),
+				Arg:               p,
+				WorkspaceRelative: isWorkspaceRelative(p, workspaceRoot),
+				Posture:           posture,
+			})
+		}
+		return reqs
 	}
 
 	path := extractPathArg(params)
 	if path == "" {
-		return policy.PermissionRequest{}, false
+		return nil
 	}
-	return policy.PermissionRequest{
+	return []policy.PermissionRequest{{
 		Tool:              toolName,
 		Category:          filePathCategory(toolName),
 		Arg:               path,
 		WorkspaceRelative: isWorkspaceRelative(path, workspaceRoot),
 		Posture:           posture,
-	}, true
+	}}
+}
+
+func extractCommitTargetPaths(params map[string]any) []string {
+	if params == nil {
+		return nil
+	}
+	raw, exists := params["paths"]
+	if !exists || raw == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	switch v := raw.(type) {
+	case []string:
+		for _, item := range v {
+			add(item)
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok {
+				add(s)
+			}
+		}
+	case string:
+		add(v)
+	}
+	return out
+}
+
+func extractPatchTargetPaths(params map[string]any) []string {
+	if params == nil {
+		return nil
+	}
+	rawPatch, ok := params["patch"].(string)
+	if !ok || strings.TrimSpace(rawPatch) == "" {
+		return nil
+	}
+	rawPaths := parseUnifiedPatchHeaderPaths(rawPatch)
+	if len(rawPaths) == 0 {
+		return nil
+	}
+	strip := resolvePatchStripCount(params, rawPaths)
+	out := make([]string, 0, len(rawPaths))
+	seen := make(map[string]bool, len(rawPaths))
+	for _, rawPath := range rawPaths {
+		if rawPath == "/dev/null" {
+			continue
+		}
+		target := applyPatchStrip(rawPath, strip)
+		if target == "" || seen[target] {
+			continue
+		}
+		seen[target] = true
+		out = append(out, target)
+	}
+	return out
+}
+
+func parseUnifiedPatchHeaderPaths(rawPatch string) []string {
+	var paths []string
+	for _, line := range strings.Split(rawPatch, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if !strings.HasPrefix(line, "--- ") && !strings.HasPrefix(line, "+++ ") {
+			continue
+		}
+		p, ok := extractUnifiedHeaderPath(line[4:])
+		if ok && p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
+func extractUnifiedHeaderPath(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	if raw[0] == '"' {
+		escaped := false
+		for i := 1; i < len(raw); i++ {
+			switch {
+			case escaped:
+				escaped = false
+			case raw[i] == '\\':
+				escaped = true
+			case raw[i] == '"':
+				unquoted, err := strconv.Unquote(raw[:i+1])
+				if err != nil || unquoted == "" {
+					return "", false
+				}
+				return unquoted, true
+			}
+		}
+		return "", false
+	}
+	if tab := strings.IndexByte(raw, '\t'); tab >= 0 {
+		raw = raw[:tab]
+	}
+	raw = strings.TrimSpace(raw)
+	return raw, raw != ""
+}
+
+func resolvePatchStripCount(params map[string]any, rawPaths []string) int {
+	if v, exists := params["strip"]; exists && v != nil {
+		switch value := v.(type) {
+		case float64:
+			if !math.IsNaN(value) && !math.IsInf(value, 0) && value == math.Trunc(value) && value >= 0 {
+				return int(value)
+			}
+		case int:
+			if value >= 0 {
+				return value
+			}
+		case string:
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	seenNonNull := false
+	for _, p := range rawPaths {
+		if p == "/dev/null" {
+			continue
+		}
+		seenNonNull = true
+		if !strings.HasPrefix(p, "a/") && !strings.HasPrefix(p, "b/") {
+			return 0
+		}
+	}
+	if seenNonNull {
+		return 1
+	}
+	return 0
+}
+
+func applyPatchStrip(rawPath string, strip int) string {
+	if strip <= 0 {
+		return rawPath
+	}
+	slashPath := strings.ReplaceAll(rawPath, `\`, "/")
+	parts := strings.Split(slashPath, "/")
+	if strip >= len(parts) {
+		return rawPath
+	}
+	stripped := strings.Join(parts[strip:], "/")
+	if stripped == "" {
+		return rawPath
+	}
+	if strings.HasPrefix(stripped, "/") || isWindowsAbsolutePath(stripped) {
+		return stripped
+	}
+	return pathpkg.Clean(stripped)
 }
 
 // extractPathArg looks up the path argument used by file tools.
@@ -400,6 +615,9 @@ func isShellCommandWorkspaceRelative(cmd, workspaceRoot string) bool {
 			continue
 		}
 		if options && strings.HasPrefix(token, "-") && token != "-" {
+			if !shellOptionOperandsWorkspaceRelative(token, absRoot) {
+				return false
+			}
 			continue
 		}
 		if !isWorkspaceRelative(token, absRoot) {
@@ -407,6 +625,53 @@ func isShellCommandWorkspaceRelative(cmd, workspaceRoot string) bool {
 		}
 	}
 	return true
+}
+
+// shellOptionOperandsWorkspaceRelative inspects flag-attached operands such as
+// --directory=/etc, --file=../secret, or -f/etc/passwd so path operands glued
+// onto an option cannot bypass workspace-containment checks.
+func shellOptionOperandsWorkspaceRelative(token, absRoot string) bool {
+	if eq := strings.IndexByte(token, '='); eq > 0 {
+		val := token[eq+1:]
+		if val != "" && flagValueNeedsContainmentCheck(val, absRoot) {
+			return isWorkspaceRelative(val, absRoot)
+		}
+		return true
+	}
+	if strings.HasPrefix(token, "--") || len(token) <= 2 {
+		return true
+	}
+	idx := 1
+	for idx < len(token) && ((token[idx] >= 'a' && token[idx] <= 'z') || (token[idx] >= 'A' && token[idx] <= 'Z')) {
+		idx++
+	}
+	if idx < len(token) {
+		rest := token[idx:]
+		if strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`) || strings.HasPrefix(rest, ".") ||
+			strings.ContainsAny(rest, `/\`) || isWindowsAbsolutePath(rest) || shellTokenIsRemote(rest) {
+			if !isWorkspaceRelative(rest, absRoot) {
+				return false
+			}
+		}
+	}
+	afterSingle := token[2:]
+	if isWindowsAbsolutePath(afterSingle) || shellTokenIsRemote(afterSingle) || strings.ContainsAny(afterSingle, `/\`) {
+		return isWorkspaceRelative(afterSingle, absRoot)
+	}
+	return true
+}
+
+func flagValueNeedsContainmentCheck(val, absRoot string) bool {
+	if isWindowsAbsolutePath(val) || shellTokenIsRemote(val) {
+		return true
+	}
+	if val == ".." || strings.HasPrefix(val, "/") || strings.HasPrefix(val, "./") || strings.HasPrefix(val, "../") || strings.ContainsAny(val, `/\`) {
+		return true
+	}
+	if _, err := os.Lstat(filepath.Join(absRoot, val)); err == nil {
+		return true
+	}
+	return false
 }
 
 // shellCommandHasRawControl rejects control characters before lexical
@@ -440,7 +705,8 @@ func shellCommandContainmentUnknownAt(tokens []string, executable, depth int) bo
 		return true
 	}
 	switch name {
-	case "sh", "bash", "zsh", "eval", "ssh", "env", "sudo":
+	case "sh", "bash", "zsh", "dash", "fish", "eval", "ssh", "env", "sudo",
+		"python", "python3", "node", "perl", "ruby", "awk":
 		return true
 	case "command", "nohup":
 		nested, ok := shellWrappedExecutableIndex(tokens, executable, name)
@@ -653,6 +919,17 @@ func shellHasOutsideWindowsOperand(cmd, workspaceRoot string) bool {
 			continue
 		}
 		if options && strings.HasPrefix(token, "-") && token != "-" {
+			if eq := strings.IndexByte(token, '='); eq > 0 {
+				val := strings.Trim(token[eq+1:], `"'`)
+				if isWindowsAbsolutePath(val) && !isWorkspaceRelative(val, workspaceRoot) {
+					return true
+				}
+			} else if !strings.HasPrefix(token, "--") && len(token) > 2 {
+				val := strings.Trim(token[2:], `"'`)
+				if isWindowsAbsolutePath(val) && !isWorkspaceRelative(val, workspaceRoot) {
+					return true
+				}
+			}
 			continue
 		}
 		if isWindowsAbsolutePath(token) && !isWorkspaceRelative(token, workspaceRoot) {

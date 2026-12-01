@@ -94,71 +94,117 @@ type Result struct {
 	Request  Request
 }
 
-// Check denied paths first (applies to ALL modes including yolo)
-
-// Yolo mode allows everything else
-
-// Read operations always allowed
-
-// Unknown operations require approval
-
-// Safe mode allows read-only shell commands
-
-// Auto mode allows shell writes within workspace
-
-// Safe mode only allows local git operations (no push)
-
-// Auto mode allows most git operations except force push
-
-// Check workspace
-
-// Check trusted paths
-
-// isReadOnlyCommand checks if a shell command is read-only.
+// isReadOnlyCommand checks if a shell command is strictly read-only.
 func isReadOnlyCommand(cmd string) bool {
 	cmdLower := strings.ToLower(strings.TrimSpace(cmd))
-
-	// Check for output redirection which makes any command a write
-	if strings.Contains(cmdLower, ">") || strings.Contains(cmdLower, ">>") {
+	if cmdLower == "" {
 		return false
 	}
 
-	// Check for command chaining operators which could execute arbitrary commands
-	for _, sep := range []string{";", "&&", "||", "|", "`", "$(", "\n"} {
-		if strings.Contains(cmdLower, sep) {
+	// Output redirection or control/chaining operators can execute arbitrary writes.
+	for _, op := range []string{">", ";", "&&", "||", "|", "&", "`", "$(", "\n", "\r", "\x00"} {
+		if strings.Contains(cmdLower, op) {
 			return false
 		}
 	}
 
-	readOnlyPrefixes := []string{
-		"ls", "cat", "head", "tail", "grep", "rg", "find", "fd",
-		"wc", "diff", "file", "stat", "which", "type",
-		"pwd", "whoami", "date", "env", "printenv",
-		"git status", "git log", "git diff", "git show", "git branch",
-		"go version", "go list", "go env",
-		"node --version", "npm list", "npm view",
-		"python --version", "pip list", "pip show",
+	fields := strings.Fields(cmdLower)
+	if len(fields) == 0 {
+		return false
 	}
 
-	for _, prefix := range readOnlyPrefixes {
-		if strings.HasPrefix(cmdLower, prefix) {
+	switch fields[0] {
+	case "ls", "cat", "head", "tail", "grep", "rg",
+		"wc", "diff", "file", "stat", "which", "type",
+		"pwd", "whoami", "date", "printenv", "echo":
+		return true
+	case "find":
+		return !hasDangerousFindFlags(fields[1:])
+	case "fd":
+		return !hasDangerousFdFlags(fields[1:])
+	case "git":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "status", "log", "diff", "show":
+			return true
+		case "branch":
+			return !hasMutatingGitBranchFlags(fields[2:])
+		}
+		return false
+	case "go":
+		if len(fields) < 2 {
+			return false
+		}
+		switch fields[1] {
+		case "version", "list":
+			return true
+		case "env":
+			return !hasMutatingGoEnvFlags(fields[2:])
+		}
+		return false
+	case "node":
+		return len(fields) == 2 && (fields[1] == "--version" || fields[1] == "-v")
+	case "npm":
+		return len(fields) >= 2 && (fields[1] == "list" || fields[1] == "ls" || fields[1] == "view")
+	case "python", "python3":
+		return len(fields) == 2 && fields[1] == "--version"
+	case "pip", "pip3":
+		return len(fields) >= 2 && (fields[1] == "list" || fields[1] == "show")
+	default:
+		return false
+	}
+}
+
+func hasDangerousFindFlags(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf":
 			return true
 		}
 	}
-
-	// echo without redirection is read-only (just prints to stdout)
-	if strings.HasPrefix(cmdLower, "echo") {
-		return true
-	}
-
 	return false
 }
 
-// This is a heuristic - complex commands may need manual review
+func hasDangerousFdFlags(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-x", "-X", "--exec", "--exec-batch":
+			return true
+		}
+		if strings.HasPrefix(arg, "--exec=") || strings.HasPrefix(arg, "--exec-batch=") {
+			return true
+		}
+	}
+	return false
+}
 
-// Check if command explicitly references workspace path
+func hasMutatingGitBranchFlags(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-d", "-D", "-m", "-M", "-c", "-C", "--delete", "--move", "--copy", "--set-upstream-to", "--unset-upstream":
+			return true
+		}
+		if strings.HasPrefix(arg, "--set-upstream-to=") {
+			return true
+		}
+	}
+	return false
+}
 
-// Commands that typically operate in current directory
+func hasMutatingGoEnvFlags(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-w", "-u", "--write", "--unset":
+			return true
+		}
+		if strings.HasPrefix(arg, "-w=") || strings.HasPrefix(arg, "-u=") {
+			return true
+		}
+	}
+	return false
+}
 
 // NetworkCommands contains patterns that indicate network access.
 var NetworkCommands = []string{

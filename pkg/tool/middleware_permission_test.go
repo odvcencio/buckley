@@ -730,3 +730,117 @@ func TestShellTraversalTokensAreOutsideWorkspace(t *testing.T) {
 		t.Fatal("clean inside path must stay workspace-relative")
 	}
 }
+
+func TestDerivePermissionRequest_ApplyPatchAndCommitChanges(t *testing.T) {
+	workspace := t.TempDir()
+
+	t.Run("apply_patch extracts git-prefixed paths and blocks credential targets", func(t *testing.T) {
+		patch := strings.Join([]string{
+			"--- a/README.md",
+			"+++ b/README.md",
+			"@@ -1 +1 @@",
+			"-old",
+			"+new",
+			"--- a/.env",
+			"+++ b/.env",
+			"@@ -1 +1 @@",
+			"-A=1",
+			"+A=2",
+		}, "\n")
+		reqs := derivePermissionRequests("apply_patch", map[string]any{"patch": patch}, workspace, policy.PostureInteractive)
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 requests from multi-file patch, got %+v", reqs)
+		}
+		if reqs[0].Arg != "README.md" || reqs[1].Arg != ".env" {
+			t.Fatalf("unexpected extracted patch paths: %+v", reqs)
+		}
+		if reqs[0].Category != string(policy.CategoryFileWrite) {
+			t.Fatalf("expected file_write category, got %q", reqs[0].Category)
+		}
+
+		called := false
+		mw := NewPermissionMiddleware(&PermissionGate{WorkspaceRoot: workspace, Posture: policy.PostureInteractive})
+		res, err := mw(func(*ExecutionContext) (*builtin.Result, error) {
+			called = true
+			return &builtin.Result{Success: true}, nil
+		})(&ExecutionContext{ToolName: "apply_patch", Params: map[string]any{"patch": patch}})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called || res == nil || res.Success || !strings.Contains(res.Error, "permission denied") {
+			t.Fatalf("expected apply_patch targeting .env to be denied, got called=%v res=%+v", called, res)
+		}
+	})
+
+	t.Run("apply_patch outside workspace is not workspace-relative", func(t *testing.T) {
+		patch := "--- /etc/passwd\n+++ /etc/passwd\n@@ -1 +1 @@\n-a\n+b\n"
+		req, ok := derivePermissionRequest("apply_patch", map[string]any{"patch": patch}, workspace, policy.PostureInteractive)
+		if !ok {
+			t.Fatal("expected request for apply_patch")
+		}
+		if req.Arg != "/etc/passwd" || req.WorkspaceRelative {
+			t.Fatalf("expected outside /etc/passwd request, got %+v", req)
+		}
+	})
+
+	t.Run("commit_changes checks all paths and denies credential files", func(t *testing.T) {
+		params := map[string]any{"paths": []any{"README.md", ".ssh/id_ed25519"}}
+		reqs := derivePermissionRequests("commit_changes", params, workspace, policy.PostureInteractive)
+		if len(reqs) != 2 || reqs[0].Arg != "README.md" || reqs[1].Arg != ".ssh/id_ed25519" {
+			t.Fatalf("unexpected commit_changes requests: %+v", reqs)
+		}
+
+		called := false
+		mw := NewPermissionMiddleware(&PermissionGate{WorkspaceRoot: workspace, Posture: policy.PostureInteractive})
+		res, err := mw(func(*ExecutionContext) (*builtin.Result, error) {
+			called = true
+			return &builtin.Result{Success: true}, nil
+		})(&ExecutionContext{ToolName: "commit_changes", Params: params})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if called || res == nil || res.Success || !strings.Contains(res.Error, "permission denied") {
+			t.Fatalf("expected commit_changes targeting id_ed25519 to be denied, got called=%v res=%+v", called, res)
+		}
+	})
+}
+
+func TestShellContainment_FlagAttachedOperandsAndInterpreters(t *testing.T) {
+	root := t.TempDir()
+
+	outsideCases := []string{
+		"tar --directory=/etc -cf out.tar .",
+		"rm -f/etc/passwd",
+		"rm -rf/tmp/outside",
+		"git -C/etc status",
+		"cat --file=../outside.txt",
+		"sed -f../../etc/passwd notes.txt",
+		`tar --file=C:\Windows\System32\drivers\etc\hosts`,
+		`rm -fC:\Windows\Temp\x`,
+		"python3 -c 'import os; os.remove(\"/etc/passwd\")'",
+		"python script.py",
+		"node -e 'process.exit(0)'",
+		"perl -e 'unlink(\"/etc/passwd\")'",
+		"ruby -e 'puts 1'",
+		"awk '{print}' file.txt",
+		"dash -c 'rm -rf /outside'",
+		"fish -c 'rm -rf /outside'",
+	}
+	for _, cmd := range outsideCases {
+		if isShellCommandWorkspaceRelative(cmd, root) {
+			t.Errorf("command %q should not be classified as workspace-relative", cmd)
+		}
+	}
+
+	insideCases := []string{
+		"tar --directory=./sub -cf out.tar .",
+		"rm -f./local.txt",
+		"go test -run=TestFoo/Sub ./...",
+		"/bin/rm --recursive --force --preserve-root=all safe/file.txt",
+	}
+	for _, cmd := range insideCases {
+		if !isShellCommandWorkspaceRelative(cmd, root) {
+			t.Errorf("workspace-contained command %q should be classified as workspace-relative", cmd)
+		}
+	}
+}

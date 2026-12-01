@@ -293,27 +293,35 @@ func (s *Sandbox) checkDangerousPatterns(command string) error {
 }
 
 func (s *Sandbox) isReadOnlyCommand(command string) bool {
-	// Check for redirects (writes) first - this takes precedence
-	if strings.Contains(command, ">") || strings.Contains(command, ">>") {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
 		return false
 	}
+	// Reject redirects and shell chaining/subshell operators.
+	for _, op := range []string{">", ";", "&&", "||", "|", "&", "`", "$(", "\n", "\r", "\x00"} {
+		if strings.Contains(trimmed, op) {
+			return false
+		}
+	}
+	// Reject find commands that execute or delete even if -print is also present.
+	fields := strings.Fields(trimmed)
+	if len(fields) > 0 && fields[0] == "find" {
+		for _, arg := range fields[1:] {
+			switch arg {
+			case "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fls", "-fprint", "-fprint0", "-fprintf":
+				return false
+			}
+		}
+	}
 
-	// Commands that don't modify files
+	// Only explicitly matched read-only commands are allowed; unknown commands fail closed.
 	for _, pattern := range readOnlyPatterns {
-		if pattern.MatchString(command) {
+		if pattern.MatchString(trimmed) {
 			return true
 		}
 	}
 
-	// Check for write commands
-	writeCommands := []string{"rm", "mv", "cp", "mkdir", "rmdir", "touch", "chmod", "chown", "git commit", "git push"}
-	for _, wc := range writeCommands {
-		if strings.Contains(command, wc) {
-			return false
-		}
-	}
-
-	return true
+	return false
 }
 
 func (s *Sandbox) checkWorkspaceBounds(command string) error {
@@ -321,17 +329,21 @@ func (s *Sandbox) checkWorkspaceBounds(command string) error {
 	paths := extractPaths(command)
 
 	for _, path := range paths {
-		absPath, err := filepath.Abs(path)
+		resolved := path
+		if !filepath.IsAbs(resolved) && strings.TrimSpace(s.config.WorkspacePath) != "" {
+			resolved = filepath.Join(s.config.WorkspacePath, resolved)
+		}
+		absPath, err := filepath.Abs(resolved)
 		if err != nil {
 			continue
 		}
 
 		// Check if path is within workspace
-		if !strings.HasPrefix(absPath, s.config.WorkspacePath) {
+		if !isPathWithin(absPath, s.config.WorkspacePath) {
 			// Check if it's an allowed path
 			allowed := false
 			for _, ap := range s.config.AllowedPaths {
-				if strings.HasPrefix(absPath, ap) {
+				if isPathWithin(absPath, ap) {
 					allowed = true
 					break
 				}
@@ -343,7 +355,7 @@ func (s *Sandbox) checkWorkspaceBounds(command string) error {
 
 		// Check denied paths
 		for _, dp := range s.config.DeniedPaths {
-			if strings.HasPrefix(absPath, dp) {
+			if isPathWithin(absPath, dp) {
 				return fmt.Errorf("access to denied path: %s", path)
 			}
 		}
@@ -352,15 +364,43 @@ func (s *Sandbox) checkWorkspaceBounds(command string) error {
 	return nil
 }
 
+func isPathWithin(path, base string) bool {
+	if strings.TrimSpace(base) == "" {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(absBase), filepath.Clean(absPath))
+	if err != nil {
+		return false
+	}
+	rel = filepath.Clean(rel)
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 func (s *Sandbox) isAllowedCommand(command string) bool {
-	baseCmd := strings.Fields(command)[0]
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return false
+	}
+	baseCmd := fields[0]
+	trimmed := strings.TrimSpace(command)
 
 	for _, allowed := range s.config.AllowedCommands {
+		allowed = strings.TrimSpace(allowed)
+		if allowed == "" {
+			continue
+		}
 		if baseCmd == allowed {
 			return true
 		}
-		// Also match by prefix
-		if strings.HasPrefix(command, allowed) {
+		if trimmed == allowed || strings.HasPrefix(trimmed, allowed+" ") {
 			return true
 		}
 	}

@@ -4,35 +4,6 @@ import (
 	"testing"
 )
 
-// Read operations should always be allowed (except yolo which allows everything)
-
-// Ask mode requires approval for all writes
-
-// Safe mode allows workspace writes
-
-// Auto mode allows workspace writes
-
-// Yolo mode allows everything
-
-// Even in yolo mode, denied paths should be denied
-// Actually, yolo mode allows everything, let's test with auto
-
-// Ask mode requires approval for all shell
-
-// Safe mode allows read-only shell
-
-// Auto mode allows shell in workspace
-
-// Network commands
-
-// Git read always allowed
-
-// Ask mode requires approval for git writes
-
-// Safe mode allows local git, not remote
-
-// Auto mode allows most git except force push
-
 func TestClassifyCommand(t *testing.T) {
 	tests := []struct {
 		command string
@@ -41,6 +12,7 @@ func TestClassifyCommand(t *testing.T) {
 		{"ls -la", OpShellRead},
 		{"cat file.txt", OpShellRead},
 		{"grep pattern file", OpShellRead},
+		{"find . -name '*.go'", OpShellRead},
 		{"git status", OpShellRead},
 		{"curl http://example.com", OpShellNetwork},
 		{"wget http://example.com/file", OpShellNetwork},
@@ -49,6 +21,15 @@ func TestClassifyCommand(t *testing.T) {
 		{"rm -rf ./build", OpShellWrite},
 		{"go build ./...", OpShellWrite},
 		{"make clean", OpShellWrite},
+		{"env", OpShellWrite},
+		{"env rm -rf /tmp/x", OpShellWrite},
+		{"env FOO=bar sh -c 'id'", OpShellWrite},
+		{"find . -exec rm {} +", OpShellWrite},
+		{"find . -execdir rm {} +", OpShellWrite},
+		{"find . -delete", OpShellWrite},
+		{"find . -fprint /tmp/out", OpShellWrite},
+		{"lsblk", OpShellWrite},
+		{"echo_evil", OpShellWrite},
 	}
 
 	for _, tt := range tests {
@@ -64,7 +45,8 @@ func TestClassifyCommand(t *testing.T) {
 func TestIsReadOnlyCommand(t *testing.T) {
 	readOnly := []string{
 		"ls", "ls -la", "cat file", "head -n 10 file",
-		"grep pattern", "git status", "git log", "go version",
+		"grep pattern", "find . -name '*.go'", "git status", "git log", "go version",
+		"go env GOPATH", "git branch", "echo hello",
 	}
 
 	for _, cmd := range readOnly {
@@ -74,8 +56,16 @@ func TestIsReadOnlyCommand(t *testing.T) {
 	}
 
 	notReadOnly := []string{
+		"", "   ",
 		"rm file", "mkdir dir", "mv src dst",
 		"echo 'data' > file", "go build",
+		"env", "env rm -rf /", "env -i sh",
+		"find . -exec rm {} +", "find . -execdir rm {} +",
+		"find . -ok rm {} +", "find . -delete",
+		"find . -fls /tmp/out", "find . -fprintf /tmp/out '%p'",
+		"fd -x rm", "fd --exec=rm",
+		"lsblk", "catastrophe", "echo_tool",
+		"git branch -D main", "go env -w GOPROXY=evil",
 	}
 
 	for _, cmd := range notReadOnly {
