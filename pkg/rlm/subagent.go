@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentloop"
-	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/coordination/security"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/modelusage"
@@ -459,21 +459,16 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 			synthesizing = true
 		}
 		if len(req.Tools) > 0 && a.maxToolCalls > 0 {
-			requestMessages = append([]model.Message(nil), requestMessages...)
-			reminder := fmt.Sprintf("Tool-call slots remaining: %d of %d. Failed attempts consume slots. Reserve calls for required verification and submit_artifact when available. Hand off observed useful results with honest incomplete status if calls cannot finish the task.", a.maxToolCalls-len(result.ToolCalls), a.maxToolCalls)
-			requestMessages[0].Content = fmt.Sprintf("%s\n\n%s", requestMessages[0].Content, reminder)
+			requestMessages = appendToolBudgetReminder(requestMessages, a.maxToolCalls-len(result.ToolCalls), a.maxToolCalls)
 		}
 		applyExecutionPolicy(&req, a.readOnly, a.reviewSnapshot)
 		req.Reasoning = subAgentReasoningConfig(providerID, a.reasoning, a.reasoningMaxTokens)
-		req.Messages = conversation.CompactModelMessagesForRequest(requestMessages, req, contextWindow)
+		req.Messages = requestMessages
 		if len(req.Tools) > 0 && a.shouldSynthesizeForBudget(req, result) {
 			req.Tools = nil
 			req.ToolChoice = "none"
-			req.Messages = conversation.CompactModelMessagesForRequest(finalSynthesisMessages(messages), req, contextWindow)
+			req.Messages = finalSynthesisMessages(messages)
 			synthesizing = true
-		}
-		if err := a.applyCostBudget(&req, result); err != nil {
-			return model.ChatRequest{}, err
 		}
 		currentSynthesizing = synthesizing
 		return req, nil
@@ -577,15 +572,23 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 		}
 	})
 
-	ctrl, err := agentloop.NewController(agentloop.ControllerConfig{
-		Governor:       agentloop.New(subAgentGovernorConfig(maxIterations, a.maxToolCalls)),
-		FinalizeOnStop: true,
-		BuildRequest:   buildRequest,
-		CallModel:      callModel,
-		DispatchTools:  dispatchTools,
-		History:        history,
-		ContextWindow:  func(string) int { return contextWindow },
-	})
+	ctrlCfg := agentloop.ControllerConfig{
+		Governor:                agentloop.New(subAgentGovernorConfig(maxIterations, a.maxToolCalls)),
+		FinalizeOnStop:          true,
+		FinalizationInstruction: finalSynthesisSystemInstruction,
+		ContextWindow:           func(string) int { return contextWindow },
+		BuildRequest:            buildRequest,
+		CallModel:               callModel,
+		DispatchTools:           dispatchTools,
+		History:                 history,
+	}
+	if a.maxCostUSD > 0 {
+		ctrlCfg.MaxCostUSD = a.maxCostUSD
+		ctrlCfg.CostForUsage = func(usage model.Usage) (float64, error) {
+			return a.client.CalculateCostFromTokens(a.model, usage.PromptTokens, usage.CompletionTokens)
+		}
+	}
+	ctrl, err := agentloop.NewController(ctrlCfg)
 	if err != nil {
 		a.finalizeResult(result, start)
 		return result, err
@@ -864,6 +867,35 @@ func synthesisBudgetRequired(pricing model.ModelPricing, estimatedInputTokens in
 	return remaining <= required
 }
 
+func appendToolBudgetReminder(messages []model.Message, remaining, total int) []model.Message {
+	reminder := fmt.Sprintf("Tool-call slots remaining: %d of %d. Failed attempts consume slots. Reserve calls for required verification and submit_artifact when available. Hand off observed useful results with honest incomplete status if calls cannot finish the task.", remaining, total)
+	out := append([]model.Message(nil), messages...)
+	if len(out) == 0 {
+		return append(out, model.Message{Role: "user", Content: reminder})
+	}
+	lastIdx := len(out) - 1
+	last := out[lastIdx]
+	if last.Role == "user" || last.Role == "tool" {
+		switch content := last.Content.(type) {
+		case string:
+			if strings.TrimSpace(content) == "" {
+				last.Content = reminder
+			} else {
+				last.Content = content + "\n\n" + reminder
+			}
+			out[lastIdx] = last
+			return out
+		case []model.ContentPart:
+			parts := append([]model.ContentPart(nil), content...)
+			parts = append(parts, model.ContentPart{Type: "text", Text: reminder})
+			last.Content = parts
+			out[lastIdx] = last
+			return out
+		}
+	}
+	return append(out, model.Message{Role: "user", Content: reminder})
+}
+
 func finalSynthesisMessages(messages []model.Message) []model.Message {
 	final := append([]model.Message(nil), messages...)
 	systemUpdated := false
@@ -913,27 +945,6 @@ const (
 	defaultBudgetedCompletionTokens = 8192
 	minimumBudgetedCompletionTokens = 256
 )
-
-func (a *SubAgent) applyCostBudget(req *model.ChatRequest, result *SubAgentResult) error {
-	if a.maxCostUSD <= 0 || req == nil {
-		return nil
-	}
-	pricing, err := a.client.GetPricing(a.model)
-	if err != nil {
-		return fmt.Errorf("resolve model pricing for cost budget: %w", err)
-	}
-	spent, err := a.client.CalculateCostFromTokens(a.model, result.InputTokens, result.OutputTokens)
-	if err != nil {
-		return fmt.Errorf("calculate consumed review budget: %w", err)
-	}
-	estimate := model.EstimateRequestTokens(*req)
-	maxOutputTokens, err := budgetedMaxOutputTokens(*pricing, estimate.Total, spent, a.maxCostUSD)
-	if err != nil {
-		return err
-	}
-	req.MaxTokens = boundedOutputTokenLimit(req.MaxTokens, maxOutputTokens)
-	return nil
-}
 
 func boundedOutputTokenLimit(configured, budgeted int) int {
 	if configured <= 0 {
@@ -1240,8 +1251,12 @@ func (a *SubAgent) checkRolePermission(toolName string) error {
 		Role: "subagent",
 		Tier: a.toolTier,
 	})
-	if err != nil || len(matched) == 0 {
-		return nil // fail open if rules unavailable
+	if err != nil {
+		slog.Warn("subagent role_permissions evaluation failed; failing open", "agent_id", a.id, "tier", a.toolTier, "tool", toolName, "error", err)
+		return nil
+	}
+	if len(matched) == 0 {
+		return nil
 	}
 	params := matched[0].Params
 

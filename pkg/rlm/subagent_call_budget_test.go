@@ -167,10 +167,18 @@ func TestSubAgentRequestBudget(t *testing.T) {
 				finite := tc.limit > 0 && !tc.noTools
 				if finite && i < 2 {
 					marker := fmt.Sprintf("Tool-call slots remaining: %d of %d", tc.limit-i, tc.limit)
-					if len(req.Tools) == 0 || strings.Count(raw, "Tool-call slots remaining:") != 1 || !strings.Contains(req.Messages[0].Content, marker) {
-						t.Fatalf("missing, stale, or duplicate countdown: %s", raw)
+					if req.Messages[0].Content != original {
+						t.Fatalf("system prompt mutated by per-round countdown (breaks prompt cache): %q", req.Messages[0].Content)
 					}
-					guidance := strings.TrimPrefix(req.Messages[0].Content, original)
+					tail := req.Messages[len(req.Messages)-1]
+					if tail.Role != "user" && tail.Role != "tool" {
+						t.Fatalf("expected tail user/tool message, got role=%q", tail.Role)
+					}
+					if len(req.Tools) == 0 || strings.Count(raw, "Tool-call slots remaining:") != 1 || !strings.Contains(tail.Content, marker) {
+						t.Fatalf("missing, stale, or duplicate countdown on tail message: %s", raw)
+					}
+					idx := strings.Index(tail.Content, "Tool-call slots remaining:")
+					guidance := tail.Content[idx:]
 					if len(strings.Fields(guidance)) > 65 || !strings.Contains(guidance, "Failed attempts consume slots") || !strings.Contains(guidance, "honest incomplete status") {
 						t.Fatalf("invalid budget guidance: %q", guidance)
 					}
