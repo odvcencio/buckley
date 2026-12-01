@@ -2036,7 +2036,7 @@ func isRetryableHTTPGatewayError(err error) bool {
 // acpStreamRetryLimit returns how many replays a failed attempt may get. It
 // is 0 when the partial response carried any tool-call material.
 func acpStreamRetryLimit(ctx context.Context, turn acpStreamTurn, err error) int {
-	if err == nil || ctx.Err() != nil || strings.TrimSpace(turn.FinishReason) != "" {
+	if err == nil || ctx.Err() != nil || len(turn.Attempts) != 0 || strings.TrimSpace(turn.FinishReason) != "" {
 		return 0
 	}
 	if len(turn.Message.ToolCalls) > 0 || turn.ObservedToolDelta || isContextCancellationError(err) {
@@ -2071,7 +2071,14 @@ func streamACPTurnAttempt(ctx context.Context, mgr *model.Manager, req model.Cha
 		req.Route = route
 	}
 	chunks, errs := mgr.ChatCompletionStreamForRoute(streamCtx, req, route)
-	return drainACPStreamTurn(streamCtx, req, chunks, errs, stream, deferDelivery)
+	turn, err := drainACPStreamTurn(streamCtx, req, chunks, errs, stream, deferDelivery)
+	// A native message_start identifies work Anthropic already accepted.
+	// Preserve that attempt for accounting instead of buying it again after
+	// an interrupted stream.
+	if err != nil && route.ProviderID == "anthropic" && turn.ExecutionIdentity != nil && turn.ExecutionIdentity.ResponseID != "" {
+		turn.Attempts = []acpStreamAttemptEvidence{{turn: turn, err: err}}
+	}
+	return turn, err
 }
 
 // acpStreamRetryAllowed reports whether req's transcript is clean enough to
@@ -2193,6 +2200,8 @@ const (
 )
 
 func drainACPStreamTurn(ctx context.Context, req model.ChatRequest, chunks <-chan model.StreamChunk, errs <-chan error, stream acp.StreamFunc, deferDelivery bool) (acpStreamTurn, error) {
+	draft := newOneShotStreamDraft(ctx, req.Route.ProviderID)
+	defer draft.close()
 	acc := model.NewStreamAccumulator()
 	receivedChoice := false
 	finishReason := ""
@@ -2260,6 +2269,7 @@ func drainACPStreamTurn(ctx context.Context, req model.ChatRequest, chunks <-cha
 		return turn, newPartialStreamTurnError(turn, terminalErr)
 	}
 	consumeChunk := func(chunk model.StreamChunk) {
+		draft.observe(chunk)
 		if chunk.Error != nil {
 			recordTerminalError(newACPStreamAPIError(chunk.Error))
 		}

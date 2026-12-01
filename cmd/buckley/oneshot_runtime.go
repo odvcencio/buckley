@@ -428,6 +428,10 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			}
 		}
 	}
+	drafts := &oneShotDrafts{log: os.Stderr}
+	if outputSchema == "" {
+		runCtx = context.WithValue(runCtx, oneShotDraftKey{}, drafts)
+	}
 	runCtx = withACPReplaySafeStream(runCtx)
 	responseText, err := runACPLoopWithLimits(runCtx, cfg, mgr, conv, registry, skillState, engine, resolvedModel, cwd, limits.ParentSessionID, nil, nil, newOneShotProgressStream(os.Stderr, cwd), limits)
 	if err != nil {
@@ -438,7 +442,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		if outputSchema == artifactv1.SchemaVersion {
 			return printOneShotArtifactFailure(artifactSubmission, err, limits.RequiredSourceText...)
 		}
-		return printOneShotFailure(responseText, err)
+		return printOneShotFailure(drafts.failed(responseText, err))
 	}
 
 	if outputSchema == artifactv1.SchemaVersion {
@@ -463,12 +467,15 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		// Say plainly, in the summary a lead reads, that nothing verified the change.
 		responseText = strings.TrimRight(responseText, "\n") + "\n\n[Buckley] Completed without verification: " + unverifiedReason + "."
 	}
-	if responseText != "" {
-		fmt.Print(responseText)
-	}
 	if !strings.HasSuffix(responseText, "\n") {
-		fmt.Println()
+		responseText += "\n"
 	}
+	if _, err := fmt.Fprint(os.Stdout, responseText); err != nil {
+		drafts.failed("", err)
+		fmt.Fprintf(os.Stderr, "Could not deliver answer: %v\n", err)
+		return 1
+	}
+	drafts.delivered()
 	codeModeFailure = nil
 	if stopReason != "" {
 		fmt.Fprintf(os.Stderr, "One-shot status: complete (exit=0; stop_reason=%q)\n", stopReason)
