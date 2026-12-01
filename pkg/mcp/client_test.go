@@ -266,8 +266,8 @@ func TestNewClient_ScrubsChildProcessEnv(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
-	envMap := make(map[string]string, len(client.cmd.Env))
-	for _, entry := range client.cmd.Env {
+	envMap := make(map[string]string, len(client.transport.command.Env))
+	for _, entry := range client.transport.command.Env {
 		if k, v, ok := strings.Cut(entry, "="); ok {
 			envMap[k] = v
 		}

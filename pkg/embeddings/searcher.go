@@ -406,7 +406,11 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (SearchR
 		return results, nil
 	}
 
-	selected := make(SearchResults, 0, len(results))
+	capSize := len(results)
+	if limit > 0 && limit < capSize {
+		capSize = limit
+	}
+	selected := make(SearchResults, 0, capSize)
 	for i, result := range results {
 		if i > 0 && result.Similarity < similarityThreshold {
 			if limit > 0 && len(selected) >= limit {
@@ -422,7 +426,9 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (SearchR
 
 	if len(selected) == 0 {
 		if limit > 0 && len(results) > limit {
-			return results[:limit], nil
+			clipped := make(SearchResults, limit)
+			copy(clipped, results[:limit])
+			return clipped, nil
 		}
 		return results, nil
 	}
