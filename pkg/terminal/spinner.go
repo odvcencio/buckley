@@ -28,7 +28,9 @@ type Spinner struct {
 	// pipe). Animation frames and cursor escapes are noise there: a 60-second
 	// run wrote about 750 frames into the file. A plain spinner writes only
 	// its final line.
-	plain bool
+	plain      bool
+	noColorSet bool
+	noColor    bool
 }
 
 // SpinnerFrames are the default spinner animation frames.
@@ -76,10 +78,34 @@ func (s *Spinner) SetMessage(message string) {
 	s.message = message
 }
 
+// SetNoColor overrides color output for this Spinner instance.
+func (s *Spinner) SetNoColor(disabled bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.noColorSet = true
+	s.noColor = disabled
+}
+
+func (s *Spinner) isNoColor() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isNoColorLocked()
+}
+
+func (s *Spinner) isNoColorLocked() bool {
+	if s.noColorSet {
+		return s.noColor
+	}
+	return NoColor()
+}
+
 // Start begins the spinner animation. A plain spinner only starts its clock.
 func (s *Spinner) Start() {
+	s.mu.Lock()
 	s.startTime = time.Now()
-	if s.plain {
+	plain := s.plain
+	s.mu.Unlock()
+	if plain {
 		return
 	}
 	s.wg.Add(1)
@@ -101,14 +127,19 @@ func (s *Spinner) run() {
 			msg := s.message
 			showTime := s.showTime
 			startTime := s.startTime
+			noColor := s.isNoColorLocked()
 			s.current++
 			s.mu.Unlock()
 
+			renderedFrame := frame
+			if !noColor {
+				renderedFrame = s.style.Render(frame)
+			}
 			if showTime && !startTime.IsZero() {
 				elapsed := time.Since(startTime).Round(time.Second)
-				fmt.Fprintf(s.out, "\r%s %s (%s)", s.style.Render(frame), msg, elapsed)
+				fmt.Fprintf(s.out, "\r%s %s (%s)", renderedFrame, msg, elapsed)
 			} else {
-				fmt.Fprintf(s.out, "\r%s %s", s.style.Render(frame), msg)
+				fmt.Fprintf(s.out, "\r%s %s", renderedFrame, msg)
 			}
 		}
 	}
@@ -116,10 +147,13 @@ func (s *Spinner) run() {
 
 // Elapsed returns the time since the spinner started.
 func (s *Spinner) Elapsed() time.Duration {
-	if s.startTime.IsZero() {
+	s.mu.Lock()
+	startTime := s.startTime
+	s.mu.Unlock()
+	if startTime.IsZero() {
 		return 0
 	}
-	return time.Since(s.startTime)
+	return time.Since(startTime)
 }
 
 // stop signals the run goroutine to exit (idempotent).
@@ -134,13 +168,15 @@ func (s *Spinner) clearLine() string {
 	if s.plain {
 		return ""
 	}
+	if s.isNoColor() {
+		return "\r"
+	}
 	return "\r\033[K"
 }
 
 // Stop stops the spinner and clears the line.
 func (s *Spinner) Stop() {
 	s.stop()
-	// Clear the line
 	fmt.Fprint(s.out, s.clearLine())
 }
 
@@ -153,12 +189,12 @@ func (s *Spinner) StopWithMessage(message string) {
 // StopWithSuccess stops and prints a success message.
 func (s *Spinner) StopWithSuccess(message string) {
 	elapsed := s.Elapsed().Round(time.Millisecond)
-	successStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.AdaptiveColor{Light: "#008000", Dark: "#55FF55"})
 	s.stop()
-	mark := successStyle.Render("✓")
-	if s.plain {
-		mark = "✓"
+	mark := "✓"
+	if !s.plain && !s.isNoColor() {
+		mark = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#008000", Dark: "#55FF55"}).
+			Render("✓")
 	}
 	if s.showTime && elapsed > 0 {
 		fmt.Fprintf(s.out, "%s%s %s (%s)\n", s.clearLine(), mark, message, elapsed)
@@ -170,13 +206,13 @@ func (s *Spinner) StopWithSuccess(message string) {
 // StopWithError stops and prints an error message.
 func (s *Spinner) StopWithError(message string) {
 	elapsed := s.Elapsed().Round(time.Millisecond)
-	errorStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.AdaptiveColor{Light: "#D00000", Dark: "#FF5555"}).
-		Bold(true)
 	s.stop()
-	mark := errorStyle.Render("✗")
-	if s.plain {
-		mark = "✗"
+	mark := "✗"
+	if !s.plain && !s.isNoColor() {
+		mark = lipgloss.NewStyle().
+			Foreground(lipgloss.AdaptiveColor{Light: "#D00000", Dark: "#FF5555"}).
+			Bold(true).
+			Render("✗")
 	}
 	if s.showTime && elapsed > 0 {
 		fmt.Fprintf(s.out, "%s%s %s (%s)\n", s.clearLine(), mark, message, elapsed)

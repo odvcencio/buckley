@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
@@ -24,11 +25,27 @@ import (
 // glamour.WithWordWrap.
 const markdownWrapWidth = 100
 
+var globalNoColor atomic.Bool
+
+// SetNoColor sets the package-wide preference to disable ANSI colors and
+// styling across terminal Writers and Spinners.
+func SetNoColor(disabled bool) {
+	globalNoColor.Store(disabled)
+}
+
+// NoColor reports whether colored terminal output is currently disabled via
+// SetNoColor or the NO_COLOR environment variable.
+func NoColor() bool {
+	return globalNoColor.Load() || os.Getenv("NO_COLOR") != ""
+}
+
 // Writer provides styled terminal output with markdown rendering.
 type Writer struct {
-	out      io.Writer
-	renderer *fluffymd.Renderer
-	mu       sync.Mutex
+	out        io.Writer
+	renderer   *fluffymd.Renderer
+	mu         sync.Mutex
+	noColorSet bool
+	noColor    bool
 
 	// Styles
 	errorStyle   lipgloss.Style
@@ -99,6 +116,21 @@ func NewWithOutput(out io.Writer) *Writer {
 	}
 }
 
+// SetNoColor overrides color output for this Writer instance.
+func (w *Writer) SetNoColor(disabled bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.noColorSet = true
+	w.noColor = disabled
+}
+
+func (w *Writer) isNoColorLocked() bool {
+	if w.noColorSet {
+		return w.noColor
+	}
+	return NoColor()
+}
+
 // Print writes text to the terminal.
 func (w *Writer) Print(format string, args ...interface{}) {
 	w.mu.Lock()
@@ -125,6 +157,10 @@ func (w *Writer) Markdown(md string) error {
 	}
 
 	lines := w.renderer.RenderWidth("", md, markdownWrapWidth)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, renderPlainLines(lines))
+		return nil
+	}
 	fmt.Fprintln(w.out, renderStyledLines(lines))
 	return nil
 }
@@ -132,6 +168,14 @@ func (w *Writer) Markdown(md string) error {
 // renderStyledLines converts fluffyui markdown's styled lines into a plain
 // ANSI-escaped string suitable for a non-interactive io.Writer.
 func renderStyledLines(lines []fluffymd.StyledLine) string {
+	return renderLines(lines, true)
+}
+
+func renderPlainLines(lines []fluffymd.StyledLine) string {
+	return renderLines(lines, false)
+}
+
+func renderLines(lines []fluffymd.StyledLine, styled bool) string {
 	var sb strings.Builder
 	for i, line := range lines {
 		if i > 0 {
@@ -143,22 +187,25 @@ func renderStyledLines(lines []fluffymd.StyledLine) string {
 		if line.Indent > 0 {
 			sb.WriteString(strings.Repeat(" ", line.Indent))
 		}
-		writeStyledSpans(&sb, line.Prefix)
-		writeStyledSpans(&sb, line.Spans)
+		writeSpans(&sb, line.Prefix, styled)
+		writeSpans(&sb, line.Spans, styled)
 	}
 	return sb.String()
 }
 
-// writeStyledSpans writes each span with its ANSI style, resetting after
-// every span so styles never bleed into unstyled text.
-func writeStyledSpans(sb *strings.Builder, spans []fluffymd.StyledSpan) {
+// writeSpans writes each span, optionally wrapped with its ANSI style.
+func writeSpans(sb *strings.Builder, spans []fluffymd.StyledSpan, styled bool) {
 	for _, span := range spans {
 		if span.Text == "" {
 			continue
 		}
-		sb.WriteString(compositor.StyleToANSI(span.Style))
-		sb.WriteString(span.Text)
-		sb.WriteString(compositor.ANSIReset)
+		if styled {
+			sb.WriteString(compositor.StyleToANSI(span.Style))
+			sb.WriteString(span.Text)
+			sb.WriteString(compositor.ANSIReset)
+		} else {
+			sb.WriteString(span.Text)
+		}
 	}
 }
 
@@ -166,24 +213,36 @@ func writeStyledSpans(sb *strings.Builder, spans []fluffymd.StyledSpan) {
 func (w *Writer) Error(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
-	fmt.Fprintln(w.out, w.errorStyle.Render("error: "+msg))
+	msg := "error: " + fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
+	fmt.Fprintln(w.out, w.errorStyle.Render(msg))
 }
 
 // Warn prints a warning message in yellow.
 func (w *Writer) Warn(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
-	fmt.Fprintln(w.out, w.warnStyle.Render("warning: "+msg))
+	msg := "warning: " + fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
+	fmt.Fprintln(w.out, w.warnStyle.Render(msg))
 }
 
 // Success prints a success message in green.
 func (w *Writer) Success(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
-	fmt.Fprintln(w.out, w.successStyle.Render("✓ "+msg))
+	msg := "✓ " + fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
+	fmt.Fprintln(w.out, w.successStyle.Render(msg))
 }
 
 // Info prints an info message in blue.
@@ -191,6 +250,10 @@ func (w *Writer) Info(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	msg := fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
 	fmt.Fprintln(w.out, w.infoStyle.Render(msg))
 }
 
@@ -199,6 +262,10 @@ func (w *Writer) Dim(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	msg := fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
 	fmt.Fprintln(w.out, w.dimStyle.Render(msg))
 }
 
@@ -207,6 +274,10 @@ func (w *Writer) Bold(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	msg := fmt.Sprintf(format, args...)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, msg)
+		return
+	}
 	fmt.Fprintln(w.out, w.boldStyle.Render(msg))
 }
 
@@ -214,6 +285,13 @@ func (w *Writer) Bold(format string, args ...interface{}) {
 func (w *Writer) Header(title string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, title)
+		if len(title) > 0 {
+			fmt.Fprintln(w.out, strings.Repeat("─", len(title)))
+		}
+		return
+	}
 	fmt.Fprintln(w.out, w.headerStyle.Render(title))
 }
 
@@ -221,6 +299,10 @@ func (w *Writer) Header(title string) {
 func (w *Writer) Code(code string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.isNoColorLocked() {
+		fmt.Fprintf(w.out, " %s ", code)
+		return
+	}
 	fmt.Fprint(w.out, w.codeStyle.Render(code))
 }
 
@@ -241,7 +323,12 @@ func (w *Writer) Newline() {
 func (w *Writer) Divider() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	fmt.Fprintln(w.out, w.dimStyle.Render(strings.Repeat("─", 60)))
+	line := strings.Repeat("─", 60)
+	if w.isNoColorLocked() {
+		fmt.Fprintln(w.out, line)
+		return
+	}
+	fmt.Fprintln(w.out, w.dimStyle.Render(line))
 }
 
 // Box renders content in a styled box.
@@ -251,6 +338,19 @@ func (w *Writer) Box(title, content string) {
 
 	width := getTerminalWidth()
 	boxWidth := min(width-4, 80) // Max 80, leave margin
+
+	if w.isNoColorLocked() {
+		boxStyle := lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			Padding(1, 2).
+			Width(boxWidth)
+		output := content
+		if title != "" {
+			output = title + "\n\n" + content
+		}
+		fmt.Fprintln(w.out, boxStyle.Render(output))
+		return
+	}
 
 	boxStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -284,6 +384,25 @@ func (w *Writer) CommitMessage(message string) {
 	body := ""
 	if len(parts) > 1 {
 		body = strings.TrimSpace(parts[1])
+	}
+
+	if w.isNoColorLocked() {
+		subjectStyle := lipgloss.NewStyle().Width(contentWidth)
+		bodyStyle := lipgloss.NewStyle().Width(contentWidth)
+		containerStyle := lipgloss.NewStyle().
+			BorderStyle(lipgloss.Border{Left: "│"}).
+			PaddingLeft(2).
+			MarginLeft(1)
+
+		var sb strings.Builder
+		sb.WriteString("COMMIT\n\n")
+		sb.WriteString(subjectStyle.Render(subject))
+		if body != "" {
+			sb.WriteString("\n\n")
+			sb.WriteString(bodyStyle.Render(body))
+		}
+		fmt.Fprintln(w.out, containerStyle.Render(sb.String()))
+		return
 	}
 
 	// Subject line style - bold, prominent
@@ -413,9 +532,15 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	noColor := w.isNoColorLocked()
+
 	// Print title
 	fmt.Fprintln(w.out)
-	fmt.Fprintln(w.out, w.boldStyle.Render(title))
+	if noColor {
+		fmt.Fprintln(w.out, title)
+	} else {
+		fmt.Fprintln(w.out, w.boldStyle.Render(title))
+	}
 	fmt.Fprintln(w.out)
 
 	// Print menu items
@@ -431,19 +556,35 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 			if item.Description != "" {
 				line += " - " + item.Description
 			}
-			fmt.Fprintln(w.out, disabledStyle.Render(line))
+			if noColor {
+				fmt.Fprintln(w.out, line)
+			} else {
+				fmt.Fprintln(w.out, disabledStyle.Render(line))
+			}
 		} else {
-			key := keyStyle.Render(fmt.Sprintf("[%s]", item.Key))
+			key := fmt.Sprintf("[%s]", item.Key)
+			if !noColor {
+				key = keyStyle.Render(key)
+			}
 			line := fmt.Sprintf("  %s %s", key, item.Label)
 			if item.Description != "" {
-				line += w.dimStyle.Render(" - " + item.Description)
+				desc := " - " + item.Description
+				if noColor {
+					line += desc
+				} else {
+					line += w.dimStyle.Render(desc)
+				}
 			}
 			fmt.Fprintln(w.out, line)
 		}
 	}
 
 	fmt.Fprintln(w.out)
-	fmt.Fprint(w.out, w.dimStyle.Render("Enter choice: "))
+	if noColor {
+		fmt.Fprint(w.out, "Enter choice: ")
+	} else {
+		fmt.Fprint(w.out, w.dimStyle.Render("Enter choice: "))
+	}
 
 	// Read input
 	var input string

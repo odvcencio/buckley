@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/ui/filepicker"
 	"m31labs.dev/buckley/pkg/ui/scrollback"
 	"m31labs.dev/buckley/pkg/ui/widgets"
@@ -32,9 +33,10 @@ type RenderMetrics struct {
 }
 
 const (
-	minInputHeight    = 2
-	minChatHeight     = 4
-	processStatusTick = 250 * time.Millisecond
+	minInputHeight      = 2
+	minChatHeight       = 4
+	processStatusTick   = 250 * time.Millisecond
+	activeFrameInterval = 16 * time.Millisecond
 )
 
 var processSpinnerFrames = [...]string{"-", "\\", "|", "/"}
@@ -95,6 +97,7 @@ type WidgetApp struct {
 
 	// Frame timing
 	frameTicker *time.Ticker
+	frameWake   chan struct{}
 	lastRender  time.Time
 	dirty       bool
 
@@ -149,9 +152,12 @@ type WidgetApp struct {
 	onModelPickerAction func(action ModelPickerAction, id string, data any)
 
 	// Configuration
-	theme       *theme.Theme
-	workDir     string
-	projectRoot string
+	theme           *theme.Theme
+	workDir         string
+	projectRoot     string
+	highContrast    bool
+	reduceAnimation bool
+	noColor         bool
 
 	// Render synchronization
 	renderMu sync.Mutex
@@ -159,13 +165,29 @@ type WidgetApp struct {
 
 // WidgetAppConfig configures the widget-based TUI application.
 type WidgetAppConfig struct {
-	Theme       *theme.Theme
-	ModelName   string
-	WorkDir     string
-	ProjectRoot string
-	OnSubmit    func(text string)
-	OnQuit      func()
-	Backend     backend.Backend // Optional: for testing
+	Theme           *theme.Theme
+	ModelName       string
+	WorkDir         string
+	ProjectRoot     string
+	OnSubmit        func(text string)
+	OnQuit          func()
+	Backend         backend.Backend // Optional: for testing
+	UI              *config.UIConfig
+	HighContrast    bool
+	ReduceAnimation bool
+	SidebarWidth    int
+	NoColor         bool
+}
+
+func resolveConfiguredSidebarWidth(explicit int, ui *config.UIConfig) int {
+	width := explicit
+	if width <= 0 && ui != nil {
+		width = ui.SidebarWidth
+	}
+	if width <= 0 {
+		return defaultSidebarWidth
+	}
+	return clampWorkspacePanel(width, minSidebarWidth, maxSidebarWidth)
 }
 
 // NewWidgetApp creates and initializes the widget-based TUI application.
@@ -200,96 +222,38 @@ func NewWidgetApp(cfg WidgetAppConfig) (*WidgetApp, error) {
 	be.HideCursor()
 	w, h := be.Size()
 
-	// Get theme
-	th := cfg.Theme
-	if th == nil {
-		th = defaultBuckleyTheme()
-	}
+	// Resolve UI preferences and theme
+	noColor := cfg.NoColor || noColorEnabled()
+	highContrast := cfg.HighContrast || (cfg.UI != nil && cfg.UI.HighContrast)
+	reduceAnimation := cfg.ReduceAnimation || (cfg.UI != nil && cfg.UI.ReduceAnimation)
+	sidebarWidth := resolveConfiguredSidebarWidth(cfg.SidebarWidth, cfg.UI)
+	th := resolveBuckleyTheme(cfg.Theme, highContrast, noColor)
 
 	// Create widgets
 	header := widgets.NewHeader()
 	header.SetModelName(cfg.ModelName)
-	header.SetStyles(
-		themeToBackendStyle(th.Surface),
-		themeToBackendStyle(th.Logo),
-		themeToBackendStyle(th.TextSecondary),
-	)
 
 	chatView := widgets.NewChatView()
-	chatView.SetStyles(
-		themeToBackendStyle(th.User),
-		themeToBackendStyle(th.Assistant),
-		themeToBackendStyle(th.System),
-		themeToBackendStyle(th.Tool),
-		themeToBackendStyle(th.Thinking),
-	)
-	chatView.SetUIStyles(
-		themeToBackendStyle(th.Scrollbar),
-		themeToBackendStyle(th.ScrollThumb),
-		themeToBackendStyle(th.Selection),
-		themeToBackendStyle(th.SearchMatch),
-	)
-	mdRenderer := markdown.NewRenderer(th)
-	chatView.SetMarkdownRenderer(mdRenderer, themeToBackendStyle(mdRenderer.CodeBlockBackground()))
-	chatView.SetCodeSyntaxStyles(
-		themeToBackendStyle(th.TextPrimary),
-		themeToBackendStyle(th.TextMuted),
-		themeToBackendStyle(th.Accent),
-		themeToBackendStyle(th.AccentDim),
-		themeToBackendStyle(th.Success),
-		themeToBackendStyle(th.Warning),
-		themeToBackendStyle(th.Info),
-		themeToBackendStyle(th.Error),
-	)
 
 	inputArea := widgets.NewInputArea()
-	inputArea.SetStyles(
-		themeToBackendStyle(th.SurfaceRaised),
-		themeToBackendStyle(th.TextPrimary),
-		themeToBackendStyle(th.Border),
-	)
-	inputArea.SetModeStyles(
-		themeToBackendStyle(th.ModeNormal),
-		themeToBackendStyle(th.ModeShell),
-		themeToBackendStyle(th.ModeEnv),
-		themeToBackendStyle(th.ModeSearch),
-	)
 	inputArea.SetHeightLimits(minInputHeight, maxInputHeight(h))
 
 	statusBar := widgets.NewStatusBar()
 	statusBar.SetStatus("Ready")
-	statusBar.SetStyles(
-		themeToBackendStyle(th.Surface),
-		themeToBackendStyle(th.TextMuted),
-	)
 
 	// Create sidebar
 	sidebar := widgets.NewSidebar()
-	sidebar.SetStyles(
-		themeToBackendStyle(th.Border),
-		themeToBackendStyle(th.TextSecondary),
-		themeToBackendStyle(th.TextPrimary),
-		themeToBackendStyle(th.Accent),
-		themeToBackendStyle(th.TextMuted),
-	)
 
 	// Create the persistent activity/detail inspector. It starts collapsed
 	// and opens automatically when the first inspectable activity arrives.
 	activityPanel := widgets.NewActivityPanel()
-	activityPanel.SetStyles(
-		themeToBackendStyle(th.Border),
-		themeToBackendStyle(th.TextSecondary),
-		themeToBackendStyle(th.TextPrimary),
-		themeToBackendStyle(th.Selection),
-		themeToBackendStyle(th.TextMuted),
-	)
 
 	mainArea := workspaceMainArea(
 		chatView,
 		sidebar,
 		activityPanel,
 		workspaceVisibility{},
-		defaultSidebarWidth,
+		sidebarWidth,
 		defaultActivityPanelWidth,
 	)
 
@@ -330,7 +294,7 @@ func NewWidgetApp(cfg WidgetAppConfig) (*WidgetApp, error) {
 		mainArea:             mainArea,
 		sidebarVisible:       false,
 		sidebarWanted:        false,
-		sidebarWidth:         defaultSidebarWidth,
+		sidebarWidth:         sidebarWidth,
 		minWidthForSidebar:   100,
 		activityPanelVisible: false,
 		activityPanelWanted:  false,
@@ -339,10 +303,14 @@ func NewWidgetApp(cfg WidgetAppConfig) (*WidgetApp, error) {
 		theme:                th,
 		workDir:              workDir,
 		projectRoot:          projectRoot,
+		highContrast:         highContrast,
+		reduceAnimation:      reduceAnimation,
+		noColor:              noColor,
 		onSubmit:             cfg.OnSubmit,
 		onQuit:               cfg.OnQuit,
 		messages:             make(chan Message, 256),
 		delivery:             newEventDeliveryQueue(),
+		frameWake:            make(chan struct{}, 1),
 		streamGenerations:    make(map[string]uint64),
 		live:                 newLivePresentation(scrollback.DefaultMaxBytes/32, 256),
 		presentationBindings: make(map[uint64]presentationBinding),
@@ -353,6 +321,8 @@ func NewWidgetApp(cfg WidgetAppConfig) (*WidgetApp, error) {
 		cursorPulseInterval:  50 * time.Millisecond,
 		inputMeasuredHeight:  inputArea.Measure(runtime.Constraints{MaxWidth: w, MaxHeight: h}).Height,
 	}
+
+	app.applyTheme(th)
 
 	// Create coalescer for smooth streaming
 	app.coalescer = NewCoalescer(DefaultCoalescerConfig(), app.postCoalescerPublication)
@@ -389,6 +359,105 @@ func NewWidgetApp(cfg WidgetAppConfig) (*WidgetApp, error) {
 	})
 
 	return app, nil
+}
+
+// ApplyUIConfig applies user UI preferences (high contrast, reduced animation,
+// sidebar width) to an existing WidgetApp.
+func (a *WidgetApp) ApplyUIConfig(ui config.UIConfig) {
+	if a == nil {
+		return
+	}
+	a.highContrast = ui.HighContrast
+	a.reduceAnimation = ui.ReduceAnimation
+	a.noColor = a.noColor || noColorEnabled()
+	if ui.SidebarWidth > 0 {
+		minW, maxW := minSidebarWidth, maxSidebarWidth
+		if ui.SidebarMinWidth > 0 && ui.SidebarMinWidth <= maxW {
+			minW = ui.SidebarMinWidth
+		}
+		if ui.SidebarMaxWidth > 0 && ui.SidebarMaxWidth >= minW {
+			maxW = ui.SidebarMaxWidth
+		}
+		a.sidebarWidth = clampWorkspacePanel(ui.SidebarWidth, minW, maxW)
+	}
+	a.theme = resolveBuckleyTheme(nil, a.highContrast, a.noColor)
+	a.applyTheme(a.theme)
+	a.initSoftCursor()
+	if a.sidebarVisible {
+		a.rebuildLayout()
+	} else {
+		a.dirty = true
+	}
+}
+
+func (a *WidgetApp) applyTheme(th *theme.Theme) {
+	if a == nil || th == nil {
+		return
+	}
+	a.theme = th
+	a.header.SetStyles(
+		themeToBackendStyle(th.Surface),
+		themeToBackendStyle(th.Logo),
+		themeToBackendStyle(th.TextSecondary),
+	)
+	a.chatView.SetStyles(
+		themeToBackendStyle(th.User),
+		themeToBackendStyle(th.Assistant),
+		themeToBackendStyle(th.System),
+		themeToBackendStyle(th.Tool),
+		themeToBackendStyle(th.Thinking),
+	)
+	a.chatView.SetUIStyles(
+		themeToBackendStyle(th.Scrollbar),
+		themeToBackendStyle(th.ScrollThumb),
+		themeToBackendStyle(th.Selection),
+		themeToBackendStyle(th.SearchMatch),
+	)
+	mdRenderer := markdown.NewRenderer(th)
+	codeBG := themeToBackendStyle(mdRenderer.CodeBlockBackground())
+	if a.noColor {
+		codeBG = backend.DefaultStyle()
+	}
+	a.chatView.SetMarkdownRenderer(mdRenderer, codeBG)
+	a.chatView.SetCodeSyntaxStyles(
+		themeToBackendStyle(th.TextPrimary),
+		themeToBackendStyle(th.TextMuted),
+		themeToBackendStyle(th.Accent),
+		themeToBackendStyle(th.AccentDim),
+		themeToBackendStyle(th.Success),
+		themeToBackendStyle(th.Warning),
+		themeToBackendStyle(th.Info),
+		themeToBackendStyle(th.Error),
+	)
+	a.inputArea.SetStyles(
+		themeToBackendStyle(th.SurfaceRaised),
+		themeToBackendStyle(th.TextPrimary),
+		themeToBackendStyle(th.Border),
+	)
+	a.inputArea.SetModeStyles(
+		themeToBackendStyle(th.ModeNormal),
+		themeToBackendStyle(th.ModeShell),
+		themeToBackendStyle(th.ModeEnv),
+		themeToBackendStyle(th.ModeSearch),
+	)
+	a.statusBar.SetStyles(
+		themeToBackendStyle(th.Surface),
+		themeToBackendStyle(th.TextMuted),
+	)
+	a.sidebar.SetStyles(
+		themeToBackendStyle(th.Border),
+		themeToBackendStyle(th.TextSecondary),
+		themeToBackendStyle(th.TextPrimary),
+		themeToBackendStyle(th.Accent),
+		themeToBackendStyle(th.TextMuted),
+	)
+	a.activityPanel.SetStyles(
+		themeToBackendStyle(th.Border),
+		themeToBackendStyle(th.TextSecondary),
+		themeToBackendStyle(th.TextPrimary),
+		themeToBackendStyle(th.Selection),
+		themeToBackendStyle(th.TextMuted),
+	)
 }
 
 // showSearchOverlay creates and displays the search bar overlay.
@@ -570,6 +639,11 @@ func (a *WidgetApp) showCommandPalette() {
 		// Session commands
 		{ID: "new", Category: "Session", Label: "New Conversation", Shortcut: "/new"},
 		{ID: "clear", Category: "Session", Label: "Clear Messages", Shortcut: "/clear"},
+		{ID: "sessions", Category: "Session", Label: "List Saved Sessions", Shortcut: "/sessions"},
+		{ID: "resume", Category: "Session", Label: "Resume Saved Session", Shortcut: "/resume"},
+		{ID: "undo", Category: "Session", Label: "Undo Last Turn", Shortcut: "/undo"},
+		{ID: "redo", Category: "Session", Label: "Redo Undone Turn", Shortcut: "/redo"},
+		{ID: "skill", Category: "Session", Label: "Activate Skill", Shortcut: "/skill"},
 		{ID: "history", Category: "Session", Label: "View History", Shortcut: "/history"},
 		{ID: "export", Category: "Session", Label: "Export Conversation", Shortcut: "/export"},
 		{ID: "compact", Category: "Session", Label: "Compact Context", Shortcut: "/compact"},
@@ -579,6 +653,7 @@ func (a *WidgetApp) showCommandPalette() {
 		{ID: "task", Category: "Session", Label: "Task Intent Request", Shortcut: "/task"},
 
 		// Navigation commands
+		{ID: "search", Category: "View", Label: "Search Conversation", Shortcut: "Ctrl+F"},
 		{ID: "toggle-sidebar", Category: "View", Label: "Toggle Navigator", Shortcut: "Ctrl+B"},
 		{ID: "toggle-activity", Category: "View", Label: "Toggle Activity Inspector", Shortcut: "Ctrl+Shift+B"},
 		{ID: "navigator-narrower", Category: "View", Label: "Narrow Navigator", Shortcut: "Alt+["},
@@ -592,6 +667,8 @@ func (a *WidgetApp) showCommandPalette() {
 
 		// Model commands
 		{ID: "models", Category: "Model", Label: "Select Model", Shortcut: "/model"},
+		{ID: "cycle-variant", Category: "Model", Label: "Cycle Reasoning Variant", Shortcut: "Alt+M"},
+		{ID: "cycle-recent-model", Category: "Model", Label: "Cycle Recent Model", Shortcut: "Alt+R"},
 		{ID: "usage", Category: "Model", Label: "Show Context Tokens", Shortcut: "/tokens"},
 
 		// Plan commands
@@ -633,6 +710,9 @@ func (a *WidgetApp) showSlashCommandPalette() {
 		{ID: "/commit", Label: "/commit", Description: "Generate commit message"},
 		{ID: "/new", Label: "/new", Description: "Start a new session"},
 		{ID: "/clear", Label: "/clear", Description: "Clear current session"},
+		{ID: "/undo", Label: "/undo", Description: "Undo the last assistant turn"},
+		{ID: "/redo", Label: "/redo", Description: "Redo the last undone turn"},
+		{ID: "/skill ", Label: "/skill", Description: "Activate or list skills"},
 		{ID: "/tokens", Label: "/tokens", Description: "Show context and token budget"},
 		{ID: "/compact", Label: "/compact", Description: "Summarize older context"},
 		{ID: "/history", Label: "/history", Description: "Show recent turns"},
@@ -940,9 +1020,13 @@ func (a *WidgetApp) Run() error {
 
 	a.dirty = true
 
-	// Frame ticker for 60 FPS rendering
-	a.frameTicker = time.NewTicker(16 * time.Millisecond)
-	defer a.frameTicker.Stop()
+	// Demand-driven frame timer: avoids always-on 60Hz wakeups when idle.
+	var frameTimer *time.Timer
+	defer func() {
+		if frameTimer != nil {
+			frameTimer.Stop()
+		}
+	}()
 
 	// Start terminal event poller in background
 	go a.pollEvents()
@@ -951,6 +1035,29 @@ func (a *WidgetApp) Run() error {
 	for a.isRunning() {
 		if a.processReadyFrame() {
 			continue
+		}
+
+		now := time.Now()
+		var timerC <-chan time.Time
+		if delay, ok := a.nextFrameDelay(now); ok {
+			if delay == 0 {
+				a.processFrameTick(now)
+				continue
+			}
+			if frameTimer == nil {
+				frameTimer = time.NewTimer(delay)
+			} else {
+				frameTimer.Stop()
+				frameTimer.Reset(delay)
+			}
+			timerC = frameTimer.C
+		} else if frameTimer != nil {
+			frameTimer.Stop()
+		}
+
+		var tickerC <-chan time.Time
+		if a.frameTicker != nil {
+			tickerC = a.frameTicker.C
 		}
 
 		select {
@@ -963,12 +1070,77 @@ func (a *WidgetApp) Run() error {
 		case <-a.delivery.wake:
 			a.drainEventWork(eventWorkBudget)
 
-		case now := <-a.frameTicker.C:
+		case <-a.frameWake:
+
+		case now := <-timerC:
+			a.processFrameTick(now)
+
+		case now := <-tickerC:
 			a.processFrameTick(now)
 		}
 	}
 
 	return nil
+}
+
+func (a *WidgetApp) signalFrameWake() {
+	if a == nil || a.frameWake == nil {
+		return
+	}
+	select {
+	case a.frameWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *WidgetApp) nextFrameDelay(now time.Time) (time.Duration, bool) {
+	var (
+		minDelay time.Duration
+		hasDelay bool
+	)
+	consider := func(d time.Duration) {
+		if d < 0 {
+			d = 0
+		}
+		if !hasDelay || d < minDelay {
+			minDelay = d
+			hasDelay = true
+		}
+	}
+
+	if a.dirty {
+		if a.lastRender.IsZero() {
+			consider(0)
+		} else {
+			consider(activeFrameInterval - now.Sub(a.lastRender))
+		}
+	}
+	if a.hasPendingStreamWork() {
+		consider(activeFrameInterval)
+	}
+	if a.processActive {
+		interval := a.processTickInterval()
+		if a.processLastTick.IsZero() {
+			consider(interval)
+		} else {
+			consider(interval - now.Sub(a.processLastTick))
+		}
+	}
+	if a.statusOverride != "" && !a.statusOverrideUntil.IsZero() {
+		consider(a.statusOverrideUntil.Sub(now))
+	}
+	if !a.ctrlCArmedUntil.IsZero() {
+		consider(a.ctrlCArmedUntil.Sub(now))
+	}
+	if !a.reduceAnimation && a.hasActiveAnimations() && a.inputArea.IsFocused() {
+		a.ensureCursorPulseConfig(now)
+		if a.cursorPulseLast.IsZero() {
+			consider(a.cursorPulseInterval)
+		} else {
+			consider(a.cursorPulseInterval - now.Sub(a.cursorPulseLast))
+		}
+	}
+	return minDelay, hasDelay
 }
 
 // pollEvents reads terminal events and posts them as messages.
@@ -1276,6 +1448,22 @@ func (a *WidgetApp) handlePaletteCommand(id string) {
 		if a.onSubmit != nil {
 			a.onSubmit("/clear")
 		}
+	case "sessions":
+		if a.onSubmit != nil {
+			a.onSubmit("/sessions")
+		}
+	case "resume":
+		a.prefillInput("/resume ")
+	case "undo":
+		if a.onSubmit != nil {
+			a.onSubmit("/undo")
+		}
+	case "redo":
+		if a.onSubmit != nil {
+			a.onSubmit("/redo")
+		}
+	case "skill":
+		a.prefillInput("/skill ")
 	case "history":
 		// Submit /history command
 		if a.onSubmit != nil {
@@ -1301,6 +1489,8 @@ func (a *WidgetApp) handlePaletteCommand(id string) {
 		a.prefillInput("/task mutation ")
 
 	// View commands
+	case "search":
+		a.showSearchOverlay()
 	case "toggle-sidebar":
 		a.toggleSidebar()
 	case "toggle-activity":
@@ -1327,6 +1517,14 @@ func (a *WidgetApp) handlePaletteCommand(id string) {
 	case "models":
 		if a.onSubmit != nil {
 			a.onSubmit("/model")
+		}
+	case "cycle-variant":
+		if a.onCycleVariant != nil {
+			a.onCycleVariant()
+		}
+	case "cycle-recent-model":
+		if a.onCycleRecentModel != nil {
+			a.onCycleRecentModel()
 		}
 	case "usage":
 		if a.onSubmit != nil {
@@ -1369,6 +1567,7 @@ func (a *WidgetApp) prefillInput(text string) {
 func (a *WidgetApp) Quit() {
 	previous := a.runState.Swap(widgetAppStopped)
 	a.closeEventDelivery()
+	a.signalFrameWake()
 	if previous == widgetAppNew {
 		a.finalizeBackend()
 	}
@@ -1518,6 +1717,7 @@ func (a *WidgetApp) StreamChunk(sessionID, text string) {
 	a.live.append(generation, text)
 	a.Post(StreamChunk{SessionID: sessionID, Generation: generation, Text: text, Targeted: a.presentationTargeted(generation)})
 	a.streamMu.Unlock()
+	a.signalFrameWake()
 }
 
 // StreamEnd signals the end of a streaming session.

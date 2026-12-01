@@ -3,12 +3,25 @@ package lsp
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 	"m31labs.dev/buckley/pkg/acp/partialresult"
 	pb "m31labs.dev/buckley/pkg/acp/proto"
@@ -630,4 +643,122 @@ func TestLSPBridge_CapabilityNegotiation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLSPBridge_CoordinatorTLSCredentials(t *testing.T) {
+	t.Run("defaults to insecure when no TLS options set", func(t *testing.T) {
+		bridge, err := NewBridge(&BridgeConfig{CoordinatorAddr: "127.0.0.1:50051"})
+		if err != nil {
+			t.Fatalf("NewBridge: %v", err)
+		}
+		creds, err := bridge.coordinatorTransportCredentials()
+		if err != nil {
+			t.Fatalf("coordinatorTransportCredentials: %v", err)
+		}
+		if creds.Info().SecurityProtocol != "insecure" {
+			t.Fatalf("SecurityProtocol = %q, want insecure", creds.Info().SecurityProtocol)
+		}
+	})
+
+	t.Run("enables TLS when TLSEnabled or CA file set", func(t *testing.T) {
+		bridge, err := NewBridge(&BridgeConfig{
+			CoordinatorAddr: "coordinator.example:50051",
+			TLSEnabled:      true,
+		})
+		if err != nil {
+			t.Fatalf("NewBridge: %v", err)
+		}
+		creds, err := bridge.coordinatorTransportCredentials()
+		if err != nil {
+			t.Fatalf("coordinatorTransportCredentials: %v", err)
+		}
+		if creds.Info().SecurityProtocol != "tls" {
+			t.Fatalf("SecurityProtocol = %q, want tls", creds.Info().SecurityProtocol)
+		}
+	})
+
+	t.Run("rejects mismatched client cert without key", func(t *testing.T) {
+		bridge, err := NewBridge(&BridgeConfig{
+			CoordinatorAddr:   "127.0.0.1:50051",
+			TLSClientCertFile: "/tmp/client.pem",
+		})
+		if err != nil {
+			t.Fatalf("NewBridge: %v", err)
+		}
+		if _, err := bridge.coordinatorTransportCredentials(); err == nil {
+			t.Fatal("expected error when only client cert is provided")
+		}
+	})
+
+	t.Run("connects over real TLS with CA bundle", func(t *testing.T) {
+		certFile, keyFile := generateSelfSignedLocalhostCert(t)
+		serverCert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			t.Fatalf("LoadX509KeyPair: %v", err)
+		}
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		t.Cleanup(func() { _ = lis.Close() })
+
+		srv := grpc.NewServer(grpc.Creds(credentials.NewServerTLSFromCert(&serverCert)))
+		pb.RegisterAgentCommunicationServer(srv, &pb.UnimplementedAgentCommunicationServer{})
+		go func() { _ = srv.Serve(lis) }()
+		t.Cleanup(srv.Stop)
+
+		bridge, err := NewBridge(&BridgeConfig{
+			CoordinatorAddr: lis.Addr().String(),
+			TLSCAFile:       certFile,
+			TLSServerName:   "localhost",
+		})
+		if err != nil {
+			t.Fatalf("NewBridge: %v", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := bridge.ConnectToCoordinator(ctx); err != nil {
+			t.Fatalf("ConnectToCoordinator over TLS failed: %v", err)
+		}
+		t.Cleanup(func() { _ = bridge.DisconnectFromCoordinator() })
+	})
+}
+
+func generateSelfSignedLocalhostCert(t *testing.T) (string, string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath
 }

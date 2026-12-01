@@ -3,8 +3,12 @@ package lsp
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
+	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +16,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"m31labs.dev/buckley/pkg/acp/partialresult"
@@ -203,6 +208,16 @@ type BridgeConfig struct {
 
 	// Capabilities to advertise
 	Capabilities []string
+
+	// Optional TLS configuration for the ACP coordinator gRPC connection.
+	// When any TLS field is set, TLS is used instead of plaintext credentials.
+	TLSEnabled            bool
+	TLSCAFile             string
+	TLSClientCertFile     string
+	TLSClientKeyFile      string
+	TLSServerName         string
+	TLSInsecureSkipVerify bool
+	TLSConfig             *tls.Config
 }
 
 // NewBridge creates a new LSP bridge instance
@@ -331,11 +346,16 @@ func (b *Bridge) ConnectToCoordinator(ctx context.Context) error {
 		return fmt.Errorf("already connected")
 	}
 
+	creds, err := b.coordinatorTransportCredentials()
+	if err != nil {
+		return fmt.Errorf("configure coordinator TLS credentials: %w", err)
+	}
+
 	// Establish gRPC connection
 	conn, err := grpc.DialContext(
 		ctx,
 		b.config.CoordinatorAddr,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithBlock(),
 	)
 	if err != nil {
@@ -346,6 +366,75 @@ func (b *Bridge) ConnectToCoordinator(ctx context.Context) error {
 	b.grpcClient = pb.NewAgentCommunicationClient(conn)
 
 	return nil
+}
+
+func (b *Bridge) coordinatorTransportCredentials() (credentials.TransportCredentials, error) {
+	if b.config == nil {
+		return insecure.NewCredentials(), nil
+	}
+	if b.config.TLSConfig != nil {
+		cfg := b.config.TLSConfig.Clone()
+		if cfg.MinVersion == 0 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		return credentials.NewTLS(cfg), nil
+	}
+
+	caFile := strings.TrimSpace(b.config.TLSCAFile)
+	clientCert := strings.TrimSpace(b.config.TLSClientCertFile)
+	clientKey := strings.TrimSpace(b.config.TLSClientKeyFile)
+	serverName := strings.TrimSpace(b.config.TLSServerName)
+
+	usesTLS := b.config.TLSEnabled ||
+		caFile != "" ||
+		clientCert != "" ||
+		clientKey != "" ||
+		serverName != "" ||
+		b.config.TLSInsecureSkipVerify
+	if !usesTLS {
+		return insecure.NewCredentials(), nil
+	}
+
+	rootCAs, _ := x509.SystemCertPool()
+	if rootCAs == nil {
+		rootCAs = x509.NewCertPool()
+	}
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("read TLS CA file: %w", err)
+		}
+		if !rootCAs.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("invalid TLS CA bundle in %s", caFile)
+		}
+	}
+
+	var certs []tls.Certificate
+	switch {
+	case clientCert == "" && clientKey == "":
+	case clientCert == "" || clientKey == "":
+		return nil, fmt.Errorf("tls client cert and key must both be provided")
+	default:
+		cert, err := tls.LoadX509KeyPair(clientCert, clientKey)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS client key pair: %w", err)
+		}
+		certs = []tls.Certificate{cert}
+	}
+
+	if serverName == "" {
+		if host, _, err := net.SplitHostPort(strings.TrimSpace(b.config.CoordinatorAddr)); err == nil && host != "" {
+			serverName = host
+		}
+	}
+
+	return credentials.NewTLS(&tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		Certificates:       certs,
+		RootCAs:            rootCAs,
+		ServerName:         serverName,
+		InsecureSkipVerify: b.config.TLSInsecureSkipVerify,
+	}), nil
 }
 
 // DisconnectFromCoordinator closes the gRPC connection

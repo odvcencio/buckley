@@ -1,6 +1,8 @@
 package setup
 
 import (
+	"bufio"
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -637,4 +639,187 @@ func TestNewCheckerForReadyProvider(t *testing.T) {
 	if checker.required[0].Name != "Git" {
 		t.Fatalf("Expected the Git dependency, got %q", checker.required[0].Name)
 	}
+}
+
+func clearAllProviderEnv(t *testing.T) {
+	t.Helper()
+	for _, key := range []string{
+		"OPENROUTER_API_KEY",
+		"OPENAI_API_KEY",
+		"ANTHROPIC_API_KEY",
+		"GOOGLE_API_KEY",
+		"BUCKLEY_OLLAMA_ENABLED",
+		"BUCKLEY_OLLAMA_BASE_URL",
+		"BUCKLEY_OPENAI_COMPATIBLE_ENABLED",
+		"BUCKLEY_OPENAI_COMPATIBLE_BASE_URL",
+		"BUCKLEY_OPENAI_COMPATIBLE_API_KEY",
+		"BUCKLEY_CODEX_ENABLED",
+		"BUCKLEY_CODEX_COMMAND",
+	} {
+		t.Setenv(key, "")
+	}
+}
+
+func TestPersistAPIKey_MergePreservesExistingConfigEnv(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+
+	dir := filepath.Join(tmpHome, ".buckley")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir .buckley: %v", err)
+	}
+	envPath := filepath.Join(dir, "config.env")
+	initial := "# Buckley provider config\nexport ANTHROPIC_API_KEY=\"ant-existing\"\nexport CUSTOM_FLAG=1\n"
+	if err := os.WriteFile(envPath, []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial config.env: %v", err)
+	}
+
+	if err := persistAPIKey("or-new-key-12345"); err != nil {
+		t.Fatalf("persistAPIKey: %v", err)
+	}
+	// Updating the same key again should replace in place without duplicating.
+	if err := persistAPIKey("or-updated-key-67890"); err != nil {
+		t.Fatalf("second persistAPIKey: %v", err)
+	}
+
+	data, err := os.ReadFile(envPath)
+	if err != nil {
+		t.Fatalf("read config.env: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"# Buckley provider config",
+		`export ANTHROPIC_API_KEY="ant-existing"`,
+		"export CUSTOM_FLAG=1",
+		`export OPENROUTER_API_KEY="or-updated-key-67890"`,
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("merged config.env missing %q:\n%s", want, content)
+		}
+	}
+	if strings.Count(content, "OPENROUTER_API_KEY=") != 1 {
+		t.Fatalf("expected exactly one OPENROUTER_API_KEY entry:\n%s", content)
+	}
+
+	info, err := os.Stat(envPath)
+	if err != nil {
+		t.Fatalf("stat config.env: %v", err)
+	}
+	if got := info.Mode().Perm(); got != 0o600 {
+		t.Fatalf("permissions = %o, want 0600", got)
+	}
+}
+
+func TestHasAnyConfiguredProvider_SupportsAllProviders(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{name: "none configured", env: nil, want: false},
+		{name: "openrouter", env: map[string]string{"OPENROUTER_API_KEY": "sk-or-12345678"}, want: true},
+		{name: "openai", env: map[string]string{"OPENAI_API_KEY": "sk-openai-12345678"}, want: true},
+		{name: "anthropic", env: map[string]string{"ANTHROPIC_API_KEY": "sk-ant-12345678"}, want: true},
+		{name: "google", env: map[string]string{"GOOGLE_API_KEY": "ai-google-12345678"}, want: true},
+		{name: "ollama enabled", env: map[string]string{"BUCKLEY_OLLAMA_ENABLED": "1"}, want: true},
+		{name: "ollama base url", env: map[string]string{"BUCKLEY_OLLAMA_BASE_URL": "http://localhost:11434"}, want: true},
+		{name: "openai-compatible enabled", env: map[string]string{"BUCKLEY_OPENAI_COMPATIBLE_ENABLED": "true"}, want: true},
+		{name: "codex enabled", env: map[string]string{"BUCKLEY_CODEX_ENABLED": "1"}, want: true},
+		{name: "codex command", env: map[string]string{"BUCKLEY_CODEX_COMMAND": "/usr/local/bin/codex"}, want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			clearAllProviderEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			if got := hasAnyConfiguredProvider(); got != tc.want {
+				t.Fatalf("hasAnyConfiguredProvider() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConfigureProviderInteractive_MultipleProviders(t *testing.T) {
+	t.Run("anthropic persists ANTHROPIC_API_KEY", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		clearAllProviderEnv(t)
+
+		reader := bufio.NewReader(strings.NewReader("anthropic\ny\n"))
+		var out bytes.Buffer
+		err := configureProviderInteractive(reader, func() (string, error) {
+			return "sk-ant-test-key-1234", nil
+		}, &out)
+		if err != nil {
+			t.Fatalf("configureProviderInteractive(anthropic): %v", err)
+		}
+		if got := os.Getenv("ANTHROPIC_API_KEY"); got != "sk-ant-test-key-1234" {
+			t.Fatalf("ANTHROPIC_API_KEY = %q, want sk-ant-test-key-1234", got)
+		}
+		if got := readConfigEnvFile()["ANTHROPIC_API_KEY"]; got != "sk-ant-test-key-1234" {
+			t.Fatalf("config.env ANTHROPIC_API_KEY = %q, want sk-ant-test-key-1234", got)
+		}
+	})
+
+	t.Run("ollama persists enabled and custom url", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		clearAllProviderEnv(t)
+
+		reader := bufio.NewReader(strings.NewReader("5\nhttp://127.0.0.1:11434\ny\n"))
+		var out bytes.Buffer
+		err := configureProviderInteractive(reader, func() (string, error) {
+			t.Fatal("ollama should not prompt for secret API key")
+			return "", nil
+		}, &out)
+		if err != nil {
+			t.Fatalf("configureProviderInteractive(ollama): %v", err)
+		}
+		saved := readConfigEnvFile()
+		if saved["BUCKLEY_OLLAMA_ENABLED"] != "1" || saved["BUCKLEY_OLLAMA_BASE_URL"] != "http://127.0.0.1:11434" {
+			t.Fatalf("saved ollama config = %+v", saved)
+		}
+	})
+
+	t.Run("openai-compatible allows optional api key", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		clearAllProviderEnv(t)
+
+		reader := bufio.NewReader(strings.NewReader("6\nhttp://localhost:8000/v1\ny\n"))
+		var out bytes.Buffer
+		err := configureProviderInteractive(reader, func() (string, error) {
+			return "", nil
+		}, &out)
+		if err != nil {
+			t.Fatalf("configureProviderInteractive(openai-compatible): %v", err)
+		}
+		saved := readConfigEnvFile()
+		if saved["BUCKLEY_OPENAI_COMPATIBLE_ENABLED"] != "1" || saved["BUCKLEY_OPENAI_COMPATIBLE_BASE_URL"] != "http://localhost:8000/v1" {
+			t.Fatalf("saved openai-compatible config = %+v", saved)
+		}
+	})
+
+	t.Run("codex enables provider and custom command", func(t *testing.T) {
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		clearAllProviderEnv(t)
+
+		reader := bufio.NewReader(strings.NewReader("codex\n/opt/bin/codex\ny\n"))
+		var out bytes.Buffer
+		err := configureProviderInteractive(reader, func() (string, error) {
+			t.Fatal("codex should not prompt for secret API key")
+			return "", nil
+		}, &out)
+		if err != nil {
+			t.Fatalf("configureProviderInteractive(codex): %v", err)
+		}
+		saved := readConfigEnvFile()
+		if saved["BUCKLEY_CODEX_ENABLED"] != "1" || saved["BUCKLEY_CODEX_COMMAND"] != "/opt/bin/codex" {
+			t.Fatalf("saved codex config = %+v", saved)
+		}
+	})
 }

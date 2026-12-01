@@ -35,7 +35,16 @@ export default defineConfig({
           items: [
             { text: 'Running Goals', link: '/goals' },
             { text: 'Code Mode', link: '/code-mode' },
+            { text: 'Completion Guard', link: '/COMPLETION_GUARD' },
+            { text: 'Durable Execution', link: '/durable-execution' },
             { text: 'Troubleshooting', link: '/troubleshooting' }
+          ]
+        },
+        {
+          text: 'Architecture',
+          items: [
+            { text: 'Agent Architecture', link: '/agent-architecture' },
+            { text: 'Architecture Decisions', link: '/DECISIONS' }
           ]
         },
         {

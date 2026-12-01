@@ -22,7 +22,7 @@ import (
 	"m31labs.dev/gosx/server"
 )
 
-//go:embed styles.css
+//go:embed styles.css live.js
 var styles embed.FS
 
 const (
@@ -252,9 +252,14 @@ func NewHandler(backend Backend) http.Handler {
 			gosx.Attr("rel", "stylesheet"),
 			gosx.Attr("href", "/assets/mission-control.css"),
 		)))
+		ctx.AddHead(gosx.El("script", gosx.Attrs(
+			gosx.Attr("src", "/assets/mission-control.js"),
+			gosx.BoolAttr("defer"),
+		)))
 		return renderDocument(data)
 	})
 	app.Mount("/assets/mission-control.css", embeddedAsset("styles.css", "text/css; charset=utf-8"))
+	app.Mount("/assets/mission-control.js", embeddedAsset("live.js", "application/javascript; charset=utf-8"))
 	app.Mount(startActionPath, actionHandler(guard, func(ctx context.Context, r *http.Request, _ http.ResponseWriter, values url.Values) (string, error) {
 		id, err := backend.StartWork(ctx, r, StartWorkRequest{
 			Project:    values.Get("project"),
@@ -407,20 +412,22 @@ func renderMissionControl(data PageData) gosx.Node {
 	if data.Error != "" {
 		root = append(root, gosx.El("div", cls("notice notice-error shell-notice"), gosx.Text(data.Error)))
 	}
-	if data.Refresh {
-		root = append(root, gosx.El("meta", gosx.Attrs(gosx.Attr("http-equiv", "refresh"), gosx.Attr("content", "5"))))
-	}
 	root = append(root, gosx.El("div", cls("app-grid"), renderSidebar(data), renderDetail(data)))
-	return el("main", cls("app-shell"), root...)
+	shellAttrs := gosx.Attrs(
+		gosx.Attr("class", "app-shell"),
+		gosx.Attr("data-live-refresh", strconv.FormatBool(data.Refresh)),
+		gosx.Attr("data-refresh-interval", "5000"),
+	)
+	return el("main", shellAttrs, root...)
 }
 
 func renderSidebar(data PageData) gosx.Node {
 	sections := []gosx.Node{
-		renderSideSection("directories", "Directories", len(data.Workspaces), true, renderWorkspaces(data.Workspaces, data.Current)),
+		renderSideSection("directories", "Directories", len(data.Workspaces), true, "mc-sidebar-workspaces", renderWorkspaces(data.Workspaces, data.Current)),
 	}
 	sections = append(sections,
-		renderSideSection("agent-catalog", "Agent catalog", len(data.AgentSpecs), false, renderAgentSpecs(data.AgentSpecs)),
-		renderSideSection("agent-activity", "Agent activity", countAgentViews(data.AgentRuns), len(data.AgentRuns) > 0, renderAgentRuns(data.AgentRuns)),
+		renderSideSection("agent-catalog", "Agent catalog", len(data.AgentSpecs), false, "", renderAgentSpecs(data.AgentSpecs)),
+		renderSideSection("agent-activity", "Agent activity", countAgentViews(data.AgentRuns), len(data.AgentRuns) > 0, "mc-sidebar-agents", renderAgentRuns(data.AgentRuns)),
 	)
 	return gosx.El("aside", cls("sidebar"),
 		gosx.El("div", cls("sidebar-head"), gosx.El("div", cls("eyebrow"), gosx.Text("WORKSPACE OPERATIONS")), gosx.El("h2", gosx.Text("Work in motion")), gosx.El("p", cls("muted"), gosx.Text("Directories are the control plane. Runs, agents, and evidence stay attached to the worktree."))),
@@ -428,7 +435,7 @@ func renderSidebar(data PageData) gosx.Node {
 	)
 }
 
-func renderSideSection(id, label string, count int, narrowExpanded bool, body gosx.Node) gosx.Node {
+func renderSideSection(id, label string, count int, narrowExpanded bool, bodyID string, body gosx.Node) gosx.Node {
 	toggleID := "side-toggle-" + id
 	toggleAttrs := []any{
 		gosx.Attr("class", "side-section-toggle"),
@@ -437,6 +444,10 @@ func renderSideSection(id, label string, count int, narrowExpanded bool, body go
 	}
 	if narrowExpanded {
 		toggleAttrs = append(toggleAttrs, gosx.BoolAttr("checked"))
+	}
+	bodyAttrs := []any{gosx.Attr("class", "side-section-body")}
+	if bodyID != "" {
+		bodyAttrs = append(bodyAttrs, gosx.Attr("id", bodyID))
 	}
 	return gosx.El("section", cls("side-section"),
 		gosx.El("input", gosx.Attrs(toggleAttrs...)),
@@ -447,7 +458,7 @@ func renderSideSection(id, label string, count int, narrowExpanded bool, body go
 				gosx.El("span", gosx.Attrs(gosx.Attr("class", "section-chevron"), gosx.Attr("aria-hidden", "true")), gosx.Text("⌄")),
 			),
 		),
-		gosx.El("div", cls("side-section-body"), body),
+		gosx.El("div", gosx.Attrs(bodyAttrs...), body),
 	)
 }
 
@@ -574,7 +585,10 @@ func renderTranscript(data PageData) gosx.Node {
 		messages := make([]gosx.Node, 0, len(data.Messages))
 		for _, message := range data.Messages {
 			meta := strings.ToUpper(firstNonEmpty(message.Name, message.Role)) + " · " + message.Timestamp
-			body := []gosx.Node{gosx.El("div", cls("message-meta mono"), gosx.Text(meta)), gosx.El("div", cls("message-content"), gosx.Text(message.Content))}
+			body := []gosx.Node{
+				gosx.El("div", cls("message-meta mono"), gosx.Text(meta)),
+				el("div", cls("message-content"), renderMarkdownMessage(message.Content)...),
+			}
 			if message.Reasoning != "" {
 				body = append(body, gosx.El("details", cls("reasoning"), gosx.El("summary", gosx.Text("thinking trace")), gosx.El("pre", gosx.Text(message.Reasoning))))
 			}
@@ -585,7 +599,7 @@ func renderTranscript(data PageData) gosx.Node {
 		}
 		children = append(children, el("div", cls("transcript"), messages...))
 	}
-	return el("section", cls("panel transcript-panel"), children...)
+	return el("section", gosx.Attrs(gosx.Attr("id", "mc-transcript"), gosx.Attr("class", "panel transcript-panel")), children...)
 }
 
 func renderControls(data PageData) gosx.Node {
@@ -635,7 +649,7 @@ func renderEvidence(data PageData) gosx.Node {
 		),
 	}
 	columns = append(columns, el("div", cls("evidence-card"), telemetry...))
-	return el("section", cls("evidence-grid"), columns...)
+	return el("section", gosx.Attrs(gosx.Attr("id", "mc-evidence"), gosx.Attr("class", "evidence-grid")), columns...)
 }
 
 func renderStartForm(data PageData) gosx.Node {

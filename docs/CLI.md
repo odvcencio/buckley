@@ -18,7 +18,11 @@ buckley [FLAGS] [COMMAND] [ARGS...]
 | `--quiet` | `-q` | Suppress non-essential output (banners, tips) |
 | `--no-color` | | Disable colored output (also respects `NO_COLOR` env) |
 | `--tui` | | Force rich TUI interface (default when interactive) |
-| `--plain` | | Force plain scrollback mode (default when piped) |
+| `--plain` | | Read piped stdin as a non-interactive one-shot prompt (default when stdin is not a TTY; interactive TTY sessions without `-p` still launch the TUI) |
+| `--model <id>` | `-m` | Override the model for the chat or one-shot session (for example `codex/gpt-5.4-mini`) |
+| `--agent <path>` | | Load a `buckley.agent/v1` runtime profile for the session |
+| `--task-intent <intent>` | | One-shot completion contract: `unknown`, `read_only`, or `mutation` (`-p` or piped input only) |
+| `--tools <names>` | | Limit one-shot model tools (comma-separated, repeatable; approval rules and required protocol tools still apply) |
 | `--encoding <format>` | | Set serialization format: `json` or `toon` |
 | `--json` | | Shortcut for `--encoding json` |
 | `--code-mode` | | Offer audited, isolated `exec_program` for batched repository analysis |
@@ -38,18 +42,21 @@ buckley [FLAGS] [COMMAND] [ARGS...]
 
 ```bash
 buckley                    # Start interactive TUI
-buckley --plain            # Start in plain scrollback mode
+buckley -m codex/gpt-5.4   # Start TUI with a specific model override
 buckley -p "your prompt"   # One-shot mode: run prompt and exit
 ```
 
-**One-shot mode** (`-p`) executes a single prompt, prints the response, and exits. Useful for scripting:
+**One-shot mode** (`-p`) executes a single prompt, prints the response, and exits. Passing `--plain` (or piping stdin without a TTY) reads stdin and runs it through the same one-shot path; interactive TTY sessions without `-p` launch the TUI rather than a separate plain-scrollback REPL.
 
 ```bash
 # Generate a commit message
 buckley -p "Generate a commit message for the staged changes" --quiet
 
-# Pipe input
+# Pipe input for one-shot execution
 echo "Explain this error" | buckley --plain
+
+# Require code changes and verification with restricted tools
+buckley --task-intent mutation --tools read_file,edit_file,run_tests -p "Fix the failing parser test"
 ```
 
 ### Focused one-shot tasks
@@ -149,6 +156,10 @@ deliverable. Successful exit does not establish the factual quality of a spec.
 | --- | --- |
 | `Enter` | Send the current prompt |
 | `Shift+Enter` | Insert a newline without sending |
+| `Ctrl+P` | Open the command palette |
+| `Ctrl+F` | Search conversation transcript |
+| `Ctrl+B` / `Ctrl+Shift+B` | Toggle navigator / activity inspector panels |
+| `Alt+M` / `Alt+R` | Cycle reasoning variant / recent models |
 | `Alt+C` | Copy the latest code block |
 
 Fenced code blocks use Tree-sitter syntax highlighting when Buckley has a
@@ -245,21 +256,44 @@ is not an execution attestation, the export is not an atomic database snapshot,
 and the exporter version is not the historical harness identity that ran the
 experiment.
 
-### ralph
+### eval
 
-Run Ralph autonomous sessions for long-running tasks.
+Run project chat evaluation scenarios and inspect historical eval runs.
 
 ```bash
-buckley ralph --prompt "Audit the repo for flaky tests" --timeout 45m
-buckley ralph --prompt-file ./prompt.txt --dir /path/to/worktree
+buckley eval list
+buckley eval init
+buckley eval run [scenario]
+buckley eval runs
+buckley eval show <run-id>
 ```
 
-**Session management:**
+### goal
+
+Record, execute, and inspect durable goals backed by the run ledger.
+
 ```bash
-buckley ralph list
-buckley ralph control --status
-buckley ralph control --set backends.buckley.enabled=false
+buckley goal start "<objective>"
+buckley goal run <goal-id>
+buckley goal status <goal-id>
+buckley goal report <goal-id>
+buckley goal list
 ```
+
+### review
+
+Review local repository changes against one immutable snapshot of the selected scope.
+
+```bash
+buckley review                            # review current worktree/branch changes
+buckley review --scope worktree           # review uncommitted changes
+buckley review --scope branch             # review branch diff against base
+buckley review --project                  # advisory repository-wide assessment
+buckley review --depth balanced           # map-then-falsify with verification
+buckley review --model codex/auto         # route through Codex auto selector
+```
+
+Use `--include-untracked <path>` to explicitly include safe untracked files when needed. `--project` is advisory-only and cannot issue an approval verdict.
 
 ### commit
 
@@ -1361,6 +1395,144 @@ buckley agent-server \
   --acp-ca-file ./acp-ca.pem \
   --acp-client-cert ./acp-client.pem \
   --acp-client-key ./acp-client-key.pem
+```
+
+### agent
+
+Discover, validate, inspect, and invoke filesystem-first `buckley.agent/v1` profiles and subagents.
+
+```bash
+buckley agent init [path]
+buckley agent list
+buckley agent check [--project|path]
+buckley agent show [--project|path]
+buckley agent info [--project|path]
+buckley agent subagents [--project|path]
+buckley agent run [--project|--dry-run|--no-tools] <subagent>
+```
+
+### acp
+
+Start the Agent Client Protocol (ACP) stdio agent for editor integrations (Zed, JetBrains, Neovim).
+
+```bash
+buckley acp [--workdir dir] [--log file]
+```
+
+### lsp
+
+Start the LSP stdio bridge server, optionally connecting to an ACP coordinator over plaintext or TLS/mTLS.
+
+```bash
+buckley lsp [--coordinator host:port] [--agent-id id] [--timeout 30s]
+buckley lsp --coordinator acp.example.com:9090 --tls --tls-ca-file ./ca.pem
+```
+
+### attach
+
+Join a running local session over loopback gRPC. Omit the session ID to list active attachable sessions.
+
+```bash
+buckley attach
+buckley attach <session-id>
+buckley attach <session-id> --tui
+```
+
+### doctor
+
+Create, run, or inspect chat health checks and diagnostic runs.
+
+```bash
+buckley doctor chat init
+buckley doctor chat
+buckley doctor chat runs
+buckley doctor chat -project
+```
+
+### hunt
+
+Scan a repository for concrete improvement suggestions and code quality hotspots.
+
+```bash
+buckley hunt [--dir path]
+```
+
+### dream
+
+Analyze repository structure and architecture, identify gaps, generate improvement ideas, or print a prioritized improvement plan summary.
+
+```bash
+buckley dream [--dir path]
+buckley dream --ideas
+buckley dream --plan
+```
+
+### info
+
+Inspect the resolved Buckley harness configuration, active providers, and runtime capabilities.
+
+```bash
+buckley info
+buckley info --json
+```
+
+### rules
+
+Inspect, validate, and evaluate Arbiter `.arb` rule domains and fact contracts.
+
+```bash
+buckley rules list
+buckley rules check <file.arb>
+buckley rules eval <domain> <facts.json>
+buckley rules facts [domain]
+```
+
+### skills
+
+Create, list, and inspect workflow skills.
+
+```bash
+buckley skills init <name>
+buckley skills list
+buckley skills show <name>
+```
+
+### trust
+
+Inspect or update project trust decisions for the current repository.
+
+```bash
+buckley trust status
+buckley trust allow
+buckley trust deny
+buckley trust reset
+```
+
+### db
+
+Manage the local SQLite state database safely.
+
+```bash
+buckley db backup --out ./buckley.db.bak
+buckley db restore --in ./buckley.db.bak --force
+buckley db cleanup [--dry-run]
+```
+
+### session
+
+Export recorded session transcripts to JSON or Markdown.
+
+```bash
+buckley session export <session-id> --format markdown
+buckley session export <session-id> --format json
+```
+
+### models
+
+Refresh cached model capability and pricing metadata from `models.dev`.
+
+```bash
+buckley models refresh [--dry-run]
 ```
 
 ## Interactive Commands

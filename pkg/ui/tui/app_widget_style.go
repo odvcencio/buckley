@@ -1,12 +1,34 @@
 package tui
 
 import (
+	"os"
+
 	"m31labs.dev/fluffyui/backend"
 	"m31labs.dev/fluffyui/compositor"
 	"m31labs.dev/fluffyui/theme"
 )
 
+func noColorEnabled() bool {
+	return os.Getenv("NO_COLOR") != ""
+}
+
+func resolveBuckleyTheme(explicit *theme.Theme, highContrast, noColor bool) *theme.Theme {
+	if noColor || noColorEnabled() {
+		return monochromeBuckleyTheme()
+	}
+	if explicit != nil {
+		return explicit
+	}
+	if highContrast {
+		return highContrastBuckleyTheme()
+	}
+	return defaultBuckleyTheme()
+}
+
 func defaultBuckleyTheme() *theme.Theme {
+	if noColorEnabled() {
+		return monochromeBuckleyTheme()
+	}
 	th := theme.DefaultTheme()
 	style := compositor.DefaultStyle
 	th.Background = style().WithBG(compositor.RGB(10, 12, 15))
@@ -41,6 +63,82 @@ func defaultBuckleyTheme() *theme.Theme {
 	th.ModeSearch = th.Warning.WithBold(true)
 	th.Logo = th.AccentGlow
 	th.Spinner = th.Accent
+	return th
+}
+
+func highContrastBuckleyTheme() *theme.Theme {
+	th := theme.DefaultTheme()
+	style := compositor.DefaultStyle
+	th.Background = style().WithBG(compositor.RGB(0, 0, 0))
+	th.Surface = style().WithBG(compositor.RGB(0, 0, 0))
+	th.SurfaceRaised = style().WithBG(compositor.RGB(18, 18, 18))
+	th.SurfaceDim = style().WithBG(compositor.RGB(0, 0, 0))
+	th.TextPrimary = style().WithFG(compositor.RGB(255, 255, 255))
+	th.TextSecondary = style().WithFG(compositor.RGB(230, 230, 230))
+	th.TextMuted = style().WithFG(compositor.RGB(190, 190, 190))
+	th.TextInverse = style().WithFG(compositor.RGB(0, 0, 0))
+	th.Accent = style().WithFG(compositor.RGB(0, 255, 255)).WithBold(true)
+	th.AccentDim = style().WithFG(compositor.RGB(0, 200, 200))
+	th.AccentGlow = style().WithFG(compositor.RGB(255, 255, 0)).WithBold(true)
+	th.Success = style().WithFG(compositor.RGB(0, 255, 128)).WithBold(true)
+	th.Warning = style().WithFG(compositor.RGB(255, 255, 0)).WithBold(true)
+	th.Error = style().WithFG(compositor.RGB(255, 85, 85)).WithBold(true)
+	th.Info = style().WithFG(compositor.RGB(0, 255, 255)).WithBold(true)
+	th.User = th.Info
+	th.Assistant = th.TextPrimary
+	th.System = th.TextSecondary.WithItalic(true)
+	th.Tool = style().WithFG(compositor.RGB(255, 128, 255)).WithBold(true)
+	th.Thinking = th.TextMuted.WithItalic(true)
+	th.Border = style().WithFG(compositor.RGB(220, 220, 220))
+	th.BorderFocus = th.Accent
+	th.Selection = style().WithBG(compositor.RGB(0, 120, 215)).WithFG(compositor.RGB(255, 255, 255)).WithBold(true)
+	th.SearchMatch = style().WithBG(compositor.RGB(255, 255, 0)).WithFG(compositor.RGB(0, 0, 0)).WithBold(true)
+	th.Scrollbar = th.Border
+	th.ScrollThumb = th.TextPrimary
+	th.ModeNormal = th.TextPrimary
+	th.ModeShell = th.Success
+	th.ModeEnv = th.Info
+	th.ModeSearch = th.Warning
+	th.Logo = th.AccentGlow
+	th.Spinner = th.Accent
+	return th
+}
+
+func monochromeBuckleyTheme() *theme.Theme {
+	th := theme.DefaultTheme()
+	base := compositor.DefaultStyle()
+	th.Background = base
+	th.Surface = base
+	th.SurfaceRaised = base
+	th.SurfaceDim = base
+	th.TextPrimary = base
+	th.TextSecondary = base
+	th.TextMuted = base.WithDim(true)
+	th.TextInverse = base.WithBold(true)
+	th.Accent = base.WithBold(true)
+	th.AccentDim = base.WithDim(true)
+	th.AccentGlow = base.WithBold(true).WithUnderline(true)
+	th.Success = base.WithBold(true)
+	th.Warning = base.WithBold(true)
+	th.Error = base.WithBold(true).WithUnderline(true)
+	th.Info = base.WithBold(true)
+	th.User = base.WithBold(true)
+	th.Assistant = base
+	th.System = base.WithItalic(true)
+	th.Tool = base.WithUnderline(true)
+	th.Thinking = base.WithDim(true).WithItalic(true)
+	th.Border = base
+	th.BorderFocus = base.WithBold(true)
+	th.Selection = base.WithBold(true).WithUnderline(true)
+	th.SearchMatch = base.WithBold(true).WithUnderline(true)
+	th.Scrollbar = base.WithDim(true)
+	th.ScrollThumb = base.WithBold(true)
+	th.ModeNormal = base
+	th.ModeShell = base.WithBold(true)
+	th.ModeEnv = base.WithBold(true)
+	th.ModeSearch = base.WithBold(true)
+	th.Logo = base.WithBold(true)
+	th.Spinner = base.WithBold(true)
 	return th
 }
 

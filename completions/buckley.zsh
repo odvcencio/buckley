@@ -14,15 +14,39 @@ _buckley() {
     commands=(
         'plan:Create a new feature plan'
         'execute:Execute a plan or resume execution'
-        'resume:Resume a saved plan'
-        'remote:Connect to a remote Buckley session'
-        'batch:Run in batch processing mode'
-        'git-webhook:Handle git webhook events'
         'execute-task:Execute a single task (for batch workers)'
-        'serve:Start local IPC/WebSocket server'
-        'migrate:Run database migrations'
+        'commit:Generate and create a structured commit'
+        'pr:Generate and create or merge a pull request'
+        'review:Review local changes with repository context'
+        'review-pr:Review a GitHub pull request'
+        'buckbot:Run Buckley review agent'
+        'experiment:Run and compare model experiments'
+        'eval:Run project chat evaluation scenarios'
+        'serve:Start local HTTP/WebSocket IPC server'
+        'attach:Join a running local session over loopback gRPC'
+        'goal:Record, run, and inspect durable goals'
+        'remote:Manage remote Buckley sessions'
+        'batch:Run batch processing commands'
+        'git-webhook:Listen for git webhook events'
+        'agent:Manage and run project agent profiles'
+        'agent-server:Start HTTP proxy for ACP editor workflows'
+        'lsp:Start LSP bridge server on stdio'
+        'acp:Start ACP agent on stdio'
+        'hunt:Scan codebase for improvement suggestions'
+        'dream:Analyze architecture, gaps, ideas, and plans'
+        'info:Inspect resolved harness configuration'
+        'skills:Create, list, or inspect workflow skills'
+        'config:Manage Buckley configuration'
+        'trust:Inspect or update project trust'
+        'doctor:Run chat health checks and diagnostics'
+        'completion:Generate shell completion scripts'
         'worktree:Manage git worktrees'
-        'agent-server:Start the agent server'
+        'rules:Inspect and evaluate Arbiter rule domains'
+        'migrate:Apply database migrations'
+        'db:Backup, restore, or clean up SQLite state'
+        'resume:Resume a previous session'
+        'session:Export session transcripts'
+        'models:Refresh model capability metadata'
     )
 
     global_flags=(
@@ -30,9 +54,21 @@ _buckley() {
         '-v[Show version]::'
         '--help[Show help]::'
         '-h[Show help]::'
-        '--plain[Use plain scrollback mode]::'
-        '--no-tui[Use plain scrollback mode]::'
-        '--tui[Use rich Bubble Tea TUI interface]::'
+        '-p[Run prompt in one-shot mode]:prompt:'
+        '-c[Use custom config file]:file:_files'
+        '--config[Use custom config file]:file:_files'
+        '-q[Suppress non-essential output]::'
+        '--quiet[Suppress non-essential output]::'
+        '--no-color[Disable colored output]::'
+        '--plain[Read piped stdin for one-shot execution]::'
+        '--no-tui[Disable rich TUI mode for piped input]::'
+        '--tui[Use rich TUI interface]::'
+        '--code-mode[Offer audited exec_program for batched analysis]::'
+        '--agent[Load a runtime agent profile]:file:_files'
+        '-m[Override execution model]:model:'
+        '--model[Override execution model]:model:'
+        '--task-intent[One-shot completion contract]:intent:(unknown read_only mutation)'
+        '--tools[Limit one-shot model tools]:tools:'
         '--encoding[Override serialization format]:format:(json toon)'
         '--json[Shortcut for --encoding json]::'
     )
@@ -52,6 +88,8 @@ _buckley() {
                 serve)
                     _arguments \
                         '--bind[Bind address]:address:' \
+                        '--browser[Enable embedded Mission Control UI]::' \
+                        '--require-token[Require authentication token]::' \
                         '--basic-auth-user[Basic auth username]:username:' \
                         '--basic-auth-pass[Basic auth password]:password:'
                     ;;
@@ -59,13 +97,18 @@ _buckley() {
                     local -a remote_cmds
                     remote_cmds=(
                         'attach:Attach to a remote session'
+                        'sessions:List active remote sessions'
+                        'tokens:Manage remote API tokens'
+                        'login:Authenticate via browser ticket flow'
+                        'console:Open interactive console on a remote session'
                     )
                     _describe -t remote-commands 'remote commands' remote_cmds
 
                     if [[ $words[2] == "attach" ]]; then
                         _arguments \
                             '--url[Remote host URL]:url:' \
-                            '--session[Session ID]:session:'
+                            '--session[Session ID]:session:' \
+                            '--token[Authentication token]:token:'
                     fi
                     ;;
                 execute-task)
@@ -87,6 +130,23 @@ _buckley() {
                         _arguments \
                             '--container[Enable container support]::'
                     fi
+                    ;;
+                lsp)
+                    _arguments \
+                        '--coordinator[ACP coordinator address]:address:' \
+                        '--agent-id[Agent ID for ACP registration]:id:' \
+                        '--timeout[Coordinator connection timeout]:duration:' \
+                        '--tls[Use TLS for coordinator connection]::' \
+                        '--tls-ca-file[PEM CA bundle for TLS]:file:_files' \
+                        '--tls-client-cert[PEM client certificate for mTLS]:file:_files' \
+                        '--tls-client-key[PEM client private key for mTLS]:file:_files' \
+                        '--tls-server-name[Override TLS server name]:name:'
+                    ;;
+                dream)
+                    _arguments \
+                        '--dir[Root directory to analyze]:dir:_files -/' \
+                        '--ideas[Generate improvement ideas]::' \
+                        '--plan[Generate prioritized improvement plan summary]::'
                     ;;
                 *)
                     _arguments $global_flags

@@ -103,7 +103,25 @@ h1, h2, .brand, .eyebrow, .button { font-family: "Space Grotesk", Inter, ui-sans
 .message-tool { border-left-color: var(--warning); }
 .message-system { border-left-color: var(--muted); }
 .message-meta { color: var(--muted); font-size: .63rem; letter-spacing: .04em; }
-.message-content { color: var(--text-secondary); font-size: .86rem; line-height: 1.65; margin-top: 7px; white-space: pre-wrap; word-break: break-word; }
+.message-content { color: var(--text-secondary); font-size: .86rem; line-height: 1.65; margin-top: 7px; word-break: break-word; }
+.message-content > :first-child { margin-top: 0; }
+.message-content > :last-child { margin-bottom: 0; }
+.message-content .md-paragraph, .message-content .md-plain { margin: 0 0 .65em; white-space: pre-wrap; }
+.message-content .md-heading { color: var(--text); font-size: .94rem; font-weight: 700; margin: .85em 0 .4em; }
+.message-content .md-inline-code { background: rgba(7, 20, 23, .85); border: 1px solid var(--border-soft); border-radius: 4px; color: var(--accent-strong); font-size: .78rem; padding: 1px 5px; }
+.message-content .md-code-block { background: rgba(7, 20, 23, .88); border: 1px solid var(--border-soft); border-radius: 7px; margin: .7em 0; overflow: hidden; }
+.message-content .md-code-lang { background: rgba(16, 40, 43, .85); border-bottom: 1px solid var(--border-soft); color: var(--muted); font-size: .64rem; letter-spacing: .06em; padding: 4px 10px; text-transform: uppercase; }
+.message-content .md-code { color: var(--text); font-size: .76rem; line-height: 1.55; margin: 0; overflow-x: auto; padding: 10px 12px; white-space: pre; }
+.message-content .md-quote { border-left: 2px solid var(--accent); color: var(--muted); margin: .65em 0; padding: 2px 0 2px 12px; }
+.message-content .md-callout-title { color: var(--accent-strong); font-size: .7rem; font-weight: 700; letter-spacing: .08em; margin-bottom: 4px; }
+.message-content .md-list { margin: .55em 0; padding-left: 1.35em; }
+.message-content .md-list-item { margin: .25em 0; }
+.message-content .md-link { color: var(--accent-strong); text-decoration: underline; text-underline-offset: 2px; }
+.message-content .md-table-wrap { margin: .65em 0; overflow-x: auto; }
+.message-content .md-table { border-collapse: collapse; font-size: .76rem; width: 100%; }
+.message-content .md-table th, .message-content .md-table td { border: 1px solid var(--border-soft); padding: 6px 8px; text-align: left; }
+.message-content .md-table th { background: rgba(16, 40, 43, .75); color: var(--text); }
+.message-content .md-hr { border: 0; border-top: 1px solid var(--border-soft); margin: .8em 0; }
 .reasoning { margin-top: 10px; }
 .reasoning summary { color: var(--accent); cursor: pointer; font-size: .72rem; }
 .reasoning pre { background: rgba(7, 20, 23, .72); color: var(--muted); font-size: .7rem; line-height: 1.5; margin: 8px 0 0; max-height: 250px; overflow: auto; padding: 10px; white-space: pre-wrap; }

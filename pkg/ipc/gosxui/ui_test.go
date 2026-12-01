@@ -444,3 +444,115 @@ func TestMissionControlCSSKeepsNarrowAgentSectionsReachable(t *testing.T) {
 		t.Fatal("narrow CSS still removes the agent sections")
 	}
 }
+
+func TestNewHandler_NonDestructiveRefreshReplacesMetaRefresh(t *testing.T) {
+	backend := &testBackend{data: PageData{
+		Authenticated: true,
+		PrincipalName: "operator",
+		Scope:         "operator",
+		CanWrite:      true,
+		Refresh:       true,
+		Current:       &SessionView{ID: "run-live", Project: "/tmp/repo", Status: "active"},
+	}}
+	handler := NewHandler(backend)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/?session=run-live", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(strings.ToLower(body), `http-equiv="refresh"`) {
+		t.Fatal("page must not emit destructive <meta http-equiv=\"refresh\">")
+	}
+
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("parse rendered document: %v", err)
+	}
+	shell := doc.Find("main.app-shell")
+	if got, _ := shell.Attr("data-live-refresh"); got != "true" {
+		t.Fatalf("data-live-refresh = %q, want true", got)
+	}
+	for _, id := range []string{"#mc-transcript", "#mc-evidence", "#mc-sidebar-workspaces", "#mc-sidebar-agents"} {
+		if doc.Find(id).Length() != 1 {
+			t.Fatalf("expected exactly one live region %s, got %d", id, doc.Find(id).Length())
+		}
+	}
+	if doc.Find(`script[src="/assets/mission-control.js"]`).Length() != 1 {
+		t.Fatal("expected deferred /assets/mission-control.js script tag")
+	}
+
+	js := httptest.NewRecorder()
+	handler.ServeHTTP(js, httptest.NewRequest(http.MethodGet, "http://localhost/assets/mission-control.js", nil))
+	if js.Code != http.StatusOK || !strings.Contains(js.Body.String(), "mc-transcript") {
+		t.Fatalf("JS asset status=%d body=%q", js.Code, js.Body.String())
+	}
+}
+
+func TestNewHandler_RendersMarkdownAndEscapesUnsafeHTML(t *testing.T) {
+	mdContent := strings.Join([]string{
+		"## Summary",
+		"",
+		"Use **structured** `mdpp` rendering with [safe link](https://example.com) and [bad link](javascript:alert(1)).",
+		"",
+		"```go",
+		"fmt.Println(\"<script>alert(1)</script>\")",
+		"```",
+		"",
+		"- first item",
+		"- second item",
+		"",
+		"<script>alert('xss')</script>",
+	}, "\n")
+
+	backend := &testBackend{data: PageData{
+		Authenticated: true,
+		PrincipalName: "operator",
+		Scope:         "operator",
+		CanWrite:      true,
+		Current:       &SessionView{ID: "run-md", Project: "/tmp/repo", Status: "idle"},
+		Messages:      []MessageView{{Role: "assistant", Content: mdContent}},
+	}}
+	handler := NewHandler(backend)
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/?session=run-md", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>alert") {
+		t.Fatalf("raw script tag was not escaped: %s", body)
+	}
+
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("parse rendered document: %v", err)
+	}
+	content := doc.Find(".message-content").First()
+	if content.Find("h4.md-heading").Text() != "Summary" {
+		t.Fatalf("expected heading 'Summary', got %q", content.Find("h4.md-heading").Text())
+	}
+	if content.Find("strong").Text() != "structured" {
+		t.Fatalf("expected bold 'structured', got %q", content.Find("strong").Text())
+	}
+	if content.Find("code.md-inline-code").Text() != "mdpp" {
+		t.Fatalf("expected inline code 'mdpp', got %q", content.Find("code.md-inline-code").Text())
+	}
+	if content.Find(".md-code-lang").Text() != "go" {
+		t.Fatalf("expected code language badge 'go', got %q", content.Find(".md-code-lang").Text())
+	}
+	if !strings.Contains(content.Find("pre.md-code code.language-go").Text(), `fmt.Println("<script>alert(1)</script>")`) {
+		t.Fatalf("expected fenced code content, got %q", content.Find("pre.md-code code").Text())
+	}
+	if content.Find("ul.md-list li").Length() != 2 {
+		t.Fatalf("expected 2 list items, got %d", content.Find("ul.md-list li").Length())
+	}
+	if href, _ := content.Find("a.md-link").Attr("href"); href != "https://example.com" {
+		t.Fatalf("expected safe link href https://example.com, got %q", href)
+	}
+	if content.Find(`a[href^="javascript:"]`).Length() != 0 {
+		t.Fatal("unsafe javascript: link should not render as anchor")
+	}
+}

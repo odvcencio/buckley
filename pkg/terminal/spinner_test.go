@@ -248,3 +248,42 @@ func TestSpinner_PlainOnAFileThatIsNotATerminal(t *testing.T) {
 		t.Errorf("StopWithMessage wrote %q", message)
 	}
 }
+
+func TestSpinnerNoColor_EnvAndSetterStripANSI(t *testing.T) {
+	t.Run("NO_COLOR env", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "1")
+		SetNoColor(false)
+		var buf bytes.Buffer
+		s := NewSpinnerWithOutput(&buf, "Working")
+		s.Start()
+		time.Sleep(100 * time.Millisecond)
+		s.StopWithSuccess("Finished")
+
+		got := buf.String()
+		if strings.Contains(got, "\x1b[") {
+			t.Fatalf("expected no ANSI escape sequences with NO_COLOR, got %q", got)
+		}
+		if !strings.Contains(got, "✓ Finished") {
+			t.Fatalf("expected plain success output, got %q", got)
+		}
+	})
+
+	t.Run("spinner SetNoColor", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		SetNoColor(false)
+		var buf bytes.Buffer
+		s := NewSpinnerWithOutput(&buf, "Working")
+		s.SetNoColor(true)
+		s.Start()
+		time.Sleep(100 * time.Millisecond)
+		s.StopWithError("Failed")
+
+		got := buf.String()
+		if strings.Contains(got, "\x1b[") {
+			t.Fatalf("expected no ANSI escape sequences with SetNoColor(true), got %q", got)
+		}
+		if !strings.Contains(got, "✗ Failed") {
+			t.Fatalf("expected plain error output, got %q", got)
+		}
+	})
+}

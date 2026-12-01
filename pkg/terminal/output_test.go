@@ -277,3 +277,68 @@ func TestMenuReturnsQuitOnEndOfInput(t *testing.T) {
 		t.Fatalf("Menu at EOF = %q, want q so callers stop instead of looping", got)
 	}
 }
+
+func TestWriterNoColor_EnvAndSetterStripANSI(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, w *Writer)
+	}{
+		{
+			name: "NO_COLOR env",
+			setup: func(t *testing.T, _ *Writer) {
+				t.Setenv("NO_COLOR", "1")
+				SetNoColor(false)
+			},
+		},
+		{
+			name: "package SetNoColor",
+			setup: func(t *testing.T, _ *Writer) {
+				t.Setenv("NO_COLOR", "")
+				SetNoColor(true)
+				t.Cleanup(func() { SetNoColor(false) })
+			},
+		},
+		{
+			name: "writer SetNoColor",
+			setup: func(t *testing.T, w *Writer) {
+				t.Setenv("NO_COLOR", "")
+				SetNoColor(false)
+				w.SetNoColor(true)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w := NewWithOutput(&buf)
+			tc.setup(t, w)
+
+			w.Error("boom")
+			w.Warn("careful")
+			w.Success("ok")
+			w.Info("note")
+			w.Dim("subtle")
+			w.Bold("strong")
+			w.Header("Section")
+			w.Code("x := 1")
+			w.Newline()
+			w.Divider()
+			w.Box("Title", "Body")
+			w.CommitMessage("feat: clean output\n\ndetails")
+			if err := w.Markdown("# Heading\n\nSome **bold** and `code` text.\n\n```go\nfmt.Println(1)\n```"); err != nil {
+				t.Fatalf("Markdown: %v", err)
+			}
+
+			got := buf.String()
+			if strings.Contains(got, "\x1b[") {
+				t.Fatalf("expected no ANSI escape sequences in no-color mode, got %q", got)
+			}
+			for _, want := range []string{"error: boom", "warning: careful", "✓ ok", "Section", "COMMIT", "Heading", "fmt.Println(1)"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("no-color output missing %q: %q", want, got)
+				}
+			}
+		})
+	}
+}

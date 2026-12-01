@@ -40,15 +40,32 @@ func (a *WidgetApp) expireCtrlCArm(now time.Time) {
 	}
 }
 
+func (a *WidgetApp) hasPendingStreamWork() bool {
+	return a.coalescer != nil && a.coalescer.HasPending()
+}
+
+func (a *WidgetApp) hasActiveAnimations() bool {
+	return a.processActive || a.hasPendingStreamWork()
+}
+
+func (a *WidgetApp) processTickInterval() time.Duration {
+	if a.reduceAnimation {
+		return time.Second
+	}
+	return processStatusTick
+}
+
 func (a *WidgetApp) tickProcessStatus(now time.Time) bool {
 	if !a.processActive {
 		return false
 	}
-	if !a.processLastTick.IsZero() && now.Sub(a.processLastTick) < processStatusTick {
+	if !a.processLastTick.IsZero() && now.Sub(a.processLastTick) < a.processTickInterval() {
 		return false
 	}
 	a.statusBar.SetStatus(a.formatProcessStatus(now))
-	a.processFrame = (a.processFrame + 1) % len(processSpinnerFrames)
+	if !a.reduceAnimation {
+		a.processFrame = (a.processFrame + 1) % len(processSpinnerFrames)
+	}
 	a.processLastTick = now
 	return true
 }
@@ -57,8 +74,17 @@ func (a *WidgetApp) tickCursorPulse(now time.Time) bool {
 	if !a.inputArea.IsFocused() {
 		return false
 	}
+	if a.reduceAnimation || !a.hasActiveAnimations() {
+		style := a.staticCursorStyle()
+		if style == a.cursorStyle {
+			return false
+		}
+		a.cursorStyle = style
+		a.inputArea.SetCursorStyle(style)
+		return true
+	}
 	a.ensureCursorPulseConfig(now)
-	if now.Sub(a.cursorPulseLast) < a.cursorPulseInterval {
+	if !a.cursorPulseLast.IsZero() && now.Sub(a.cursorPulseLast) < a.cursorPulseInterval {
 		return false
 	}
 
@@ -85,6 +111,14 @@ func (a *WidgetApp) ensureCursorPulseConfig(now time.Time) {
 }
 
 func (a *WidgetApp) initSoftCursor() {
+	if a.noColor {
+		a.cursorBGHigh = backend.ColorDefault
+		a.cursorBGLow = backend.ColorDefault
+		a.cursorFG = backend.ColorDefault
+		a.cursorStyle = a.staticCursorStyle()
+		a.inputArea.SetCursorStyle(a.cursorStyle)
+		return
+	}
 	accent := themeToBackendStyle(a.theme.Accent).FG()
 	accentDim := themeToBackendStyle(a.theme.AccentDim).FG()
 	surface := themeToBackendStyle(a.theme.SurfaceRaised).BG()
@@ -93,8 +127,15 @@ func (a *WidgetApp) initSoftCursor() {
 	a.cursorBGHigh = accent
 	a.cursorBGLow = blendColor(surface, accentDim, 0.35)
 	a.cursorFG = textInverse
-	a.cursorStyle = a.cursorStyleForPhase(0.2)
+	a.cursorStyle = a.staticCursorStyle()
 	a.inputArea.SetCursorStyle(a.cursorStyle)
+}
+
+func (a *WidgetApp) staticCursorStyle() backend.Style {
+	if a.noColor {
+		return backend.DefaultStyle().Reverse(true)
+	}
+	return a.cursorStyleForPhase(0.85)
 }
 
 func (a *WidgetApp) cursorPhase(now time.Time) float64 {
@@ -107,6 +148,9 @@ func (a *WidgetApp) cursorPhase(now time.Time) float64 {
 }
 
 func (a *WidgetApp) cursorStyleForPhase(phase float64) backend.Style {
+	if a.noColor {
+		return backend.DefaultStyle().Reverse(true)
+	}
 	bg := blendColor(a.cursorBGLow, a.cursorBGHigh, phase)
 	style := backend.DefaultStyle().Foreground(a.cursorFG).Background(bg)
 	if phase < 0.35 {
@@ -141,7 +185,10 @@ func (a *WidgetApp) formatProcessStatus(now time.Time) string {
 	if a.processStarted.IsZero() {
 		a.processStarted = now
 	}
-	frame := processSpinnerFrames[a.processFrame%len(processSpinnerFrames)]
+	frame := "*"
+	if !a.reduceAnimation {
+		frame = processSpinnerFrames[a.processFrame%len(processSpinnerFrames)]
+	}
 	return fmt.Sprintf("%s %s (%s)", frame, text, formatProcessElapsed(now.Sub(a.processStarted)))
 }
 
