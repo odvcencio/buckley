@@ -107,7 +107,9 @@ func NewPermissionMiddleware(gate *PermissionGate) Middleware {
 			if len(reqs) == 0 {
 				return next(ctx)
 			}
-			req.AllowAgentHarness = gate.AllowAgentHarness
+			for i := range reqs {
+				reqs[i].AllowAgentHarness = gate.AllowAgentHarness
+			}
 
 			req := reqs[0]
 			var dec policy.PermissionDecision
