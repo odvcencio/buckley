@@ -26,6 +26,10 @@ var DefaultDiscoveryTools = []string{
 	"compact_context",
 }
 
+// DefaultMaxDiscoveredTools caps the number of non-core tools kept exposed in
+// the dynamic discovery working set via LRU eviction.
+const DefaultMaxDiscoveredTools = 24
+
 // EnableDynamicDiscovery limits model-visible schemas to a working set. It is
 // safe to call before plugins are loaded because discovery reads the registry
 // at execution time.
@@ -38,8 +42,12 @@ func (r *Registry) EnableDynamicDiscovery(core []string) {
 	}
 	r.mu.Lock()
 	r.discoveryEnabled = true
+	if r.discoveryMax <= 0 {
+		r.discoveryMax = DefaultMaxDiscoveredTools
+	}
 	r.discoveryCore = make(map[string]struct{}, len(core)+1)
 	r.discoveryExposed = make(map[string]struct{}, len(core)+1)
+	r.discoveryOrder = nil
 	for _, name := range core {
 		if name = strings.TrimSpace(name); name != "" {
 			r.discoveryCore[name] = struct{}{}
@@ -50,6 +58,21 @@ func (r *Registry) EnableDynamicDiscovery(core []string) {
 	r.discoveryExposed["discover_tools"] = struct{}{}
 	r.tools["discover_tools"] = &DiscoveryTool{registry: r}
 	r.mu.Unlock()
+}
+
+// SetMaxDiscoveredTools configures the LRU cap on dynamically discovered
+// non-core tools. Values <= 0 reset to DefaultMaxDiscoveredTools.
+func (r *Registry) SetMaxDiscoveredTools(limit int) {
+	if r == nil {
+		return
+	}
+	if limit <= 0 {
+		limit = DefaultMaxDiscoveredTools
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.discoveryMax = limit
+	r.evictDiscoveredLocked()
 }
 
 func (r *Registry) filterDiscoveredToolNames(governed []string) []string {
@@ -81,13 +104,49 @@ func (r *Registry) SetDiscoveredTools(names ...string) {
 	if !r.discoveryEnabled {
 		return
 	}
-	r.discoveryExposed = make(map[string]struct{}, len(r.discoveryCore)+len(names))
+	if r.discoveryMax <= 0 {
+		r.discoveryMax = DefaultMaxDiscoveredTools
+	}
+	if r.discoveryExposed == nil {
+		r.discoveryExposed = make(map[string]struct{}, len(r.discoveryCore)+len(names))
+	}
 	for name := range r.discoveryCore {
 		r.discoveryExposed[name] = struct{}{}
 	}
 	for _, name := range names {
-		if _, ok := r.tools[name]; ok {
-			r.discoveryExposed[name] = struct{}{}
+		if _, ok := r.tools[name]; !ok {
+			continue
+		}
+		r.discoveryExposed[name] = struct{}{}
+		if _, isCore := r.discoveryCore[name]; isCore {
+			continue
+		}
+		r.touchDiscoveredLocked(name)
+	}
+	r.evictDiscoveredLocked()
+}
+
+func (r *Registry) touchDiscoveredLocked(name string) {
+	for i, existing := range r.discoveryOrder {
+		if existing == name {
+			copy(r.discoveryOrder[i:], r.discoveryOrder[i+1:])
+			r.discoveryOrder[len(r.discoveryOrder)-1] = name
+			return
+		}
+	}
+	r.discoveryOrder = append(r.discoveryOrder, name)
+}
+
+func (r *Registry) evictDiscoveredLocked() {
+	limit := r.discoveryMax
+	if limit <= 0 {
+		limit = DefaultMaxDiscoveredTools
+	}
+	for len(r.discoveryOrder) > limit {
+		evicted := r.discoveryOrder[0]
+		r.discoveryOrder = r.discoveryOrder[1:]
+		if _, isCore := r.discoveryCore[evicted]; !isCore {
+			delete(r.discoveryExposed, evicted)
 		}
 	}
 }

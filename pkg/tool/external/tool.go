@@ -15,13 +15,18 @@ import (
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
+// DefaultMaxOutputBytes bounds stdout and stderr captured from an external tool
+// process when SetMaxOutputBytes is not configured.
+const DefaultMaxOutputBytes = 1 << 20
+
 // ExternalTool wraps an external executable as a Tool
 type ExternalTool struct {
-	manifest    *ToolManifest
-	executable  string
-	workDir     string
-	env         map[string]string
-	maxExecTime time.Duration
+	manifest       *ToolManifest
+	executable     string
+	workDir        string
+	env            map[string]string
+	maxExecTime    time.Duration
+	maxOutputBytes int
 }
 
 // NewTool creates a new external tool from a manifest and executable path
@@ -58,6 +63,25 @@ func (et *ExternalTool) SetMaxExecTimeSeconds(seconds int32) {
 	et.maxExecTime = time.Duration(seconds) * time.Second
 }
 
+// SetMaxOutputBytes caps captured stdout and stderr per external tool execution.
+func (et *ExternalTool) SetMaxOutputBytes(maxBytes int) {
+	if et == nil {
+		return
+	}
+	if maxBytes <= 0 {
+		et.maxOutputBytes = 0
+		return
+	}
+	et.maxOutputBytes = maxBytes
+}
+
+func (et *ExternalTool) outputByteLimit() int {
+	if et != nil && et.maxOutputBytes > 0 {
+		return et.maxOutputBytes
+	}
+	return DefaultMaxOutputBytes
+}
+
 // Name returns the tool name
 func (et *ExternalTool) Name() string {
 	return et.manifest.Name
@@ -72,48 +96,141 @@ func (et *ExternalTool) Description() string {
 	return et.manifest.Description
 }
 
-// Parameters returns the parameter schema
+// Parameters returns the parameter schema, preserving nested JSON schema fields.
 func (et *ExternalTool) Parameters() builtin.ParameterSchema {
-	// Convert manifest parameters to ParameterSchema
 	schema := builtin.ParameterSchema{
 		Type:       "object",
 		Properties: make(map[string]builtin.PropertySchema),
 		Required:   []string{},
 	}
-
-	// Parse parameters from manifest
+	if et == nil || et.manifest == nil || et.manifest.Parameters == nil {
+		return schema
+	}
+	if schemaType, ok := et.manifest.Parameters["type"].(string); ok && strings.TrimSpace(schemaType) != "" {
+		schema.Type = schemaType
+	}
 	if params, ok := et.manifest.Parameters["properties"].(map[string]any); ok {
 		for name, prop := range params {
 			if propMap, ok := prop.(map[string]any); ok {
-				propSchema := builtin.PropertySchema{}
-				if propType, ok := propMap["type"].(string); ok {
-					propSchema.Type = propType
-				}
-				if desc, ok := propMap["description"].(string); ok {
-					propSchema.Description = desc
-				}
-				if def, ok := propMap["default"]; ok {
-					propSchema.Default = def
-				}
-				schema.Properties[name] = propSchema
+				schema.Properties[name] = convertPropertySchema(propMap)
 			}
 		}
 	}
-
-	// Extract required fields
-	if required, ok := et.manifest.Parameters["required"].([]any); ok {
-		for _, req := range required {
-			if reqStr, ok := req.(string); ok {
-				schema.Required = append(schema.Required, reqStr)
-			}
-		}
+	if required := extractSchemaStrings(et.manifest.Parameters["required"]); len(required) > 0 {
+		schema.Required = required
+	}
+	if ap, ok := et.manifest.Parameters["additionalProperties"]; ok {
+		schema.AdditionalProperties = ap
 	}
 
 	return schema
 }
 
-// Execute runs the external tool with the given parameters
+func convertPropertySchema(propMap map[string]any) builtin.PropertySchema {
+	propSchema := builtin.PropertySchema{}
+	if propType, ok := propMap["type"].(string); ok {
+		propSchema.Type = propType
+	}
+	if desc, ok := propMap["description"].(string); ok {
+		propSchema.Description = desc
+	}
+	if def, ok := propMap["default"]; ok {
+		propSchema.Default = def
+	}
+	if itemsMap, ok := propMap["items"].(map[string]any); ok {
+		items := convertPropertySchema(itemsMap)
+		propSchema.Items = &items
+	}
+	if enumValues := extractSchemaStrings(propMap["enum"]); len(enumValues) > 0 {
+		propSchema.Enum = enumValues
+	}
+	if nestedProps, ok := propMap["properties"].(map[string]any); ok {
+		propSchema.Properties = make(map[string]builtin.PropertySchema, len(nestedProps))
+		for name, nested := range nestedProps {
+			if nestedMap, ok := nested.(map[string]any); ok {
+				propSchema.Properties[name] = convertPropertySchema(nestedMap)
+			}
+		}
+	}
+	if required := extractSchemaStrings(propMap["required"]); len(required) > 0 {
+		propSchema.Required = required
+	}
+	if ap, ok := propMap["additionalProperties"]; ok {
+		propSchema.AdditionalProperties = ap
+	}
+	return propSchema
+}
+
+func extractSchemaStrings(raw any) []string {
+	switch values := raw.(type) {
+	case []string:
+		if len(values) == 0 {
+			return nil
+		}
+		out := make([]string, len(values))
+		copy(out, values)
+		return out
+	case []any:
+		out := make([]string, 0, len(values))
+		for _, item := range values {
+			if text, ok := item.(string); ok {
+				out = append(out, text)
+			}
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if b.limit <= 0 {
+		return b.buf.Write(p)
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		if n > 0 {
+			b.truncated = true
+		}
+		return n, nil
+	}
+	if n > remaining {
+		_, _ = b.buf.Write(p[:remaining])
+		b.truncated = true
+		return n, nil
+	}
+	_, _ = b.buf.Write(p)
+	return n, nil
+}
+
+// Execute runs the external tool with the given parameters.
 func (et *ExternalTool) Execute(params map[string]any) (*builtin.Result, error) {
+	return et.ExecuteWithContext(context.Background(), params)
+}
+
+// ExecuteWithContext runs the external tool bound to ctx and enforces bounded
+// stdout/stderr capture.
+func (et *ExternalTool) ExecuteWithContext(ctx context.Context, params map[string]any) (*builtin.Result, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return &builtin.Result{
+			Success: false,
+			Error:   fmt.Sprintf("tool execution cancelled: %v", err),
+		}, nil
+	}
+
 	// 1. Serialize params to JSON
 	input, err := json.Marshal(params)
 	if err != nil {
@@ -124,32 +241,45 @@ func (et *ExternalTool) Execute(params map[string]any) (*builtin.Result, error) 
 	}
 
 	timeout := time.Duration(et.manifest.TimeoutMs) * time.Millisecond
-	if et.maxExecTime > 0 && et.maxExecTime < timeout {
+	if et.maxExecTime > 0 && (timeout <= 0 || et.maxExecTime < timeout) {
 		timeout = et.maxExecTime
 	}
 
-	// 2. Create context with timeout
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// 2. Create child context bound to caller context and tool timeout
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		runCtx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 
-	// 3. Spawn process
-	cmd := exec.CommandContext(ctx, et.executable)
+	// 3. Spawn process with bounded output capture
+	cmd := exec.CommandContext(runCtx, et.executable)
+	configureExternalCommandCancellation(cmd)
 	if et.workDir != "" {
 		cmd.Dir = et.workDir
 	}
 	cmd.Env = mergeEnv(cmd.Env, et.env)
 	cmd.Stdin = bytes.NewReader(input)
 
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	maxBytes := et.outputByteLimit()
+	stdout := &limitedBuffer{limit: maxBytes}
+	stderr := &limitedBuffer{limit: maxBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	// 4. Execute and capture output
 	err = cmd.Run()
 	if err != nil {
-		// Check if it was a timeout
-		if ctx.Err() == context.DeadlineExceeded {
+		if ctx.Err() != nil {
+			return &builtin.Result{
+				Success: false,
+				Error:   fmt.Sprintf("tool execution cancelled: %v", ctx.Err()),
+			}, nil
+		}
+		if runCtx.Err() == context.DeadlineExceeded {
 			return &builtin.Result{
 				Success: false,
 				Error:   fmt.Sprintf("tool execution timed out after %s", timeout),
@@ -158,8 +288,12 @@ func (et *ExternalTool) Execute(params map[string]any) (*builtin.Result, error) 
 
 		// Include stderr in error
 		errorMsg := fmt.Sprintf("tool execution failed: %v", err)
-		if stderr.Len() > 0 {
-			errorMsg += fmt.Sprintf("\nstderr: %s", stderr.String())
+		if stderr.buf.Len() > 0 {
+			errText := stderr.buf.String()
+			if stderr.truncated {
+				errText += "\n... (stderr truncated)"
+			}
+			errorMsg += fmt.Sprintf("\nstderr: %s", errText)
 		}
 
 		return &builtin.Result{
@@ -168,13 +302,20 @@ func (et *ExternalTool) Execute(params map[string]any) (*builtin.Result, error) 
 		}, nil
 	}
 
+	if stdout.truncated {
+		return &builtin.Result{
+			Success: false,
+			Error:   fmt.Sprintf("tool output exceeded maximum size of %d bytes", maxBytes),
+		}, nil
+	}
+
 	// 5. Parse result JSON from stdout
 	var result builtin.Result
-	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+	if err := json.Unmarshal(stdout.buf.Bytes(), &result); err != nil {
 		// If we can't parse the JSON, return the raw output
 		return &builtin.Result{
 			Success: false,
-			Error:   fmt.Sprintf("failed to parse tool output as JSON: %v\nOutput: %s", err, stdout.String()),
+			Error:   fmt.Sprintf("failed to parse tool output as JSON: %v\nOutput: %s", err, stdout.buf.String()),
 		}, nil
 	}
 

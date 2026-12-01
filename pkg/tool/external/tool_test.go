@@ -1,8 +1,11 @@
 package external
 
 import (
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -276,5 +279,109 @@ sleep 2
 	}
 	if time.Since(start) > 5*time.Second {
 		t.Fatalf("timeout took too long")
+	}
+}
+
+func TestExternalTool_Parameters_PreservesNestedSchemaFields(t *testing.T) {
+	manifest := &ToolManifest{
+		Name: "schema_tool",
+		Parameters: map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"mode": map[string]any{
+					"type":        "string",
+					"description": "Execution mode",
+					"enum":        []any{"fast", "thorough"},
+				},
+				"tags": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "string",
+						"enum": []any{"a", "b"},
+					},
+				},
+				"config": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []any{"host"},
+					"properties": map[string]any{
+						"host": map[string]any{"type": "string"},
+					},
+				},
+			},
+			"required": []any{"mode"},
+		},
+	}
+	et := NewTool(manifest, "")
+	schema := et.Parameters()
+
+	if schema.AdditionalProperties != false {
+		t.Fatalf("top-level additionalProperties = %v, want false", schema.AdditionalProperties)
+	}
+	mode := schema.Properties["mode"]
+	if len(mode.Enum) != 2 || mode.Enum[0] != "fast" || mode.Enum[1] != "thorough" {
+		t.Fatalf("mode.Enum = %v, want [fast thorough]", mode.Enum)
+	}
+	tags := schema.Properties["tags"]
+	if tags.Items == nil || tags.Items.Type != "string" || len(tags.Items.Enum) != 2 {
+		t.Fatalf("tags.Items = %+v, want string items with enum", tags.Items)
+	}
+	cfg := schema.Properties["config"]
+	if cfg.AdditionalProperties != false || len(cfg.Required) != 1 || cfg.Required[0] != "host" {
+		t.Fatalf("config schema = %+v, want required [host] and additionalProperties=false", cfg)
+	}
+	if cfg.Properties["host"].Type != "string" {
+		t.Fatalf("config.properties.host = %+v, want string", cfg.Properties["host"])
+	}
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatalf("marshal schema: %v", err)
+	}
+	if !strings.Contains(string(raw), `"additionalProperties":false`) || !strings.Contains(string(raw), `"enum":["fast","thorough"]`) {
+		t.Fatalf("marshaled schema missing fields: %s", raw)
+	}
+}
+
+func TestExternalTool_ExecuteWithContext_CancelsProcess(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "slow.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nsleep 10\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	et := NewTool(&ToolManifest{Name: "slow", TimeoutMs: 10_000}, scriptPath)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	res, err := et.ExecuteWithContext(ctx, map[string]any{})
+	if err != nil {
+		t.Fatalf("ExecuteWithContext error: %v", err)
+	}
+	if res.Success || !strings.Contains(res.Error, "cancelled") {
+		t.Fatalf("expected cancelled result, got %+v", res)
+	}
+	if time.Since(start) > 3*time.Second {
+		t.Fatalf("ExecuteWithContext did not honor cancellation promptly")
+	}
+}
+
+func TestExternalTool_ExecuteWithContext_EnforcesMaxOutputBytes(t *testing.T) {
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "noisy.sh")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nprintf '{\"success\":true,\"data\":{\"blob\":\"%0200d\"}}' 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	et := NewTool(&ToolManifest{Name: "noisy", TimeoutMs: 5_000}, scriptPath)
+	et.SetMaxOutputBytes(64)
+
+	res, err := et.ExecuteWithContext(context.Background(), map[string]any{})
+	if err != nil {
+		t.Fatalf("ExecuteWithContext error: %v", err)
+	}
+	if res.Success || !strings.Contains(res.Error, "exceeded maximum size") {
+		t.Fatalf("expected max output size error, got %+v", res)
 	}
 }

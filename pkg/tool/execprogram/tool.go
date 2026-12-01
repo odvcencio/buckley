@@ -11,21 +11,25 @@ import (
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/execmode"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 const finalizationTimeout = 5 * time.Second
 
+var _ tool.RichTool = (*ProgramTool)(nil)
+
 // ProgramTool exposes the capability-brokered code-mode runner as one model
 // tool. Programs run in bubblewrap without a workspace mount; the audited caps
 // client is their only view of the repository.
 type ProgramTool struct {
-	runner      *execmode.Runner
-	evidence    evidence.Store
-	ledger      runledger.Store
-	runID       string
-	sessionID   string
-	fwAvailable bool
+	runner       *execmode.Runner
+	evidence     evidence.Store
+	ledger       runledger.Store
+	runID        string
+	sessionID    string
+	fwAvailable  bool
+	capabilities []string
 }
 
 // NewProgramTool constructs an audited, evidence-backed exec_program tool.
@@ -89,16 +93,52 @@ func NewProgramTool(workspaceRoot string, ledger runledger.Store, ev evidence.St
 	}
 	_, fwErr := exec.LookPath("ferrous-wheel")
 	return &ProgramTool{
-		runner:      runner,
-		evidence:    ev,
-		ledger:      ledger,
-		runID:       runID,
-		sessionID:   sessionID,
-		fwAvailable: fwErr == nil,
+		runner:       runner,
+		evidence:     ev,
+		ledger:       ledger,
+		runID:        runID,
+		sessionID:    sessionID,
+		fwAvailable:  fwErr == nil,
+		capabilities: append([]string(nil), capabilities...),
 	}, nil
 }
 
 func (t *ProgramTool) Name() string { return "exec_program" }
+
+// Metadata implements tool.RichTool, reflecting the granted capability set.
+// Any capability outside the known read-only broker set is treated as modifying.
+func (t *ProgramTool) Metadata() tool.ToolMetadata {
+	if t != nil && hasWriteCapability(t.capabilities) {
+		return tool.ToolMetadata{
+			Category:     tool.CategoryShell,
+			Intent:       "Running sandboxed program with write capabilities",
+			Summary:      "Sandboxed program completed",
+			Impact:       tool.ImpactModifying,
+			Cost:         tool.CostCheap,
+			ExampleUsage: `exec_program {"source": "package main\nfunc main() {}"}`,
+		}
+	}
+	return tool.ToolMetadata{
+		Category:     tool.CategoryCodebase,
+		Intent:       "Running sandboxed read-only analysis program",
+		Summary:      "Sandboxed analysis program completed",
+		Impact:       tool.ImpactReadOnly,
+		Cost:         tool.CostCheap,
+		ExampleUsage: `exec_program {"source": "package main\nfunc main() {}"}`,
+	}
+}
+
+func hasWriteCapability(capabilities []string) bool {
+	for _, capName := range capabilities {
+		switch strings.TrimSpace(capName) {
+		case "", execmode.CapFilesRead, execmode.CapFilesList, execmode.CapSearchText:
+			continue
+		default:
+			return true
+		}
+	}
+	return false
+}
 
 func (t *ProgramTool) Description() string {
 	var dialect string
