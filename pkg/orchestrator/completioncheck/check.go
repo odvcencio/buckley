@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 
 	"m31labs.dev/arbiter"
 )
@@ -42,6 +43,20 @@ type Result struct {
 //go:embed policy.arb
 var policy []byte
 
+var (
+	policyCompileOnce = new(sync.Once)
+	policyProgram     *arbiter.Program
+	policyCompileErr  error
+	compilePolicyFn   = arbiter.Compile
+)
+
+func compiledCompletionPolicy() (*arbiter.Program, error) {
+	policyCompileOnce.Do(func() {
+		policyProgram, policyCompileErr = compilePolicyFn(policy)
+	})
+	return policyProgram, policyCompileErr
+}
+
 func Check(ctx context.Context, judge Judge, input Input) (Result, error) {
 	if strings.TrimSpace(input.Request) == "" || strings.TrimSpace(input.Response) == "" {
 		return Result{}, fmt.Errorf("completion check requires request and response")
@@ -66,7 +81,7 @@ func Decide(e Evidence) (Result, error) {
 	if e.Model != Model && !strings.HasPrefix(e.Model, Model+"-") {
 		return Result{}, fmt.Errorf("unexpected decision model")
 	}
-	p, err := arbiter.Compile(policy)
+	p, err := compiledCompletionPolicy()
 	if err != nil {
 		return Result{}, fmt.Errorf("compile completion policy: %w", err)
 	}

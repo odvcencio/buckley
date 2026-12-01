@@ -3,6 +3,7 @@ package rules
 import (
 	"crypto/sha256"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"m31labs.dev/arbiter"
@@ -11,23 +12,46 @@ import (
 	"m31labs.dev/arbiter/vm"
 )
 
+var compiledProgramCache sync.Map // map[[32]byte]*arbiter.Program
+
+func compileArbiterProgram(src []byte) (*arbiter.Program, error) {
+	sum := sha256.Sum256(src)
+	if cached, ok := compiledProgramCache.Load(sum); ok {
+		return cached.(*arbiter.Program), nil
+	}
+	prog, err := arbiter.Compile(src)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := compiledProgramCache.LoadOrStore(sum, prog)
+	return actual.(*arbiter.Program), nil
+}
+
 // Engine loads compiled defaults and provides typed evaluation of .arb domains.
 type Engine struct {
-	compiled map[string]*arbiter.Program
-	loader   *Loader
-	mu       sync.RWMutex
+	compiled      map[string]*arbiter.Program
+	loader        *Loader
+	arbitraceSink ArbitraceSink
+	mu            sync.RWMutex
 }
 
 // Option configures engine construction.
 type Option func(*engineOpts)
 
 type engineOpts struct {
-	overrideDir string
+	overrideDir   string
+	arbitraceSink ArbitraceSink
 }
 
 // WithUserOverrides sets a directory to check for user .arb overrides.
 func WithUserOverrides(dir string) Option {
 	return func(o *engineOpts) { o.overrideDir = dir }
+}
+
+// WithArbitraceSink registers a sink to receive Arbitrace summaries whenever
+// EvalGoverned runs on the engine.
+func WithArbitraceSink(sink ArbitraceSink) Option {
+	return func(o *engineOpts) { o.arbitraceSink = sink }
 }
 
 // NewEngine loads compiled defaults and compiles changed user overrides.
@@ -58,7 +82,7 @@ func NewEngine(opts ...Option) (*Engine, error) {
 		if cached, ok := defaults[domain]; ok && cached.SourceSHA256 == fmt.Sprintf("%x", sha256.Sum256(src)) {
 			prog, err = cached.program()
 		} else {
-			prog, err = arbiter.Compile(src)
+			prog, err = compileArbiterProgram(src)
 		}
 		if err != nil {
 			return nil, fmt.Errorf("compiling domain %q: %w", domain, err)
@@ -67,12 +91,36 @@ func NewEngine(opts ...Option) (*Engine, error) {
 	}
 
 	return &Engine{
-		compiled: compiled,
-		loader:   loader,
+		compiled:      compiled,
+		loader:        loader,
+		arbitraceSink: o.arbitraceSink,
 	}, nil
 }
 
+// SetArbitraceSink replaces the engine's governed evaluation trace sink.
+func (e *Engine) SetArbitraceSink(sink ArbitraceSink) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.arbitraceSink = sink
+	e.mu.Unlock()
+}
+
+func (e *Engine) getArbitraceSink() ArbitraceSink {
+	if e == nil {
+		return nil
+	}
+	e.mu.RLock()
+	sink := e.arbitraceSink
+	e.mu.RUnlock()
+	return sink
+}
+
 func (e *Engine) getProgram(domain string) (*arbiter.Program, error) {
+	if e == nil {
+		return nil, fmt.Errorf("rules engine unavailable")
+	}
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	prog, ok := e.compiled[domain]
@@ -86,30 +134,54 @@ func (e *Engine) getProgram(domain string) (*arbiter.Program, error) {
 func Eval[T any](e *Engine, domain string, facts T) ([]vm.MatchedRule, error) {
 	prog, err := e.getProgram(domain)
 	if err != nil {
+		slog.Warn("arbiter rule evaluation failed", "domain", domain, "error", err)
 		return nil, err
 	}
-	return arbiter.EvalTyped(prog, facts)
+	matched, err := arbiter.EvalTyped(prog, facts)
+	if err != nil {
+		slog.Warn("arbiter rule evaluation failed", "domain", domain, "error", err)
+		return nil, err
+	}
+	return matched, nil
 }
 
-// EvalGoverned evaluates rule-based domains with governance.
+// EvalGoverned evaluates rule-based domains with governance and records the
+// resulting Arbitrace summary.
 func EvalGoverned[T any](e *Engine, domain string, facts T, ctx map[string]any) ([]vm.MatchedRule, *govern.Arbitrace, error) {
 	prog, err := e.getProgram(domain)
 	if err != nil {
+		slog.Warn("arbiter governed rule evaluation failed", "domain", domain, "error", err)
 		return nil, nil, err
 	}
-	return arbiter.EvalGovernedTyped(prog, facts, prog.Segments, ctx)
+	matched, trace, err := arbiter.EvalGovernedTyped(prog, facts, prog.Segments, ctx)
+	if trace != nil {
+		RecordArbitrace(domain, trace, e.getArbitraceSink())
+	}
+	if err != nil {
+		slog.Warn("arbiter governed rule evaluation failed", "domain", domain, "error", err)
+		return nil, trace, err
+	}
+	return matched, trace, nil
 }
 
 // EvalStrategy evaluates strategy-based domains with composed facts.
 func (e *Engine) EvalStrategy(domain, name string, facts map[string]any) (strategy.Result, error) {
 	prog, err := e.getProgram(domain)
 	if err != nil {
+		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
 		return strategy.Result{}, err
 	}
 	if prog.Strategies == nil {
-		return strategy.Result{}, fmt.Errorf("nil compiled strategies")
+		err := fmt.Errorf("nil compiled strategies")
+		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
+		return strategy.Result{}, err
 	}
-	return prog.Strategies.Evaluate(name, facts)
+	result, err := prog.Strategies.Evaluate(name, facts)
+	if err != nil {
+		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
+		return strategy.Result{}, err
+	}
+	return result, nil
 }
 
 // Reload recompiles a single domain from disk.
@@ -118,7 +190,7 @@ func (e *Engine) Reload(domain string) error {
 	if err != nil {
 		return fmt.Errorf("loading domain %q for reload: %w", domain, err)
 	}
-	prog, err := arbiter.Compile(src)
+	prog, err := compileArbiterProgram(src)
 	if err != nil {
 		return fmt.Errorf("compiling domain %q for reload: %w", domain, err)
 	}
@@ -142,12 +214,16 @@ func (e *Engine) Domains() []string {
 // EvalMap evaluates a rule-based domain against a flat map of facts.
 // It is intended for CLI tooling where facts come from JSON rather than typed structs.
 func EvalMap(e *Engine, domain string, facts map[string]any) ([]vm.MatchedRule, error) {
-	e.mu.RLock()
-	prog, ok := e.compiled[domain]
-	e.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("unknown rule domain: %s", domain)
+	prog, err := e.getProgram(domain)
+	if err != nil {
+		slog.Warn("arbiter map rule evaluation failed", "domain", domain, "error", err)
+		return nil, err
 	}
 	dc := arbiter.DataFromMap(facts, prog)
-	return arbiter.Eval(prog, dc)
+	matched, err := arbiter.Eval(prog, dc)
+	if err != nil {
+		slog.Warn("arbiter map rule evaluation failed", "domain", domain, "error", err)
+		return nil, err
+	}
+	return matched, nil
 }

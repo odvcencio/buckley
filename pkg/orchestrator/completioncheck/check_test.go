@@ -4,7 +4,11 @@ import (
 	"context"
 	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+
+	"m31labs.dev/arbiter"
 )
 
 func TestDecide_Boundaries(t *testing.T) {
@@ -46,5 +50,54 @@ func TestCheck_RejectsIncompleteContext(t *testing.T) {
 		if _, err := Check(context.Background(), panicJudge{}, in); err == nil {
 			t.Fatal("expected input rejection")
 		}
+	}
+}
+
+func TestDecide_CachesCompiledPolicy(t *testing.T) {
+	origOnce := policyCompileOnce
+	origProgram := policyProgram
+	origErr := policyCompileErr
+	origCompile := compilePolicyFn
+	t.Cleanup(func() {
+		policyCompileOnce = origOnce
+		policyProgram = origProgram
+		policyCompileErr = origErr
+		compilePolicyFn = origCompile
+	})
+
+	policyCompileOnce = new(sync.Once)
+	policyProgram = nil
+	policyCompileErr = nil
+
+	var compiles atomic.Int32
+	compilePolicyFn = func(src []byte, opts ...arbiter.Option) (*arbiter.Program, error) {
+		compiles.Add(1)
+		return arbiter.Compile(src, opts...)
+	}
+
+	ev := Evidence{Action: .95, Unfinished: .95, Authorized: .95, NeedsUser: .01, Model: Model}
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := Decide(ev)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if got.Action != "continue" {
+				errs <- context.Canceled
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Decide failed: %v", err)
+	}
+	if got := compiles.Load(); got != 1 {
+		t.Fatalf("compile count = %d, want 1", got)
 	}
 }
