@@ -26,18 +26,18 @@ type Dependency struct {
 
 // ProviderOption describes a model provider that can be configured by the setup wizard.
 type ProviderOption struct {
-	ID              string
-	Name            string
-	EnvKey          string
-	BaseURLEnvKey   string
-	DefaultBaseURL  string
-	EnableEnvKey    string
-	CommandEnvKey   string
-	DefaultCommand  string
-	RequiresAPIKey  bool
-	OptionalAPIKey  bool
-	DocsLink        string
-	SetupHint       string
+	ID             string
+	Name           string
+	EnvKey         string
+	BaseURLEnvKey  string
+	DefaultBaseURL string
+	EnableEnvKey   string
+	CommandEnvKey  string
+	DefaultCommand string
+	RequiresAPIKey bool
+	OptionalAPIKey bool
+	DocsLink       string
+	SetupHint      string
 }
 
 // SupportedProviders returns the model providers supported by the setup wizard.

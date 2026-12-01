@@ -18,14 +18,14 @@ import (
 )
 
 const (
-	agyProviderID          = "agy"
-	defaultAgyCommand      = "agy"
-	defaultAgyModelID      = "agy/default"
-	defaultAgyCatalogTTL   = 5 * time.Minute
-	defaultAgyCatalogWait  = 5 * time.Second
-	maxAgyStdoutBytes      = 16 * 1024 * 1024
-	maxAgyStderrBytes      = 64 * 1024
-	maxAgyDiagnosticBytes  = 8 * 1024
+	agyProviderID         = "agy"
+	defaultAgyCommand     = "agy"
+	defaultAgyModelID     = "agy/default"
+	defaultAgyCatalogTTL  = 5 * time.Minute
+	defaultAgyCatalogWait = 5 * time.Second
+	maxAgyStdoutBytes     = 16 * 1024 * 1024
+	maxAgyStderrBytes     = 64 * 1024
+	maxAgyDiagnosticBytes = 8 * 1024
 )
 
 // AgyCLICommand describes one Google Antigravity CLI invocation.

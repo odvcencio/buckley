@@ -29,11 +29,11 @@ type RawVectorEntry struct {
 }
 
 type tableWatermark struct {
-	rowCount      int64
-	maxUpdatedAt  string
-	maxCreatedAt  string
-	maxSourceMod  string
-	maxNumericID  int64
+	rowCount     int64
+	maxUpdatedAt string
+	maxCreatedAt string
+	maxSourceMod string
+	maxNumericID int64
 }
 
 type watermarkSpec struct {
@@ -47,14 +47,14 @@ type watermarkSpec struct {
 // VectorIndex caches pre-L2-normalized float32 vectors in memory for fast
 // cosine-similarity search via normalized dot products.
 type VectorIndex struct {
-	mu           sync.RWMutex
-	entries      []VectorEntry
-	byID         map[string]int
-	loaded       bool
-	dirty        bool
-	watermark    tableWatermark
-	tableSpecs   map[string]watermarkSpec
-	reloadCount  atomic.Int64
+	mu          sync.RWMutex
+	entries     []VectorEntry
+	byID        map[string]int
+	loaded      bool
+	dirty       bool
+	watermark   tableWatermark
+	tableSpecs  map[string]watermarkSpec
+	reloadCount atomic.Int64
 }
 
 // NewVectorIndex creates an empty thread-safe in-memory VectorIndex.

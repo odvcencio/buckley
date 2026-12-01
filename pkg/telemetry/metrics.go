@@ -11,10 +11,10 @@ import (
 )
 
 const (
-	metricsNamespace    = "buckley"
-	maxMetricLabelLen   = 128
-	maxInFlightTracked  = 4096
-	unknownMetricLabel  = "unknown"
+	metricsNamespace   = "buckley"
+	maxMetricLabelLen  = 128
+	maxInFlightTracked = 4096
+	unknownMetricLabel = "unknown"
 )
 
 var (
@@ -39,9 +39,9 @@ type Metrics struct {
 	TelemetryDroppedTotal       prometheus.Counter
 	TelemetryDroppedByTypeTotal *prometheus.CounterVec
 
-	mu           sync.Mutex
-	modelStarts  map[string]time.Time
-	toolStarts   map[string]time.Time
+	mu          sync.Mutex
+	modelStarts map[string]time.Time
+	toolStarts  map[string]time.Time
 }
 
 // DefaultMetrics returns the process-wide Metrics registered on

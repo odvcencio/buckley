@@ -418,7 +418,9 @@ type stubTool struct {
 	exec func(map[string]any) (*builtin.Result, error)
 }
 
-func (s *stubTool) Name() string                                        { return s.name }
-func (s *stubTool) Description() string                                 { return "stub" }
-func (s *stubTool) Parameters() builtin.ParameterSchema                 { return builtin.ParameterSchema{Type: "object"} }
+func (s *stubTool) Name() string        { return s.name }
+func (s *stubTool) Description() string { return "stub" }
+func (s *stubTool) Parameters() builtin.ParameterSchema {
+	return builtin.ParameterSchema{Type: "object"}
+}
 func (s *stubTool) Execute(params map[string]any) (*builtin.Result, error) { return s.exec(params) }

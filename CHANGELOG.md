@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-01
+
+### Added
+- **Antigravity CLI (`agy`) provider backend**: Native `AgyCLIProvider` (`pkg/model/provider_agy_cli.go`) supporting chat completions, NDJSON streaming, catalog discovery, `BUCKLEY_AGY_*` configuration, and `-m agy/<model>` auto-enablement alongside one-shot `--backend antigravity|agy`.
+- **Native Anthropic Messages SSE streaming & draft spooling**: True native Messages event streaming (`pkg/model/provider_anthropic_stream.go`) with thinking-block binding controls, plus in-flight one-shot text draft spooling (`cmd/buckley/oneshot_stream_draft.go`) that preserves already-accepted Anthropic stream attempts.
+- **Unified runtime composition root (`pkg/runtime`)**: Consolidated tool registry, middleware, container sandboxing, project-trust-gated plugins/hooks, MCP servers, `read_roots`, and layered permission middleware across TUI, Headless, Goal, and Agent surfaces.
+- **`agentloop` `StreamSink`**: Additive incremental streaming delta delivery (`pkg/agentloop/stream.go`) through `Controller.Run` without re-implementing outer loops.
+- **Forge-agnostic review & PR automation (`pkg/forge`)**: Unified `Forge` interface with GitHub (`gh`), Forgejo/Gitea, and GitLab adapters (`buckley git-webhook --pr-review --forge`), incremental SHA-anchored PR reviews with finding lifecycle/reconciliation (`pkg/reviewstate`, `cmd/buckley/buckbot_incremental.go`), and Mission Control Reviews & Decisions view (`pkg/ipc/gosxui`).
+- **Durable multi-worker job runner & PostgreSQL/VectorChord backends**: Lease-fenced `pkg/durability/jobrunner` (`FOR UPDATE SKIP LOCKED` / SQLite), `pkg/durability/postgres` (`buckley runner` CLI + SQL migrations), and `pkg/embeddings` hybrid BM25+RRF vector index with PostgreSQL `pgvector`/VectorChord `ReviewMemory` store.
+- **Built-in MCP server (`pkg/mcp/server.go`)**: Expose Buckley tools, review history, and memory over stdio (`buckley mcp serve`) or HTTP (`buckley mcp serve --http`, plus `/mcp` on `buckley serve`).
+- **Google Gemini SSE streaming & Ollama `/api/show` metadata**: Native `:streamGenerateContent?alt=sse` streaming (with plain-JSON fallback), Ollama context-length/vision probing with caching, and configurable per-provider transport rate limits.
+- **Observability & storage durability**: SQLite `_txlock=immediate` WAL mode, resilient `BatchWriter`, bounded `Store.notify`, Prometheus metrics, OpenTelemetry tracing, opt-in `pprof`, and Dapr TLS/token auth.
+- **Surfaces & UX polish**: Demand-driven TUI rendering and accessibility, `NO_COLOR` / `--no-color` propagation across `pkg/terminal`, multi-provider setup wizard, LSP TLS support, `buckley dream --plan`, and shell completion updates.
+
+### Changed
+- **Conversation & prompt context**: Tool-boundary-aware compaction and accurate token counting (`pkg/conversation`), plus `AGENTS.md` deduplication and instruction budget enforcement (`pkg/prompts`, `pkg/context`).
+- **Tools & RLM**: LRU `discover_tools`, `RichTool` support on `ProgramTool`, hardened `ExternalTool`, and cache-safe subagent reminder/delegation (`pkg/rlm`).
+- **Rules & CI**: Compiled rules cache and `sync.Once` completioncheck initialization, hardened CI/CodeQL workflows, deadcode cleanup, and parallelized `headless`/`tool/builtin` test suites.
+
+### Security
+- Fail-closed Docker sandbox defaults, credential-file read/search blocking in `pkg/execmode/broker.go`, stricter `apply_patch` permissions, MCP child environment scrubbing, LSP `Content-Length` cap, and Kubernetes `SecurityContext` hardening.
+
 ## [0.8.4] - 2026-11-06
 
 ### Fixed
@@ -709,7 +731,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.8.4...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/odvcencio/buckley/compare/v0.8.4...v0.9.0
 [0.8.4]: https://github.com/odvcencio/buckley/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/odvcencio/buckley/compare/v0.8.2...v0.8.3
 [0.8.2]: https://github.com/odvcencio/buckley/compare/v0.8.1...v0.8.2

@@ -242,10 +242,10 @@ FROM agent_runs
 WHERE run_id = $1`
 
 	var (
-		run                                                     AgentRun
-		parentRunID, taskID, agentID, modelID, providerID       sql.NullString
-		backend, budgetJSON, outcomeJSON                        sql.NullString
-		endedAt                                                 sql.NullTime
+		run                                               AgentRun
+		parentRunID, taskID, agentID, modelID, providerID sql.NullString
+		backend, budgetJSON, outcomeJSON                  sql.NullString
+		endedAt                                           sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx, query, runID).Scan(
 		&run.RunID,
@@ -380,9 +380,9 @@ ORDER BY sequence ASC`
 	var events []RunEvent
 	for rows.Next() {
 		var (
-			ev                                                 RunEvent
-			taskID, agentID, modelID, providerID, backend      sql.NullString
-			snapshotID, payloadJSON, evidenceIDs, receiptIDs   sql.NullString
+			ev                                               RunEvent
+			taskID, agentID, modelID, providerID, backend    sql.NullString
+			snapshotID, payloadJSON, evidenceIDs, receiptIDs sql.NullString
 		)
 		if err := rows.Scan(
 			&ev.EventID,
@@ -495,10 +495,10 @@ FROM execution_steps
 WHERE run_id = $1 AND step_id = $2`
 
 	var (
-		step                                                     ExecutionStep
-		taskID, inputDigest, outputDigest, outputEvidenceID      sql.NullString
-		errorText, dispatchState                                 sql.NullString
-		completedAt                                              sql.NullTime
+		step                                                ExecutionStep
+		taskID, inputDigest, outputDigest, outputEvidenceID sql.NullString
+		errorText, dispatchState                            sql.NullString
+		completedAt                                         sql.NullTime
 	)
 	err := s.db.QueryRowContext(ctx, query, runID, stepID).Scan(
 		&step.RunID,
