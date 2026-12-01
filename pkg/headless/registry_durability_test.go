@@ -871,7 +871,6 @@ func TestRegistryRejectsCreateAndEnsureAfterStop(t *testing.T) {
 }
 
 func TestRegistryStopRacingBlockedInsertRollsBackWithoutHooksOrEvents(t *testing.T) {
-	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
