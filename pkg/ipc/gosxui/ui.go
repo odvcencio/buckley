@@ -33,6 +33,9 @@ const (
 	maxActionFormSize = int64(1 << 20)
 	safeActionFailure = "action failed"
 	safeLoadFailure   = "mission control unavailable"
+
+	ViewSessions = "sessions"
+	ViewReviews  = "reviews"
 )
 
 // Backend is the narrow port between GoSX and Buckley's IPC/domain layers.
@@ -77,6 +80,7 @@ type PageData struct {
 	RequireToken  bool
 	CSRFToken     string
 	ProjectRoot   string
+	ActiveView    string
 	Error         string
 	Sessions      []SessionView
 	Workspaces    []WorkspaceView
@@ -87,6 +91,9 @@ type PageData struct {
 	AgentSpecs    []AgentSpecView
 	AgentRuns     []AgentView
 	Models        []ModelView
+	Reviews       []ReviewView
+	ReviewStats   ReviewStatsView
+	Decisions     DecisionCalibrationView
 	Refresh       bool
 }
 
@@ -163,6 +170,57 @@ type ModelView struct {
 	Name string
 }
 
+type ReviewView struct {
+	ID                 string
+	Repository         string
+	Forge              string
+	PRNumber           int
+	HeadSHA            string
+	Incremental        bool
+	Model              string
+	Verdict            string
+	Confidence         float64
+	VerificationStatus string
+	OpenFindings       int
+	TotalFindings      int
+	Tokens             int
+	CostUSD            float64
+	DurationMS         int64
+	CreatedAt          string
+}
+
+type ReviewStatsView struct {
+	TotalReviews  int
+	ApprovalRate  float64
+	TotalCostUSD  float64
+	AvgDurationMS int64
+	OpenFindings  int
+}
+
+type DecisionCalibrationView struct {
+	TotalCalls            int
+	ReviewDepthCalls      int
+	ReviewDepthDowngrades int
+	ReasoningChoices      int
+	ErrorCount            int
+	TotalCostUSD          float64
+	ProbabilityAverages   map[string]float64
+	Recent                []DecisionGateView
+}
+
+type DecisionGateView struct {
+	Gate            string
+	Outcome         string
+	Downgraded      bool
+	ReasoningBefore string
+	ReasoningAfter  string
+	TopProbability  float64
+	Probabilities   map[string]float64
+	CostUSD         float64
+	Error           string
+	At              string
+}
+
 // NewHandler builds the embedded GoSX application. It returns a regular
 // http.Handler so the parent IPC router can preserve its existing CORS,
 // security-header, cookie, and bearer-token middleware.
@@ -184,6 +242,9 @@ func NewHandler(backend Backend) http.Handler {
 		if ctx.Request != nil && ctx.Request.URL != nil {
 			if raw := strings.TrimSpace(ctx.Request.URL.Query().Get("error")); raw == safeActionFailure && data.Error == "" {
 				data.Error = safeActionFailure
+			}
+			if strings.EqualFold(strings.TrimSpace(ctx.Request.URL.Query().Get("view")), ViewReviews) {
+				data.ActiveView = ViewReviews
 			}
 		}
 		ctx.SetMetadata(server.Metadata{Title: server.Title{Absolute: "Buckley · Mission Control"}})
@@ -335,6 +396,7 @@ func renderMissionControl(data PageData) gosx.Node {
 	root := []gosx.Node{
 		gosx.El("header", cls("topbar"),
 			gosx.El("div", cls("brand"), gosx.El("span", cls("brand-mark"), gosx.Text("B")), gosx.El("span", gosx.Text("Buckley")), gosx.El("span", cls("brand-divider"), gosx.Text("/")), gosx.El("span", cls("muted"), gosx.Text("Mission Control"))),
+			renderTopNav(data),
 			gosx.El("div", cls("topbar-meta"),
 				gosx.El("span", cls("scope-pill"), gosx.Text(strings.ToUpper(data.Scope))),
 				gosx.El("span", cls("principal"), gosx.Text(data.PrincipalName)),
@@ -483,6 +545,9 @@ func countAgentViews(agents []AgentView) int {
 }
 
 func renderDetail(data PageData) gosx.Node {
+	if isReviewsView(data) {
+		return renderReviewsView(data)
+	}
 	if data.Current == nil {
 		return gosx.El("section", cls("detail empty-detail"),
 			gosx.El("div", cls("empty-hero"), gosx.El("span", cls("eyebrow"), gosx.Text("READY")), gosx.El("h1", gosx.Text("Start a durable run")), gosx.El("p", cls("lede"), gosx.Text("Choose a directory, profile, and optional subagent. Buckley owns the runner and the audit trail."))),

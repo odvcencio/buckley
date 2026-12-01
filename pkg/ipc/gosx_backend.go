@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -27,8 +29,52 @@ import (
 	"m31labs.dev/buckley/pkg/ui/viewmodel"
 )
 
+const (
+	gosxReviewHistoryLimit   = 50
+	gosxRecentDecisionsLimit = 20
+)
+
+// ReviewHistoryProvider is an optional narrow port for supplying persisted PR
+// review history and aggregate stats to Mission Control without coupling
+// pkg/ipc to pkg/reviewstate.
+type ReviewHistoryProvider interface {
+	ListRecentReviews(ctx context.Context, limit int) ([]gosxui.ReviewView, error)
+	ReviewStats(ctx context.Context) (gosxui.ReviewStatsView, error)
+}
+
+var (
+	reviewHistoryProvidersMu sync.RWMutex
+	reviewHistoryProviders   = make(map[*Server]ReviewHistoryProvider)
+)
+
+// SetReviewHistoryProvider attaches an optional PR review history provider to
+// the server for Mission Control's Reviews & Decisions view. Passing nil clears
+// any previously registered provider.
+func (s *Server) SetReviewHistoryProvider(provider ReviewHistoryProvider) {
+	if s == nil {
+		return
+	}
+	reviewHistoryProvidersMu.Lock()
+	defer reviewHistoryProvidersMu.Unlock()
+	if provider == nil {
+		delete(reviewHistoryProviders, s)
+		return
+	}
+	reviewHistoryProviders[s] = provider
+}
+
+func (s *Server) reviewHistoryProvider() ReviewHistoryProvider {
+	if s == nil {
+		return nil
+	}
+	reviewHistoryProvidersMu.RLock()
+	defer reviewHistoryProvidersMu.RUnlock()
+	return reviewHistoryProviders[s]
+}
+
 type gosxBackend struct {
-	server *Server
+	server        *Server
+	reviewHistory ReviewHistoryProvider
 }
 
 func (s *Server) newGoSXUIHandler() http.Handler {
@@ -78,14 +124,21 @@ func (s *Server) newGoSXUIHandler() http.Handler {
 	})
 }
 
-func (b gosxBackend) Load(_ context.Context, r *http.Request) (gosxui.PageData, error) {
+func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData, error) {
 	s := b.server
 	if s == nil {
 		return gosxui.PageData{}, fmt.Errorf("ipc server unavailable")
 	}
+	if ctx == nil && r != nil {
+		ctx = r.Context()
+	}
 	principal := principalFromContext(r.Context())
 	if principal == nil {
 		return gosxui.PageData{RequireToken: s.cfg.RequireToken}, nil
+	}
+	activeView := gosxui.ViewSessions
+	if r != nil && r.URL != nil && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), gosxui.ViewReviews) {
+		activeView = gosxui.ViewReviews
 	}
 	data := gosxui.PageData{
 		Authenticated: true,
@@ -95,6 +148,7 @@ func (b gosxBackend) Load(_ context.Context, r *http.Request) (gosxui.PageData, 
 		CanOperate:    scopeAtLeast(principal.Scope, storage.TokenScopeOperator),
 		RequireToken:  s.cfg.RequireToken,
 		ProjectRoot:   s.projectRoot,
+		ActiveView:    activeView,
 		CSRFToken:     s.browserCSRFTokenForRequest(r),
 	}
 	if s.store == nil {
@@ -183,7 +237,63 @@ func (b gosxBackend) Load(_ context.Context, r *http.Request) (gosxui.PageData, 
 		}
 	}
 	data.Models = modelViews(s.models)
+	b.populateReviewsAndDecisions(ctx, &data)
 	return data, nil
+}
+
+func (b gosxBackend) resolveReviewHistoryProvider() ReviewHistoryProvider {
+	if b.reviewHistory != nil {
+		return b.reviewHistory
+	}
+	if b.server != nil {
+		return b.server.reviewHistoryProvider()
+	}
+	return nil
+}
+
+func (b gosxBackend) populateReviewsAndDecisions(ctx context.Context, data *gosxui.PageData) {
+	if data == nil {
+		return
+	}
+	if provider := b.resolveReviewHistoryProvider(); provider != nil {
+		if reviews, err := provider.ListRecentReviews(ctx, gosxReviewHistoryLimit); err == nil {
+			data.Reviews = reviews
+		}
+		if stats, err := provider.ReviewStats(ctx); err == nil {
+			data.ReviewStats = stats
+		}
+		if data.ReviewStats.TotalReviews == 0 && len(data.Reviews) > 0 {
+			data.ReviewStats = gosxui.ComputeReviewStats(data.Reviews)
+		}
+	}
+	data.Decisions = b.loadDecisionsCalibration()
+}
+
+func (b gosxBackend) loadDecisionsCalibration() gosxui.DecisionCalibrationView {
+	configured := ""
+	if b.server != nil && b.server.appConfig != nil {
+		configured = strings.TrimSpace(b.server.appConfig.Decisions.LogPath)
+	}
+	path := resolveDecisionsLogPath(configured)
+	if path == "" {
+		return gosxui.DecisionCalibrationView{}
+	}
+	cal, err := gosxui.LoadDecisionsCalibration(path, gosxRecentDecisionsLimit)
+	if err != nil {
+		return gosxui.DecisionCalibrationView{}
+	}
+	return cal
+}
+
+func resolveDecisionsLogPath(configured string) string {
+	if trimmed := strings.TrimSpace(configured); trimmed != "" {
+		return trimmed
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".buckley", "decisions.jsonl")
 }
 
 func (b gosxBackend) StartWork(_ context.Context, r *http.Request, req gosxui.StartWorkRequest) (string, error) {
