@@ -161,7 +161,7 @@ func TestReclaimSQLite_DefersWALTruncationForReaderAndRestoresTimeout(t *testing
 	if _, err := store.DB().Exec(`CREATE TABLE data(value INTEGER); INSERT INTO data VALUES(1)`); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := store.DB().Begin()
+	reader, err := store.DB().BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		t.Fatal(err)
 	}

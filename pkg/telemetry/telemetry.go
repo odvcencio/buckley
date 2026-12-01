@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -120,9 +121,14 @@ type Event struct {
 
 // Hub fan-outs telemetry events to any number of subscribers.
 type Hub struct {
-	mu          sync.RWMutex
-	subscribers map[chan Event]struct{}
-	closed      bool
+	mu            sync.RWMutex
+	subscribers   map[chan Event]struct{}
+	closed        bool
+	droppedEvents atomic.Uint64
+	nextHookID    uint64
+	eventHooks    map[uint64]func(Event)
+	dropHooks     map[uint64]func(Event)
+	attachedKeys  map[any]struct{}
 }
 
 // NewHub constructs a telemetry hub.
@@ -130,23 +136,133 @@ func NewHub() *Hub {
 	return &Hub{subscribers: make(map[chan Event]struct{})}
 }
 
+// DroppedEvents returns the total number of subscriber deliveries dropped
+// because a subscriber channel buffer was full.
+func (h *Hub) DroppedEvents() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.droppedEvents.Load()
+}
+
+// AddEventHook registers a synchronous observer invoked on every published
+// event (even when no channel subscribers are attached). The returned function
+// unregisters the hook.
+func (h *Hub) AddEventHook(fn func(Event)) func() {
+	if h == nil || fn == nil {
+		return func() {}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return func() {}
+	}
+	if h.eventHooks == nil {
+		h.eventHooks = make(map[uint64]func(Event))
+	}
+	h.nextHookID++
+	id := h.nextHookID
+	h.eventHooks[id] = fn
+	return func() {
+		h.mu.Lock()
+		delete(h.eventHooks, id)
+		h.mu.Unlock()
+	}
+}
+
+// AddDropHook registers a callback invoked whenever Publish drops an event on a
+// full subscriber channel. The returned function unregisters the hook.
+func (h *Hub) AddDropHook(fn func(Event)) func() {
+	if h == nil || fn == nil {
+		return func() {}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return func() {}
+	}
+	if h.dropHooks == nil {
+		h.dropHooks = make(map[uint64]func(Event))
+	}
+	h.nextHookID++
+	id := h.nextHookID
+	h.dropHooks[id] = fn
+	return func() {
+		h.mu.Lock()
+		delete(h.dropHooks, id)
+		h.mu.Unlock()
+	}
+}
+
+func (h *Hub) claimAttachment(key any) bool {
+	if h == nil || key == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	if h.attachedKeys == nil {
+		h.attachedKeys = make(map[any]struct{})
+	}
+	if _, exists := h.attachedKeys[key]; exists {
+		return false
+	}
+	h.attachedKeys[key] = struct{}{}
+	return true
+}
+
 // Publish notifies all subscribers on a best-effort basis. It never blocks the
 // workflow: an event is dropped when a subscriber buffer is full or Close wins
 // a race with an in-flight publication.
 func (h *Hub) Publish(event Event) {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-	if h.closed {
+	if h == nil {
 		return
 	}
 	if event.Timestamp.IsZero() {
 		event.Timestamp = time.Now()
 	}
+
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		return
+	}
+	var eventHooks []func(Event)
+	if len(h.eventHooks) > 0 {
+		eventHooks = make([]func(Event), 0, len(h.eventHooks))
+		for _, fn := range h.eventHooks {
+			eventHooks = append(eventHooks, fn)
+		}
+	}
+	var dropCount int
 	for ch := range h.subscribers {
 		select {
 		case ch <- event:
 		default:
 			// Drop if subscriber can't keep up; prevents blocking workflow.
+			h.droppedEvents.Add(1)
+			dropCount++
+		}
+	}
+	var dropHooks []func(Event)
+	if dropCount > 0 && len(h.dropHooks) > 0 {
+		dropHooks = make([]func(Event), 0, len(h.dropHooks))
+		for _, fn := range h.dropHooks {
+			dropHooks = append(dropHooks, fn)
+		}
+	}
+	h.mu.RUnlock()
+
+	for _, fn := range eventHooks {
+		fn(event)
+	}
+	if dropCount > 0 {
+		for _, fn := range dropHooks {
+			for range dropCount {
+				fn(event)
+			}
 		}
 	}
 }
@@ -186,4 +302,7 @@ func (h *Hub) Close() {
 		close(ch)
 		delete(h.subscribers, ch)
 	}
+	h.eventHooks = nil
+	h.dropHooks = nil
+	h.attachedKeys = nil
 }

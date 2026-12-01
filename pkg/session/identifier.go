@@ -80,8 +80,11 @@ func DefaultSessionID() string {
 	return DetermineSessionID(cwd)
 }
 
-var sessionNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9\-]`)
-var ulidEntropy = ulid.Monotonic(cryptorand.Reader, 0)
+var (
+	sessionNameSanitizer = regexp.MustCompile(`[^a-zA-Z0-9\-]`)
+	ulidEntropyMu        sync.Mutex
+	ulidEntropy          = ulid.Monotonic(cryptorand.Reader, 0)
+)
 
 // GenerateSessionID returns a unique session ID using the provided base name
 func GenerateSessionID(base string) string {
@@ -96,7 +99,9 @@ func GenerateSessionID(base string) string {
 		base = "session"
 	}
 
+	ulidEntropyMu.Lock()
 	id := ulid.MustNew(ulid.Timestamp(time.Now()), ulidEntropy).String()
+	ulidEntropyMu.Unlock()
 	return fmt.Sprintf("%s-%s", base, strings.ToLower(id))
 }
 
@@ -105,6 +110,20 @@ type gitMetadata struct {
 	branch   string
 	rootPath string
 	valid    bool
+}
+
+type gitHEADStamp struct {
+	modTime time.Time
+	size    int64
+	content string
+}
+
+type cachedGitMetadata struct {
+	info      gitMetadata
+	cachedAt  time.Time
+	headPath  string
+	headStamp gitHEADStamp
+	hasHEAD   bool
 }
 
 //go:generate mockgen -package=session -destination=mock_git_runner_test.go github.com/odvcencio/buckley/pkg/session gitCommandRunner
@@ -121,20 +140,34 @@ func (execGitRunner) Run(ctx context.Context, dir string, args ...string) ([]byt
 }
 
 type gitDetector struct {
-	timeout time.Duration
-	runner  gitCommandRunner
-	cache   sync.Map
+	timeout  time.Duration
+	cacheTTL time.Duration
+	now      func() time.Time
+	runner   gitCommandRunner
+	cache    sync.Map
 }
 
-const defaultGitTimeout = 3 * time.Second
+const (
+	defaultGitTimeout  = 3 * time.Second
+	defaultGitCacheTTL = 5 * time.Second
+)
 
 var defaultGitDetector = newGitDetector()
 
 func newGitDetector() *gitDetector {
 	return &gitDetector{
-		timeout: defaultGitTimeout,
-		runner:  execGitRunner{},
+		timeout:  defaultGitTimeout,
+		cacheTTL: defaultGitCacheTTL,
+		now:      time.Now,
+		runner:   execGitRunner{},
 	}
+}
+
+func (d *gitDetector) currentTime() time.Time {
+	if d != nil && d.now != nil {
+		return d.now()
+	}
+	return time.Now()
 }
 
 func getGitMetadata(cwd string) gitMetadata {
@@ -145,9 +178,10 @@ func (d *gitDetector) metadata(cwd string) gitMetadata {
 	if d == nil || cwd == "" {
 		return gitMetadata{}
 	}
+	now := d.currentTime()
 	if cached, ok := d.cache.Load(cwd); ok {
-		if info, ok := cached.(gitMetadata); ok {
-			return info
+		if entry, ok := cached.(cachedGitMetadata); ok && d.cacheEntryValid(entry, now) {
+			return entry.info
 		}
 	}
 
@@ -157,12 +191,12 @@ func (d *gitDetector) metadata(cwd string) gitMetadata {
 	defer cancel()
 	rootOutput, err := d.runner.Run(ctx, cwd, "rev-parse", "--show-toplevel")
 	if err != nil {
-		d.cache.Store(cwd, info)
+		d.storeCache(cwd, info, now)
 		return info
 	}
 	root := strings.TrimSpace(string(rootOutput))
 	if root == "" {
-		d.cache.Store(cwd, info)
+		d.storeCache(cwd, info, now)
 		return info
 	}
 	info.rootPath = root
@@ -176,8 +210,87 @@ func (d *gitDetector) metadata(cwd string) gitMetadata {
 		info.branch = strings.TrimSpace(string(branchOutput))
 	}
 
-	d.cache.Store(cwd, info)
+	d.storeCache(cwd, info, now)
 	return info
+}
+
+func (d *gitDetector) cacheEntryValid(entry cachedGitMetadata, now time.Time) bool {
+	if d.cacheTTL > 0 && now.Sub(entry.cachedAt) >= d.cacheTTL {
+		return false
+	}
+	if entry.hasHEAD {
+		stamp, ok := readGitHEADStamp(entry.headPath)
+		if !ok || stamp != entry.headStamp {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *gitDetector) storeCache(cwd string, info gitMetadata, now time.Time) {
+	entry := cachedGitMetadata{
+		info:     info,
+		cachedAt: now,
+	}
+	if info.valid && info.rootPath != "" {
+		if headPath := resolveGitHEADPath(info.rootPath); headPath != "" {
+			if stamp, ok := readGitHEADStamp(headPath); ok {
+				entry.headPath = headPath
+				entry.headStamp = stamp
+				entry.hasHEAD = true
+			}
+		}
+	}
+	d.cache.Store(cwd, entry)
+}
+
+func resolveGitHEADPath(rootPath string) string {
+	dotGit := filepath.Join(rootPath, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return ""
+	}
+	if fi.IsDir() {
+		return filepath.Join(dotGit, "HEAD")
+	}
+	if fi.Size() > 4096 {
+		return ""
+	}
+	data, err := os.ReadFile(dotGit)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(rootPath, gitDir)
+	}
+	return filepath.Join(gitDir, "HEAD")
+}
+
+func readGitHEADStamp(headPath string) (gitHEADStamp, bool) {
+	fi, err := os.Stat(headPath)
+	if err != nil || fi.IsDir() {
+		return gitHEADStamp{}, false
+	}
+	stamp := gitHEADStamp{
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+	}
+	if fi.Size() <= 512 {
+		data, err := os.ReadFile(headPath)
+		if err != nil {
+			return gitHEADStamp{}, false
+		}
+		stamp.content = strings.TrimSpace(string(data))
+	}
+	return stamp, true
 }
 
 // setGitDetector allows tests to replace the default detector.

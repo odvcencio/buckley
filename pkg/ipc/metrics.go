@@ -11,9 +11,14 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"m31labs.dev/buckley/pkg/storage"
+	"m31labs.dev/buckley/pkg/telemetry"
 )
 
 var (
+	// Ensure core agent runtime telemetry collectors are registered on the
+	// default Prometheus registry exposed by /metrics.
+	_ = telemetry.DefaultMetrics()
+
 	metricAuthSessions = promauto.NewGauge(prometheus.GaugeOpts{
 		Namespace: "buckley",
 		Name:      "web_sessions_total",
@@ -25,6 +30,13 @@ var (
 		Help:      "Pending CLI login tickets awaiting approval.",
 	})
 )
+
+func (s *Server) attachTelemetryMetrics() {
+	if s == nil || s.telemetry == nil {
+		return
+	}
+	telemetry.DefaultMetrics().AttachHub(s.telemetry)
+}
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.authorize(r)
@@ -39,6 +51,8 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusForbidden, errors.New("forbidden"))
 		return
 	}
+	s.refreshTicketGauge()
+	s.refreshAuthSessionGauge()
 	promhttp.Handler().ServeHTTP(w, r)
 }
 

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"os/exec"
@@ -101,6 +102,7 @@ type Config struct {
 	AuthToken         string
 	AllowedOrigins    []string
 	PublicMetrics     bool
+	EnablePprof       bool // Opt-in, operator-authenticated /debug/pprof routes (default false)
 	RequireToken      bool
 	Version           string
 	BasicAuthEnabled  bool
@@ -211,6 +213,7 @@ func NewServer(cfg Config, store *storage.Store, telemetryHub *telemetry.Hub, co
 	})
 
 	store.AddObserver(storage.ObserverFunc(s.onStorageEvent))
+	s.attachTelemetryMetrics()
 	return s
 }
 
@@ -331,6 +334,7 @@ func (s *Server) Start(ctx context.Context) error {
 	router.Get("/ws/pty", s.handlePTY) // Interactive terminal (WebSocket for PTY I/O)
 	router.Get("/cli/login/{ticket}", s.handleCliTicketPage)
 	router.Get("/auth/magic/{token}", s.handleRedeemMagicLink)
+	s.mountPprofRoutes(router)
 
 	// Mount gRPC/Connect service for real-time streaming.
 	s.grpcService = NewGRPCService(s)
@@ -435,6 +439,34 @@ func (s *Server) validateStartupConfig() error {
 		}
 	}
 	return nil
+}
+
+func (s *Server) mountPprofRoutes(router *chi.Mux) {
+	if !s.cfg.EnablePprof {
+		return
+	}
+	router.Route("/debug/pprof", func(r chi.Router) {
+		r.Use(s.authMiddleware)
+		r.Use(s.requireOperatorScopeMiddleware)
+		r.HandleFunc("/", pprof.Index)
+		r.HandleFunc("/cmdline", pprof.Cmdline)
+		r.HandleFunc("/profile", pprof.Profile)
+		r.HandleFunc("/symbol", pprof.Symbol)
+		r.HandleFunc("/trace", pprof.Trace)
+		r.HandleFunc("/*", pprof.Index)
+	})
+	if s.logger != nil {
+		s.logger.Printf("pprof debug routes enabled at /debug/pprof (operator auth required)")
+	}
+}
+
+func (s *Server) requireOperatorScopeMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := requireScope(w, r, storage.TokenScopeOperator); !ok {
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) mountBrowserUI(router *chi.Mux) {

@@ -6,9 +6,12 @@ package dapr
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +21,7 @@ import (
 	"github.com/dapr/durabletask-go/workflow"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -108,24 +112,213 @@ func ResolveAppID(configured string) string {
 	return DefaultAppID
 }
 
+// Config controls the Dapr sidecar gRPC connection, transport security, and
+// optional API token authentication.
+type Config struct {
+	Endpoint      string `yaml:"endpoint"`
+	AppID         string `yaml:"app_id"`
+	APIToken      string `yaml:"api_token"`
+	TLSCertFile   string `yaml:"tls_cert_file"`
+	TLSKeyFile    string `yaml:"tls_key_file"`
+	TLSCAFile     string `yaml:"tls_ca_file"`
+	TLSServerName string `yaml:"tls_server_name"`
+	Insecure      bool   `yaml:"insecure"`
+}
+
+// Option customizes a Backend created via New.
+type Option func(*Config)
+
+// WithAppID sets the dapr-app-id header sent to the sidecar.
+func WithAppID(appID string) Option {
+	return func(c *Config) { c.AppID = appID }
+}
+
+// WithAPIToken sets the dapr-api-token header sent to the sidecar.
+func WithAPIToken(token string) Option {
+	return func(c *Config) { c.APIToken = token }
+}
+
+// WithTLSCertFile configures a PEM certificate file for TLS verification (when
+// used alone) or client mTLS authentication (when paired with WithTLSKeyFile).
+func WithTLSCertFile(path string) Option {
+	return func(c *Config) { c.TLSCertFile = path }
+}
+
+// WithTLSKeyFile configures the client private key PEM file for mTLS.
+func WithTLSKeyFile(path string) Option {
+	return func(c *Config) { c.TLSKeyFile = path }
+}
+
+// WithTLSCAFile configures the trusted CA PEM bundle for verifying the sidecar.
+func WithTLSCAFile(path string) Option {
+	return func(c *Config) { c.TLSCAFile = path }
+}
+
+// WithTLSServerName overrides the TLS server name used for verification.
+func WithTLSServerName(name string) Option {
+	return func(c *Config) { c.TLSServerName = name }
+}
+
+// WithInsecure explicitly allows plaintext gRPC transport (including for
+// non-loopback sidecar endpoints).
+func WithInsecure(insecure bool) Option {
+	return func(c *Config) { c.Insecure = insecure }
+}
+
+// ResolveAPIToken picks the Dapr API token: the explicit value, then
+// DAPR_API_TOKEN, then empty (unauthenticated).
+func ResolveAPIToken(configured string) string {
+	if token := strings.TrimSpace(configured); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv("DAPR_API_TOKEN"))
+}
+
 // New connects a Backend to the sidecar endpoint. The connection is
-// lazy; Health performs the first real round trip.
-func New(endpoint string) (*Backend, error) {
-	endpoint = ResolveEndpoint(endpoint)
-	appID := ResolveAppID("")
+// lazy; Health performs the first real round trip. Local loopback endpoints
+// preserve insecure defaults unless TLS configuration is supplied.
+func New(endpoint string, opts ...Option) (*Backend, error) {
+	cfg := Config{Endpoint: endpoint}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return NewWithConfig(cfg)
+}
+
+// NewWithConfig connects a Backend to the Dapr sidecar using explicit
+// transport and authentication settings.
+func NewWithConfig(cfg Config) (*Backend, error) {
+	endpoint := ResolveEndpoint(cfg.Endpoint)
+	appID := ResolveAppID(cfg.AppID)
+	apiToken := ResolveAPIToken(cfg.APIToken)
+
+	creds, err := buildTransportCredentials(endpoint, cfg)
+	if err != nil {
+		return nil, err
+	}
+
 	conn, err := grpc.NewClient(endpoint,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithTransportCredentials(creds),
 		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-			return invoker(metadata.AppendToOutgoingContext(ctx, "dapr-app-id", appID), method, req, reply, cc, opts...)
+			return invoker(outgoingContext(ctx, appID, apiToken), method, req, reply, cc, opts...)
 		}),
 		grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-			return streamer(metadata.AppendToOutgoingContext(ctx, "dapr-app-id", appID), desc, cc, method, opts...)
+			return streamer(outgoingContext(ctx, appID, apiToken), desc, cc, method, opts...)
 		}),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("dapr: connect %s: %w", endpoint, err)
 	}
 	return &Backend{endpoint: endpoint, conn: conn, client: workflow.NewClient(conn)}, nil
+}
+
+func outgoingContext(ctx context.Context, appID, apiToken string) context.Context {
+	if apiToken == "" {
+		return metadata.AppendToOutgoingContext(ctx, "dapr-app-id", appID)
+	}
+	return metadata.AppendToOutgoingContext(ctx, "dapr-app-id", appID, "dapr-api-token", apiToken)
+}
+
+func buildTransportCredentials(endpoint string, cfg Config) (credentials.TransportCredentials, error) {
+	if cfg.Insecure {
+		return insecure.NewCredentials(), nil
+	}
+
+	caFile := firstNonEmpty(cfg.TLSCAFile, os.Getenv("DAPR_TLS_CA_FILE"))
+	certFile := firstNonEmpty(cfg.TLSCertFile, os.Getenv("DAPR_TLS_CERT_FILE"))
+	keyFile := firstNonEmpty(cfg.TLSKeyFile, os.Getenv("DAPR_TLS_KEY_FILE"))
+	serverName := firstNonEmpty(cfg.TLSServerName, os.Getenv("DAPR_TLS_SERVER_NAME"))
+	tlsEnabled := parseEnvBool(os.Getenv("DAPR_TLS_ENABLED"))
+
+	hasTLSMaterial := caFile != "" || certFile != "" || keyFile != "" || tlsEnabled
+	if !hasTLSMaterial && isLoopbackEndpoint(endpoint) {
+		return insecure.NewCredentials(), nil
+	}
+
+	if keyFile != "" && certFile == "" {
+		return nil, fmt.Errorf("dapr: tls key file requires tls cert file")
+	}
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+	}
+
+	if certFile != "" && keyFile != "" {
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			return nil, fmt.Errorf("dapr: load tls client key pair: %w", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	if caFile != "" || (certFile != "" && keyFile == "") {
+		pool := x509.NewCertPool()
+		if caFile != "" {
+			pemBytes, err := os.ReadFile(caFile)
+			if err != nil {
+				return nil, fmt.Errorf("dapr: read tls ca file %s: %w", caFile, err)
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, fmt.Errorf("dapr: parse tls ca file %s: no valid PEM certificates", caFile)
+			}
+		}
+		if certFile != "" && keyFile == "" {
+			pemBytes, err := os.ReadFile(certFile)
+			if err != nil {
+				return nil, fmt.Errorf("dapr: read tls cert file %s: %w", certFile, err)
+			}
+			if !pool.AppendCertsFromPEM(pemBytes) {
+				return nil, fmt.Errorf("dapr: parse tls cert file %s: no valid PEM certificates", certFile)
+			}
+		}
+		tlsCfg.RootCAs = pool
+	}
+
+	return credentials.NewTLS(tlsCfg), nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func parseEnvBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackEndpoint(endpoint string) bool {
+	target := strings.TrimSpace(endpoint)
+	if target == "" {
+		return false
+	}
+	for _, prefix := range []string{"dns:///", "passthrough:///", "ipv4:", "ipv6:"} {
+		if strings.HasPrefix(target, prefix) {
+			target = strings.TrimPrefix(target, prefix)
+			break
+		}
+	}
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		host = target
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Health probes the workflow API itself: fetching a sentinel instance

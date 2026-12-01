@@ -3,7 +3,11 @@ package session
 import (
 	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -91,5 +95,122 @@ func TestGitDetectorTimeoutHonorsContext(t *testing.T) {
 	info := getGitMetadata("/repo")
 	if info.valid {
 		t.Fatalf("expected invalid metadata on timeout")
+	}
+}
+
+func TestGenerateSessionID_Concurrent(t *testing.T) {
+	const goroutines = 32
+	const perGoroutine = 100
+
+	ids := make(chan string, goroutines*perGoroutine)
+	var wg sync.WaitGroup
+	for g := 0; g < goroutines; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < perGoroutine; i++ {
+				ids <- GenerateSessionID("Worker Session")
+			}
+		}()
+	}
+	wg.Wait()
+	close(ids)
+
+	seen := make(map[string]struct{}, goroutines*perGoroutine)
+	for id := range ids {
+		if !strings.HasPrefix(id, "worker-session-") {
+			t.Fatalf("unexpected session id format: %q", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate session id generated: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(seen) != goroutines*perGoroutine {
+		t.Fatalf("unique ids = %d, want %d", len(seen), goroutines*perGoroutine)
+	}
+}
+
+func TestDetermineSessionID_InvalidatesCacheOnBranchSwitch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "demo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write readme: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "initial")
+
+	det := newGitDetector()
+	det.cacheTTL = time.Hour // Prove invalidation is driven by .git/HEAD, not TTL expiry.
+	restore := setGitDetector(det)
+	defer restore()
+
+	if got := DetermineSessionID(repoDir); got != "demo-repo-main" {
+		t.Fatalf("DetermineSessionID() on main = %q, want %q", got, "demo-repo-main")
+	}
+
+	runGit("checkout", "-b", "feature-switch")
+
+	if got := DetermineSessionID(repoDir); got != "demo-repo-feature-switch" {
+		t.Fatalf("DetermineSessionID() after branch switch = %q, want %q", got, "demo-repo-feature-switch")
+	}
+}
+
+func TestGitDetector_CacheExpiresAfterTTL(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockRunner := NewMockgitCommandRunner(ctrl)
+	gomock.InOrder(
+		mockRunner.EXPECT().Run(gomock.Any(), "/workspace", "rev-parse", "--show-toplevel").Return([]byte("/tmp/ttl-repo\n"), nil),
+		mockRunner.EXPECT().Run(gomock.Any(), "/workspace", "rev-parse", "--abbrev-ref", "HEAD").Return([]byte("main\n"), nil),
+		mockRunner.EXPECT().Run(gomock.Any(), "/workspace", "rev-parse", "--show-toplevel").Return([]byte("/tmp/ttl-repo\n"), nil),
+		mockRunner.EXPECT().Run(gomock.Any(), "/workspace", "rev-parse", "--abbrev-ref", "HEAD").Return([]byte("release\n"), nil),
+	)
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	det := newGitDetector()
+	det.runner = mockRunner
+	det.cacheTTL = 5 * time.Second
+	det.now = func() time.Time { return now }
+	restore := setGitDetector(det)
+	defer restore()
+
+	if got := DetermineSessionID("/workspace"); got != "ttl-repo-main" {
+		t.Fatalf("initial DetermineSessionID() = %q, want %q", got, "ttl-repo-main")
+	}
+
+	// Within TTL: served from cache.
+	now = now.Add(4 * time.Second)
+	if got := DetermineSessionID("/workspace"); got != "ttl-repo-main" {
+		t.Fatalf("cached DetermineSessionID() = %q, want %q", got, "ttl-repo-main")
+	}
+
+	// Past TTL: re-queries git and reflects updated branch.
+	now = now.Add(2 * time.Second)
+	if got := DetermineSessionID("/workspace"); got != "ttl-repo-release" {
+		t.Fatalf("expired DetermineSessionID() = %q, want %q", got, "ttl-repo-release")
 	}
 }

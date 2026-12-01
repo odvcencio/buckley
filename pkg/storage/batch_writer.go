@@ -6,29 +6,89 @@ import (
 	"time"
 )
 
+const (
+	defaultBatchMaxSize    = 100
+	defaultBatchMaxWait    = 100 * time.Millisecond
+	defaultBatchMaxRetries = 3
+	defaultBatchMinPending = 1000
+)
+
+// BatchWriterOption configures a BatchWriter.
+type BatchWriterOption func(*BatchWriter)
+
+// WithMaxRetries sets the maximum number of consecutive flush retries before a
+// failing batch is discarded. A value of 0 disables retries; negative values
+// keep the default.
+func WithMaxRetries(retries int) BatchWriterOption {
+	return func(bw *BatchWriter) {
+		if retries >= 0 {
+			bw.maxRetries = retries
+		}
+	}
+}
+
+// WithMaxPending sets the upper bound on retained pending messages when flushes
+// fail and batches are re-queued.
+func WithMaxPending(maxPending int) BatchWriterOption {
+	return func(bw *BatchWriter) {
+		if maxPending > 0 {
+			bw.maxPending = maxPending
+		}
+	}
+}
+
+// WithErrorHandler registers a callback invoked whenever a batch flush fails.
+// dropped reports how many messages were discarded on that failure (either due
+// to retry exhaustion or pending-queue capping).
+func WithErrorHandler(fn func(err error, dropped int)) BatchWriterOption {
+	return func(bw *BatchWriter) {
+		bw.onError = fn
+	}
+}
+
+// BatchWriterStats reports durability and error metrics for a BatchWriter.
+type BatchWriterStats struct {
+	Pending         int
+	FlushedMessages int64
+	FlushErrors     int64
+	Retries         int64
+	DroppedMessages int64
+	LastError       error
+}
+
 // BatchWriter provides asynchronous batching of message writes with automatic
 // flushing based on batch size or timeout. This reduces transaction overhead
 // when saving multiple messages in rapid succession.
 //
 // Usage:
 //
-// writer := store.NewBatchWriter(100, 100*time.Millisecond)
-// defer writer.Close()
-// writer.Add(msg) // messages are batched and flushed automatically
+//	writer := store.NewBatchWriter(100, 100*time.Millisecond)
+//	defer writer.Close()
+//	writer.Add(msg) // messages are batched and flushed automatically
 //
-// The writer is safe for concurrent use and handles errors by logging them
-// and continuing to accept new messages.
+// The writer is safe for concurrent use. Failed flushes retain their messages
+// up to a bounded retry count and pending cap instead of silently dropping them.
 type BatchWriter struct {
-	store     *Store
-	batch     []*Message
-	maxSize   int
-	maxWait   time.Duration
-	mu        sync.Mutex
-	timer     *time.Timer
-	done      chan struct{}
-	flushing  bool
-	flushDone *sync.Cond
-	closeOnce sync.Once
+	store               *Store
+	saveBatch           func([]*Message) error
+	batch               []*Message
+	maxSize             int
+	maxWait             time.Duration
+	maxRetries          int
+	maxPending          int
+	consecutiveFailures int
+	flushedMessages     int64
+	flushErrors         int64
+	retries             int64
+	droppedMessages     int64
+	lastErr             error
+	onError             func(err error, dropped int)
+	mu                  sync.Mutex
+	timer               *time.Timer
+	done                chan struct{}
+	flushing            bool
+	flushDone           *sync.Cond
+	closeOnce           sync.Once
 }
 
 // NewBatchWriter creates a new batch writer with the specified batch size and
@@ -36,20 +96,35 @@ type BatchWriter struct {
 // been accumulated or maxWait time has elapsed since the first message.
 //
 // For a store-configured batch writer, use store.NewMessageBatchWriter().
-func (s *Store) NewBatchWriter(maxSize int, maxWait time.Duration) *BatchWriter {
+func (s *Store) NewBatchWriter(maxSize int, maxWait time.Duration, opts ...BatchWriterOption) *BatchWriter {
 	if maxSize <= 0 {
-		maxSize = 100 // default batch size
+		maxSize = defaultBatchMaxSize
 	}
 	if maxWait <= 0 {
-		maxWait = 100 * time.Millisecond // default flush interval
+		maxWait = defaultBatchMaxWait
+	}
+	maxPending := maxSize * 4
+	if maxPending < defaultBatchMinPending {
+		maxPending = defaultBatchMinPending
 	}
 
 	bw := &BatchWriter{
-		store:   s,
-		batch:   make([]*Message, 0, maxSize),
-		maxSize: maxSize,
-		maxWait: maxWait,
-		done:    make(chan struct{}),
+		store:      s,
+		saveBatch:  s.SaveMessagesBatch,
+		batch:      make([]*Message, 0, maxSize),
+		maxSize:    maxSize,
+		maxWait:    maxWait,
+		maxRetries: defaultBatchMaxRetries,
+		maxPending: maxPending,
+		done:       make(chan struct{}),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(bw)
+		}
+	}
+	if bw.maxPending < bw.maxSize {
+		bw.maxPending = bw.maxSize
 	}
 	bw.flushDone = sync.NewCond(&bw.mu)
 
@@ -62,11 +137,8 @@ func (bw *BatchWriter) Add(msg *Message) error {
 	bw.mu.Lock()
 	defer bw.mu.Unlock()
 
-	// Check if closed
-	select {
-	case <-bw.done:
+	if bw.isClosedLocked() {
 		return ErrStoreClosed
-	default:
 	}
 
 	bw.batch = append(bw.batch, msg)
@@ -77,17 +149,21 @@ func (bw *BatchWriter) Add(msg *Message) error {
 	}
 
 	// Start timer on first message
-	if len(bw.batch) == 1 {
+	if len(bw.batch) == 1 && bw.timer == nil {
 		bw.startTimer()
 	}
 
 	return nil
 }
 
-// Flush manually flushes the current batch.
+// Flush manually flushes the current batch, waiting for any in-flight flush to
+// finish first.
 func (bw *BatchWriter) Flush() error {
 	bw.mu.Lock()
 	defer bw.mu.Unlock()
+	for bw.flushing {
+		bw.flushDone.Wait()
+	}
 	return bw.flushLocked()
 }
 
@@ -95,9 +171,8 @@ func (bw *BatchWriter) Flush() error {
 func (bw *BatchWriter) Close() error {
 	var err error
 	bw.closeOnce.Do(func() {
-		close(bw.done)
-
 		bw.mu.Lock()
+		close(bw.done)
 		if bw.timer != nil {
 			bw.timer.Stop()
 			bw.timer = nil
@@ -110,6 +185,36 @@ func (bw *BatchWriter) Close() error {
 		bw.mu.Unlock()
 	})
 	return err
+}
+
+// Stats returns a snapshot of durability and error metrics for this writer.
+func (bw *BatchWriter) Stats() BatchWriterStats {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	return BatchWriterStats{
+		Pending:         len(bw.batch),
+		FlushedMessages: bw.flushedMessages,
+		FlushErrors:     bw.flushErrors,
+		Retries:         bw.retries,
+		DroppedMessages: bw.droppedMessages,
+		LastError:       bw.lastErr,
+	}
+}
+
+// LastError returns the most recent flush error observed by the writer.
+func (bw *BatchWriter) LastError() error {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	return bw.lastErr
+}
+
+func (bw *BatchWriter) isClosedLocked() bool {
+	select {
+	case <-bw.done:
+		return true
+	default:
+		return false
+	}
 }
 
 // flushLocked flushes the batch while holding the lock.
@@ -131,14 +236,59 @@ func (bw *BatchWriter) flushLocked() error {
 
 	// Guard against re-entrant calls during the mutex gap
 	bw.flushing = true
+	saveFn := bw.saveBatch
 
 	// Release lock during database operation
 	bw.mu.Unlock()
-	err := bw.store.SaveMessagesBatch(batch)
+	err := saveFn(batch)
 	bw.mu.Lock()
 
 	bw.flushing = false
+
+	dropped := 0
+	onError := bw.onError
+	if err != nil {
+		bw.flushErrors++
+		bw.lastErr = err
+		bw.consecutiveFailures++
+		if bw.consecutiveFailures <= bw.maxRetries {
+			bw.retries++
+			// Retain the failed batch ahead of any newly queued messages.
+			combined := make([]*Message, 0, len(batch)+len(bw.batch))
+			combined = append(combined, batch...)
+			combined = append(combined, bw.batch...)
+			if len(combined) > bw.maxPending {
+				dropped = len(combined) - bw.maxPending
+				combined = combined[dropped:]
+				bw.droppedMessages += int64(dropped)
+			}
+			bw.batch = combined
+		} else {
+			dropped = len(batch)
+			bw.droppedMessages += int64(dropped)
+			bw.consecutiveFailures = 0
+			slog.Error("batch writer dropped messages after exhausting retries",
+				"dropped", dropped,
+				"retries", bw.maxRetries,
+				"error", err,
+			)
+		}
+	} else {
+		bw.consecutiveFailures = 0
+		bw.flushedMessages += int64(len(batch))
+	}
+
+	if !bw.isClosedLocked() && len(bw.batch) > 0 && bw.timer == nil {
+		bw.startTimer()
+	}
+
 	bw.flushDone.Broadcast()
+
+	if err != nil && onError != nil {
+		bw.mu.Unlock()
+		onError(err, dropped)
+		bw.mu.Lock()
+	}
 
 	return err
 }

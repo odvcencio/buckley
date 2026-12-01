@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,12 +19,22 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
+const defaultObserverBufferSize = 256
+
+type observerSubscription struct {
+	observer Observer
+	ch       chan Event
+	done     chan struct{}
+}
+
 // Store manages SQLite database operations
 type Store struct {
-	db         *sql.DB
-	observers  []Observer
-	observerMu sync.RWMutex
-	stmtCache  stmtCache
+	db                    *sql.DB
+	observers             []*observerSubscription
+	observerMu            sync.RWMutex
+	observerClosed        bool
+	droppedObserverEvents atomic.Uint64
+	stmtCache             stmtCache
 
 	// sessionExecClock, when non-nil, overrides the database clock used by
 	// session execution reads and writes. Nil uses SQLite time. The hook must
@@ -50,7 +61,10 @@ func New(dbPath string) (*Store, error) {
 		}
 	}
 
-	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// _txlock=immediate acquires the write lock at BEGIN rather than at the
+	// first write statement, avoiding SQLite read->write upgrade SQLITE_BUSY
+	// errors that busy_timeout alone cannot resolve.
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
 	if strings.Contains(dbPath, "?") {
 		dbPath += "&" + pragmas
 	} else {
@@ -131,9 +145,22 @@ func ensurePrivateSQLiteFile(path string) error {
 	return f.Close()
 }
 
-// Close closes the database connection
+// Close closes the database connection and stops observer workers.
 func (s *Store) Close() error {
+	s.observerMu.Lock()
+	if !s.observerClosed {
+		s.observerClosed = true
+		for _, sub := range s.observers {
+			close(sub.done)
+		}
+		s.observers = nil
+	}
+	s.observerMu.Unlock()
+
 	s.clearStmtCache()
+	if s.db == nil {
+		return nil
+	}
 	return s.db.Close()
 }
 
@@ -142,28 +169,62 @@ func (s *Store) DB() *sql.DB {
 	return s.db
 }
 
-// AddObserver registers a new observer that will receive storage events.
+// AddObserver registers a new observer that will receive storage events in FIFO
+// order on a dedicated bounded worker goroutine.
 func (s *Store) AddObserver(observer Observer) {
+	if observer == nil {
+		return
+	}
 	s.observerMu.Lock()
-	s.observers = append(s.observers, observer)
+	if s.observerClosed {
+		s.observerMu.Unlock()
+		return
+	}
+	sub := &observerSubscription{
+		observer: observer,
+		ch:       make(chan Event, defaultObserverBufferSize),
+		done:     make(chan struct{}),
+	}
+	s.observers = append(s.observers, sub)
 	s.observerMu.Unlock()
+
+	go runObserverWorker(sub)
+}
+
+func runObserverWorker(sub *observerSubscription) {
+	for {
+		select {
+		case <-sub.done:
+			return
+		case event := <-sub.ch:
+			sub.observer.HandleStorageEvent(event)
+		}
+	}
+}
+
+// DroppedObserverEvents returns the number of storage events dropped because an
+// observer's bounded queue was full.
+func (s *Store) DroppedObserverEvents() uint64 {
+	return s.droppedObserverEvents.Load()
 }
 
 // notify fans out events to observers without blocking the writer.
-//
-// Each observer is invoked in its own goroutine so that a slow handler cannot
-// stall the database write path. This is intentional best-effort delivery:
-// observers are expected to be fast (e.g. channel sends or lightweight
-// forwarding) and the total number of registered observers is small (typically
-// 1-3), so the unbounded goroutine spawning here is safe in practice.
+// Each observer has a single dedicated worker goroutine backed by a bounded
+// channel so high-frequency writes cannot spawn unbounded goroutines or deliver
+// out-of-order storms.
 func (s *Store) notify(event Event) {
 	s.observerMu.RLock()
-	observers := append([]Observer(nil), s.observers...)
-	s.observerMu.RUnlock()
+	defer s.observerMu.RUnlock()
+	if s.observerClosed {
+		return
+	}
 
-	for _, observer := range observers {
-		observer := observer
-		go observer.HandleStorageEvent(event)
+	for _, sub := range s.observers {
+		select {
+		case sub.ch <- event:
+		default:
+			s.droppedObserverEvents.Add(1)
+		}
 	}
 }
 
