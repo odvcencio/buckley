@@ -978,7 +978,6 @@ func TestDurableRunner_DuplicateEffectNeverInvokesProviderOrTool(t *testing.T) {
 }
 
 func TestDurableRunner_CancellationIgnoringEffectPastExpiryRetainsQuiesceBarrier(t *testing.T) {
-	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		_, _ = io.Copy(io.Discard, request.Body)
 		w.Header().Set("Content-Type", "application/json")

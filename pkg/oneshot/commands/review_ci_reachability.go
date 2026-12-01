@@ -21,7 +21,7 @@ const maxPRGoTestFiles = 32
 
 const (
 	buckleyCITestScriptSHA256 = "6cc208c89cdbf7af1da6920002f5510b3e97b9eb4484013c9485616489ec2d07"
-	buckleyCIWorkflowSHA256   = "23adb2df663ed34b063916b436a4fb5e681f08a6eae073651bf305cb89fd2754"
+	buckleyCIWorkflowSHA256   = "b4b13f91ecedf398fe906959e3b067bb983ef5aad3204f74ace7d6dd4f632ea7"
 )
 
 type requiredCheckLink struct {

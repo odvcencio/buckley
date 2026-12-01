@@ -50,6 +50,7 @@ import (
 	"m31labs.dev/buckley/pkg/setup"
 	"m31labs.dev/buckley/pkg/storage"
 	"m31labs.dev/buckley/pkg/telemetry"
+	"m31labs.dev/buckley/pkg/terminal"
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/types"
 	"m31labs.dev/buckley/pkg/ui/tui"
@@ -212,6 +213,7 @@ func main() {
 	encodingOverrideFlag = opts.encodingOverride
 	quietMode = opts.quiet
 	noColor = opts.noColor
+	terminal.SetNoColor(noColor)
 	configPath = opts.configPath
 	modelOverrideFlag = opts.modelOverride
 	agentProfileFlag = opts.agentPath
