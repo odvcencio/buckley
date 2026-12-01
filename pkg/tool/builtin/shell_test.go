@@ -8,6 +8,7 @@ import (
 )
 
 func TestShellCommandTool(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 
 	t.Run("metadata", func(t *testing.T) {
@@ -95,6 +96,7 @@ func TestShellCommandTool(t *testing.T) {
 	})
 
 	t.Run("command with timeout", func(t *testing.T) {
+		t.Parallel()
 		// Test with a very short timeout
 		result, err := tool.Execute(map[string]any{
 			"command":         "sleep 10",
@@ -176,6 +178,7 @@ func TestShellCommandTool(t *testing.T) {
 	})
 
 	t.Run("execution time is recorded", func(t *testing.T) {
+		t.Parallel()
 		result, err := tool.Execute(map[string]any{
 			"command": "sleep 0.1",
 		})
@@ -232,6 +235,7 @@ func TestShellCommandTool(t *testing.T) {
 }
 
 func TestShellCommandToolStreaming(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 
 	t.Run("large output", func(t *testing.T) {
@@ -255,6 +259,7 @@ func TestShellCommandToolStreaming(t *testing.T) {
 }
 
 func TestShellCommandToolConcurrency(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 
 	t.Run("concurrent executions", func(t *testing.T) {
@@ -418,6 +423,7 @@ func TestHasGUIEnvironment(t *testing.T) {
 }
 
 func TestShellCommandTool_CancelStopsDescendantHoldingOutputPipe(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -445,6 +451,7 @@ func TestShellCommandTool_CancelStopsDescendantHoldingOutputPipe(t *testing.T) {
 }
 
 func TestShellCommandTool_TimeoutStopsDescendantHoldingOutputPipe(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 	started := time.Now()
 	result, err := tool.ExecuteWithContext(context.Background(), map[string]any{
@@ -463,6 +470,7 @@ func TestShellCommandTool_TimeoutStopsDescendantHoldingOutputPipe(t *testing.T) 
 }
 
 func TestShellCommandTool_StreamsOutputThroughContext(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 	var stdout strings.Builder
 	var stderr strings.Builder

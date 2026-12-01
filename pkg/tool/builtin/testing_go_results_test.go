@@ -10,6 +10,7 @@ import (
 )
 
 func TestRunTestsGoStructuredCounts(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("Go is required")
 	}
@@ -24,36 +25,46 @@ func TestRunTestsGoStructuredCounts(t *testing.T) {
 	}
 	tool := &RunTestsTool{}
 	tool.SetWorkDir(root)
+	checkReport := func(t *testing.T, pattern string, passed, failed, skipped int, success bool) {
+		t.Helper()
+		result, err := tool.Execute(map[string]any{"path": ".", "pattern": pattern})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.Success != success || result.Data["passed"] != passed || result.Data["failed"] != failed || result.Data["skipped"] != skipped {
+			t.Fatalf("unexpected test report: %+v", result)
+		}
+		if pattern == "^TestMissing$" && !strings.Contains(result.Error, "no tests") {
+			t.Fatalf("missing selection diagnostic: %+v", result)
+		}
+		if strings.Contains(result.Data["output"].(string), "\"Action\":") {
+			t.Fatal("raw JSON leaked into readable output")
+		}
+	}
+	t.Run("pass and skip", func(t *testing.T) {
+		checkReport(t, "^Test(Pass|Skip)$", 1, 0, 1, true)
+	})
+	t.Run("cached repeat", func(t *testing.T) {
+		checkReport(t, "^Test(Pass|Skip)$", 1, 0, 1, true)
+	})
 	for _, tc := range []struct {
 		name, pattern           string
 		passed, failed, skipped int
 		success                 bool
 	}{
-		{"pass and skip", "^Test(Pass|Skip)$", 1, 0, 1, true},
-		{"cached repeat", "^Test(Pass|Skip)$", 1, 0, 1, true},
 		{"failed test", "^TestFail$", 0, 1, 0, false},
 		{"all skipped", "^TestSkip$", 0, 0, 1, false},
 		{"empty selection", "^TestMissing$", 0, 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := tool.Execute(map[string]any{"path": ".", "pattern": tc.pattern})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Success != tc.success || result.Data["passed"] != tc.passed || result.Data["failed"] != tc.failed || result.Data["skipped"] != tc.skipped {
-				t.Fatalf("unexpected test report: %+v", result)
-			}
-			if tc.pattern == "^TestMissing$" && !strings.Contains(result.Error, "no tests") {
-				t.Fatalf("missing selection diagnostic: %+v", result)
-			}
-			if strings.Contains(result.Data["output"].(string), "\"Action\":") {
-				t.Fatal("raw JSON leaked into readable output")
-			}
+			t.Parallel()
+			checkReport(t, tc.pattern, tc.passed, tc.failed, tc.skipped, tc.success)
 		})
 	}
 }
 
 func TestRunTestsGoPackageWithoutTestFiles(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("Go is required")
 	}
@@ -109,6 +120,7 @@ func TestParseGoTestOutputRequiresPackageCompletion(t *testing.T) {
 }
 
 func TestRunTestsGoBuildFailure(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("Go is required")
 	}

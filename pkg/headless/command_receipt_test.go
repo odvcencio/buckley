@@ -8,6 +8,7 @@ import (
 )
 
 func TestRegistryLegacyInitialPromptDoesNotExposeDurableReceipt(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)

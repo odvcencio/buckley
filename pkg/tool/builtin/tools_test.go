@@ -202,6 +202,7 @@ func TestFileExistsTool_Execute(t *testing.T) {
 
 // TestShellCommandTool_Execute tests ShellCommandTool execution
 func TestShellCommandTool_Execute(t *testing.T) {
+	t.Parallel()
 	tool := &ShellCommandTool{}
 
 	t.Run("missing command parameter", func(t *testing.T) {

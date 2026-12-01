@@ -157,6 +157,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestRegistryCreateSessionWiresDurableSpawnTool(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -180,6 +181,7 @@ func TestRegistryCreateSessionWiresDurableSpawnTool(t *testing.T) {
 }
 
 func TestRegistryEnsureSessionWiresDurableSpawnTool(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -214,6 +216,7 @@ func TestRegistryEnsureSessionWiresDurableSpawnTool(t *testing.T) {
 }
 
 func TestRegistryDurabilityFailsClosedWhenStoresAreIncomplete(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	ledger, err := runledger.NewWithDB(store.DB())
 	if err != nil {
@@ -234,6 +237,7 @@ func TestRegistryDurabilityFailsClosedWhenStoresAreIncomplete(t *testing.T) {
 }
 
 func TestRegistryDurabilityFailsClosedForTypedNilStores(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	var typedLedger *runledger.SQLiteStore
@@ -263,6 +267,7 @@ func TestRegistryDurabilityFailsClosedForTypedNilStores(t *testing.T) {
 }
 
 func TestRegistryRejectsLateDurabilityAfterRunnerExists(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -283,6 +288,7 @@ func TestRegistryRejectsLateDurabilityAfterRunnerExists(t *testing.T) {
 }
 
 func TestRegistryAllowsIdempotentDurabilityAfterRunnerExists(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -305,6 +311,7 @@ func TestRegistryAllowsIdempotentDurabilityAfterRunnerExists(t *testing.T) {
 }
 
 func TestRegistryRejectsDurabilityChangeDuringRunnerBuild(t *testing.T) {
+	t.Parallel()
 	registry := NewRegistry(RegistryConfig{})
 	if _, _, err := registry.beginRunnerBuild(); err != nil {
 		t.Fatalf("beginRunnerBuild: %v", err)
@@ -318,6 +325,7 @@ func TestRegistryRejectsDurabilityChangeDuringRunnerBuild(t *testing.T) {
 }
 
 func TestConfigureSubagentDurabilityRejectsMissingOrShadowedTool(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 
@@ -379,6 +387,7 @@ func TestRegistryCreateSessionValidationFailureDoesNotPersistSession(t *testing.
 }
 
 func TestRegistryCreateSessionActivatesOnlyAfterBlockedInsertCommits(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -462,6 +471,7 @@ func TestRegistryCreateSessionActivatesOnlyAfterBlockedInsertCommits(t *testing.
 }
 
 func TestRegistryCreateSessionPublishesCreatedOnlyForActiveRunner(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -748,6 +758,7 @@ func TestRegistryCreateReservationWakesEnsureOnShutdown(t *testing.T) {
 }
 
 func TestRegistryCreateSessionInsertFailureDisposesInertRunnerSilently(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -785,6 +796,7 @@ func TestRegistryCreateSessionInsertFailureDisposesInertRunnerSilently(t *testin
 }
 
 func TestRegistryStopIsSequentiallyAndConcurrentlyIdempotent(t *testing.T) {
+	t.Parallel()
 	newActiveRegistry := func(t *testing.T) *Registry {
 		t.Helper()
 		store := newTestStore(t)
@@ -827,6 +839,7 @@ func TestRegistryStopIsSequentiallyAndConcurrentlyIdempotent(t *testing.T) {
 }
 
 func TestRegistryRejectsCreateAndEnsureAfterStop(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -858,6 +871,7 @@ func TestRegistryRejectsCreateAndEnsureAfterStop(t *testing.T) {
 }
 
 func TestRegistryStopRacingBlockedInsertRollsBackWithoutHooksOrEvents(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -964,6 +978,7 @@ func TestRegistryStopRacingBlockedInsertRollsBackWithoutHooksOrEvents(t *testing
 }
 
 func TestRegistryStopRacingHookActivationRollsBackSilently(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -1033,6 +1048,7 @@ func TestRegistryStopRacingHookActivationRollsBackSilently(t *testing.T) {
 }
 
 func TestRegistryHookActivationFailureLeavesNoSessionOrGhostEvents(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -1065,6 +1081,7 @@ func TestRegistryHookActivationFailureLeavesNoSessionOrGhostEvents(t *testing.T)
 }
 
 func TestRegistryEnsureSessionReservationStartsHooksOnlyOnce(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)
@@ -1125,6 +1142,7 @@ func TestRegistryEnsureSessionReservationStartsHooksOnlyOnce(t *testing.T) {
 }
 
 func TestRegistryStopRacingEnsureHookActivationPublishesNoRunner(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	root := t.TempDir()
 	createTestGitRepo(t, root)

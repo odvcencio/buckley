@@ -114,7 +114,7 @@ changelog:
       - Merge branch
   groups:
     - title: Features
-      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      regexp: '^.*?\b(feat|add)(\([[:word:]]+\))??!?:.+$'
       order: 0
     - title: Bug Fixes
       regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'

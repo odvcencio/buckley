@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -89,25 +90,51 @@ func TestRunTestsTool_RealPytestReport(t *testing.T) {
 		t.Skip("pytest not installed")
 	}
 	t.Setenv("PYTEST_ADDOPTS", "-s --color=yes -qq")
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pytest.ini"), []byte("[pytest]\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	baseDir := t.TempDir()
 	source := "import pytest\ndef test_pass():\n    print('999 failed')\n    assert True\ndef test_fail():\n    print('999 passed')\n    assert False\n@pytest.mark.skip\ndef test_skip():\n    pass\n@pytest.mark.xfail\ndef test_xfail():\n    assert False\n@pytest.mark.xfail\ndef test_xpass():\n    assert True\n@pytest.fixture\ndef broken():\n    raise RuntimeError('setup')\ndef test_error(broken):\n    pass\n"
-	if err := os.WriteFile(filepath.Join(dir, "test_evidence.py"), []byte(source), 0600); err != nil {
-		t.Fatal(err)
-	}
-	tool := &RunTestsTool{}
-	tool.SetWorkDir(dir)
-	for _, tc := range []struct {
+	cases := []struct {
 		pattern                 string
 		passed, failed, skipped int
 		success                 bool
 	}{
-		{pattern: "test_pass", passed: 1, success: true}, {pattern: "test_fail", failed: 1}, {pattern: "test_skip", skipped: 1}, {pattern: "test_xfail", skipped: 1}, {pattern: "test_xpass", passed: 1, success: true}, {pattern: "test_error", failed: 1}, {pattern: "no_such_test"},
-	} {
+		{pattern: "test_pass", passed: 1, success: true},
+		{pattern: "test_fail", failed: 1},
+		{pattern: "test_skip", skipped: 1},
+		{pattern: "test_xfail", skipped: 1},
+		{pattern: "test_xpass", passed: 1, success: true},
+		{pattern: "test_error", failed: 1},
+		{pattern: "no_such_test"},
+	}
+	type outcome struct {
+		result *Result
+		err    error
+	}
+	outcomes := make([]outcome, len(cases))
+	var wg sync.WaitGroup
+	for i, tc := range cases {
+		dir := filepath.Join(baseDir, tc.pattern)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pytest.ini"), []byte("[pytest]\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "test_evidence.py"), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(idx int, workDir, pattern string) {
+			defer wg.Done()
+			tool := &RunTestsTool{}
+			tool.SetWorkDir(workDir)
+			res, err := tool.Execute(map[string]any{"path": ".", "pattern": pattern, "timeout_seconds": float64(60)})
+			outcomes[idx] = outcome{result: res, err: err}
+		}(i, dir, tc.pattern)
+	}
+	wg.Wait()
+	for i, tc := range cases {
 		t.Run(tc.pattern, func(t *testing.T) {
-			result, err := tool.Execute(map[string]any{"path": ".", "pattern": tc.pattern, "timeout_seconds": float64(60)})
+			result, err := outcomes[i].result, outcomes[i].err
 			if err != nil || result.Success != tc.success || result.Data["passed"] != tc.passed || result.Data["failed"] != tc.failed || result.Data["skipped"] != tc.skipped {
 				t.Fatalf("result=%+v err=%v", result, err)
 			}

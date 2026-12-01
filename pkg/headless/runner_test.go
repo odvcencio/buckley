@@ -51,6 +51,7 @@ func (fakeEchoTool) Execute(params map[string]any) (*builtin.Result, error) {
 }
 
 func TestRunnerStateTransitions(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name     string
 		action   func(r *Runner) error
@@ -103,6 +104,7 @@ func TestRunnerStateTransitions(t *testing.T) {
 }
 
 func TestRunnerCommandLifecycle(t *testing.T) {
+	t.Parallel()
 	emitter := &mockEmitter{}
 	runner := &Runner{
 		sessionID:           "test-session",
@@ -130,6 +132,7 @@ func TestRunnerCommandLifecycle(t *testing.T) {
 }
 
 func TestRunnerSteerCancelsAndQueues(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	emitter := &mockEmitter{}
 	runner := &Runner{
@@ -160,6 +163,7 @@ func TestRunnerSteerCancelsAndQueues(t *testing.T) {
 }
 
 func TestRunnerQueueDoesNotCancel(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	runner := &Runner{
@@ -186,6 +190,7 @@ func TestRunnerQueueDoesNotCancel(t *testing.T) {
 }
 
 func TestRunnerIdleDetection(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		sessionID:    "test-session",
 		session:      &storage.Session{ID: "test-session"},
@@ -216,6 +221,7 @@ func TestRunnerIdleDetection(t *testing.T) {
 }
 
 func TestRunnerConfig(t *testing.T) {
+	t.Parallel()
 	t.Run("requires session", func(t *testing.T) {
 		_, err := NewRunner(RunnerConfig{})
 		if err == nil {
@@ -234,6 +240,7 @@ func TestRunnerConfig(t *testing.T) {
 }
 
 func TestInertRunnerRejectsCommandsAndDisposesSilently(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	emitter := &mockEmitter{}
 	runner, err := newInertRunner(RunnerConfig{
@@ -267,6 +274,7 @@ func TestInertRunnerRejectsCommandsAndDisposesSilently(t *testing.T) {
 }
 
 func TestInertRunnerActivationIsIdempotent(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	emitter := &mockEmitter{}
 	runner, err := newInertRunner(RunnerConfig{
@@ -296,6 +304,7 @@ func TestInertRunnerActivationIsIdempotent(t *testing.T) {
 }
 
 func TestNewRunnerActivatesForDirectCallers(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	runner, err := NewRunner(RunnerConfig{
 		Session:      &storage.Session{ID: "direct-runner", CreatedAt: time.Now(), LastActive: time.Now()},
@@ -317,6 +326,7 @@ func TestNewRunnerActivatesForDirectCallers(t *testing.T) {
 }
 
 func TestPendingApproval(t *testing.T) {
+	t.Parallel()
 	emitter := &mockEmitter{}
 	runner := &Runner{
 		sessionID:    "test-session",
@@ -347,6 +357,7 @@ func TestPendingApproval(t *testing.T) {
 }
 
 func TestToolApprovalRequired(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{}
 
 	dangerousTools := []string{"write_file", "apply_patch", "run_shell", "search_replace"}
@@ -366,6 +377,7 @@ func TestToolApprovalRequired(t *testing.T) {
 }
 
 func TestToolApprovalRequiredRespectsToolPolicyList(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		requiredApprovalTools: map[string]struct{}{
 			"read_file": {},
@@ -378,6 +390,7 @@ func TestToolApprovalRequiredRespectsToolPolicyList(t *testing.T) {
 }
 
 func TestBuildHeadlessSystemPromptIncludesAgentProfile(t *testing.T) {
+	t.Parallel()
 	prompt := buildHeadlessSystemPrompt("", "Agent: browser\nAgent Instructions:\nUse approval gates.", nil, &storage.Session{ProjectPath: "/tmp/project"}, nil, "")
 	for _, want := range []string{
 		"Agent Profile:\nAgent: browser",
@@ -391,6 +404,7 @@ func TestBuildHeadlessSystemPromptIncludesAgentProfile(t *testing.T) {
 }
 
 func TestClampToolTimeoutArgs(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{maxToolExecTime: 11 * time.Second}
 	args := map[string]any{}
 	runner.clampToolTimeoutArgs("run_shell", args)
@@ -406,6 +420,7 @@ func TestClampToolTimeoutArgs(t *testing.T) {
 }
 
 func TestMaxRuntimeTimerStopsRunner(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		sessionID:    "test-session",
 		session:      &storage.Session{ID: "test-session"},
@@ -433,6 +448,7 @@ func TestMaxRuntimeTimerStopsRunner(t *testing.T) {
 }
 
 func TestUpdateApprovalStatusDoesNotOverrideDecidedApproval(t *testing.T) {
+	t.Parallel()
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -486,6 +502,7 @@ func TestUpdateApprovalStatusDoesNotOverrideDecidedApproval(t *testing.T) {
 }
 
 func TestUpdateApprovalStatusPersistsDecisionReason(t *testing.T) {
+	t.Parallel()
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -538,6 +555,7 @@ func TestUpdateApprovalStatusPersistsDecisionReason(t *testing.T) {
 }
 
 func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
+	t.Parallel()
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -638,6 +656,7 @@ func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
 }
 
 func TestHandleToolCallsPersistsModelVisibleToolTurns(t *testing.T) {
+	t.Parallel()
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -706,6 +725,7 @@ func TestHandleToolCallsPersistsModelVisibleToolTurns(t *testing.T) {
 }
 
 func TestEventEmission(t *testing.T) {
+	t.Parallel()
 	emitter := &mockEmitter{}
 	runner := &Runner{
 		sessionID:    "test-session",
@@ -741,6 +761,7 @@ func TestEventEmission(t *testing.T) {
 }
 
 func TestDefaultIdleTimeout(t *testing.T) {
+	t.Parallel()
 	cfg := RunnerConfig{
 		Session:      &storage.Session{ID: "test"},
 		ModelManager: nil, // Will fail validation, but tests default
@@ -754,6 +775,7 @@ func TestDefaultIdleTimeout(t *testing.T) {
 }
 
 func TestConfigValidation(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name      string
 		cfg       RunnerConfig

@@ -109,6 +109,7 @@ func TestHeadlessBrowseToolValidation(t *testing.T) {
 }
 
 func TestHeadlessBrowseToolMaxLengthParameter(t *testing.T) {
+	t.Parallel()
 	// This test focuses on the max_length parsing logic
 	// We can't actually make HTTP requests in unit tests, but we can verify
 	// that parseInt is called correctly by checking edge cases

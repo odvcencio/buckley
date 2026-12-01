@@ -54,6 +54,7 @@ func openAIContinuationTestServer(t *testing.T, requests *[]map[string]any, text
 }
 
 func TestRunner_ContinuationEligibleRequiresFlagAndProviderSupport(t *testing.T) {
+	t.Parallel()
 	cfg := newContinuationTestConfig("")
 	cfg.Models.ProviderContinuation = false
 	mgr, err := model.NewManager(cfg)
@@ -76,6 +77,7 @@ func TestRunner_ContinuationEligibleRequiresFlagAndProviderSupport(t *testing.T)
 }
 
 func TestRunner_ContinuationHitsOnSecondTurnAndPersists(t *testing.T) {
+	t.Parallel()
 	var requests []map[string]any
 	server := openAIContinuationTestServer(t, &requests, "ok")
 	defer server.Close()
@@ -225,6 +227,7 @@ func TestRunner_WorkingSetEvictionStartsNewContinuationEpoch(t *testing.T) {
 // ToEfficientModelMessages compaction pass first, still ends up bounded: the
 // single ProjectModelMessagesForRequestPinned pass is enough on its own.
 func TestRunner_BuildChatRequestProjectionAloneBoundsLargeTranscript(t *testing.T) {
+	t.Parallel()
 	cfg := newContinuationTestConfig("")
 	cfg.Models.ProviderContinuation = false
 	mgr, err := model.NewManager(cfg)
@@ -267,11 +270,12 @@ func TestRunner_BuildChatRequestProjectionAloneBoundsLargeTranscript(t *testing.
 }
 
 func TestRunner_ContinuationErrorFallsBackToNormalChatCompletion(t *testing.T) {
+	t.Parallel()
 	calls := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		if r.URL.Path == "/responses" {
-			w.WriteHeader(http.StatusInternalServerError)
+			w.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(w, `{"error":{"message":"boom"}}`)
 			return
 		}

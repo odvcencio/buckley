@@ -90,7 +90,7 @@ func TestRunTestsTool_CancellationStopsDescendant(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			if tc.deadline {
-				ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+				ctx, cancel = context.WithTimeout(context.Background(), 600*time.Millisecond)
 			}
 			defer cancel()
 			tool := &RunTestsTool{}

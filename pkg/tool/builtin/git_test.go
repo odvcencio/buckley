@@ -346,6 +346,7 @@ func TestGitToolsInIsolatedRepo(t *testing.T) {
 }
 
 func TestGitDiffTool_PagesRecoverExactPatch(t *testing.T) {
+	t.Parallel()
 	repo := createTestGitRepo(t)
 	path := filepath.Join(repo, "test.txt")
 	if err := os.WriteFile(path, []byte(strings.Repeat("changed line\n", 320)+strings.Repeat("🚀", 100)+"\n"), 0644); err != nil {

@@ -91,6 +91,7 @@ func TestDynamicCodeToolRunsPython(t *testing.T) {
 }
 
 func TestDynamicCodeToolRunsGo(t *testing.T) {
+	t.Parallel()
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("go toolchain not installed")
 	}

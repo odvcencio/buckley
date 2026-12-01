@@ -193,6 +193,7 @@ func (t countingEchoTool) Execute(params map[string]any) (*builtin.Result, error
 }
 
 func TestDurableRunner_ReplaysCompletedStepsAndCommitsTranscriptOnce(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	var continuationRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -320,6 +321,7 @@ func TestDurableRunner_ReplaysCompletedStepsAndCommitsTranscriptOnce(t *testing.
 }
 
 func TestDurableRunner_ReclaimsExpiredTerminalCommitWithoutProviderOrToolReplay(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name        string
 		failFirst   bool
@@ -329,6 +331,7 @@ func TestDurableRunner_ReclaimsExpiredTerminalCommitWithoutProviderOrToolReplay(
 		{name: "outage then expiry", failFirst: true, wantAttempt: 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			runDurableTerminalCommitFaultScenario(t, tt.failFirst, tt.wantAttempt)
 		})
 	}
@@ -448,6 +451,7 @@ func runDurableTerminalCommitFaultScenario(t *testing.T, failFirst bool, wantAtt
 }
 
 func TestDurableRunner_AmbiguousDispatchedStepCompletesBlockedWithoutProviderCall(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	sessionID := "durable-ambiguous-session"
 	now := time.Now().UTC()
@@ -504,6 +508,7 @@ func TestDurableRunner_AmbiguousDispatchedStepCompletesBlockedWithoutProviderCal
 }
 
 func TestDurableRunner_ControlLaneCoexistsWithWorkAndPauseStopsNewClaims(t *testing.T) {
+	t.Parallel()
 	workEntered := make(chan struct{}, 1)
 	releaseWork := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -577,6 +582,7 @@ func TestDurableRunner_ControlLaneCoexistsWithWorkAndPauseStopsNewClaims(t *test
 }
 
 func TestDurableRunner_DuplicateSteerCannotCancelLaterCommand(t *testing.T) {
+	t.Parallel()
 	var calls atomic.Int32
 	firstEntered := make(chan struct{}, 1)
 	releaseFirst := make(chan struct{})
@@ -680,6 +686,7 @@ func TestDurableRunner_DuplicateSteerCannotCancelLaterCommand(t *testing.T) {
 }
 
 func TestDurableRunner_LostWakeIsRecoveredByScanAndDuplicateWakeDoesNotReexecute(t *testing.T) {
+	t.Parallel()
 	runner, store := newDurableHTTPRunner(t, "durable-scan-session", "http://127.0.0.1:1")
 	commandValue := command.SessionCommand{
 		SessionID: runner.sessionID, ID: "durable-scan-model", Type: "model",
@@ -715,6 +722,7 @@ func TestDurableRunner_LostWakeIsRecoveredByScanAndDuplicateWakeDoesNotReexecute
 }
 
 func TestDurableRunner_SlashSideEffectsBlockAndReadCommandsStayReadOnly(t *testing.T) {
+	t.Parallel()
 	runner, store := newDurableHTTPRunner(t, "durable-slash-session", "http://127.0.0.1:1")
 	blockedID := "durable-slash-clear"
 	if _, err := runner.AcceptCommand(context.Background(), command.SessionCommand{
@@ -749,6 +757,7 @@ func TestDurableRunner_SlashSideEffectsBlockAndReadCommandsStayReadOnly(t *testi
 }
 
 func TestDurableRunner_StopReleasesActiveLeaseWithoutTerminalEvent(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
@@ -847,6 +856,7 @@ func TestDurableRunner_StopReleasesActiveLeaseWithoutTerminalEvent(t *testing.T)
 }
 
 func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		lease       time.Duration
@@ -854,10 +864,11 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 		wantErrCode string
 	}{
 		{name: "live", lease: time.Minute, wantState: sessionexec.StateRunning},
-		{name: "expired", lease: 3 * time.Second, wantState: sessionexec.StateBlocked, wantErrCode: "ambiguous_effect"},
+		{name: "expired", lease: 500 * time.Millisecond, wantState: sessionexec.StateBlocked, wantErrCode: "ambiguous_effect"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{
@@ -905,7 +916,7 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 				CommandJournal: journal, RunLedger: ledger, EvidenceStore: evidenceStore,
 				StepJournal: ledger.(agentloop.DurableStepJournal), LeaseOwner: "durable-stale-owner",
 				DurableTiming: &DurableTiming{
-					LeaseDuration: tc.lease, HeartbeatInterval: 100 * time.Millisecond,
+					LeaseDuration: tc.lease, HeartbeatInterval: 20 * time.Millisecond,
 					ScanInterval: 20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
 					OperationTimeout: 5 * time.Second,
 				},
@@ -1037,6 +1048,7 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 }
 
 func TestRegistryDurableInitialPromptCommitsBeforeHooksAndRollsBackSilently(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -1099,6 +1111,7 @@ func TestRegistryDurableInitialPromptCommitsBeforeHooksAndRollsBackSilently(t *t
 }
 
 func TestRegistryDurableInitialPromptIsAcceptedBeforeSuccessfulCreateReturns(t *testing.T) {
+	t.Parallel()
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
@@ -1177,6 +1190,7 @@ func TestRegistryDurableInitialPromptIsAcceptedBeforeSuccessfulCreateReturns(t *
 }
 
 func TestRegistryDurableForegroundRunIsStableAndCorruptionFailsClosed(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -1222,6 +1236,7 @@ func TestRegistryDurableForegroundRunIsStableAndCorruptionFailsClosed(t *testing
 }
 
 func TestRegistryDurableForegroundRequiresCurrentFencedStepJournal(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -1240,6 +1255,7 @@ func TestRegistryDurableForegroundRequiresCurrentFencedStepJournal(t *testing.T)
 }
 
 func TestDurableApproval_DBPollingSurvivesLostWakeAndRestart(t *testing.T) {
+	t.Parallel()
 	dbPath := t.TempDir() + "/approval-poll.db"
 	primary, err := storage.New(dbPath)
 	if err != nil {
@@ -1394,7 +1410,7 @@ func waitForCommandState(t *testing.T, journal sessionexec.Journal, sessionID, c
 		if err != nil && !errorsIsSessionExecNotFound(err) {
 			t.Fatalf("Get command: %v", err)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	receipt, err := journal.Get(context.Background(), sessionID, commandID)
 	t.Fatalf("command did not reach %s: receipt=%+v err=%v", want, receipt, err)

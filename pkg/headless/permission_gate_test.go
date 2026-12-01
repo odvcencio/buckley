@@ -13,6 +13,7 @@ import (
 )
 
 func TestBuildHeadlessPermissionGate_InteractivePosture(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sess := &storage.Session{ProjectPath: "/workspace"}
 	sink := policy.NewParkedDecisionLog()
@@ -37,6 +38,7 @@ func TestBuildHeadlessPermissionGate_InteractivePosture(t *testing.T) {
 }
 
 func TestBuildHeadlessPermissionGate_UnattendedPosture(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sess := &storage.Session{ProjectPath: "/workspace"}
 	sink := policy.NewParkedDecisionLog()
@@ -52,6 +54,7 @@ func TestBuildHeadlessPermissionGate_UnattendedPosture(t *testing.T) {
 }
 
 func TestBuildHeadlessPermissionGate_NilConfigIsSafe(t *testing.T) {
+	t.Parallel()
 	sink := policy.NewParkedDecisionLog()
 	gate := buildHeadlessPermissionGate(nil, policy.PostureInteractive, nil, nil, sink)
 	if gate == nil {
@@ -68,6 +71,7 @@ func TestBuildHeadlessPermissionGate_NilConfigIsSafe(t *testing.T) {
 // git-push tool call (recorded, not executed) instead of blocking on human
 // approval that nobody is present to give.
 func TestHeadlessPermissionMiddleware_ParksOutwardBashUnderUnattended(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sess := &storage.Session{ProjectPath: "/workspace"}
 	sink := policy.NewParkedDecisionLog()
@@ -101,6 +105,7 @@ func TestHeadlessPermissionMiddleware_ParksOutwardBashUnderUnattended(t *testing
 // outright-denied outward-bash patterns) is parked instead of blocking on
 // human approval that nobody is present to give.
 func TestHeadlessPermissionMiddleware_ParksAskDecisionsUnderUnattended(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sess := &storage.Session{ProjectPath: "/workspace"}
 	sink := policy.NewParkedDecisionLog()
@@ -133,6 +138,7 @@ func TestHeadlessPermissionMiddleware_ParksAskDecisionsUnderUnattended(t *testin
 // before any registry gating, so it holds even when the session config
 // explicitly requests yolo mode (ADR 0006's most permissive tier).
 func TestApprovalMiddleware_DeniesDotEnvReadInYoloMode(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sessionCfg.Approval.Mode = "yolo"
 	sess := &storage.Session{ProjectPath: "/workspace"}
@@ -188,6 +194,7 @@ func TestHeadlessPermissionMiddleware_DeniesAgentHarnessShellInYoloMode(t *testi
 // layer under the default interactive posture (today's behavior): the
 // coarser approval mechanisms elsewhere in the chain remain responsible.
 func TestHeadlessPermissionMiddleware_InteractivePostureDefersToExistingFlow(t *testing.T) {
+	t.Parallel()
 	sessionCfg := config.DefaultConfig()
 	sess := &storage.Session{ProjectPath: "/workspace"}
 	sink := policy.NewParkedDecisionLog()

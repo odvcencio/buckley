@@ -14,6 +14,7 @@ type eventEmitterFunc func(RunnerEvent)
 func (f eventEmitterFunc) Emit(ev RunnerEvent) { f(ev) }
 
 func TestDurableApproval_TimerUsesCanonicalPendingBeforeAuthoritativeExpiry(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	now := time.Now().UTC()
 	sessionID := "durable-approval-authoritative-expiry"
@@ -99,6 +100,7 @@ func TestDurableApproval_TimerUsesCanonicalPendingBeforeAuthoritativeExpiry(t *t
 }
 
 func TestRunnerResumeWithActiveCommandRemainsProcessingAndNonIdle(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		sessionID:       "resume-active-command",
 		state:           StatePaused,
@@ -119,6 +121,7 @@ func TestRunnerResumeWithActiveCommandRemainsProcessingAndNonIdle(t *testing.T) 
 }
 
 func TestRunnerResumeCommandDoesNotCountItselfAsActive(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		sessionID:       "resume-control-command",
 		state:           StatePaused,
@@ -139,6 +142,7 @@ func TestRunnerResumeCommandDoesNotCountItselfAsActive(t *testing.T) {
 }
 
 func TestRunnerIsIdleRejectsDurableBuffer(t *testing.T) {
+	t.Parallel()
 	runner := &Runner{
 		sessionID:        "idle-buffer",
 		state:            StateIdle,

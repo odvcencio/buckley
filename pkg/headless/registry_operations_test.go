@@ -14,6 +14,7 @@ import (
 )
 
 func TestNewRegistry(t *testing.T) {
+	t.Parallel()
 	t.Run("default values", func(t *testing.T) {
 		store := newTestStore(t)
 		mgr := newTestModelManager(t)
@@ -58,6 +59,7 @@ func TestNewRegistry(t *testing.T) {
 }
 
 func TestRegistryGetSession(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -101,6 +103,7 @@ func TestRegistryGetSession(t *testing.T) {
 }
 
 func TestRegistryGetSessionInfo(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -150,6 +153,7 @@ func TestRegistryGetSessionInfo(t *testing.T) {
 }
 
 func TestRegistryListSessions(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -207,6 +211,7 @@ func TestRegistryListSessions(t *testing.T) {
 }
 
 func TestRegistryCount(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -238,6 +243,7 @@ func TestRegistryCount(t *testing.T) {
 }
 
 func TestRegistryRemoveSession(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -278,6 +284,7 @@ func TestRegistryRemoveSession(t *testing.T) {
 }
 
 func TestRegistryAdoptSession(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -326,6 +333,7 @@ func TestRegistryAdoptSession(t *testing.T) {
 }
 
 func TestRegistryDispatchCommand(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -364,6 +372,7 @@ func TestRegistryDispatchCommand(t *testing.T) {
 }
 
 func TestRegistryHandleSessionCommand(t *testing.T) {
+	t.Parallel()
 	t.Run("nil registry", func(t *testing.T) {
 		var registry *Registry
 		err := registry.HandleSessionCommand(command.SessionCommand{
@@ -398,6 +407,7 @@ func TestRegistryHandleSessionCommand(t *testing.T) {
 }
 
 func TestRegistryEnsureSession(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -469,6 +479,7 @@ func TestRegistryEnsureSession(t *testing.T) {
 }
 
 func TestRegistryAcceptCommandValidatesBeforeEnsureSession(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	sessionID := "validate-before-ensure"
@@ -501,6 +512,7 @@ func TestRegistryAcceptCommandValidatesBeforeEnsureSession(t *testing.T) {
 }
 
 func TestRegistryCleanupIdleSessions(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -543,6 +555,7 @@ func TestRegistryCleanupIdleSessions(t *testing.T) {
 }
 
 func TestRegistryStartStop(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 
@@ -568,6 +581,7 @@ func TestRegistryStartStop(t *testing.T) {
 }
 
 func TestRegistryCreateSessionErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("no store", func(t *testing.T) {
 		mgr := newTestModelManager(t)
 		registry := NewRegistry(RegistryConfig{
@@ -669,6 +683,7 @@ func TestRegistryCreateSessionErrors(t *testing.T) {
 }
 
 func TestRegistryRemoveSessionWithCleanup(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	mgr := newTestModelManager(t)
 	root := t.TempDir()
@@ -706,6 +721,7 @@ func TestRegistryRemoveSessionWithCleanup(t *testing.T) {
 }
 
 func TestRunnerProjectPath(t *testing.T) {
+	t.Parallel()
 	t.Run("nil runner", func(t *testing.T) {
 		path := runnerProjectPath(nil)
 		if path != "" {

@@ -127,6 +127,20 @@ jobs:
         if: steps.changes.outputs.go == 'true'
         run: ./scripts/check-deadcode.sh
 
+      - name: Check go vet
+        if: steps.changes.outputs.go == 'true'
+        run: go vet ./pkg/... ./cmd/buckley
+
+      - name: Check batch_k8s build
+        if: steps.changes.outputs.go == 'true'
+        run: go build -tags batch_k8s -o /dev/null ./cmd/buckley
+
+      - name: Check cross-OS compilation
+        if: steps.changes.outputs.go == 'true'
+        run: |
+          CGO_ENABLED=0 GOOS=darwin go build -o /dev/null ./cmd/buckley
+          CGO_ENABLED=0 GOOS=windows go build -o /dev/null ./cmd/buckley
+
       - name: Run Go tests
         run: ./scripts/test.sh
 
@@ -145,3 +159,42 @@ jobs:
       - name: Check GoSX Mission Control UI
         if: steps.changes.outputs.ui == 'true'
         run: ./scripts/build-ui.sh
+
+  test-race:
+    name: Test (race)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Detect affected surfaces
+        id: changes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${BASE_SHA}" ]] && ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "${BASE_SHA}" 2>/dev/null || true
+          fi
+          ./scripts/detect-affected-surfaces.sh
+
+      - name: Set up Go
+        if: steps.changes.outputs.go == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.3'
+          cache: true
+
+      - name: Install bubblewrap (execmode sandbox tests)
+        if: steps.changes.outputs.go == 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Run Go race tests
+        if: steps.changes.outputs.go == 'true'
+        env:
+          GO_TEST_RACE: '1'
+        run: ./scripts/test.sh

@@ -46,6 +46,7 @@ func (t headlessStateTool) TrustedVerification() bool   { return t.metadata.Veri
 // request must contain the assistant tool-call message and its tool
 // result, or the model loops on stale history.
 func TestRunner_SecondRequestCarriesToolCallAndResult(t *testing.T) {
+	t.Parallel()
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -144,6 +145,7 @@ func TestRunner_SecondRequestCarriesToolCallAndResult(t *testing.T) {
 }
 
 func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToollessModel(t *testing.T) {
+	t.Parallel()
 	executions := 0
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -251,6 +253,7 @@ func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToolless
 }
 
 func TestRunner_ToolOfferPolicyKeepsUnknownModelEligible(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Providers.OpenAI.Enabled = true
 	cfg.Providers.OpenAI.APIKey = "test-key"
@@ -277,6 +280,7 @@ func TestRunner_ToolOfferPolicyKeepsUnknownModelEligible(t *testing.T) {
 }
 
 func TestRunner_CompletionContractRepairsPrematureFinalAfterMutation(t *testing.T) {
+	t.Parallel()
 	root := createTestGitRepo(t, t.TempDir())
 	trackedPath := filepath.Join(root, "test.txt")
 	var bodies []string
@@ -349,6 +353,7 @@ func TestRunner_CompletionContractRepairsPrematureFinalAfterMutation(t *testing.
 }
 
 func TestRunner_CompletionContractExhaustionReturnsIncompleteWithoutPersistingRejectedFinal(t *testing.T) {
+	t.Parallel()
 	root := createTestGitRepo(t, t.TempDir())
 	trackedPath := filepath.Join(root, "test.txt")
 	var bodies []string
@@ -422,6 +427,7 @@ func TestRunner_CompletionContractExhaustionReturnsIncompleteWithoutPersistingRe
 }
 
 func TestRunner_IncompleteTurnWithoutDraftPersistsNoticeOnly(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	sessionID := "headless-empty-incomplete"
 	if err := store.EnsureSession(sessionID); err != nil {
@@ -460,6 +466,7 @@ func TestRunner_IncompleteTurnWithoutDraftPersistsNoticeOnly(t *testing.T) {
 }
 
 func TestRunner_CompletionContractUnobservableMutationFailsClosed(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	if err := os.Mkdir(filepath.Join(root, ".git"), 0o755); err != nil {
 		t.Fatal(err)
@@ -515,6 +522,7 @@ func TestRunner_CompletionContractUnobservableMutationFailsClosed(t *testing.T) 
 }
 
 func TestRunner_CompletionContractFailedVerificationExhaustsIncomplete(t *testing.T) {
+	t.Parallel()
 	root := createTestGitRepo(t, t.TempDir())
 	trackedPath := filepath.Join(root, "test.txt")
 	var bodies []string
@@ -581,6 +589,7 @@ func TestRunner_CompletionContractFailedVerificationExhaustsIncomplete(t *testin
 }
 
 func TestRunner_DispatchMalformedRunTestsDoesNotExecuteOrVerify(t *testing.T) {
+	t.Parallel()
 	executions := 0
 	registry := tool.NewEmptyRegistry()
 	registry.Register(headlessStateTool{
@@ -607,6 +616,7 @@ func TestRunner_DispatchMalformedRunTestsDoesNotExecuteOrVerify(t *testing.T) {
 }
 
 func TestRunner_DispatchMalformedMutatorDoesNotExecute(t *testing.T) {
+	t.Parallel()
 	executions := 0
 	registry := tool.NewEmptyRegistry()
 	registry.Register(headlessStateTool{

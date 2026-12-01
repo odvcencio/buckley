@@ -2,10 +2,12 @@ package builtin
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -58,40 +60,78 @@ func main() {
 }
 `
 
-// newFakeCommitHelper builds a tiny standalone binary that stands in for the
-// Buckley executable. Behavior is selected through BUCKLEY_FAKE_COMMIT_MODE.
+var (
+	fakeCommitHelperOnce sync.Once
+	fakeCommitHelperDir  string
+	fakeCommitHelperBin  string
+	fakeCommitHelperErr  error
+	fakeCommitHelperSkip string
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if fakeCommitHelperDir != "" {
+		_ = os.RemoveAll(fakeCommitHelperDir)
+	}
+	os.Exit(code)
+}
+
+// newFakeCommitHelper builds a tiny standalone binary once per test binary
+// run that stands in for the Buckley executable. Behavior is selected through
+// BUCKLEY_FAKE_COMMIT_MODE.
 func newFakeCommitHelper(t testing.TB) string {
 	t.Helper()
 
-	goBinary, err := exec.LookPath("go")
-	if err != nil {
-		t.Skipf("go toolchain unavailable, cannot build fake commit helper: %v", err)
-	}
-
-	srcDir := filepath.Join(t.TempDir(), "src")
-	if err := os.MkdirAll(srcDir, 0o755); err != nil {
-		t.Fatalf("create helper src dir: %v", err)
-	}
-	files := map[string]string{
-		"go.mod":  "module fakecommit\n\ngo 1.21\n",
-		"main.go": fakeCommitHelperSource,
-	}
-	for name, content := range files {
-		path := filepath.Join(srcDir, name)
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatalf("write helper %s: %v", name, err)
+	fakeCommitHelperOnce.Do(func() {
+		goBinary, err := exec.LookPath("go")
+		if err != nil {
+			fakeCommitHelperSkip = fmt.Sprintf("go toolchain unavailable, cannot build fake commit helper: %v", err)
+			return
 		}
-	}
 
-	bin := filepath.Join(t.TempDir(), "fake-buckley")
-	// -buildvcs=false: the temp module is not part of any repository, so VCS
-	// stamping is unnecessary and can fail in restricted environments.
-	build := exec.Command(goBinary, "build", "-buildvcs=false", "-o", bin, ".")
-	build.Dir = srcDir
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build fake commit helper: %v\n%s", err, out)
+		dir, err := os.MkdirTemp("", "buckley-fakecommit-*")
+		if err != nil {
+			fakeCommitHelperErr = fmt.Errorf("create helper temp dir: %w", err)
+			return
+		}
+		fakeCommitHelperDir = dir
+
+		srcDir := filepath.Join(dir, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			fakeCommitHelperErr = fmt.Errorf("create helper src dir: %w", err)
+			return
+		}
+		files := map[string]string{
+			"go.mod":  "module fakecommit\n\ngo 1.21\n",
+			"main.go": fakeCommitHelperSource,
+		}
+		for name, content := range files {
+			path := filepath.Join(srcDir, name)
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				fakeCommitHelperErr = fmt.Errorf("write helper %s: %w", name, err)
+				return
+			}
+		}
+
+		bin := filepath.Join(dir, "fake-buckley")
+		// -buildvcs=false: the temp module is not part of any repository, so VCS
+		// stamping is unnecessary and can fail in restricted environments.
+		build := exec.Command(goBinary, "build", "-buildvcs=false", "-o", bin, ".")
+		build.Dir = srcDir
+		if out, err := build.CombinedOutput(); err != nil {
+			fakeCommitHelperErr = fmt.Errorf("build fake commit helper: %w\n%s", err, out)
+			return
+		}
+		fakeCommitHelperBin = bin
+	})
+
+	if fakeCommitHelperSkip != "" {
+		t.Skip(fakeCommitHelperSkip)
 	}
-	return bin
+	if fakeCommitHelperErr != nil {
+		t.Fatal(fakeCommitHelperErr)
+	}
+	return fakeCommitHelperBin
 }
 
 func TestCommitChangesTool_Schema(t *testing.T) {
@@ -263,6 +303,7 @@ func TestCommitChangesTool_PathValidation(t *testing.T) {
 }
 
 func TestCommitChangesTool_CanonicalizesAndDeduplicatesPaths(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	workDir := t.TempDir()
@@ -327,6 +368,7 @@ func TestCommitChangesTool_CanonicalizesAndDeduplicatesPaths(t *testing.T) {
 // workdir-relative scopes whether the caller passed relative or absolute
 // inputs. Absolute argv scopes would match nothing and fail every commit.
 func TestCommitChangesTool_PassesWorkdirRelativeScopes(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	workDir := t.TempDir()
@@ -457,6 +499,7 @@ func TestCommitChangesTool_UnsetWorkDirBindsToProcessCwd(t *testing.T) {
 // instead of being captured unbounded. A stricter configured maximum is
 // covered by the "bounded output" case below.
 func TestCommitChangesTool_DefaultBoundedOutputWithoutConfiguredLimit(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	tool := &CommitChangesTool{Executable: helper}
@@ -491,6 +534,7 @@ func TestCommitChangesTool_DefaultBoundedOutputWithoutConfiguredLimit(t *testing
 }
 
 func TestCommitChangesTool_CommandFailure(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	tool := &CommitChangesTool{Executable: helper}
@@ -518,6 +562,7 @@ func TestCommitChangesTool_CommandFailure(t *testing.T) {
 }
 
 func TestCommitChangesTool_Timeout(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	tool := &CommitChangesTool{Executable: helper}
@@ -550,6 +595,7 @@ func TestCommitChangesTool_Timeout(t *testing.T) {
 }
 
 func TestCommitChangesTool_SuccessExposesBoundedOutputAndHead(t *testing.T) {
+	t.Parallel()
 	helper := newFakeCommitHelper(t)
 
 	repo := t.TempDir()

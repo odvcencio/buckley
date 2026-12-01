@@ -137,6 +137,7 @@ func (l *observedForegroundLedger) EndRun(ctx context.Context, runID, status str
 }
 
 func TestValidateForegroundRun_AllowsOnlyLiveRunning(t *testing.T) {
+	t.Parallel()
 	want := runledger.AgentRun{
 		RunID: "foreground-run", SessionID: "foreground-session", TaskID: sessionexec.ForegroundTaskID,
 		AgentID: "headless", Backend: foregroundBackend, Status: "running",
@@ -161,6 +162,7 @@ func TestValidateForegroundRun_AllowsOnlyLiveRunning(t *testing.T) {
 }
 
 func TestRegistryCreateSession_ActivationFailureCancelsForegroundRun(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, baseLedger := newRegistryDurableStores(t, store)
 	fenced, ok := baseLedger.(runledger.FencedStepJournal)
@@ -195,6 +197,7 @@ func TestRegistryCreateSession_ActivationFailureCancelsForegroundRun(t *testing.
 }
 
 func TestRegistryCreateSession_RollbackRetainsSessionWhenForegroundCancellationFails(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, baseLedger := newRegistryDurableStores(t, store)
 	fenced, ok := baseLedger.(runledger.FencedStepJournal)
@@ -238,6 +241,7 @@ func TestRegistryCreateSession_RollbackRetainsSessionWhenForegroundCancellationF
 }
 
 func TestRegistryCreateSession_RollbackDeleteFailureLeavesTerminalRun(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, baseLedger := newRegistryDurableStores(t, store)
 	fenced, ok := baseLedger.(runledger.FencedStepJournal)
@@ -283,6 +287,7 @@ func TestRegistryCreateSession_RollbackDeleteFailureLeavesTerminalRun(t *testing
 }
 
 func TestRegistryCreateSession_StopDuringStartRunCancelsForegroundRun(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, baseLedger := newRegistryDurableStores(t, store)
 	fenced, ok := baseLedger.(runledger.FencedStepJournal)
@@ -339,6 +344,7 @@ func TestRegistryCreateSession_StopDuringStartRunCancelsForegroundRun(t *testing
 }
 
 func TestRegistryRemoveSession_QuiescesAcrossStoresAndRestart(t *testing.T) {
+	t.Parallel()
 	path := t.TempDir() + "/registry-quiesce.db"
 	firstStore, err := storage.New(path)
 	if err != nil {
@@ -425,6 +431,7 @@ func TestRegistryRemoveSession_QuiescesAcrossStoresAndRestart(t *testing.T) {
 }
 
 func TestRegistryAdoptSession_QuiescesDurableExecution(t *testing.T) {
+	t.Parallel()
 	store := newTestStore(t)
 	evidenceStore, ledger := newRegistryDurableStores(t, store)
 	root := t.TempDir()
@@ -464,6 +471,7 @@ func TestRegistryAdoptSession_QuiescesDurableExecution(t *testing.T) {
 }
 
 func TestRegistryRemoteRemoveAndAdoptQuiesceWithoutLocalRunner(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		mode sessionexec.ExecutionMode
@@ -582,6 +590,7 @@ func TestRegistryRemoteRemoveAndAdoptQuiesceWithoutLocalRunner(t *testing.T) {
 }
 
 func TestDurableRunner_TransientTranscriptLoadReleasesForSingleRetry(t *testing.T) {
+	t.Parallel()
 	var providerCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		providerCalls.Add(1)
@@ -664,6 +673,7 @@ func TestDurableRunner_TransientTranscriptLoadReleasesForSingleRetry(t *testing.
 }
 
 func TestDurableRunner_QuiesceBeforeToolDispatchPreventsLaterSideEffects(t *testing.T) {
+	t.Parallel()
 	permitBegan := make(chan sessionexec.EffectPermit, 1)
 	releasePermit := make(chan struct{})
 	providerEntered := make(chan struct{}, 1)
@@ -801,6 +811,7 @@ func TestDurableRunner_QuiesceBeforeToolDispatchPreventsLaterSideEffects(t *test
 }
 
 func TestDurableRunner_QuiesceWaitsForPermittedToolEffect(t *testing.T) {
+	t.Parallel()
 	var providerCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		providerCalls.Add(1)
@@ -891,6 +902,7 @@ func TestDurableRunner_QuiesceWaitsForPermittedToolEffect(t *testing.T) {
 }
 
 func TestDurableRunner_DuplicateEffectNeverInvokesProviderOrTool(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name              string
 		duplicateKind     sessionexec.EffectKind
@@ -966,6 +978,7 @@ func TestDurableRunner_DuplicateEffectNeverInvokesProviderOrTool(t *testing.T) {
 }
 
 func TestDurableRunner_CancellationIgnoringEffectPastExpiryRetainsQuiesceBarrier(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		_, _ = io.Copy(io.Discard, request.Body)
 		w.Header().Set("Content-Type", "application/json")

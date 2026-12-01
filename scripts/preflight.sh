@@ -97,11 +97,15 @@ if [[ "$skip_ui" == "0" ]]; then
 fi
 
 if [[ "$skip_helm" == "0" ]]; then
-  if command -v helm >/dev/null 2>&1; then
-    echo "==> helm lint"
-    helm lint deploy/helm/buckley
+  if [[ -d deploy/helm/buckley ]]; then
+    if command -v helm >/dev/null 2>&1; then
+      echo "==> helm lint"
+      helm lint deploy/helm/buckley
+    else
+      echo "warning: helm not found; skipping helm lint (--skip-helm to silence)" >&2
+    fi
   else
-    echo "warning: helm not found; skipping helm lint (--skip-helm to silence)" >&2
+    echo "warning: deploy/helm/buckley not found; skipping helm lint (--skip-helm to silence)" >&2
   fi
 fi
 

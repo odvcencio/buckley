@@ -15,14 +15,66 @@ import (
 	"testing"
 	"time"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/ipc/command"
+	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/replay"
 	"m31labs.dev/buckley/pkg/retention"
 	"m31labs.dev/buckley/pkg/sessionexec"
 	"m31labs.dev/buckley/pkg/storage"
+	"m31labs.dev/buckley/pkg/tool"
 )
+
+func newDurableOllamaHTTPRunnerConfigured(t *testing.T, sessionID, baseURL string, configure func(*RunnerConfig, *storage.Store)) (*Runner, *storage.Store) {
+	t.Helper()
+	store := newTestStore(t)
+	now := time.Now().UTC()
+	sess := &storage.Session{
+		ID: sessionID, Principal: "alice", Model: "ollama/soak", ProjectPath: t.TempDir(),
+		Status: storage.SessionStatusActive, CreatedAt: now, LastActive: now,
+	}
+	if err := store.CreateSession(sess); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	evidenceStore, ledger := newRegistryDurableStores(t, store)
+	if _, err := ensureForegroundRun(context.Background(), ledger, sessionID, sess.Model); err != nil {
+		t.Fatalf("ensureForegroundRun: %v", err)
+	}
+	stepJournal, ok := ledger.(agentloop.DurableStepJournal)
+	if !ok {
+		t.Fatalf("ledger %T does not implement DurableStepJournal", ledger)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers.Ollama.Enabled = true
+	cfg.Providers.Ollama.BaseURL = baseURL
+	cfg.Models.DefaultProvider = "ollama"
+	cfg.Models.Execution = "ollama/soak"
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("model.NewManager: %v", err)
+	}
+	runnerConfig := RunnerConfig{
+		Session: sess, ModelManager: mgr, Tools: tool.NewEmptyRegistry(), Store: store, Config: cfg,
+		CommandJournal: store, RunLedger: ledger, EvidenceStore: evidenceStore, StepJournal: stepJournal,
+		LeaseOwner: "owner-" + sessionID,
+		DurableTiming: &DurableTiming{
+			LeaseDuration: 5 * time.Second, HeartbeatInterval: 100 * time.Millisecond,
+			ScanInterval: 20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
+			OperationTimeout: time.Second,
+		},
+	}
+	if configure != nil {
+		configure(&runnerConfig, store)
+	}
+	runner, err := NewRunner(runnerConfig)
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	t.Cleanup(runner.Stop)
+	return runner, store
+}
 
 func waitResourceRunnerState(t *testing.T, r *Runner, want RunnerState) {
 	t.Helper()
@@ -31,7 +83,7 @@ func waitResourceRunnerState(t *testing.T, r *Runner, want RunnerState) {
 		if r.State() == want {
 			return
 		}
-		time.Sleep(5 * time.Millisecond)
+		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("runner state=%s want=%s", r.State(), want)
 }
@@ -67,27 +119,36 @@ func runnerHistoryDiskBytes(t *testing.T, r *Runner) int64 {
 }
 
 func TestDurableRunner_ResourceBudgetsBoundLongSessionPauseCleanupAndResume(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	var maxRequest atomic.Int64
+	payload := strings.Repeat("history payload ", 512)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/api/tags" {
+			_, _ = io.WriteString(w, `{"models":[{"name":"soak"}]}`)
+			return
+		}
 		body, _ := io.ReadAll(req.Body)
 		for old := maxRequest.Load(); int64(len(body)) > old; old = maxRequest.Load() {
 			if maxRequest.CompareAndSwap(old, int64(len(body))) {
 				break
 			}
 		}
-		n := requests.Add(1)
-		w.Header().Set("Content-Type", "application/json")
+		requests.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": fmt.Sprintf("soak-%d", n), "model": "gpt-4o",
-			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": strings.Repeat("history payload ", 512)}, "finish_reason": "stop"}},
-			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+			"model":             "soak",
+			"message":           map[string]any{"role": "assistant", "content": payload},
+			"done":              true,
+			"done_reason":       "stop",
+			"prompt_eval_count": 10,
+			"eval_count":        10,
 		})
 	}))
 	t.Cleanup(server.Close)
 	const memoryLimit = 128 << 10
 	const diskLimit = 64 << 20
-	r, store := newDurableHTTPRunnerConfigured(t, "budget-soak", server.URL, func(cfg *RunnerConfig, s *storage.Store) {
+	r, store := newDurableOllamaHTTPRunnerConfigured(t, "budget-soak", server.URL, func(cfg *RunnerConfig, s *storage.Store) {
 		cfg.DurableTiming = &DurableTiming{ScanInterval: 20 * time.Millisecond}
 		cfg.Config.Resources.SessionMemoryBytes = memoryLimit
 		cfg.Config.Resources.StorageBytes = diskLimit
@@ -168,6 +229,7 @@ func TestDurableRunner_ResourceBudgetsBoundLongSessionPauseCleanupAndResume(t *t
 }
 
 func TestDurableRunner_StorageBudgetRejectsAdmissionWithoutProviderCalls(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		requests.Add(1)
@@ -207,6 +269,7 @@ func TestDurableRunner_StorageBudgetRejectsAdmissionWithoutProviderCalls(t *test
 }
 
 func TestDurableRunner_StorageBudgetTerminalFailureResumesWithoutRepeatingEffects(t *testing.T) {
+	t.Parallel()
 	var requests, tools atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		_, _ = io.Copy(io.Discard, req.Body)
@@ -274,6 +337,7 @@ func TestDurableRunner_StorageBudgetTerminalFailureResumesWithoutRepeatingEffect
 }
 
 func TestRunner_ResourceBudgetBoundsLegacyQueuedBytes(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig()
 	cfg.Resources.SessionMemoryBytes = 64 << 10
 	r := &Runner{config: cfg, state: StatePaused, commandQueue: make(chan command.SessionCommand, 64)}
@@ -295,20 +359,29 @@ func TestRunner_ResourceBudgetBoundsLegacyQueuedBytes(t *testing.T) {
 }
 
 func TestDurableRunner_StorageBudgetSaturationStopsGrowthAndResumes(t *testing.T) {
+	t.Parallel()
 	var requests atomic.Int32
+	payload := strings.Repeat("bounded payload ", 4096)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		_, _ = io.Copy(io.Discard, req.Body)
-		n := requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/api/tags" {
+			_, _ = io.WriteString(w, `{"models":[{"name":"soak"}]}`)
+			return
+		}
+		_, _ = io.Copy(io.Discard, req.Body)
+		requests.Add(1)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"id": fmt.Sprintf("fill-%d", n), "model": "gpt-4o",
-			"choices": []any{map[string]any{"index": 0, "message": map[string]any{"role": "assistant", "content": strings.Repeat("bounded payload ", 4096)}, "finish_reason": "stop"}},
-			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+			"model":             "soak",
+			"message":           map[string]any{"role": "assistant", "content": payload},
+			"done":              true,
+			"done_reason":       "stop",
+			"prompt_eval_count": 10,
+			"eval_count":        10,
 		})
 	}))
 	t.Cleanup(server.Close)
 	const diskLimit = 16 << 20
-	r, store := newDurableHTTPRunnerConfigured(t, "quota-saturation", server.URL, func(cfg *RunnerConfig, s *storage.Store) {
+	r, store := newDurableOllamaHTTPRunnerConfigured(t, "quota-saturation", server.URL, func(cfg *RunnerConfig, s *storage.Store) {
 		cfg.DurableTiming = &DurableTiming{ScanInterval: 20 * time.Millisecond}
 		cfg.Config.Resources.SessionMemoryBytes = 512 << 10
 		cfg.Config.Resources.StorageBytes = diskLimit

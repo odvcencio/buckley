@@ -8,6 +8,7 @@ import (
 )
 
 func TestApplyToolPolicy_ModelVisibleAllowlist(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		policy ToolPolicy
@@ -61,6 +62,7 @@ func TestApplyToolPolicy_ModelVisibleAllowlist(t *testing.T) {
 }
 
 func TestApplyToolPolicy_DenyOnlyPreservesDynamicDiscovery(t *testing.T) {
+	t.Parallel()
 	registry := tool.NewRegistry()
 	registry.EnableDynamicDiscovery(nil)
 	applyToolPolicy(registry, &ToolPolicy{DeniedTools: []string{"read_file"}})

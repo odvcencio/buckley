@@ -13,6 +13,7 @@ import (
 )
 
 func TestRegistryCreateSessionClonesGitURL(t *testing.T) {
+	t.Parallel()
 	sourceRepo := createTestGitRepo(t, t.TempDir())
 	sourceURL := "file://" + sourceRepo
 
@@ -66,6 +67,7 @@ func TestRegistryCreateSessionClonesGitURL(t *testing.T) {
 }
 
 func TestRegistryCreateSessionCreatesWorktreeForLocalRepoBranch(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repoDir := filepath.Join(root, "repo")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
@@ -121,6 +123,7 @@ func TestRegistryCreateSessionCreatesWorktreeForLocalRepoBranch(t *testing.T) {
 }
 
 func TestRegistryCreateSessionAppliesToolPolicyAllowList(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	repoDir := filepath.Join(root, "repo")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
@@ -172,7 +175,7 @@ func TestRegistryCreateSessionAppliesToolPolicyAllowList(t *testing.T) {
 func newTestStore(t *testing.T) *storage.Store {
 	t.Helper()
 	dir := t.TempDir()
-	store, err := storage.New(filepath.Join(dir, "buckley.db"))
+	store, err := storage.New(filepath.Join(dir, "buckley.db") + "?_pragma=synchronous(OFF)")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
 	}
