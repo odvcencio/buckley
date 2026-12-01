@@ -131,7 +131,7 @@ func (t *ProgramTool) Metadata() tool.ToolMetadata {
 func hasWriteCapability(capabilities []string) bool {
 	for _, capName := range capabilities {
 		switch strings.TrimSpace(capName) {
-		case "", execmode.CapFilesRead, execmode.CapFilesList, execmode.CapSearchText:
+		case "", execmode.CapFilesRead, execmode.CapFilesList, execmode.CapSearchText, execmode.CapCodeOutline:
 			continue
 		default:
 			return true

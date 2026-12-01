@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Conversation & prompt context**: Tool-boundary-aware compaction and accurate token counting (`pkg/conversation`), plus `AGENTS.md` deduplication and instruction budget enforcement (`pkg/prompts`, `pkg/context`).
-- **Tools & RLM**: LRU `discover_tools`, `RichTool` support on `ProgramTool`, hardened `ExternalTool`, and cache-safe subagent reminder/delegation (`pkg/rlm`).
+- **Tools & RLM**: `RichTool` metadata on `ProgramTool`, hardened `ExternalTool`, and cache-safe subagent reminder/delegation (`pkg/rlm`).
 - **Rules & CI**: Compiled rules cache and `sync.Once` completioncheck initialization, hardened CI/CodeQL workflows, deadcode cleanup, and parallelized `headless`/`tool/builtin` test suites.
 
 ### Security

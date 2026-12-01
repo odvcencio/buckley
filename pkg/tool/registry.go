@@ -43,8 +43,6 @@ type Registry struct {
 	discoveryEnabled bool
 	discoveryCore    map[string]struct{}
 	discoveryExposed map[string]struct{}
-	discoveryOrder   []string
-	discoveryMax     int
 
 	defaultPoolMode string
 

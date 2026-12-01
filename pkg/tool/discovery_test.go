@@ -157,55 +157,6 @@ func TestToModelOutput_OmitsHarnessOnlyFields(t *testing.T) {
 	}
 }
 
-func TestDynamicDiscovery_AccumulatesAndEvictsLRU(t *testing.T) {
-	registry := NewEmptyRegistry()
-	registry.Register(&governedTestTool{name: "read_file"})
-	registry.Register(&governedTestTool{name: "alpha"})
-	registry.Register(&governedTestTool{name: "beta"})
-	registry.Register(&governedTestTool{name: "gamma"})
-	registry.Register(&governedTestTool{name: "delta"})
-	registry.EnableDynamicDiscovery([]string{"read_file"})
-	registry.SetMaxDiscoveredTools(3)
-
-	discovery, ok := registry.Get("discover_tools")
-	if !ok {
-		t.Fatal("discover_tools was not registered")
-	}
-
-	// Discover alpha then beta: alpha must remain exposed instead of being wiped.
-	if res, err := discovery.Execute(map[string]any{"names": []any{"alpha"}}); err != nil || !res.Success {
-		t.Fatalf("discover alpha: res=%+v err=%v", res, err)
-	}
-	if res, err := discovery.Execute(map[string]any{"names": []any{"beta"}}); err != nil || !res.Success {
-		t.Fatalf("discover beta: res=%+v err=%v", res, err)
-	}
-	names := functionNames(registry.ToOpenAIFunctionsGoverned(nil, "interactive", "coding", nil, 0))
-	if !slices.Contains(names, "alpha") || !slices.Contains(names, "beta") {
-		t.Fatalf("expected alpha and beta to accumulate, got %v", names)
-	}
-
-	// Discover gamma (fills LRU=3: alpha, beta, gamma), then touch alpha so beta is LRU.
-	if res, err := discovery.Execute(map[string]any{"names": []any{"gamma"}}); err != nil || !res.Success {
-		t.Fatalf("discover gamma: res=%+v err=%v", res, err)
-	}
-	if res, err := discovery.Execute(map[string]any{"names": []any{"alpha"}}); err != nil || !res.Success {
-		t.Fatalf("rediscover alpha: res=%+v err=%v", res, err)
-	}
-	// Discover delta -> evicts beta, keeping alpha, gamma, delta + core (read_file, discover_tools).
-	if res, err := discovery.Execute(map[string]any{"names": []any{"delta"}}); err != nil || !res.Success {
-		t.Fatalf("discover delta: res=%+v err=%v", res, err)
-	}
-	names = functionNames(registry.ToOpenAIFunctionsGoverned(nil, "interactive", "coding", nil, 0))
-	if slices.Contains(names, "beta") {
-		t.Fatalf("expected LRU tool beta to be evicted, got %v", names)
-	}
-	for _, want := range []string{"read_file", "discover_tools", "alpha", "gamma", "delta"} {
-		if !slices.Contains(names, want) {
-			t.Fatalf("expected %q to remain exposed, got %v", want, names)
-		}
-	}
-}
-
 func functionNames(functions []map[string]any) []string {
 	result := make([]string, 0, len(functions))
 	for _, function := range functions {
