@@ -81,8 +81,10 @@ type ModelsDevLimit struct {
 // ModelsDevCost is a model's pricing, already expressed in USD per one
 // million tokens (models.dev docs), matching ModelPricing's convention.
 type ModelsDevCost struct {
-	Input  float64 `json:"input"`
-	Output float64 `json:"output"`
+	Input      float64 `json:"input"`
+	Output     float64 `json:"output"`
+	CacheRead  float64 `json:"cache_read"`
+	CacheWrite float64 `json:"cache_write"`
 }
 
 // ModelsDevModalities lists the input/output content types a model
@@ -159,7 +161,12 @@ func MergeModelsDevCatalog(base map[string]ModelInfo, catalog ModelsDevCatalog) 
 				info.MaxCompletionTokens = m.Limit.Output
 			}
 			if m.Cost.Input > 0 || m.Cost.Output > 0 {
-				info.Pricing = ModelPricing{Prompt: m.Cost.Input, Completion: m.Cost.Output}
+				info.Pricing = ModelPricing{
+					Prompt:     m.Cost.Input,
+					Completion: m.Cost.Output,
+					CacheRead:  m.Cost.CacheRead,
+					CacheWrite: m.Cost.CacheWrite,
+				}
 			}
 			info.Architecture.Modality = modelsDevModality(m.Modalities)
 			info.SupportedParameters = mergeModelsDevSupportedParameters(info.SupportedParameters, m)
@@ -171,7 +178,7 @@ func MergeModelsDevCatalog(base map[string]ModelInfo, catalog ModelsDevCatalog) 
 }
 
 func modelsDevModality(m ModelsDevModalities) string {
-	if containsString(m.Input, "image") || containsString(m.Output, "image") {
+	if containsString(m.Input, "image") {
 		return "text+image"
 	}
 	return "text"

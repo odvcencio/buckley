@@ -3,6 +3,9 @@ package model
 import (
 	"context"
 	"fmt"
+	"math"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +26,11 @@ type Provider interface {
 // TimeoutConfigurer is an optional interface for providers that can adjust request timeouts.
 type TimeoutConfigurer interface {
 	SetTimeout(timeout time.Duration)
+}
+
+// RateLimitConfigurer is an optional interface for providers that can adjust request rate limits.
+type RateLimitConfigurer interface {
+	SetRateLimit(qps float64, burst int)
 }
 
 // providerFactory builds the configured providers from config.
@@ -86,7 +94,57 @@ func providerFactory(cfg *config.Config) (map[string]Provider, error) {
 		return nil, fmt.Errorf("no providers configured; set an API key (OPENROUTER_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY) or enable BUCKLEY_OLLAMA_ENABLED/BUCKLEY_OPENAI_COMPATIBLE_ENABLED/BUCKLEY_CODEX_ENABLED")
 	}
 
+	applyEnvProviderRateLimits(providers)
 	return providers, nil
+}
+
+func applyEnvProviderRateLimits(providers map[string]Provider) {
+	globalQPS, hasGlobalQPS := parsePositiveFloatEnv("BUCKLEY_PROVIDER_RATE_LIMIT_QPS")
+	globalBurst, _ := parsePositiveIntEnv("BUCKLEY_PROVIDER_RATE_LIMIT_BURST")
+
+	for providerID, provider := range providers {
+		configurer, ok := provider.(RateLimitConfigurer)
+		if !ok {
+			continue
+		}
+		prefix := "BUCKLEY_" + strings.ToUpper(strings.TrimSpace(providerID)) + "_RATE_LIMIT_"
+		qps, hasQPS := parsePositiveFloatEnv(prefix + "QPS")
+		if !hasQPS && hasGlobalQPS {
+			qps = globalQPS
+			hasQPS = true
+		}
+		burst, hasBurst := parsePositiveIntEnv(prefix + "BURST")
+		if !hasBurst {
+			burst = globalBurst
+		}
+		if hasQPS {
+			configurer.SetRateLimit(qps, burst)
+		}
+	}
+}
+
+func parsePositiveFloatEnv(key string) (float64, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(raw, 64)
+	if err != nil || value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	return value, true
+}
+
+func parsePositiveIntEnv(key string) (int, bool) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return 0, false
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value <= 0 {
+		return 0, false
+	}
+	return value, true
 }
 
 func shouldRegisterOpenAIProvider(cfg *config.Config) bool {

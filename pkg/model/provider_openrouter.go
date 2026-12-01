@@ -62,3 +62,10 @@ func (p *OpenRouterProvider) SetTimeout(timeout time.Duration) {
 		p.client.SetTimeout(timeout)
 	}
 }
+
+// SetRateLimit updates the OpenRouter client rate limit (QPS) and burst size.
+func (p *OpenRouterProvider) SetRateLimit(qps float64, burst int) {
+	if p.client != nil {
+		p.client.SetRateLimit(qps, burst)
+	}
+}

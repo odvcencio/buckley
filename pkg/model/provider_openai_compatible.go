@@ -170,6 +170,13 @@ func (p *OpenAICompatibleProvider) SetTimeout(timeout time.Duration) {
 	}
 }
 
+// SetRateLimit updates the transport rate limit (QPS) and burst size.
+func (p *OpenAICompatibleProvider) SetRateLimit(qps float64, burst int) {
+	if p.transport != nil {
+		p.transport.SetRateLimit(qps, burst)
+	}
+}
+
 func (p *OpenAICompatibleProvider) fetchModelInfo() ([]ModelInfo, error) {
 	req, err := http.NewRequest("GET", p.baseURL+"/model/info", nil)
 	if err != nil {

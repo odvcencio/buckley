@@ -193,8 +193,54 @@ func TestModelsDevSupportedParameters_NoCapabilitiesIsEmpty(t *testing.T) {
 	}
 }
 
-func TestModelsDevModality_TextOnly(t *testing.T) {
-	if got := modelsDevModality(ModelsDevModalities{Input: []string{"text"}, Output: []string{"text"}}); got != "text" {
-		t.Fatalf("modality = %q, want text", got)
+func TestModelsDevModality_InputOnlyDeterminesVision(t *testing.T) {
+	tests := []struct {
+		name       string
+		modalities ModelsDevModalities
+		want       string
+		wantVision bool
+	}{
+		{
+			name:       "text only",
+			modalities: ModelsDevModalities{Input: []string{"text"}, Output: []string{"text"}},
+			want:       "text",
+			wantVision: false,
+		},
+		{
+			name:       "output-only image model is not vision input",
+			modalities: ModelsDevModalities{Input: []string{"text"}, Output: []string{"image"}},
+			want:       "text",
+			wantVision: false,
+		},
+		{
+			name:       "text and image output only is not vision input",
+			modalities: ModelsDevModalities{Input: []string{"text"}, Output: []string{"text", "image"}},
+			want:       "text",
+			wantVision: false,
+		},
+		{
+			name:       "image input advertises text+image",
+			modalities: ModelsDevModalities{Input: []string{"text", "image"}, Output: []string{"text"}},
+			want:       "text+image",
+			wantVision: true,
+		},
+		{
+			name:       "image input and output advertises text+image",
+			modalities: ModelsDevModalities{Input: []string{"text", "image"}, Output: []string{"text", "image"}},
+			want:       "text+image",
+			wantVision: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := modelsDevModality(tt.modalities)
+			if got != tt.want {
+				t.Fatalf("modelsDevModality(%+v) = %q, want %q", tt.modalities, got, tt.want)
+			}
+			if gotVision := modalityAcceptsImageInput(got); gotVision != tt.wantVision {
+				t.Fatalf("modalityAcceptsImageInput(%q) = %v, want %v", got, gotVision, tt.wantVision)
+			}
+		})
 	}
 }

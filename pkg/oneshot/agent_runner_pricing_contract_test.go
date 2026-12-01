@@ -99,7 +99,7 @@ func TestAgentRunnerUnknownModelCostBudgetFailsBeforeDispatchWithoutFallbackTrac
 		MaxIterations: 1,
 		MaxCostUSD:    0.01,
 	})
-	if err == nil || !strings.Contains(err.Error(), "resolve model pricing for cost budget") {
+	if err == nil || (!strings.Contains(err.Error(), "resolve model pricing for cost budget") && !strings.Contains(err.Error(), "cannot safely price normalized model request before dispatch")) {
 		t.Fatalf("Run error = %v, want safe pricing-admission failure", err)
 	}
 	if calls.Load() != 0 {

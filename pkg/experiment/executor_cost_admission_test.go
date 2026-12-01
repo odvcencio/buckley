@@ -144,6 +144,8 @@ func TestExperimentExecutor_CostAdmissionAllowsAuthoritativeFreeModel(t *testing
 		switch r.URL.Path {
 		case "/api/tags":
 			io.WriteString(w, `{"models":[{"name":"free-test"}]}`)
+		case "/api/show":
+			io.WriteString(w, `{"model_info":{}}`)
 		case "/api/chat":
 			requests.Add(1)
 			io.WriteString(w, `{"model":"free-test","message":{"role":"assistant","content":"summary complete"},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":5}`)

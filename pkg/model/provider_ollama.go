@@ -7,16 +7,38 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-const ollamaBaseURL = "http://localhost:11434"
+const (
+	ollamaBaseURL           = "http://localhost:11434"
+	ollamaDefaultContextLen = 8192
+	ollamaTagsCacheTTL      = 30 * time.Second
+	ollamaShowCacheTTL      = 5 * time.Minute
+)
+
+type ollamaShowMetadata struct {
+	contextLength int
+	vision        bool
+	fetchedAt     time.Time
+}
 
 // OllamaProvider implements Provider for local Ollama instances.
 type OllamaProvider struct {
 	baseURL    string
 	httpClient *http.Client
+	transport  *ProviderTransport
+
+	cacheMu       sync.RWMutex
+	tagsCache     []ModelInfo
+	tagsCacheTime time.Time
+	tagsCacheTTL  time.Duration
+	showCache     map[string]ollamaShowMetadata
+	showCacheTTL  time.Duration
+	nowFunc       func() time.Time
 }
 
 // NewOllamaProvider builds an Ollama provider.
@@ -26,14 +48,26 @@ func NewOllamaProvider(baseURL string, networkLogsEnabled bool) *OllamaProvider 
 		baseURL = ollamaBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	transport := NewLoggingTransportWithEnabled(nil, networkLogsEnabled)
+	loggingTransport := NewLoggingTransportWithEnabled(nil, networkLogsEnabled)
 	return &OllamaProvider{
 		baseURL: baseURL,
 		httpClient: &http.Client{
 			Timeout:   defaultTimeout,
-			Transport: transport,
+			Transport: loggingTransport,
 		},
+		transport:    NewProviderTransport(ProviderTransportOptions{}),
+		tagsCacheTTL: ollamaTagsCacheTTL,
+		showCache:    make(map[string]ollamaShowMetadata),
+		showCacheTTL: ollamaShowCacheTTL,
+		nowFunc:      time.Now,
 	}
+}
+
+func (p *OllamaProvider) now() time.Time {
+	if p != nil && p.nowFunc != nil {
+		return p.nowFunc()
+	}
+	return time.Now()
 }
 
 // ID returns provider identifier.
@@ -41,16 +75,39 @@ func (p *OllamaProvider) ID() string {
 	return "ollama"
 }
 
-// FetchCatalog returns the list of models known to Ollama.
+// FetchCatalog returns the list of models known to Ollama, using a brief
+// in-memory cache for /api/tags and per-model cached /api/show metadata to
+// discover actual context lengths.
 func (p *OllamaProvider) FetchCatalog() (*ModelCatalog, error) {
-	resp, err := p.httpClient.Get(p.baseURL + "/api/tags")
+	now := p.now()
+	p.cacheMu.RLock()
+	if len(p.tagsCache) > 0 && now.Sub(p.tagsCacheTime) < p.tagsCacheTTL {
+		cached := cloneOllamaModelInfos(p.tagsCache)
+		p.cacheMu.RUnlock()
+		return &ModelCatalog{Data: cached}, nil
+	}
+	p.cacheMu.RUnlock()
+
+	return p.fetchCatalogUncached()
+}
+
+// RefreshCatalog invalidates cached tag and model metadata and re-queries Ollama.
+func (p *OllamaProvider) RefreshCatalog() (*ModelCatalog, error) {
+	p.cacheMu.Lock()
+	p.tagsCache = nil
+	p.tagsCacheTime = time.Time{}
+	p.showCache = make(map[string]ollamaShowMetadata)
+	p.cacheMu.Unlock()
+	return p.fetchCatalogUncached()
+}
+
+func (p *OllamaProvider) fetchCatalogUncached() (*ModelCatalog, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), catalogFetchTimeout)
+	defer cancel()
+
+	data, err := p.transport.Do(ctx, p.httpClient, http.MethodGet, p.baseURL+"/api/tags", nil, nil)
 	if err != nil {
 		return nil, fmt.Errorf("ollama list models: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ollama list models: %w", parseProviderError(resp))
 	}
 
 	var result struct {
@@ -58,33 +115,174 @@ func (p *OllamaProvider) FetchCatalog() (*ModelCatalog, error) {
 			Name string `json:"name"`
 		} `json:"models"`
 	}
-	if err := decodeProviderResponse(resp, &result); err != nil {
+	if err := json.Unmarshal(data, &result); err != nil {
 		return nil, fmt.Errorf("decode ollama catalog: %w", err)
 	}
 
 	models := make([]ModelInfo, 0, len(result.Models))
-	for _, model := range result.Models {
-		name := strings.TrimSpace(model.Name)
+	for _, entry := range result.Models {
+		name := strings.TrimSpace(entry.Name)
 		if name == "" {
 			continue
+		}
+		meta := p.lookupModelShowMetadata(ctx, name)
+		contextLength := meta.contextLength
+		if contextLength <= 0 {
+			contextLength = ollamaDefaultContextLen
+		}
+		modality := "text"
+		if meta.vision {
+			modality = "text+image"
 		}
 		models = append(models, ModelInfo{
 			ID:            "ollama/" + name,
 			Name:          name,
-			ContextLength: 8192,
+			ContextLength: contextLength,
 			Pricing: ModelPricing{
 				Prompt:     0,
 				Completion: 0,
 			},
 			PricingKnown: true,
 			Architecture: Architecture{
-				Modality: "text",
+				Modality: modality,
 			},
 			SupportedParameters: []string{"tools", "functions"},
 		})
 	}
 
+	p.cacheMu.Lock()
+	p.tagsCache = cloneOllamaModelInfos(models)
+	p.tagsCacheTime = p.now()
+	p.cacheMu.Unlock()
+
 	return &ModelCatalog{Data: models}, nil
+}
+
+func (p *OllamaProvider) lookupModelShowMetadata(ctx context.Context, modelName string) ollamaShowMetadata {
+	now := p.now()
+	p.cacheMu.RLock()
+	if cached, ok := p.showCache[modelName]; ok && now.Sub(cached.fetchedAt) < p.showCacheTTL {
+		p.cacheMu.RUnlock()
+		return cached
+	}
+	p.cacheMu.RUnlock()
+
+	data, err := p.transport.Do(ctx, p.httpClient, http.MethodPost, p.baseURL+"/api/show", map[string]string{
+		"name":  modelName,
+		"model": modelName,
+	}, nil)
+	if err != nil {
+		return ollamaShowMetadata{contextLength: ollamaDefaultContextLen}
+	}
+
+	meta := parseOllamaShowMetadata(data)
+	meta.fetchedAt = p.now()
+
+	p.cacheMu.Lock()
+	if p.showCache == nil {
+		p.showCache = make(map[string]ollamaShowMetadata)
+	}
+	p.showCache[modelName] = meta
+	p.cacheMu.Unlock()
+
+	return meta
+}
+
+func parseOllamaShowMetadata(data []byte) ollamaShowMetadata {
+	var show struct {
+		Parameters   string         `json:"parameters"`
+		ModelInfo    map[string]any `json:"model_info"`
+		Capabilities []string       `json:"capabilities"`
+	}
+	if err := json.Unmarshal(data, &show); err != nil {
+		return ollamaShowMetadata{contextLength: ollamaDefaultContextLen}
+	}
+
+	meta := ollamaShowMetadata{
+		contextLength: extractOllamaContextLength(show.Parameters, show.ModelInfo),
+	}
+	for _, capName := range show.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capName), "vision") {
+			meta.vision = true
+			break
+		}
+	}
+	return meta
+}
+
+func extractOllamaContextLength(parameters string, modelInfo map[string]any) int {
+	if numCtx := extractOllamaNumCtxParameter(parameters); numCtx > 0 {
+		return numCtx
+	}
+	if len(modelInfo) == 0 {
+		return ollamaDefaultContextLen
+	}
+	if arch, ok := modelInfo["general.architecture"].(string); ok {
+		arch = strings.TrimSpace(arch)
+		if arch != "" {
+			if n := parseOllamaPositiveInt(modelInfo[arch+".context_length"]); n > 0 {
+				return n
+			}
+		}
+	}
+	if n := parseOllamaPositiveInt(modelInfo["context_length"]); n > 0 {
+		return n
+	}
+	best := 0
+	for key, val := range modelInfo {
+		if strings.HasSuffix(key, ".context_length") {
+			if n := parseOllamaPositiveInt(val); n > best {
+				best = n
+			}
+		}
+	}
+	if best > 0 {
+		return best
+	}
+	return ollamaDefaultContextLen
+}
+
+func extractOllamaNumCtxParameter(parameters string) int {
+	for _, line := range strings.Split(parameters, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "num_ctx") {
+			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func parseOllamaPositiveInt(raw any) int {
+	switch v := raw.(type) {
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func cloneOllamaModelInfos(models []ModelInfo) []ModelInfo {
+	out := make([]ModelInfo, len(models))
+	for i, m := range models {
+		out[i] = m
+		out[i].SupportedParameters = append([]string(nil), m.SupportedParameters...)
+	}
+	return out
 }
 
 // GetModelInfo returns model metadata for a given ID.
@@ -93,9 +291,15 @@ func (p *OllamaProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	normalized := strings.TrimSpace(modelID)
+	prefixed := normalized
+	if !strings.HasPrefix(prefixed, "ollama/") {
+		prefixed = "ollama/" + prefixed
+	}
 	for _, info := range catalog.Data {
-		if info.ID == modelID {
-			return &info, nil
+		if info.ID == normalized || info.ID == prefixed {
+			copied := info
+			return &copied, nil
 		}
 	}
 	return nil, fmt.Errorf("ollama model not found: %s", modelID)
@@ -108,29 +312,12 @@ func (p *OllamaProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 		return nil, err
 	}
 
-	body, err := json.Marshal(ollamaReq)
-	if err != nil {
-		return nil, fmt.Errorf("marshal ollama request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.baseURL+"/api/chat", bytes.NewReader(body))
+	data, err := p.transport.Do(ctx, p.httpClient, http.MethodPost, p.baseURL+"/api/chat", ollamaReq, nil)
 	if err != nil {
 		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := p.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ollama chat: %w", parseProviderError(resp))
-	}
-
 	var chatResp ollamaChatResponse
-	if err := decodeProviderResponse(resp, &chatResp); err != nil {
+	if err := json.Unmarshal(data, &chatResp); err != nil {
 		return nil, fmt.Errorf("decode ollama response: %w", err)
 	}
 
@@ -174,28 +361,15 @@ func (p *OllamaProvider) invokeStream(ctx context.Context, req ChatRequest, chun
 		return err
 	}
 
-	body, err := json.Marshal(ollamaReq)
-	if err != nil {
-		return fmt.Errorf("marshal ollama request: %w", err)
-	}
-
-	httpReq, err := http.NewRequestWithContext(ctx, "POST", p.baseURL+"/api/chat", bytes.NewReader(body))
+	body, err := p.transport.DoStream(ctx, p.httpClient, http.MethodPost, p.baseURL+"/api/chat", ollamaReq, func(r *http.Request) {
+		r.Header.Set("Accept", "application/x-ndjson")
+	})
 	if err != nil {
 		return err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	defer body.Close()
 
-	resp, err := p.httpClient.Do(httpReq)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("ollama stream: %w", parseProviderError(resp))
-	}
-
-	scanner := newProviderStreamScanner(resp.Body)
+	scanner := newProviderStreamScanner(body)
 	for scanner.Scan() {
 		select {
 		case <-ctx.Done():
@@ -273,6 +447,13 @@ func (p *OllamaProvider) invokeStream(ctx context.Context, req ChatRequest, chun
 func (p *OllamaProvider) SetTimeout(timeout time.Duration) {
 	if p.httpClient != nil {
 		p.httpClient.Timeout = timeout
+	}
+}
+
+// SetRateLimit updates the Ollama transport rate limit (QPS) and burst size.
+func (p *OllamaProvider) SetRateLimit(qps float64, burst int) {
+	if p.transport != nil {
+		p.transport.SetRateLimit(qps, burst)
 	}
 }
 

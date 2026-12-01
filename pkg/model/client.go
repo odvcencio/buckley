@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"net/http"
 	"strconv"
@@ -29,10 +30,11 @@ const (
 	// durable goal run is never bound by it at all.
 	defaultTimeout = 5 * time.Minute
 
-	// Rate limiting: OpenRouter allows ~200 requests/minute for most tiers
-	// We use a conservative 60 requests/minute (1/second) to stay well under limits
-	defaultRateLimit = rate.Limit(1) // 1 request per second
-	defaultBurstSize = 10            // Allow small bursts
+	// Default per-provider rate limiting: 10 requests/second with a burst of 20
+	// so parallel shards and subagents are not serialized at 1 req/s while still
+	// bounding runaway request loops. Upstream 429s remain governed by retries.
+	defaultRateLimit = rate.Limit(10)
+	defaultBurstSize = 20
 )
 
 // DefaultTransport returns an optimized http.Transport with tuned connection pool settings.
@@ -68,6 +70,10 @@ type Client struct {
 
 type ClientOptions struct {
 	NetworkLogsEnabled bool
+	// RateLimit and BurstSize configure per-client request pacing. Non-positive
+	// values fall back to defaultRateLimit and defaultBurstSize.
+	RateLimit rate.Limit
+	BurstSize int
 	// CircuitBreakerConfig is optional; if nil, default config is used
 	CircuitBreakerConfig *CircuitBreakerConfig
 	// RetryConfig is optional; if nil, default config is used
@@ -104,11 +110,20 @@ func NewClientWithOptions(apiKey string, baseURL string, opts ClientOptions) *Cl
 		retryConfig = DefaultRetryConfig()
 	}
 
+	rateLimit := opts.RateLimit
+	if rateLimit <= 0 {
+		rateLimit = defaultRateLimit
+	}
+	burst := opts.BurstSize
+	if burst <= 0 {
+		burst = defaultBurstSize
+	}
+
 	return &Client{
 		apiKey:         apiKey,
 		baseURL:        baseURL,
 		transport:      transport,
-		rateLimiter:    rate.NewLimiter(defaultRateLimit, defaultBurstSize),
+		rateLimiter:    rate.NewLimiter(rateLimit, burst),
 		circuitBreaker: NewCircuitBreaker(cbConfig),
 		httpClient: &http.Client{
 			Timeout:   defaultTimeout,
@@ -146,6 +161,26 @@ func (c *Client) SetTimeout(timeout time.Duration) {
 	if c.httpClient != nil {
 		c.httpClient.Timeout = timeout
 	}
+}
+
+// SetRateLimit updates the client's request rate limit (QPS) and burst size.
+func (c *Client) SetRateLimit(qps float64, burst int) {
+	if c == nil || c.rateLimiter == nil || qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0) {
+		return
+	}
+	if burst <= 0 {
+		burst = defaultBurstForQPS(qps)
+	}
+	c.rateLimiter.SetLimit(rate.Limit(qps))
+	c.rateLimiter.SetBurst(burst)
+}
+
+func defaultBurstForQPS(qps float64) int {
+	burst := int(math.Ceil(qps * 2))
+	if burst < 1 {
+		return 1
+	}
+	return burst
 }
 
 // SetRetryConfig updates the retry configuration.

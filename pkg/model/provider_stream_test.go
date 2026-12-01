@@ -167,12 +167,12 @@ func TestProviderStream_OllamaCancellationAndReadError(t *testing.T) {
 		t.Run(fmt.Sprint(canceled), func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			if canceled {
-				cancel()
-			}
 			body := &trackedProviderErrorBody{Reader: strings.NewReader("{\"message\":{\"content\":\"partial\"}}\n"), terminalErr: io.ErrClosedPipe}
 			provider := NewOllamaProvider("http://fixture.invalid", false)
 			provider.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if canceled {
+					cancel()
+				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: body}, nil
 			})}
 			chunks := make(chan StreamChunk, 2)

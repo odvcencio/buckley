@@ -392,6 +392,44 @@ func (m *Manager) SetRequestTimeout(timeout time.Duration) {
 	}
 }
 
+// SetRateLimit updates per-provider QPS and burst across all providers that
+// support rate-limit configuration.
+func (m *Manager) SetRateLimit(qps float64, burst int) error {
+	if m == nil {
+		return fmt.Errorf("model manager is nil")
+	}
+	if !finiteNonNegative(qps) || qps <= 0 {
+		return fmt.Errorf("rate limit QPS must be finite and positive, got %v", qps)
+	}
+	for _, provider := range m.providers {
+		if configurer, ok := provider.(RateLimitConfigurer); ok {
+			configurer.SetRateLimit(qps, burst)
+		}
+	}
+	return nil
+}
+
+// SetProviderRateLimit updates QPS and burst for a single named provider.
+func (m *Manager) SetProviderRateLimit(providerID string, qps float64, burst int) error {
+	if m == nil {
+		return fmt.Errorf("model manager is nil")
+	}
+	if !finiteNonNegative(qps) || qps <= 0 {
+		return fmt.Errorf("rate limit QPS must be finite and positive, got %v", qps)
+	}
+	providerID = strings.TrimSpace(providerID)
+	provider, ok := m.providers[providerID]
+	if !ok {
+		return fmt.Errorf("provider not configured: %s", providerID)
+	}
+	configurer, ok := provider.(RateLimitConfigurer)
+	if !ok {
+		return fmt.Errorf("provider %s does not support rate limit configuration", providerID)
+	}
+	configurer.SetRateLimit(qps, burst)
+	return nil
+}
+
 // SetOpenRouterPrivacyFallback enables an explicit, policy-aware retry for
 // OpenRouter requests. The value must be one of the supported
 // OpenRouterPrivacyFallback constants; unknown values fail closed.

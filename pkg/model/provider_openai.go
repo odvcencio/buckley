@@ -333,6 +333,13 @@ func (p *OpenAIProvider) SetTimeout(timeout time.Duration) {
 	}
 }
 
+// SetRateLimit updates the OpenAI transport rate limit (QPS) and burst size.
+func (p *OpenAIProvider) SetRateLimit(qps float64, burst int) {
+	if p.transport != nil {
+		p.transport.SetRateLimit(qps, burst)
+	}
+}
+
 func (p *OpenAIProvider) setAuthHeaders(req *http.Request) {
 	req.Header.Set("Authorization", "Bearer "+p.apiKey)
 }

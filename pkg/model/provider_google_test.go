@@ -183,65 +183,300 @@ func TestGoogleProvider_GenerateContentWireOmitsSystemInstructionWhenAbsent(t *t
 	assertNoGoogleHandlerErrors(t, handlerErrs)
 }
 
-func TestGoogleProvider_UnsupportedToolConversationFailsBeforeNetwork(t *testing.T) {
-	var requests int32
+func TestGoogleProvider_CatalogIncludesGemini25Models(t *testing.T) {
+	provider := NewGoogleProvider("test-key", "", false)
+	catalog, err := provider.FetchCatalog()
+	if err != nil {
+		t.Fatalf("FetchCatalog() error = %v", err)
+	}
+
+	wantModels := map[string]struct {
+		minContext int
+		wantVision bool
+		wantTools  bool
+	}{
+		"google/gemini-2.5-pro":   {minContext: 1000000, wantVision: true, wantTools: true},
+		"google/gemini-2.5-flash": {minContext: 1000000, wantVision: true, wantTools: true},
+	}
+
+	byID := make(map[string]ModelInfo, len(catalog.Data))
+	for _, m := range catalog.Data {
+		byID[m.ID] = m
+	}
+
+	for id, want := range wantModels {
+		info, ok := byID[id]
+		if !ok {
+			t.Fatalf("missing model %q in google catalog", id)
+		}
+		if info.ContextLength < want.minContext {
+			t.Fatalf("%s ContextLength = %d, want >= %d", id, info.ContextLength, want.minContext)
+		}
+		if !info.PricingKnown || info.Pricing.Prompt <= 0 || info.Pricing.Completion <= 0 {
+			t.Fatalf("%s pricing = %+v (known=%v), want known positive pricing", id, info.Pricing, info.PricingKnown)
+		}
+		if got := modalityAcceptsImageInput(info.Architecture.Modality); got != want.wantVision {
+			t.Fatalf("%s vision = %v (modality %q), want %v", id, got, info.Architecture.Modality, want.wantVision)
+		}
+		hasTools := containsString(info.SupportedParameters, "tools")
+		if hasTools != want.wantTools {
+			t.Fatalf("%s tools support = %v (params=%v), want %v", id, hasTools, info.SupportedParameters, want.wantTools)
+		}
+	}
+
+	if info, err := provider.GetModelInfo("gemini-2.5-flash"); err != nil || info.ID != "google/gemini-2.5-flash" {
+		t.Fatalf("GetModelInfo(unqualified) = %+v, %v", info, err)
+	}
+}
+
+func TestGoogleProvider_APIKeySentInHeaderNotQueryString(t *testing.T) {
+	handlerErrs := make(chan error, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		atomic.AddInt32(&requests, 1)
-		http.Error(w, "should not be called", http.StatusInternalServerError)
+		if got := r.URL.Query().Get("key"); got != "" {
+			handlerErrs <- fmt.Errorf("API key leaked in query string: %q", r.URL.RawQuery)
+		}
+		if got := r.Header.Get("x-goog-api-key"); got != "secret-key-123" {
+			handlerErrs <- fmt.Errorf("x-goog-api-key header = %q, want secret-key-123", got)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3}}`)
 	}))
 	defer server.Close()
-	provider := NewGoogleProvider("test-key", server.URL, false)
 
-	tests := []struct {
-		name string
-		req  ChatRequest
-	}{
-		{
-			name: "declared tools",
-			req: ChatRequest{
-				Model:    "google/gemini-2.0-flash",
-				Messages: []Message{{Role: "user", Content: "hi"}},
-				Tools:    []map[string]any{{"type": "function"}},
-			},
-		},
-		{
-			name: "tool role transcript",
-			req: ChatRequest{
-				Model: "google/gemini-2.0-flash",
-				Messages: []Message{
-					{Role: "user", Content: "hi"},
-					{Role: "tool", Content: "result", ToolCallID: "call-1"},
-				},
-			},
-		},
-		{
-			name: "assistant tool calls transcript",
-			req: ChatRequest{
-				Model: "google/gemini-2.0-flash",
-				Messages: []Message{
-					{Role: "user", Content: "hi"},
-					{Role: "assistant", Content: "", ToolCalls: []ToolCall{{
-						ID:   "call-1",
-						Type: "function",
-						Function: FunctionCall{
-							Name:      "lookup",
-							Arguments: `{}`,
-						},
-					}}},
-				},
-			},
-		},
+	provider := NewGoogleProvider("secret-key-123", server.URL, false)
+	provider.httpClient = server.Client()
+	if _, err := provider.ChatCompletion(context.Background(), ChatRequest{
+		Model:    "google/gemini-2.5-flash",
+		Messages: []Message{{Role: "user", Content: "ping"}},
+	}); err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := provider.ChatCompletion(context.Background(), tt.req)
-			if err == nil || !strings.Contains(err.Error(), "does not support tool") {
-				t.Fatalf("ChatCompletion error = %v, want unsupported tool error", err)
+	assertNoGoogleHandlerErrors(t, handlerErrs)
+}
+
+func TestGoogleProvider_ToolCallingTranslationRoundTrip(t *testing.T) {
+	handlerErrs := make(chan error, 16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models/gemini-2.5-pro:generateContent" {
+			handlerErrs <- fmt.Errorf("path = %s, want /models/gemini-2.5-pro:generateContent", r.URL.Path)
+		}
+		if r.Header.Get("x-goog-api-key") != "test-key" || r.URL.Query().Get("key") != "" {
+			handlerErrs <- fmt.Errorf("auth header/query invalid: header=%q query=%q", r.Header.Get("x-goog-api-key"), r.URL.RawQuery)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			handlerErrs <- fmt.Errorf("read body: %w", err)
+			http.Error(w, "read body", http.StatusBadRequest)
+			return
+		}
+		var wire googleRequest
+		if err := json.Unmarshal(body, &wire); err != nil {
+			handlerErrs <- fmt.Errorf("decode body: %w", err)
+			http.Error(w, "decode body", http.StatusBadRequest)
+			return
+		}
+		if len(wire.Tools) != 1 || len(wire.Tools[0].FunctionDeclarations) != 2 {
+			handlerErrs <- fmt.Errorf("tools = %+v, want 1 tool block with 2 declarations", wire.Tools)
+		} else {
+			if wire.Tools[0].FunctionDeclarations[0].Name != "read_file" {
+				handlerErrs <- fmt.Errorf("first declaration name = %q, want read_file", wire.Tools[0].FunctionDeclarations[0].Name)
 			}
-		})
+			if _, hasSchema := wire.Tools[0].FunctionDeclarations[0].Parameters["$schema"]; hasSchema {
+				handlerErrs <- fmt.Errorf("$schema should be stripped from parameters: %+v", wire.Tools[0].FunctionDeclarations[0].Parameters)
+			}
+		}
+		if wire.ToolConfig == nil || wire.ToolConfig.FunctionCallingConfig == nil || wire.ToolConfig.FunctionCallingConfig.Mode != "AUTO" {
+			handlerErrs <- fmt.Errorf("toolConfig = %+v, want mode AUTO", wire.ToolConfig)
+		}
+		// Expect 3 turns: user -> model(2 functionCalls) -> user(2 merged functionResponses)
+		if len(wire.Contents) != 3 {
+			handlerErrs <- fmt.Errorf("contents len = %d, want 3 (body: %s)", len(wire.Contents), body)
+		} else {
+			if wire.Contents[1].Role != "model" || len(wire.Contents[1].Parts) != 2 || wire.Contents[1].Parts[0].FunctionCall == nil {
+				handlerErrs <- fmt.Errorf("model turn parts = %+v, want 2 functionCalls", wire.Contents[1].Parts)
+			}
+			if wire.Contents[2].Role != "user" || len(wire.Contents[2].Parts) != 2 {
+				handlerErrs <- fmt.Errorf("tool response turn = %+v, want 2 merged functionResponse parts", wire.Contents[2])
+			} else {
+				fr0 := wire.Contents[2].Parts[0].FunctionResponse
+				fr1 := wire.Contents[2].Parts[1].FunctionResponse
+				if fr0 == nil || fr0.Name != "read_file" || fr0.Response["content"] != "package main" {
+					handlerErrs <- fmt.Errorf("fr0 = %+v, want read_file JSON object response", fr0)
+				}
+				if fr1 == nil || fr1.Name != "list_dir" || fr1.Response["result"] != "main.go" {
+					handlerErrs <- fmt.Errorf("fr1 = %+v, want recovered list_dir wrapped text response", fr1)
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"responseId":"resp-tool-1",
+			"modelVersion":"gemini-2.5-pro",
+			"candidates":[{
+				"content":{
+					"role":"model",
+					"parts":[
+						{"text":"Checking tests next."},
+						{"functionCall":{"id":"fc-3","name":"run_tests","args":{"pkg":"./pkg/model"}}}
+					]
+				},
+				"finishReason":"STOP"
+			}],
+			"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"totalTokenCount":150,"cachedContentTokenCount":80,"thoughtsTokenCount":12}
+		}`)
+	}))
+	defer server.Close()
+
+	provider := NewGoogleProvider("test-key", server.URL, false)
+	provider.httpClient = server.Client()
+	resp, err := provider.ChatCompletion(context.Background(), ChatRequest{
+		Model:      "google/gemini-2.5-pro",
+		ToolChoice: "auto",
+		Tools: []map[string]any{
+			{
+				"type": "function",
+				"function": map[string]any{
+					"name":        "read_file",
+					"description": "Read a file",
+					"parameters": map[string]any{
+						"$schema": "https://json-schema.org/draft/2020-12/schema",
+						"type":    "object",
+						"properties": map[string]any{
+							"path": map[string]any{"type": "string"},
+						},
+					},
+				},
+			},
+			{
+				"type": "function",
+				"function": map[string]any{
+					"name": "list_dir",
+				},
+			},
+		},
+		Messages: []Message{
+			{Role: "user", Content: "Inspect the repo"},
+			{
+				Role: "assistant",
+				ToolCalls: []ToolCall{
+					{ID: "call-1", Type: "function", Function: FunctionCall{Name: "read_file", Arguments: `{"path":"main.go"}`}},
+					{ID: "call-2", Type: "function", Function: FunctionCall{Name: "list_dir", Arguments: `{}`}},
+				},
+			},
+			{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: `{"content":"package main"}`},
+			{Role: "tool", ToolCallID: "call-2", Content: "main.go"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletion() error = %v", err)
 	}
-	if got := atomic.LoadInt32(&requests); got != 0 {
-		t.Fatalf("requests = %d, want zero before-network failures", got)
+	assertNoGoogleHandlerErrors(t, handlerErrs)
+
+	if len(resp.Choices) != 1 {
+		t.Fatalf("choices len = %d, want 1", len(resp.Choices))
+	}
+	choice := resp.Choices[0]
+	if choice.FinishReason != "tool_calls" {
+		t.Fatalf("finishReason = %q, want tool_calls", choice.FinishReason)
+	}
+	if choice.Message.Content != "Checking tests next." {
+		t.Fatalf("content = %q, want Checking tests next.", choice.Message.Content)
+	}
+	if len(choice.Message.ToolCalls) != 1 {
+		t.Fatalf("toolCalls len = %d, want 1", len(choice.Message.ToolCalls))
+	}
+	tc := choice.Message.ToolCalls[0]
+	if tc.ID != "fc-3" || tc.Function.Name != "run_tests" || tc.Function.Arguments != `{"pkg":"./pkg/model"}` {
+		t.Fatalf("toolCall = %+v", tc)
+	}
+	if resp.Usage.PromptTokensDetails == nil || resp.Usage.PromptTokensDetails.CachedTokens != 80 {
+		t.Fatalf("cached tokens = %+v, want 80", resp.Usage.PromptTokensDetails)
+	}
+	if resp.Usage.CompletionTokenDetails == nil || resp.Usage.CompletionTokenDetails.ReasoningTokens != 12 {
+		t.Fatalf("reasoning tokens = %+v, want 12", resp.Usage.CompletionTokenDetails)
+	}
+}
+
+func TestGoogleProvider_ChatCompletionStreamSSETextAndToolCalls(t *testing.T) {
+	handlerErrs := make(chan error, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models/gemini-2.5-flash:streamGenerateContent" {
+			handlerErrs <- fmt.Errorf("path = %s, want streamGenerateContent", r.URL.Path)
+		}
+		if r.URL.Query().Get("alt") != "sse" {
+			handlerErrs <- fmt.Errorf("alt query = %q, want sse", r.URL.Query().Get("alt"))
+		}
+		if r.URL.Query().Get("key") != "" {
+			handlerErrs <- fmt.Errorf("API key leaked in streaming query: %q", r.URL.RawQuery)
+		}
+		if r.Header.Get("x-goog-api-key") != "stream-key" {
+			handlerErrs <- fmt.Errorf("x-goog-api-key = %q, want stream-key", r.Header.Get("x-goog-api-key"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		events := []string{
+			`data: {"responseId":"stream-1","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"Hello "}]}}]}`,
+			`data: {"responseId":"stream-1","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[{"text":"world"},{"functionCall":{"id":"fc-1","name":"lookup","args":{"q":"go"}}}]}}]}`,
+			`data: {"responseId":"stream-1","modelVersion":"gemini-2.5-flash","candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":25,"candidatesTokenCount":10,"totalTokenCount":35,"cachedContentTokenCount":5}}`,
+		}
+		for _, ev := range events {
+			_, _ = io.WriteString(w, ev+"\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer server.Close()
+
+	provider := NewGoogleProvider("stream-key", server.URL, false)
+	provider.httpClient = server.Client()
+
+	chunks, errs := provider.ChatCompletionStream(context.Background(), ChatRequest{
+		Model:    "google/gemini-2.5-flash",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+
+	var (
+		gotText   strings.Builder
+		gotTools  []ToolCallDelta
+		gotFinish string
+		gotUsage  *Usage
+		chunkCnt  int
+	)
+	for chunk := range chunks {
+		chunkCnt++
+		if len(chunk.Choices) > 0 {
+			gotText.WriteString(chunk.Choices[0].Delta.Content)
+			gotTools = append(gotTools, chunk.Choices[0].Delta.ToolCalls...)
+			if chunk.Choices[0].FinishReason != nil {
+				gotFinish = *chunk.Choices[0].FinishReason
+			}
+		}
+		if chunk.Usage != nil {
+			gotUsage = chunk.Usage
+		}
+	}
+	if err := <-errs; err != nil {
+		t.Fatalf("stream error = %v", err)
+	}
+	assertNoGoogleHandlerErrors(t, handlerErrs)
+
+	if chunkCnt != 3 {
+		t.Fatalf("chunk count = %d, want 3 incremental SSE chunks", chunkCnt)
+	}
+	if gotText.String() != "Hello world" {
+		t.Fatalf("streamed text = %q, want 'Hello world'", gotText.String())
+	}
+	if len(gotTools) != 1 || gotTools[0].ID != "fc-1" || gotTools[0].Function == nil || gotTools[0].Function.Name != "lookup" || gotTools[0].Function.Arguments != `{"q":"go"}` {
+		t.Fatalf("streamed tool calls = %+v", gotTools)
+	}
+	if gotFinish != "tool_calls" {
+		t.Fatalf("finishReason = %q, want tool_calls", gotFinish)
+	}
+	if gotUsage == nil || gotUsage.TotalTokens != 35 || gotUsage.PromptTokensDetails == nil || gotUsage.PromptTokensDetails.CachedTokens != 5 {
+		t.Fatalf("usage = %+v, want total=35 cached=5", gotUsage)
 	}
 }
 
@@ -312,8 +547,11 @@ func TestGoogleProvider_ChatCompletionRetriesTransientError(t *testing.T) {
 		if r.URL.Path != "/models/gemini-2.0-flash:generateContent" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
-		if got := r.URL.Query().Get("key"); got != "test-key" {
-			t.Fatalf("key query param = %q, want test-key", got)
+		if got := r.URL.Query().Get("key"); got != "" {
+			t.Fatalf("key query param = %q, want empty (key must be in header)", got)
+		}
+		if got := r.Header.Get("x-goog-api-key"); got != "test-key" {
+			t.Fatalf("x-goog-api-key header = %q, want test-key", got)
 		}
 		if atomic.AddInt32(&requests, 1) == 1 {
 			w.Header().Set("Content-Type", "application/json")

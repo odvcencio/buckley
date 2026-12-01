@@ -52,6 +52,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-git-credentials",
         tool_pattern: "*",
         arg_pattern: "**/.git-credentials",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -84,6 +85,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-id-ed25519",
         tool_pattern: "*",
         arg_pattern: "**/id_ed25519*",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -94,6 +96,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-pem",
         tool_pattern: "*",
         arg_pattern: "**/*.pem",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -104,6 +107,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-key",
         tool_pattern: "*",
         arg_pattern: "**/*.key",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -114,6 +118,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-kube-config",
         tool_pattern: "*",
         arg_pattern: "**/.kube/config",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -124,6 +129,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-docker-config",
         tool_pattern: "*",
         arg_pattern: "**/.docker/config.json",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -134,6 +140,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-npmrc",
         tool_pattern: "*",
         arg_pattern: "**/.npmrc",
+        command_class: "",
         outside_workspace_only: false,
     }
 
@@ -144,6 +151,7 @@ strategy builtin_defaults_policy returns PermissionOutcome {
         rule_id: "builtin.deny-netrc",
         tool_pattern: "*",
         arg_pattern: "**/.netrc",
+        command_class: "",
         outside_workspace_only: false,
     }
 

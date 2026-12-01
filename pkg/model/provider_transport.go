@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -82,6 +83,18 @@ func (t *ProviderTransport) SetRetryConfig(cfg RetryConfig) {
 	t.retryConfig = cfg
 }
 
+// SetRateLimit updates the transport's request rate limit (QPS) and burst size.
+func (t *ProviderTransport) SetRateLimit(qps float64, burst int) {
+	if t == nil || t.rateLimiter == nil || qps <= 0 || math.IsNaN(qps) || math.IsInf(qps, 0) {
+		return
+	}
+	if burst <= 0 {
+		burst = defaultBurstForQPS(qps)
+	}
+	t.rateLimiter.SetLimit(rate.Limit(qps))
+	t.rateLimiter.SetBurst(burst)
+}
+
 func (t *ProviderTransport) retryConfigOrDefault() RetryConfig {
 	if t == nil {
 		return DefaultRetryConfig()
@@ -116,15 +129,21 @@ func (t *ProviderTransport) waitBeforeProviderRetry(ctx context.Context, attempt
 }
 
 // newProviderRequest builds the JSON request shared by Do, DoStream, and
-// Stream: Content-Type is always application/json, Accept is set to
-// text/event-stream only for streaming requests, and setHeaders (when
-// non-nil) runs last so providers can override or extend them.
+// Stream: Content-Type is set to application/json when body is non-empty,
+// Accept is set to text/event-stream only for streaming requests, and
+// setHeaders (when non-nil) runs last so providers can override or extend them.
 func newProviderRequest(ctx context.Context, method, url string, body []byte, stream bool, setHeaders HeaderFunc) (*http.Request, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+	var bodyReader io.Reader
+	if len(body) > 0 {
+		bodyReader = bytes.NewReader(body)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
+	if len(body) > 0 {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
 	if stream {
 		httpReq.Header.Set("Accept", "text/event-stream")
 	}
@@ -147,9 +166,13 @@ func (t *ProviderTransport) runWithBreaker(call func() error) error {
 // response body already read and closed. Failures are always a *APIError
 // (from parseProviderError) or a wrapped context/network error.
 func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, method, url string, payload any, setHeaders HeaderFunc) ([]byte, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return nil, fmt.Errorf("marshaling request: %w", err)
+	var body []byte
+	if payload != nil {
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("marshaling request: %w", err)
+		}
 	}
 
 	var result []byte

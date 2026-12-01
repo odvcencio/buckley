@@ -172,16 +172,7 @@ func providerContractCases() []providerContractCase {
 			newProvider: func(baseURL string) model.Provider {
 				return model.NewGoogleProvider("test-key", baseURL, false)
 			},
-			success: func(w http.ResponseWriter, r *http.Request, errs chan<- error) {
-				if r.URL.Path != "/models/gemini-2.0-flash:generateContent" {
-					errs <- fmt.Errorf("google path = %q", r.URL.Path)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = io.WriteString(w, `{
-					"candidates":[{"content":{"role":"model","parts":[{"text":"contract ok"}]},"finishReason":"STOP"}],
-					"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5,"totalTokenCount":12}
-				}`)
-			},
+			success: googleContractHandler,
 		},
 		{
 			name:    "anthropic",
@@ -223,6 +214,32 @@ func providerContractCases() []providerContractCase {
 			},
 			success: ollamaContractHandler,
 		},
+	}
+}
+
+func googleContractHandler(w http.ResponseWriter, r *http.Request, errs chan<- error) {
+	if r.Header.Get("x-goog-api-key") != "test-key" {
+		errs <- fmt.Errorf("google x-goog-api-key = %q, want test-key", r.Header.Get("x-goog-api-key"))
+	}
+	if r.URL.Query().Get("key") != "" {
+		errs <- fmt.Errorf("google leaked API key in query string")
+	}
+	switch r.URL.Path {
+	case "/models/gemini-2.0-flash:generateContent":
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"candidates":[{"content":{"role":"model","parts":[{"text":"contract ok"}]},"finishReason":"STOP"}],
+			"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":5,"totalTokenCount":12}
+		}`)
+	case "/models/gemini-2.0-flash:streamGenerateContent":
+		if r.URL.Query().Get("alt") != "sse" {
+			errs <- fmt.Errorf("google stream alt = %q, want sse", r.URL.Query().Get("alt"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"contract ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":5,\"totalTokenCount\":12}}\n\n")
+	default:
+		errs <- fmt.Errorf("google path = %q", r.URL.Path)
+		http.NotFound(w, r)
 	}
 }
 
