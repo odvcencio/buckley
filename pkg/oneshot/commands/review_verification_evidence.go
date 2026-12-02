@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -154,7 +155,14 @@ func EvaluateVerification(in VerificationInput) VerificationReport {
 		if len(matched) == 0 {
 			continue
 		}
-		checkKind, _ := classifyReviewArgv(r.Argv)
+		checkKind, runner := classifyReviewArgv(r.Argv, r.GoTestPassObserved || r.Status == verifyreceipt.StatusFail)
+		if (r.GoTestCompileObserved || r.Status == verifyreceipt.StatusFail) && recordedGoCompileCovers(r.Argv, matched) {
+			checkKind = reviewEvidenceBuild
+		}
+		if checkKind == reviewEvidenceTest && runner == "go" && r.Status == verifyreceipt.StatusPass &&
+			goReviewUsesFocusedFilter(r.Argv) && !r.GoTestPassObserved {
+			checkKind = ""
+		}
 		item := EvidenceItem{
 			checkKind: checkKind,
 			Kind:      "receipt",
@@ -211,6 +219,78 @@ func EvaluateVerification(in VerificationInput) VerificationReport {
 		}
 	}
 	return rep
+}
+
+// recordedGoCompileCovers is only for supplied receipts. A compile-only Go
+// invocation with an explicit output covers changed Go paths in one package.
+func recordedGoCompileCovers(argv []string, paths []string) bool {
+	if len(argv) == 0 || hasReviewNonExecutionFlag(argv) {
+		return false
+	}
+	switch strings.ToLower(filepath.Base(argv[0])) {
+	case "go", "go.exe":
+	default:
+		return false
+	}
+	invocation, ok := parseGoReviewInvocation(argv)
+	if !ok || invocation.Subcommand != "test" {
+		return false
+	}
+	var buildArgs []string
+	var compile, output bool
+	args := invocation.Args
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		name, value, assigned := strings.Cut(arg, "=")
+		switch name {
+		case "-c":
+			if assigned || compile {
+				return false
+			}
+			compile = true
+		case "-o", "-tags", "-mod", "-p":
+			start := i
+			if !assigned {
+				i++
+				if i >= len(args) {
+					return false
+				}
+				value = args[i]
+			}
+			if name == "-o" {
+				if output || strings.TrimSpace(value) == "" || strings.HasPrefix(value, "-") {
+					return false
+				}
+				output = true
+			} else {
+				buildArgs = append(buildArgs, args[start:i+1]...)
+			}
+		default:
+			buildArgs = append(buildArgs, arg)
+		}
+	}
+	if !compile || !output || validateGoArgs(buildArgs, false, true) != reviewEvidenceBuild {
+		return false
+	}
+	target := "."
+	packages := goReviewPackageTargets(buildArgs)
+	switch len(packages) {
+	case 0:
+	case 1:
+		target = packages[0]
+		if strings.Contains(target, "...") {
+			return false
+		}
+	default:
+		return false
+	}
+	packageDir := filepath.ToSlash(filepath.Join(invocation.Directory, target))
+	for _, file := range paths {
+		if !strings.HasSuffix(file, ".go") || filepath.ToSlash(filepath.Dir(file)) != packageDir {
+			return false
+		}
+	}
+	return true
 }
 
 // evaluateUnmappedCI applies the lenient default when no ci_checks mapping is
@@ -475,7 +555,15 @@ func (r VerificationReport) Markdown() string {
 	b.WriteString("The reviewer does not run build or test commands. Evidence below comes from verification receipts bound to the reviewed tree and from CI checks on the reviewed head.\n\n")
 	fmt.Fprintf(&b, "- Policy: `%s` (set by %s)\n", orNone(string(r.Mode)), r.sourceLabel())
 	fmt.Fprintf(&b, "- Verification: **%s**\n", r.Qualifier())
-	fmt.Fprintf(&b, "- Supported review statuses: Build **%s**; Tests **%s**\n\n", r.checkStatus(reviewEvidenceBuild), r.checkStatus(reviewEvidenceTest))
+	fmt.Fprintf(&b, "- Supported review statuses: Build **%s**; Tests **%s**\n", r.checkStatus(reviewEvidenceBuild), r.checkStatus(reviewEvidenceTest))
+	for _, phase := range []string{reviewEvidenceBuild, reviewEvidenceTest} {
+		covered, gaps := r.checkCoverage(phase)
+		if covered > 0 && len(gaps) > 0 {
+			fmt.Fprintf(&b, "- Passing %s evidence covers %d/%d required paths. Missing %s evidence: %s.\n",
+				phase, covered, covered+len(gaps), phase, strings.Join(limitList(gaps, 6), ", "))
+		}
+	}
+	b.WriteString("\n")
 	if len(r.Covered) > 0 {
 		b.WriteString("### Covered\n\n")
 		for _, c := range r.Covered {
@@ -531,6 +619,6 @@ func orNone(s string) string {
 const ReviewPromptGuidance = `VERIFICATION POLICY:
 - This policy supersedes instructions above to execute verification or require passing tests for approval. You do not run build or test commands, and run_verification is not available.
 - Copy the supported Build and Tests statuses from Verification Evidence; they account for command kind and changed-path coverage. A test receipt cannot prove a build-check result, or vice versa. Opaque scripts and CI checks still cover declared paths but do not prove a specific build/test status.
-- Missing check-specific verification is not a defect and does not lower the grade. Keep unsupported statuses UNAVAILABLE and use the report's overall verified/unverified qualifier in the verdict.
+- Report partial build or test coverage with the supported UNAVAILABLE status. Passing aggregate CI and partial receipts can coexist. Missing check-specific coverage alone does not lower the grade or require NEEDS DISCUSSION. Apply any separate review or approval rules, and use the overall verified/unverified qualifier when discussing evidence.
 - Failing evidence is a finding: report it, and do not approve while it stands.
 - Cite each receipt or CI check you rely on by its label.`

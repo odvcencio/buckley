@@ -367,7 +367,7 @@ func assemblePRContextWithOptions(prRef string, deps prContextDependencies, opts
 		prCtx.addStatus("PR diff", "complete", detail, false)
 	}
 
-	headChecks, headChecksErr := getPRChecks(deps.run, target)
+	headChecks, headChecksErr := getPRHeadChecks(deps.run, target, pr.HeadSHA, pr.HeadBranch)
 
 	apiFiles, filesErr := getPRFiles(deps.run, pr)
 	files, detail, err := resolvePRChangedFiles(diff.Files, pr.ChangedFiles, apiFiles, filesErr)
@@ -1293,7 +1293,9 @@ func selectPRCIEvidence(run prCommandRunner, pr *PRInfo, files []string, filesAu
 }
 
 func refetchPRCIEvidence(run prCommandRunner, target prReference, metadata prMetadataSnapshot, capturedCISource string) ([]PRCheck, string, string, error) {
-	headChecks, err := getPRChecks(run, target)
+	target.Host = firstPRString(target.Host, metadata.Host)
+	target.Repository = firstPRString(target.Repository, metadata.Repository)
+	headChecks, err := getPRHeadChecks(run, target, metadata.HeadSHA, metadata.HeadBranch)
 	if err != nil {
 		return nil, "", "", err
 	}
