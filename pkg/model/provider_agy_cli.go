@@ -1031,10 +1031,12 @@ func runAgyCLICommand(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResu
 }
 
 // agyReadOnlyAllowRules lists the permissions.allow rules that let a headless
-// read-only agy run read files. agy's read_file permission covers file reads,
-// directory listing and search; run_command, write_file and the other tools are
-// not allowed, so headless mode auto-denies them. Reads are limited to workDir
-// and the extra read roots.
+// read-only agy run read files. Headless agy gives the model no list-directory
+// or search tool (agy 1.5.25 exposes only read_file, write_file, edit_file and
+// run_command), so a read-only run can read known paths but cannot list or
+// search: those need run_command, which stays denied along with write_file and
+// edit_file. Prompts for read-only consults should name the files to read.
+// Reads are limited to workDir and the extra read roots.
 func agyReadOnlyAllowRules(workDir string, readRoots []string) []string {
 	var rules []string
 	seen := map[string]struct{}{}
