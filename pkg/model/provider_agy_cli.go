@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -287,16 +288,22 @@ type agyStepUpdate struct {
 	Usage           *agyUsagePayload `json:"usage,omitempty"`
 }
 
+type agyDeniedAction struct {
+	Action      string `json:"action"`
+	DisplayName string `json:"display_name"`
+}
+
 type agyResultEvent struct {
-	ConversationID   string           `json:"conversation_id"`
-	Status           string           `json:"status"`
-	Response         string           `json:"response"`
-	DurationSeconds  float64          `json:"duration_seconds"`
-	NumTurns         int              `json:"num_turns"`
-	StructuredOutput json.RawMessage  `json:"structured_output,omitempty"`
-	Usage            *agyUsagePayload `json:"usage,omitempty"`
-	Error            json.RawMessage  `json:"error,omitempty"`
-	Message          string           `json:"message,omitempty"`
+	ConversationID   string            `json:"conversation_id"`
+	Status           string            `json:"status"`
+	Response         string            `json:"response"`
+	DurationSeconds  float64           `json:"duration_seconds"`
+	NumTurns         int               `json:"num_turns"`
+	StructuredOutput json.RawMessage   `json:"structured_output,omitempty"`
+	Usage            *agyUsagePayload  `json:"usage,omitempty"`
+	DeniedActions    []agyDeniedAction `json:"denied_actions,omitempty"`
+	Error            json.RawMessage   `json:"error,omitempty"`
+	Message          string            `json:"message,omitempty"`
 }
 
 type agyTurnState struct {
@@ -306,6 +313,7 @@ type agyTurnState struct {
 	resultStatus     string
 	resultResponse   string
 	resultError      string
+	deniedActions    []agyDeniedAction
 	structuredOutput json.RawMessage
 	deltaText        strings.Builder
 	streamedAnyText  bool
@@ -398,6 +406,9 @@ func (s *agyTurnState) consumeLine(line []byte, fallbackID, responseModel string
 		if event.Result.Response != "" {
 			s.resultResponse = event.Result.Response
 		}
+		if len(event.Result.DeniedActions) > 0 {
+			s.deniedActions = append(s.deniedActions[:0:0], event.Result.DeniedActions...)
+		}
 		if len(event.Result.StructuredOutput) > 0 {
 			s.structuredOutput = append(json.RawMessage(nil), event.Result.StructuredOutput...)
 		}
@@ -480,6 +491,9 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 
 	content := selectAgyContent(req, state, result.Stdout)
 	if content == "" && !state.streamedAnyText {
+		if err := agyDeniedError(state, result); err != nil {
+			return nil, err
+		}
 		return nil, fmt.Errorf("agy CLI returned an empty response")
 	}
 
@@ -514,7 +528,6 @@ func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread str
 	args := []string{
 		"--print", prompt,
 		"--output-format", "stream-json",
-		"--disable-slash-commands",
 	}
 	if modelArg := agyCLIModelArg(req.Model); modelArg != "" {
 		args = append(args, "--model", modelArg)
@@ -524,7 +537,21 @@ func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread str
 	readOnly := requestRequiresReadOnly(req)
 	mode := p.resolveMode(readOnly)
 	if mode != "" {
+		// agy ignores --mode while slash command expansion is disabled, so
+		// the mode is only real when --disable-slash-commands is left off. That
+		// is safe because buildAgyChatPrompt always starts with a fixed
+		// "Continue this Buckley chat..." line, so the prompt never begins
+		// with "/".
 		args = append(args, "--mode", mode)
+	} else {
+		args = append(args, "--disable-slash-commands")
+	}
+	// Plan mode is read-only no matter what chose it (request metadata,
+	// BUCKLEY_AGY_MODE/agy.mode, or a read-only sandbox mode), and headless plan
+	// runs auto-deny reads without a grant.
+	if readOnly || strings.EqualFold(mode, "plan") {
+		workDir, _ := os.Getwd()
+		args = append(args, "--settings", agyReadOnlySettings(workDir, splitAgyReadRoots(req.Metadata[RequestMetadataReadRoots])))
 	}
 	if p.agySandbox {
 		args = append(args, "--sandbox")
@@ -1001,4 +1028,88 @@ func runAgyCLICommand(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResu
 		Stdout: stdout.all.buf.Bytes(),
 		Stderr: stderrBytes,
 	}, err
+}
+
+// agyReadOnlyAllowRules lists the permissions.allow rules that let a headless
+// read-only agy run read files. agy's read_file permission covers file reads,
+// directory listing and search; run_command, write_file and the other tools are
+// not allowed, so headless mode auto-denies them. Reads are limited to workDir
+// and the extra read roots.
+func agyReadOnlyAllowRules(workDir string, readRoots []string) []string {
+	var rules []string
+	seen := map[string]struct{}{}
+	add := func(root string) {
+		root = strings.TrimSpace(root)
+		if root == "" || !filepath.IsAbs(root) {
+			return
+		}
+		root = filepath.Clean(root)
+		if _, ok := seen[root]; ok {
+			return
+		}
+		seen[root] = struct{}{}
+		rules = append(rules, "read_file("+root+")", "read_file("+root+"/**)")
+	}
+	add(workDir)
+	for _, root := range readRoots {
+		add(root)
+	}
+	return rules
+}
+
+// agyReadOnlySettings returns the inline --settings JSON for a read-only run.
+// agy applies it to this session only and never saves it.
+func agyReadOnlySettings(workDir string, readRoots []string) string {
+	rules := agyReadOnlyAllowRules(workDir, readRoots)
+	if rules == nil {
+		rules = []string{}
+	}
+	data, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": rules}})
+	return string(data)
+}
+
+func splitAgyReadRoots(value string) []string {
+	var roots []string
+	for _, root := range strings.Split(value, string(os.PathListSeparator)) {
+		if root = strings.TrimSpace(root); root != "" {
+			roots = append(roots, root)
+		}
+	}
+	return roots
+}
+
+// agyDeniedError explains an empty result that came from auto-denied tools.
+// It returns nil when agy reported no denial.
+func agyDeniedError(state *agyTurnState, result AgyCLICommandResult) error {
+	stderr := strings.TrimSpace(string(result.Stderr))
+	hint := ""
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "auto-denied") {
+			hint = strings.TrimSpace(line)
+			break
+		}
+	}
+	var actions []string
+	if state != nil {
+		for _, denied := range state.deniedActions {
+			name := strings.TrimSpace(denied.Action)
+			if name == "" {
+				name = strings.TrimSpace(denied.DisplayName)
+			}
+			if name != "" {
+				actions = append(actions, name)
+			}
+		}
+	}
+	if len(actions) == 0 && hint == "" {
+		return nil
+	}
+	msg := "agy CLI returned an empty response because headless mode auto-denied tool permissions"
+	if len(actions) > 0 {
+		msg += ": " + strings.Join(actions, ", ")
+	}
+	if hint != "" {
+		msg += "\nagy CLI stderr: " + boundedAgyDiagnostic(hint)
+	}
+	return errors.New(msg)
 }

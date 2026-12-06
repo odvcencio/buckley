@@ -16,6 +16,9 @@ import (
 const (
 	RequestMetadataReadOnly       = "buckley.read_only"
 	RequestMetadataReviewSnapshot = "buckley.review_snapshot"
+	// RequestMetadataReadRoots lists extra read-only roots (absolute paths
+	// joined by os.PathListSeparator) that a read-only provider may read.
+	RequestMetadataReadRoots = "buckley.read_roots"
 )
 
 // Message represents a chat message

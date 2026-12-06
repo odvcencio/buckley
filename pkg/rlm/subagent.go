@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -462,6 +463,7 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 			requestMessages = appendToolBudgetReminder(requestMessages, a.maxToolCalls-len(result.ToolCalls), a.maxToolCalls)
 		}
 		applyExecutionPolicy(&req, a.readOnly, a.reviewSnapshot)
+		a.applyReadRoots(&req)
 		req.Reasoning = subAgentReasoningConfig(providerID, a.reasoning, a.reasoningMaxTokens)
 		req.Messages = requestMessages
 		if len(req.Tools) > 0 && a.shouldSynthesizeForBudget(req, result) {
@@ -1431,4 +1433,30 @@ func intersectAllowed(base, allowed map[string]struct{}) map[string]struct{} {
 		}
 	}
 	return out
+}
+
+// applyReadRoots passes the registry's read roots to providers that enforce
+// read-only access natively, so they can scope reads to the same paths.
+func (a *SubAgent) applyReadRoots(req *model.ChatRequest) {
+	if a == nil || a.registry == nil || req == nil || req.Metadata[model.RequestMetadataReadOnly] != "true" {
+		return
+	}
+	var roots []string
+	seen := map[string]struct{}{}
+	for _, t := range a.registry.List() {
+		getter, ok := t.(interface{ ReadRoots() []string })
+		if !ok {
+			continue
+		}
+		for _, root := range getter.ReadRoots() {
+			if _, dup := seen[root]; dup {
+				continue
+			}
+			seen[root] = struct{}{}
+			roots = append(roots, root)
+		}
+	}
+	if len(roots) > 0 {
+		req.Metadata[model.RequestMetadataReadRoots] = strings.Join(roots, string(os.PathListSeparator))
+	}
 }

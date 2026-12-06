@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -54,8 +55,8 @@ func TestAgyCLIProvider_ChatCompletionFlagsAndUsage(t *testing.T) {
 				{"--effort", "xhigh"},
 				{"--mode", "accept-edits"},
 			},
-			wantPresent:    []string{"--disable-slash-commands", "--sandbox"},
-			wantAbsent:     []string{"--dangerously-skip-permissions"},
+			wantPresent:    []string{"--sandbox"},
+			wantAbsent:     []string{"--dangerously-skip-permissions", "--disable-slash-commands", "--settings"},
 			wantJSONSchema: `{"properties":{"ok":{"type":"boolean"}},"type":"object"}`,
 		},
 		{
@@ -68,7 +69,7 @@ func TestAgyCLIProvider_ChatCompletionFlagsAndUsage(t *testing.T) {
 				Messages: []Message{{Role: "user", Content: "hello"}},
 			},
 			wantPresent: []string{"--disable-slash-commands", "--dangerously-skip-permissions"},
-			wantAbsent:  []string{"--model", "--sandbox", "--effort", "--json-schema"},
+			wantAbsent:  []string{"--model", "--sandbox", "--effort", "--json-schema", "--mode", "--settings"},
 		},
 		{
 			name:     "auto_model_omits_model_flag_and_readonly_forces_plan",
@@ -80,8 +81,9 @@ func TestAgyCLIProvider_ChatCompletionFlagsAndUsage(t *testing.T) {
 				Metadata: map[string]string{RequestMetadataReadOnly: "true"},
 				Messages: []Message{{Role: "user", Content: "inspect"}},
 			},
-			wantSubseq: [][]string{{"--mode", "plan"}},
-			wantAbsent: []string{"--model", "--dangerously-skip-permissions"},
+			wantSubseq:  [][]string{{"--mode", "plan"}},
+			wantPresent: []string{"--settings"},
+			wantAbsent:  []string{"--model", "--dangerously-skip-permissions", "--disable-slash-commands"},
 		},
 	}
 
@@ -572,5 +574,118 @@ func TestAgyJSONSchemaArg(t *testing.T) {
 				t.Fatalf("schema = %s, want %s", gotNorm, wantNorm)
 			}
 		})
+	}
+}
+
+func TestAgyReadOnlyArgsGrantOnlyReads(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "yolo"})
+	root := t.TempDir()
+	extra := t.TempDir()
+	t.Chdir(root)
+	wd, _ := os.Getwd()
+	req := ChatRequest{Metadata: map[string]string{
+		RequestMetadataReadOnly:  "true",
+		RequestMetadataReadRoots: extra,
+	}}
+	args := p.buildExecArgs(req, "hi", "")
+	var settings struct {
+		Permissions struct {
+			Allow []string `json:"allow"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(argAfter(args, "--settings")), &settings); err != nil {
+		t.Fatalf("settings not JSON: %v (%v)", err, args)
+	}
+	want := []string{"read_file(" + wd + ")", "read_file(" + wd + "/**)", "read_file(" + extra + ")", "read_file(" + extra + "/**)"}
+	if strings.Join(settings.Permissions.Allow, "|") != strings.Join(want, "|") {
+		t.Fatalf("allow = %v, want %v", settings.Permissions.Allow, want)
+	}
+	for _, rule := range settings.Permissions.Allow {
+		if !strings.HasPrefix(rule, "read_file(") {
+			t.Fatalf("non-read rule %q granted in read-only mode", rule)
+		}
+	}
+	if containsArgs(args, "--dangerously-skip-permissions") || containsArgs(args, "--disable-slash-commands") {
+		t.Fatalf("unexpected flags in %v", args)
+	}
+	if !containsSubsequence(args, []string{"--mode", "plan"}) {
+		t.Fatalf("missing --mode plan: %v", args)
+	}
+}
+
+func TestAgyWritableArgsOmitSettings(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "safe"})
+	args := p.buildExecArgs(ChatRequest{}, "hi", "")
+	if containsArgs(args, "--settings") || containsArgs(args, "--mode") {
+		t.Fatalf("writable args = %v", args)
+	}
+	if !containsArgs(args, "--disable-slash-commands") {
+		t.Fatalf("slash commands should stay disabled without a mode: %v", args)
+	}
+}
+
+func TestAgyDeniedActionsBecomeError(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{})
+	hint := `jetski: no output produced — a tool required the "read_file" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule.`
+	p.runner = func(_ context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+		line := `{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"read_file","display_name":"ReadFile"},{"action":"run_command","display_name":"RunCommand"}]}}`
+		if cmd.OnStdoutLine != nil {
+			cmd.OnStdoutLine([]byte(line))
+		}
+		return AgyCLICommandResult{Stdout: []byte(line), Stderr: []byte("warning: x\n" + hint + "\n")}, nil
+	}
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	for _, want := range []string{"auto-denied", "read_file, run_command", "allow-rule"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error %q missing %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "empty response\n") || err.Error() == "agy CLI returned an empty response" {
+		t.Fatalf("generic error: %v", err)
+	}
+}
+
+func TestAgyEmptyWithoutDenialKeepsEmptyError(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{})
+	p.runner = func(_ context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+		return AgyCLICommandResult{Stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":""}}`)}, nil
+	}
+	_, err := p.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: "x"}}})
+	if err == nil || err.Error() != "agy CLI returned an empty response" {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestAgyPlanModeFromConfigGetsReadGrant(t *testing.T) {
+	cases := []struct {
+		name    string
+		cfg     config.AgyConfig
+		sandbox config.SandboxConfig
+	}{
+		{"agy_mode_plan", config.AgyConfig{Command: "agy", Mode: "plan"}, config.SandboxConfig{}},
+		{"readonly_sandbox", config.AgyConfig{Command: "agy"}, config.SandboxConfig{Mode: "read-only"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewAgyCLIProvider(tc.cfg, tc.sandbox, config.ApprovalConfig{Mode: "yolo"})
+			args := p.buildExecArgs(ChatRequest{}, "hi", "")
+			if !containsSubsequence(args, []string{"--mode", "plan"}) {
+				t.Fatalf("missing --mode plan: %v", args)
+			}
+			if containsArgs(args, "--disable-slash-commands") {
+				t.Fatalf("--disable-slash-commands must be off when a mode is set: %v", args)
+			}
+			settings := argAfter(args, "--settings")
+			if !strings.Contains(settings, "read_file(") || strings.Contains(settings, "write_file") || strings.Contains(settings, "command(") {
+				t.Fatalf("settings = %q", settings)
+			}
+		})
+	}
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy", Mode: "accept-edits"}, config.SandboxConfig{}, config.ApprovalConfig{})
+	if containsArgs(p.buildExecArgs(ChatRequest{}, "hi", ""), "--settings") {
+		t.Fatal("accept-edits must not get a read grant")
 	}
 }

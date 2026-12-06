@@ -761,3 +761,18 @@ func mustRegisterSkill(t *testing.T, registry *skill.Registry, s *skill.Skill) {
 		t.Fatalf("Register(%q): %v", s.Name, err)
 	}
 }
+
+func TestBuildACPChatRequestCarriesReadRoots(t *testing.T) {
+	conv := conversation.New("session-roots")
+	conv.AddUserMessage("hi")
+	roots := []string{"/work/a", "/work/b"}
+	req := buildACPChatRequest(nil, nil, nil, conv, "test/model", acpToolTurn{}, acpLoopLimits{readRoots: roots})
+	want := strings.Join(roots, string(os.PathListSeparator))
+	if got := req.Metadata[model.RequestMetadataReadRoots]; got != want {
+		t.Fatalf("read roots metadata = %q, want %q", got, want)
+	}
+	plain := buildACPChatRequest(nil, nil, nil, conv, "test/model", acpToolTurn{}, acpLoopLimits{})
+	if _, ok := plain.Metadata[model.RequestMetadataReadRoots]; ok {
+		t.Fatalf("metadata set without read roots: %v", plain.Metadata)
+	}
+}

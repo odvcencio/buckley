@@ -1164,6 +1164,9 @@ func runACPLoop(
 
 type acpLoopLimits struct {
 	allowHostTools bool
+	// readRoots are the extra read-only paths of a one-shot run. They go to the
+	// provider as request metadata so native read-only sandboxes can cover them.
+	readRoots []string
 	// allowShell offers run_shell to a one-shot run with no approver. It was
 	// granted by decideOneShotShell; sandbox and approval middleware still apply.
 	allowShell            bool
@@ -2698,6 +2701,9 @@ func buildACPChatRequestForRoute(cfg *config.Config, mgr *model.Manager, engine 
 		// on top of that projection.
 		Messages:  conv.ToModelMessages(),
 		SessionID: conv.SessionID,
+	}
+	if len(limits.readRoots) > 0 {
+		req.Metadata = map[string]string{model.RequestMetadataReadRoots: strings.Join(limits.readRoots, string(os.PathListSeparator))}
 	}
 	hasRoute := strings.TrimSpace(route.SelectedModel) != "" && strings.TrimSpace(route.ProviderID) != ""
 	if hasRoute {

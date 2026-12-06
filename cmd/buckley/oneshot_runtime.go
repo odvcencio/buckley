@@ -200,6 +200,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	registry.SetWorkDir(cwd)
 	registry.SetDeniedReadPaths(append(append([]string(nil), cfg.Approval.DeniedPaths...), cfg.Sandbox.DeniedPaths...))
 	registry.SetReadRoots(readRoots)
+	limits.readRoots = readRoots
 	if limits.allowHostTools && limits.TaskIntent == agentloop.MutationIntent {
 		removeImplicitSubagentDelegation(registry, opts.AgentProfile, opts.AllowedTools)
 	}
