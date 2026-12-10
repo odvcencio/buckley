@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
+### Added
+- Generate and edit images with `buckley image` through the Gemini API.
+- Use updated native model catalogs for Anthropic, Google, and OpenAI, including OpenAI Responses support for reasoning and tool continuations.
+
+### Changed
+- Enable prompt caching by default for Anthropic, OpenAI, and OpenRouter. Account for cache writes and long-context pricing in spend estimates.
+- Retry empty or reasoning-only replies at lower reasoning effort and label reasoning-only results as incomplete.
+
+### Fixed
+- Keep user turns in order when Anthropic or Gemini history contains a system reminder or tool results.
+- Accept parenthetical qualifiers on review verdicts that withhold approval.
+- Restore file reads in Antigravity headless plan mode.
+
 ## [0.9.0] - 2026-12-01
 
 ### Added
@@ -731,7 +746,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/odvcencio/buckley/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/odvcencio/buckley/compare/v0.8.4...v0.9.0
 [0.8.4]: https://github.com/odvcencio/buckley/compare/v0.8.3...v0.8.4
 [0.8.3]: https://github.com/odvcencio/buckley/compare/v0.8.2...v0.8.3
