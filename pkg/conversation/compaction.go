@@ -349,8 +349,16 @@ func selectCompactionSegmentsWithPreserve(messages []Message, preserveRecent int
 
 	var protected []Message
 	var candidate []Message
-	for _, msg := range messages {
-		if msg.Role == "system" {
+	signedStart := signedToolTurnStart(len(messages), func(i int) (string, any, []model.ToolCall, []model.ReasoningDetail) {
+		msg := messages[i]
+		return msg.Role, msg.Content, msg.ToolCalls, msg.ReasoningDetails
+	})
+	keepFrom := len(messages)
+	for i, msg := range messages {
+		if i == signedStart {
+			keepFrom = len(candidate)
+		}
+		if msg.Role == "system" && i < signedStart {
 			protected = append(protected, msg)
 			continue
 		}
@@ -372,6 +380,10 @@ func selectCompactionSegmentsWithPreserve(messages []Message, preserveRecent int
 		if cutoff >= len(candidate) {
 			cutoff = len(candidate) - 1
 		}
+	}
+	cutoff = min(cutoff, keepFrom)
+	if cutoff == 0 {
+		return nil, nil, fmt.Errorf("cannot compact without splitting the current signed tool turn")
 	}
 
 	cutoff, err := adjustCutoffForToolBoundaries(candidate, cutoff)

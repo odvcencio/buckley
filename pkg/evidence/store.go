@@ -60,6 +60,7 @@ const (
 	MetaSessionID = "session_id"
 	MetaRunID     = "run_id"
 	MetaTaskID    = "task_id"
+	MetaStepID    = "step_id"
 	MetaPath      = "path"
 	MetaEntityID  = "entity_id"
 )
@@ -230,27 +231,47 @@ func (s *SQLiteStore) Blobs() *BlobStore {
 // Returned InlineBody bytes may share obj.InlineBody; changing them never
 // changes the persisted content.
 func (s *SQLiteStore) Put(ctx context.Context, obj Object) (Object, error) {
+	if obj.Kind == "" {
+		return Object{}, fmt.Errorf("evidence: kind is required")
+	}
+	// Hash and serialize before acquiring the writer lock so concurrent
+	// writers are not blocked on CPU work inside the transaction. A
+	// metadata marshal error is deferred to put: deduplication against an
+	// existing object previously ignored incoming metadata entirely, so a
+	// duplicate with unmarshalable metadata reused the stored object (and
+	// its pins below) instead of failing.
+	sha := ContentSHA256Hex(obj.InlineBody)
+	metadataJSON, metadataErr := marshalMetadata(obj.Metadata)
+
 	var stored Object
 	var pendingBlob string
 	err := storage.WithSQLiteWriteTransaction(ctx, s.db, func(conn *sql.Conn) error {
 		var err error
-		stored, err = s.put(ctx, conn, obj, &pendingBlob)
+		stored, err = s.put(ctx, conn, obj, sha, metadataJSON, metadataErr, &pendingBlob)
 		if err != nil {
 			return err
 		}
 		// Pin associations in the same transaction as deduplication. Reusing
 		// old content must not expose it to a sweep before the caller can pin it.
-		reason := ""
-		if id, ok := obj.Metadata[MetaRunID].(string); ok && id != "" {
-			reason = "run:" + id
-		} else if id, ok := obj.Metadata[MetaSessionID].(string); ok && id != "" {
-			reason = "session:" + id
+		// Journal step evidence follows the run's lifetime. Session-facing
+		// artifacts can survive the run that produced them.
+		var reasons []string
+		runID, _ := obj.Metadata[MetaRunID].(string)
+		stepID, _ := obj.Metadata[MetaStepID].(string)
+		if runID != "" {
+			reasons = append(reasons, "run:"+runID)
 		}
-		if reason != "" {
-			if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO evidence_pins
-				(evidence_id, reason, created_at) VALUES (?, ?, ?)`,
-				stored.ID, reason, sqliteTimestamp(time.Now().UTC())); err != nil {
-				return fmt.Errorf("evidence: pin association: %w", err)
+		if id, ok := obj.Metadata[MetaSessionID].(string); ok && id != "" && (runID == "" || stepID == "") {
+			reasons = append(reasons, "session:"+id)
+		}
+		if len(reasons) > 0 {
+			ts := sqliteTimestamp(time.Now().UTC())
+			for _, reason := range reasons {
+				if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO evidence_pins
+					(evidence_id, reason, created_at) VALUES (?, ?, ?)`,
+					stored.ID, reason, ts); err != nil {
+					return fmt.Errorf("evidence: pin association: %w", err)
+				}
 			}
 		}
 		return nil
@@ -280,22 +301,16 @@ func (s *SQLiteStore) Put(ctx context.Context, obj Object) (Object, error) {
 	return stored, err
 }
 
-func (s *SQLiteStore) put(ctx context.Context, conn *sql.Conn, obj Object, pendingBlob *string) (Object, error) {
-	if obj.Kind == "" {
-		return Object{}, fmt.Errorf("evidence: kind is required")
-	}
-
+func (s *SQLiteStore) put(ctx context.Context, conn *sql.Conn, obj Object, sha, metadataJSON string, metadataErr error, pendingBlob *string) (Object, error) {
 	content := obj.InlineBody
-	sha := ContentSHA256Hex(content)
 
 	if existing, err := s.reuseByKindHash(ctx, conn, obj.Kind, sha, content); err == nil {
 		return existing, nil
 	} else if !errors.Is(err, ErrNotFound) {
 		return Object{}, err
 	}
-	metadataJSON, err := marshalMetadata(obj.Metadata)
-	if err != nil {
-		return Object{}, fmt.Errorf("evidence: marshal metadata: %w", err)
+	if metadataErr != nil {
+		return Object{}, fmt.Errorf("evidence: marshal metadata: %w", metadataErr)
 	}
 	// Check while holding the writer lock and before writing a blob. Accounting
 	// triggers cover the object and pin atomically; rejected writes leave no file.
@@ -333,7 +348,7 @@ func (s *SQLiteStore) put(ctx context.Context, conn *sql.Conn, obj Object, pendi
 		createdAt = time.Now().UTC()
 	}
 
-	_, err = conn.ExecContext(ctx, `
+	_, err := conn.ExecContext(ctx, `
 		INSERT INTO evidence_objects (
 			evidence_id, kind, media_type, encoding, content_sha256, byte_count,
 			estimated_tokens, sensitivity, storage_kind, inline_body, blob_path,

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"m31labs.dev/buckley/pkg/oneshot"
 	"m31labs.dev/buckley/pkg/oneshot/commands"
 	"m31labs.dev/buckley/pkg/reviewpolicy"
+	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/transparency"
 )
 
@@ -34,6 +37,113 @@ type budgetShardRunner struct {
 func (r *budgetShardRunner) Run(ctx context.Context, system, prompt string, tools []string, opts oneshot.AgentExecutionOpts) (*oneshot.AgentResult, error) {
 	r.budgets <- opts.MaxCostUSD
 	return r.retentionShardRunner.Run(ctx, system, prompt, tools, opts)
+}
+
+type scopedShardCapture struct {
+	opts   oneshot.AgentExecutionOpts
+	prompt string
+}
+
+// shardScopedRunner records the execution opts and prompt delivered to each
+// shard (keyed by the shard number parsed from the prompt) before delegating
+// to the canned retentionShardRunner responses.
+type shardScopedRunner struct {
+	*retentionShardRunner
+	mu    sync.Mutex
+	calls map[string]scopedShardCapture
+}
+
+func (r *shardScopedRunner) Run(ctx context.Context, system, prompt string, tools []string, opts oneshot.AgentExecutionOpts) (*oneshot.AgentResult, error) {
+	r.mu.Lock()
+	if r.calls == nil {
+		r.calls = make(map[string]scopedShardCapture)
+	}
+	r.calls[retentionPromptShard(prompt)] = scopedShardCapture{opts: opts, prompt: prompt}
+	r.mu.Unlock()
+	return r.retentionShardRunner.Run(ctx, system, prompt, tools, opts)
+}
+
+// TestRunPRReviewSharded_ScopesImageAndPlanPerShard is the Carbon Workstream 2
+// regression: a user-supplied image is PR-level evidence attached only to the
+// primary shard, and each shard's execution plan is resolved from that
+// shard's local facts (has_feedback is reflected on the primary shard only,
+// where feedback disposition is required) instead of inheriting the PR-wide
+// plan. rules.NewEngine() supplies the default review_plan strategies:
+// focused (4 iterations / 1024 reasoning tokens) for a small shard without
+// feedback, standard (5 / 1536) once has_feedback is true.
+func TestRunPRReviewSharded_ScopesImageAndPlanPerShard(t *testing.T) {
+	head := retentionTempGitHead(t)
+
+	engine, err := rules.NewEngine()
+	if err != nil {
+		t.Fatalf("rules.NewEngine() error = %v, want default strategies", err)
+	}
+	const imageURL = "data:image/png;base64,U0VOVElORUw="
+
+	prCtx := retentionPRContext(head, "a.go", "b.go")
+	prCtx.Comments = []commands.PRComment{{
+		ID: "comment-1", Author: "reviewer", Body: "please handle the boundary case",
+	}}
+	withFakeGH(t, head, prCtx.Comments...)
+	feedbackIDs := prCtx.RequiredFeedbackIDs()
+	if len(feedbackIDs) != 1 {
+		t.Fatalf("RequiredFeedbackIDs() = %v, want the single supplied comment", feedbackIDs)
+	}
+	// The primary shard must disposition the supplied feedback exactly;
+	// retentionReview's NONE_SUPPLIED ledger is valid only for shard 2.
+	primaryReview := strings.Replace(retentionReview("a.go", "B", false),
+		"`NONE_SUPPLIED` - no prior feedback was supplied.",
+		"`DISPOSITIONED` - prior feedback is dispositioned below.\n- **Feedback**: `"+feedbackIDs[0]+"` \u2014 `ADDRESSED` \u2014 the supplied comment was checked against shard 1.",
+		1)
+
+	runner := &shardScopedRunner{retentionShardRunner: &retentionShardRunner{responses: map[string]retentionShardResponse{
+		"1": {review: primaryReview, trace: retentionTrace("s1-primary", 10, 2)},
+		"2": {review: retentionReview("b.go", "B", false), trace: retentionTrace("s2-primary", 10, 2)},
+	}}}
+	framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+
+	opts := retentionOptions()
+	opts.concurrency = 1
+	opts.engine = engine
+	opts.imageParts = []model.ContentPart{{Type: "image_url", ImageURL: &model.ImageURL{URL: imageURL, Detail: "high"}}}
+
+	result, _, err := runPRReviewSharded(context.Background(), framework, opts, prCtx, nil, retentionShards("a.go", "b.go"), silentReviewProgress{})
+	if err != nil {
+		t.Fatalf("runPRReviewSharded() error = %v", err)
+	}
+	if result == nil || result.parsed == nil || result.incomplete {
+		t.Fatalf("result = %#v, want complete parsed result", result)
+	}
+	if len(runner.calls) != 2 {
+		t.Fatalf("captured %d shard calls, want primary and secondary", len(runner.calls))
+	}
+	primary, secondary := runner.calls["1"], runner.calls["2"]
+
+	// The supplied image rides only on the primary shard; the secondary is
+	// told so in its prompt instead of silently lacking the attachment.
+	if len(primary.opts.ImageParts) != 1 || primary.opts.ImageParts[0].ImageURL == nil || primary.opts.ImageParts[0].ImageURL.URL != imageURL {
+		t.Fatalf("primary shard images = %#v, want the single supplied image", primary.opts.ImageParts)
+	}
+	if len(secondary.opts.ImageParts) != 0 {
+		t.Fatalf("secondary shard images = %#v, want none", secondary.opts.ImageParts)
+	}
+	const primaryImageNote = "The primary shard reviews the user-supplied screenshots."
+	if strings.Contains(primary.prompt, primaryImageNote) || !strings.Contains(secondary.prompt, primaryImageNote) {
+		t.Fatalf("primary-only image note misplaced: primary has note=%v, secondary has note=%v",
+			strings.Contains(primary.prompt, primaryImageNote), strings.Contains(secondary.prompt, primaryImageNote))
+	}
+
+	// Feedback escalates only the primary shard's local plan to the standard
+	// strategy; the equally small secondary shard stays on the focused plan
+	// rather than inheriting the PR-wide feedback escalation.
+	if primary.opts.MaxIterations != 5 || primary.opts.ReasoningMaxTokens != 1536 {
+		t.Fatalf("primary plan = %d iterations / %d reasoning tokens, want standard 5/1536 (has_feedback)",
+			primary.opts.MaxIterations, primary.opts.ReasoningMaxTokens)
+	}
+	if secondary.opts.MaxIterations != 4 || secondary.opts.ReasoningMaxTokens != 1024 {
+		t.Fatalf("secondary plan = %d iterations / %d reasoning tokens, want focused 4/1024 (no local feedback)",
+			secondary.opts.MaxIterations, secondary.opts.ReasoningMaxTokens)
+	}
 }
 
 func TestRunPRReviewSharded_SharesOneSpendCeiling(t *testing.T) {
@@ -482,9 +592,25 @@ func retentionRun(t *testing.T, dir, name string, args ...string) []byte {
 	return output
 }
 
-func withFakeGH(t *testing.T, head string) {
+func withFakeGH(t *testing.T, head string, comments ...commands.PRComment) {
 	t.Helper()
 	dir := t.TempDir()
+	nodes := make([]map[string]any, 0, len(comments))
+	for _, comment := range comments {
+		nodes = append(nodes, map[string]any{
+			"id": comment.ID, "body": comment.Body, "author": map[string]string{"login": comment.Author},
+		})
+	}
+	encoded, err := json.Marshal(nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graphComments := fmt.Sprintf(`{"data":{"viewer":{"login":"buckbot"},"repository":{"pullRequest":{"comments":{"pageInfo":{"hasNextPage":false},"nodes":%s}}}}}`, encoded)
+	commentsPath := filepath.Join(dir, "comments.json")
+	if err := os.WriteFile(commentsPath, []byte(graphComments), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BUCKLEY_TEST_GH_COMMENTS", commentsPath)
 	script := filepath.Join(dir, "gh")
 	body := fmt.Sprintf(`#!/bin/sh
 args="$*"
@@ -517,7 +643,7 @@ if echo "$args" | grep -q 'reviews'; then
   exit 0
 fi
 if echo "$args" | grep -q 'comments'; then
-  printf '%%s\n' '{"data":{"viewer":{"login":"buckbot"},"repository":{"pullRequest":{"comments":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[]}}}}}'
+  cat "$BUCKLEY_TEST_GH_COMMENTS"
   exit 0
 fi
 printf 'unexpected gh args: %%s\n' "$args" >&2

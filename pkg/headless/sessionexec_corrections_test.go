@@ -637,10 +637,12 @@ func TestDurableRunner_TransientTranscriptLoadReleasesForSingleRetry(t *testing.
 		Session: sess, ModelManager: manager, Tools: tool.NewEmptyRegistry(), Store: store, Config: cfg,
 		CommandJournal: store, RunLedger: ledger, EvidenceStore: evidenceStore, StepJournal: stepJournal,
 		LeaseOwner: "transcript-retry-owner",
+		// Test-only timing hook: generous lease/operation ceilings so -race
+		// scheduling pauses cannot time out the load or its single retry.
 		DurableTiming: &DurableTiming{
-			LeaseDuration: 5 * time.Second, HeartbeatInterval: 100 * time.Millisecond,
+			LeaseDuration: 30 * time.Second, HeartbeatInterval: 100 * time.Millisecond,
 			ScanInterval: 10 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
-			OperationTimeout: time.Second,
+			OperationTimeout: 30 * time.Second,
 		},
 		TranscriptLoader: func(conv *conversation.Conversation, store *storage.Store) error {
 			if loads.Add(1) == 1 {

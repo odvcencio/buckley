@@ -230,6 +230,15 @@ func resolveOneshotRequestProfileWithDiagnostic(commandName string, cfg *config.
 	if modelID == "" || checker == nil {
 		return profile, ""
 	}
+
+	resolver, hasCapability := checker.(interface {
+		ResolveReasoningCapability(string) model.CapabilityResolution
+	})
+	var capability model.CapabilityResolution
+	if hasCapability {
+		capability = resolver.ResolveReasoningCapability(modelID)
+	}
+	profile, compatibilityDiagnostic := applyOneshotReasoningCompatibility(engine, profile, capability)
 	if oneshotReasoningDisabled(cfg) {
 		if checker.SupportsReasoning(modelID) {
 			profile.Reasoning = &model.ReasoningConfig{Enabled: boolPointer(false)}
@@ -237,11 +246,7 @@ func resolveOneshotRequestProfileWithDiagnostic(commandName string, cfg *config.
 		return profile, ""
 	}
 
-	var capability model.CapabilityResolution
-	if resolver, ok := checker.(interface {
-		ResolveReasoningCapability(string) model.CapabilityResolution
-	}); ok {
-		capability = resolver.ResolveReasoningCapability(modelID)
+	if hasCapability {
 		if capability.State == model.CapabilityUnknown {
 			if effort := counterfactualOneshotReasoningEffort(cfg, engine, modelID, commandName); effort != "" {
 				return profile, unknownReasoningDiagnostic(capability, modelID)
@@ -258,7 +263,7 @@ func resolveOneshotRequestProfileWithDiagnostic(commandName string, cfg *config.
 	if effort := model.ResolveReasoningEffortForTask(cfg, checker, engine, modelID, "execution", commandName); effort != "" {
 		profile.Reasoning = &model.ReasoningConfig{Effort: effort}
 	}
-	return applyOneshotReasoningCompatibility(engine, profile, capability)
+	return profile, compatibilityDiagnostic
 }
 
 func fallbackOneshotRequestProfile() oneshot.RequestProfile {

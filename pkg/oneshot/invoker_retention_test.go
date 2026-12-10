@@ -117,7 +117,7 @@ func TestInvoke_ReasoningRetryRetainsBothBilledDrafts(t *testing.T) {
 			first := retentionChatResponse("first", &model.ExecutionIdentity{ResponseID: "first"}, model.Message{Role: "assistant", Content: "first draft", Reasoning: "draft notes"}, "length", 100, 20)
 			second := retentionChatResponse("second", &model.ExecutionIdentity{ResponseID: "second"}, model.Message{Role: "assistant", Content: "second draft"}, "stop", 100, 10)
 			client := &retentionInvokerClient{responses: []retentionInvokerResponse{{resp: first}, {resp: second, err: tc.err}}}
-			invoker := NewInvoker(InvokerConfig{Client: client, Model: "test-model", Provider: "openai"})
+			invoker := NewInvoker(InvokerConfig{Client: client, Model: "test-model", Provider: "openai", ReasoningEffort: "high"})
 			result, trace, err := invoker.Invoke(t.Context(), "system", "user", retentionToolDef(), nil)
 			if (err == nil) != (tc.err == nil) || tc.err != nil && !errors.Is(err, tc.err) {
 				t.Fatalf("Invoke error = %v, retry error = %v", err, tc.err)

@@ -9,7 +9,7 @@ import (
 )
 
 func applyOneshotReasoningCompatibility(engine *rules.Engine, profile oneshot.RequestProfile, capability model.CapabilityResolution) (oneshot.RequestProfile, string) {
-	if engine == nil || !capability.Supported() {
+	if engine == nil || capability.ProviderID == "" || capability.Model == "" {
 		return profile, ""
 	}
 	result, err := engine.EvalStrategy("oneshot", "oneshot_reasoning_compatibility", map[string]any{
@@ -19,7 +19,10 @@ func applyOneshotReasoningCompatibility(engine *rules.Engine, profile oneshot.Re
 	if err != nil {
 		return profile, ""
 	}
-	profile.DisableReasoningForForcedTools = policyBool(result.Params["disable_reasoning_for_forced_tools"])
+	if policyBool(result.Params["automatic_tool_selection"]) {
+		profile.RequireTool = false
+	}
+	profile.DisableReasoningForForcedTools = capability.Supported() && policyBool(result.Params["disable_reasoning_for_forced_tools"])
 	if profile.DisableReasoningForForcedTools && profile.RequireTool {
 		// Name the effort setting: a caller who passes --effort high reads
 		// "reasoning disabled" as a note, not as "your flag did nothing".

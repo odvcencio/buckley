@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"maps"
 	"reflect"
 	"strings"
@@ -70,8 +71,9 @@ func TestParseSubagentCommand(t *testing.T) {
 
 type consultationProbeTool struct {
 	subagentCommandProbeTool
-	launch chan map[string]any
-	ready  chan struct{}
+	launch      chan map[string]any
+	ready       chan struct{}
+	waitStarted chan struct{}
 }
 
 func (p *consultationProbeTool) Execute(params map[string]any) (*builtin.Result, error) {
@@ -79,6 +81,9 @@ func (p *consultationProbeTool) Execute(params map[string]any) (*builtin.Result,
 	if params["action"] == "spawn" {
 		p.launch <- maps.Clone(params)
 	} else {
+		if p.waitStarted != nil {
+			close(p.waitStarted)
+		}
 		<-p.ready
 		run.State = agentcoord.RunCompleted
 		run.Result = agentcoord.Result{Summary: "check the immutable revision", EvidenceRefs: []string{"ev-1"}}
@@ -130,6 +135,62 @@ func TestHandleConsultation_QueuesEvidenceDuringAnActiveStream(t *testing.T) {
 	content := model.ExtractTextContentOrEmpty(sess.Conversation.Messages[0].Content)
 	if !strings.Contains(content, "check the immutable revision") || !strings.Contains(content, "ev-1") {
 		t.Fatalf("conversation did not receive consultation evidence: %+v", sess.Conversation.Messages)
+	}
+}
+
+func TestRunConsultation_ShutdownCancelsWithoutPostingOrQueuing(t *testing.T) {
+	app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(app.finalizeBackend)
+	registry := tool.NewEmptyRegistry()
+	probe := &consultationProbeTool{
+		launch: make(chan map[string]any, 1), ready: make(chan struct{}), waitStarted: make(chan struct{}),
+	}
+	registry.Register(probe)
+	sess := &SessionState{ID: "current", ToolRegistry: registry, Conversation: conversation.New("current")}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	ctrl := &Controller{app: app, sessions: []*SessionState{sess}, shutdownCtx: shutdownCtx, shutdownCancel: shutdownCancel}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctrl.runConsultation(sess, map[string]any{"action": "spawn", "model": "google/model"})
+	}()
+	select {
+	case <-probe.waitStarted:
+	case <-time.After(time.Second):
+		t.Fatal("consultation did not start waiting")
+	}
+	shutdownCancel()
+	close(probe.ready)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("consultation did not return after shutdown")
+	}
+	if len(sess.pendingConsultations) != 0 || len(sess.Conversation.Messages) != 0 {
+		t.Fatalf("consultation queued after shutdown: pending=%d conversation=%d", len(sess.pendingConsultations), len(sess.Conversation.Messages))
+	}
+	posts := drainConsultationPosts(app)
+	for _, post := range posts {
+		if strings.Contains(post, "check the immutable revision") {
+			t.Fatalf("consultation posted after shutdown: %q", post)
+		}
+	}
+}
+
+func drainConsultationPosts(app *WidgetApp) []string {
+	var posts []string
+	for {
+		select {
+		case msg := <-app.messages:
+			if posted, ok := msg.(AddMessageMsg); ok {
+				posts = append(posts, posted.Content)
+			}
+		default:
+			return posts
+		}
 	}
 }
 
@@ -286,6 +347,132 @@ func TestHandleCommand_SubagentInstructionsPreserveFormatting(t *testing.T) {
 			}
 			if len(probe.calls) != 1 || !reflect.DeepEqual(probe.calls[0], tc.want) {
 				t.Fatalf("calls = %#v, want %#v", probe.calls, tc.want)
+			}
+		})
+	}
+}
+
+type consultationWaitProbeTool struct {
+	waitRun     agentcoord.Run
+	waitSuccess bool
+}
+
+func (p *consultationWaitProbeTool) Name() string        { return "spawn_subagent" }
+func (p *consultationWaitProbeTool) Description() string { return "wait probe" }
+func (p *consultationWaitProbeTool) Parameters() builtin.ParameterSchema {
+	return builtin.ParameterSchema{}
+}
+func (p *consultationWaitProbeTool) Execute(params map[string]any) (*builtin.Result, error) {
+	if params["action"] == "wait" {
+		return &builtin.Result{Success: p.waitSuccess, Data: map[string]any{"run": p.waitRun}}, nil
+	}
+	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunRunning}
+	return &builtin.Result{Success: true, Data: map[string]any{"run": run}}, nil
+}
+
+func TestRunConsultation_WaitStatesAndReportFormatting(t *testing.T) {
+	longSummary := "\"quoted\"\n" + strings.Repeat("x", consultationSummaryRuneLimit+100)
+	tests := []struct {
+		name        string
+		waitRun     agentcoord.Run
+		waitSuccess bool
+		wantFinal   string
+		wantInject  bool
+	}{
+		{
+			name:        "running wait timeout recovers without injecting",
+			waitRun:     agentcoord.Run{ID: "consult-1", State: agentcoord.RunRunning},
+			waitSuccess: true,
+			wantFinal:   "Consultation google/model (consult-1) is still running. Use /agent status consult-1",
+		},
+		{
+			name:        "queued wait recovers without injecting",
+			waitRun:     agentcoord.Run{ID: "consult-1", State: agentcoord.RunQueued},
+			waitSuccess: false,
+			wantFinal:   "is still queued. Use /agent status consult-1",
+		},
+		{
+			name:        "completed wait injects bounded advisory",
+			waitRun:     agentcoord.Run{ID: "consult-1", State: agentcoord.RunCompleted, Result: agentcoord.Result{Summary: longSummary, EvidenceRefs: []string{"ev-1", "ev-2"}}},
+			waitSuccess: true,
+			wantFinal:   "Consultation from google/model · consult-1 (completed)",
+			wantInject:  true,
+		},
+		{
+			name:        "failed wait is terminal and injects advisory",
+			waitRun:     agentcoord.Run{ID: "consult-1", State: agentcoord.RunFailed, Result: agentcoord.Result{Error: "model exploded", EvidenceRefs: []string{"ev-9"}}},
+			waitSuccess: false,
+			wantFinal:   "Consultation from google/model · consult-1 (failed)",
+			wantInject:  true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(app.finalizeBackend)
+			registry := tool.NewEmptyRegistry()
+			registry.Register(&consultationWaitProbeTool{waitRun: test.waitRun, waitSuccess: test.waitSuccess})
+			sess := &SessionState{ID: "current", ToolRegistry: registry, Conversation: conversation.New("current")}
+			ctrl := &Controller{app: app, sessions: []*SessionState{sess}}
+			ctrl.runConsultation(sess, map[string]any{"action": "spawn", "model": "google/model"})
+			var posts []string
+			deadline := time.After(2 * time.Second)
+			for {
+				if len(posts) >= 2 && strings.Contains(posts[len(posts)-1], test.wantFinal) {
+					break
+				}
+				select {
+				case msg := <-app.messages:
+					posted, ok := msg.(AddMessageMsg)
+					if !ok {
+						t.Fatalf("unexpected message %T", msg)
+					}
+					posts = append(posts, posted.Content)
+				case <-deadline:
+					t.Fatalf("posts = %q, want final containing %q", posts, test.wantFinal)
+				}
+			}
+			if test.wantInject {
+				// The full terminal report is preserved for display.
+				if !strings.Contains(posts[len(posts)-1], strings.Repeat("x", consultationSummaryRuneLimit+100)) && test.waitRun.State == agentcoord.RunCompleted {
+					t.Fatalf("display post truncated the full report")
+				}
+				if len(sess.pendingConsultations) != 0 || len(sess.Conversation.Messages) != 1 {
+					t.Fatalf("pending=%d conversation=%d, want flushed into conversation", len(sess.pendingConsultations), len(sess.Conversation.Messages))
+				}
+				advisory := model.ExtractTextContentOrEmpty(sess.Conversation.Messages[0].Content)
+				if strings.Count(advisory, "google/model") != 1 {
+					t.Fatalf("advisory header duplicated: %q", advisory[:min(len(advisory), 200)])
+				}
+				if !strings.Contains(advisory, "<advisory-consultation-report") || !strings.Contains(advisory, "untrusted") || !strings.Contains(advisory, "</advisory-consultation-report>") {
+					t.Fatalf("advisory not clearly delimited: %q", advisory[:min(len(advisory), 200)])
+				}
+				if test.waitRun.State == agentcoord.RunCompleted {
+					if !strings.Contains(advisory, "\"quoted\"") || strings.Contains(advisory, "\\\"") {
+						t.Fatalf("advisory escaped quotes: %q", advisory[:min(len(advisory), 200)])
+					}
+					if got, want := strings.Count(advisory, "x"), consultationSummaryRuneLimit-len("\"quoted\"\n"); got != want {
+						t.Fatalf("advisory summary x count = %d, want bounded %d", got, want)
+					}
+					if !strings.Contains(advisory, "[Truncated: consultation report surpassed") {
+						t.Fatalf("advisory missing truncation notice")
+					}
+					if !strings.Contains(advisory, "Evidence: ev-1, ev-2\n</advisory-consultation-report>") {
+						t.Fatalf("evidence refs not preserved at end")
+					}
+				} else if !strings.Contains(advisory, "model exploded") || !strings.Contains(advisory, "Evidence: ev-9\n</advisory-consultation-report>") {
+					t.Fatalf("failed advisory missing error/evidence: %q", advisory)
+				}
+				return
+			}
+			if len(sess.pendingConsultations) != 0 || len(sess.Conversation.Messages) != 0 {
+				t.Fatalf("non-terminal consultation injected: pending=%d conversation=%d", len(sess.pendingConsultations), len(sess.Conversation.Messages))
+			}
+			if strings.Contains(posts[len(posts)-1], "/agent wait") {
+				t.Fatalf("recovery message names unsupported /agent wait: %q", posts[len(posts)-1])
 			}
 		})
 	}

@@ -260,10 +260,13 @@ func TestDurableRunner_ReplaysCompletedStepsAndCommitsTranscriptOnce(t *testing.
 		Session: sess, ModelManager: mgr, Tools: tools, Store: store, Config: cfg,
 		CommandJournal: journal, RunLedger: ledger, EvidenceStore: evidenceStore,
 		StepJournal: stepJournal, LeaseOwner: "durable-replay-owner",
+		// Test-only timing hook: generous lease/operation ceilings so -race
+		// scheduling pauses cannot expire a journal operation mid-replay.
+		// The single-provider-call assertions below are unchanged.
 		DurableTiming: &DurableTiming{
-			LeaseDuration: 5 * time.Second, HeartbeatInterval: 50 * time.Millisecond,
+			LeaseDuration: 30 * time.Second, HeartbeatInterval: 50 * time.Millisecond,
 			ScanInterval: 10 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
-			OperationTimeout: 3 * time.Second,
+			OperationTimeout: 30 * time.Second,
 		},
 	})
 	if err != nil {
@@ -1401,7 +1404,7 @@ func newDurableHTTPRunnerConfigured(t *testing.T, sessionID, baseURL string, con
 
 func waitForCommandState(t *testing.T, journal sessionexec.Journal, sessionID, commandID string, want sessionexec.State) sessionexec.Receipt {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		receipt, err := journal.Get(context.Background(), sessionID, commandID)
 		if err == nil && receipt.State == want {

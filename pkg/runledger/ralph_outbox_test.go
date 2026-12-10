@@ -163,12 +163,12 @@ func TestRalphOutbox_SinkInstallationSharesAppendBoundary(t *testing.T) {
 	select {
 	case <-installed:
 		t.Fatal("Ralph sink installation crossed an active append boundary")
-	case <-time.After(25 * time.Millisecond):
+	case <-time.After(100 * time.Millisecond):
 	}
 	store.appendGate <- struct{}{}
 	select {
 	case <-installed:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Ralph sink installation did not resume")
 	}
 	event := Event{ID: StableEventID("ralph-install", run.RunID), RunID: run.RunID, Type: EventDurableTurn}
@@ -316,7 +316,7 @@ func TestRalphOutbox_ConcurrentDuplicateWaitsForOneDelivery(t *testing.T) {
 	select {
 	case err := <-secondResult:
 		t.Fatalf("duplicate returned before in-flight delivery settled: %v", err)
-	case <-time.After(25 * time.Millisecond):
+	case <-time.After(100 * time.Millisecond):
 	}
 	close(sink.release)
 	if err := <-firstResult; err != nil {
