@@ -73,20 +73,16 @@ func CompactModelMessagesForRequestPinned(messages []model.Message, req model.Ch
 }
 
 // CompactModelMessages prunes stale high-volume fields without removing tool
-// call/result pairs required by chat-completion APIs. It never strips
-// Reasoning/ReasoningDetails from an assistant message whose tool calls lack a
-// recorded tool result. Unanswered tool messages also retain their exact
-// arguments and content: providers hard-error when a thinking block detaches
-// from its tool_use, so this protocol-correctness rule applies regardless of
-// recency windows.
+// call/result pairs required by chat-completion APIs. Unanswered calls and
+// the current signed tool turn stay exact regardless of recency windows.
 func CompactModelMessages(messages []model.Message, opts EfficientContextOptions) []model.Message {
 	if opts.RecentMessages <= 0 {
 		pinned := opts.PinnedFromIndex
 		opts = DefaultEfficientContextOptions()
 		opts.PinnedFromIndex = pinned
 	}
-	result, incompleteExchanges, rootTaskIndex := prepareModelMessages(messages, opts)
-	return compactToBudget(result, opts, incompleteExchanges, rootTaskIndex)
+	result, protectedExchanges, rootTaskIndex := prepareModelMessages(messages, opts)
+	return compactToBudget(result, opts, protectedExchanges, rootTaskIndex)
 }
 
 func prepareModelMessages(messages []model.Message, opts EfficientContextOptions) ([]model.Message, map[int]bool, int) {
@@ -118,9 +114,9 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 		reasoningStart = 0
 	}
 
-	var incompleteExchanges map[int]bool
+	var protectedExchanges map[int]bool
 	if hasReasoning || hasOldToolCall {
-		incompleteExchanges = incompleteToolExchangeIndices(result)
+		protectedExchanges = protectedToolExchangeIndices(result)
 	}
 	rootTaskIndex := firstUserMessageIndex(result)
 
@@ -159,7 +155,7 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 	for i := len(result) - 1; i >= 0; i-- {
 		msg := &result[i]
 		pinned := opts.PinnedFromIndex > 0 && i < opts.PinnedFromIndex
-		if i < reasoningStart && msg.Role == "assistant" && !pinned && !incompleteExchanges[i] {
+		if i < reasoningStart && msg.Role == "assistant" && !pinned && !protectedExchanges[i] {
 			msg.Reasoning = ""
 			msg.ReasoningDetails = nil
 		}
@@ -175,7 +171,7 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 				hasIdentity = true
 			}
 		}
-		if i >= recentStart || pinned || incompleteExchanges[i] {
+		if i >= recentStart || pinned || protectedExchanges[i] {
 			if hasIdentity {
 				seenToolResults[identity] = i
 			}
@@ -203,7 +199,7 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 			}
 		}
 	}
-	return result, incompleteExchanges, rootTaskIndex
+	return result, protectedExchanges, rootTaskIndex
 }
 
 func firstUserMessageIndex(messages []model.Message) int {
@@ -217,10 +213,9 @@ func firstUserMessageIndex(messages []model.Message) int {
 	return -1
 }
 
-// incompleteToolExchangeIndices protects unanswered assistant calls and any
-// available results from the same batch. Dropping a completed sibling's result
-// would make provider repair falsely describe it as unfinished.
-func incompleteToolExchangeIndices(messages []model.Message) map[int]bool {
+// protectedToolExchangeIndices protects the signed turn and any unanswered
+// calls, including available results from the same batch.
+func protectedToolExchangeIndices(messages []model.Message) map[int]bool {
 	hasCalls := false
 	for _, msg := range messages {
 		if msg.Role == "assistant" && len(msg.ToolCalls) > 0 {
@@ -238,6 +233,13 @@ func incompleteToolExchangeIndices(messages []model.Message) map[int]bool {
 		}
 	}
 	protected := make(map[int]bool)
+	signedStart := signedToolTurnStart(len(messages), func(i int) (string, any, []model.ToolCall, []model.ReasoningDetail) {
+		msg := messages[i]
+		return msg.Role, msg.Content, msg.ToolCalls, msg.ReasoningDetails
+	})
+	for i := signedStart; i < len(messages); i++ {
+		protected[i] = true
+	}
 	var exchangeIDs map[string]bool
 	for i, msg := range messages {
 		if msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
@@ -270,13 +272,13 @@ func incompleteToolExchangeIndices(messages []model.Message) map[int]bool {
 	return protected
 }
 
-func compactToBudget(messages []model.Message, opts EfficientContextOptions, incompleteExchanges map[int]bool, rootTaskIndex int) []model.Message {
+func compactToBudget(messages []model.Message, opts EfficientContextOptions, protectedExchanges map[int]bool, rootTaskIndex int) []model.Message {
 	totalBytes := modelMessagesBytes(messages)
 	if opts.MaxBytes <= 0 || totalBytes <= opts.MaxBytes {
 		return messages
 	}
-	if incompleteExchanges == nil {
-		incompleteExchanges = incompleteToolExchangeIndices(messages)
+	if protectedExchanges == nil {
+		protectedExchanges = protectedToolExchangeIndices(messages)
 	}
 	// Keep the immediate action/result tail exact. If a burst of verbose tools
 	// filled the nominal recent window, compact the oldest part of that burst.
@@ -293,7 +295,7 @@ func compactToBudget(messages []model.Message, opts EfficientContextOptions, inc
 		start = opts.PinnedFromIndex
 	}
 	for i := start; i < stop && totalBytes > opts.MaxBytes; i++ {
-		if incompleteExchanges[i] {
+		if protectedExchanges[i] {
 			continue
 		}
 		msg := &messages[i]
@@ -325,7 +327,7 @@ func compactToBudget(messages []model.Message, opts EfficientContextOptions, inc
 		totalBytes += modelMessageBytes(*msg) - before
 	}
 	for i := start; i < stop && totalBytes > opts.MaxBytes; i++ {
-		if incompleteExchanges[i] {
+		if protectedExchanges[i] {
 			continue
 		}
 		msg := &messages[i]
@@ -355,12 +357,12 @@ func compactToBudget(messages []model.Message, opts EfficientContextOptions, inc
 		totalBytes += modelMessageBytes(*msg) - before
 	}
 	if totalBytes > opts.MaxBytes {
-		return collapseHistoricalPrefix(messages, opts.MaxBytes, opts.PinnedFromIndex, incompleteExchanges)
+		return collapseHistoricalPrefix(messages, opts.MaxBytes, opts.PinnedFromIndex, protectedExchanges)
 	}
 	return messages
 }
 
-func collapseHistoricalPrefix(messages []model.Message, maxBytes, pinnedFromIndex int, incompleteExchanges map[int]bool) []model.Message {
+func collapseHistoricalPrefix(messages []model.Message, maxBytes, pinnedFromIndex int, protectedExchanges map[int]bool) []model.Message {
 	if len(messages) <= 2 {
 		return messages
 	}
@@ -381,10 +383,10 @@ func collapseHistoricalPrefix(messages []model.Message, maxBytes, pinnedFromInde
 	var exchanges []model.Message
 	collapsed := make([]model.Message, 0, tailStart)
 	for i, msg := range messages[:tailStart] {
-		if msg.Role == "system" {
-			protected = append(protected, msg)
-		} else if incompleteExchanges[i] {
+		if protectedExchanges[i] {
 			exchanges = append(exchanges, msg)
+		} else if msg.Role == "system" {
+			protected = append(protected, msg)
 		} else {
 			collapsed = append(collapsed, msg)
 		}

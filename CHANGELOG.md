@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Let Muse Ember 1.1 select the structured commit and PR functions automatically on OpenRouter.
 - Skip one-shot reasoning retries that would repeat the same request. Keep both drafts when a lower-effort retry runs.
 - Show a recovery message when a TUI consultation is still running. Keep the full report visible, bound the copy sent to the main model, and cancel waits on shutdown.
+- Keep provider thought signatures attached to the current tool turn through context compaction, preventing Gemini request failures.
 
 ## [0.11.0] - 2026-12-10
 
