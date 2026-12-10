@@ -8,6 +8,7 @@ import (
 	"errors"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1126,7 +1127,10 @@ func TestMonitor_HighMailboxHistoryRemainsBoundedAndWriterProgresses(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Generous ceiling only: assertions are on bounded page counts and
+	// writer progress, not elapsed time. A short deadline flakes under
+	// -race instrumentation on slow runners.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	start := make(chan struct{})
 	var wg sync.WaitGroup
@@ -1237,7 +1241,7 @@ func TestMonitor_LargeTerminalMailboxReadSnapshotDoesNotBlockWriter(t *testing.T
 		if err != nil {
 			t.Fatalf("writer during read snapshot: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("writer blocked behind terminal-history read snapshot")
 	}
 	close(releaseSnapshot)
@@ -1305,6 +1309,24 @@ func TestMonitor_BusyDeadlineRestoresConnectionAndRollbackDoesNotLeak(t *testing
 	}
 	if state != "queued" || ended.Valid {
 		t.Fatalf("rolled back row state=%q ended=%+v", state, ended)
+	}
+}
+
+func TestMonitor_BusyTimeoutEqualToSliceIsPreservedWithoutDeadline(t *testing.T) {
+	first, _ := newMonitorStores(t)
+	first.db.SetMaxOpenConns(1)
+	first.db.SetMaxIdleConns(1)
+	run := startMonitorRun(t, first, AgentRun{RunID: "run-busy-equal", SessionID: "session-busy-equal", Status: "queued"})
+	want := int(monitorBusySlice.Milliseconds())
+	if _, err := first.db.Exec(`PRAGMA busy_timeout=` + strconv.Itoa(want)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.GetRoutineStatus(context.Background(), run.SessionID, run.RunID); err != nil {
+		t.Fatalf("monitor with slice-equal busy timeout: %v", err)
+	}
+	var busy int
+	if err := first.db.QueryRow(`PRAGMA busy_timeout`).Scan(&busy); err != nil || busy != want {
+		t.Fatalf("busy_timeout=%d err=%v, want %d (monitorBusySlice preserved)", busy, err, want)
 	}
 }
 

@@ -1,5 +1,6 @@
 outcome OneshotReasoningCompatibility {
     disable_reasoning_for_forced_tools: bool
+    automatic_tool_selection: bool
 }
 
 strategy oneshot_reasoning_compatibility returns OneshotReasoningCompatibility {
@@ -8,10 +9,21 @@ strategy oneshot_reasoning_compatibility returns OneshotReasoningCompatibility {
         and model.id == "qwen/qwen3.8-flash"
     } then QwenFlashForcedTools {
         disable_reasoning_for_forced_tools: true,
+        automatic_tool_selection: false,
+    }
+
+    when {
+        provider.id == "openrouter"
+        and (model.id == "meta/muse-ember-1.1:free"
+             or model.id == "meta/muse-ember-1.1-20261208:free")
+    } then MuseEmberAutomaticTools {
+        disable_reasoning_for_forced_tools: false,
+        automatic_tool_selection: true,
     }
 
     else KeepReasoning {
         disable_reasoning_for_forced_tools: false,
+        automatic_tool_selection: false,
     }
 }
 
