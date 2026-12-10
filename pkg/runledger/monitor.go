@@ -272,8 +272,16 @@ func (s *SQLiteStore) withMonitorTransaction(
 		if busyMillis < 1 {
 			busyMillis = 1
 		}
+		// Skip the set/restore round-trips only when the computed target
+		// already matches this pooled connection. Otherwise the
+		// monitorBusySlice (clamped to any deadline) or the deadline-clamped
+		// value must be installed for this attempt and the original restored.
+		changeBusy := busyMillis != int64(originalBusy)
+		if changeBusy {
+			_, err = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout = %d`, busyMillis))
+		}
 		began := false
-		if _, err = conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout = %d`, busyMillis)); err == nil {
+		if err == nil {
 			_, err = conn.ExecContext(ctx, beginStatement)
 			began = err == nil
 		}
@@ -296,10 +304,12 @@ func (s *SQLiteStore) withMonitorTransaction(
 				discard = true
 			}
 		}
-		if _, restoreErr := conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout = %d`, originalBusy)); restoreErr != nil {
-			discard = true
-			if err == nil {
-				err = fmt.Errorf("runledger: restore monitor busy timeout: %w", restoreErr)
+		if changeBusy {
+			if _, restoreErr := conn.ExecContext(context.Background(), fmt.Sprintf(`PRAGMA busy_timeout = %d`, originalBusy)); restoreErr != nil {
+				discard = true
+				if err == nil {
+					err = fmt.Errorf("runledger: restore monitor busy timeout: %w", restoreErr)
+				}
 			}
 		}
 		if discard {

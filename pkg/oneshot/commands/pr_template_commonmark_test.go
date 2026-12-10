@@ -198,7 +198,9 @@ func (w fragmentWriter) text(n int) string {
 
 // For random notes and model text, the body has exactly the template's
 // top-level headings, and every checkbox line of the template appears once, in
-// order, byte for byte except the check mark. 2,400 cases from a fixed seed.
+// order, byte for byte except the check mark. Cases per template come from
+// propertyCases (2,400 total normally; a fixed-seed prefix under -race, see
+// the race/norace propertyCases files in this package).
 func TestPropertyBodyKeepsTheTemplateShape(t *testing.T) {
 	templates := []string{
 		"Thanks for the change.\n- [ ] I read the contributing guide\n\n## Summary\n<!-- describe -->\n### Details\n<!-- more -->\n## Testing\n<!-- how you tested -->\n## Checklist\n- [ ] Tests added\n- [ ] Docs updated <!-- if needed -->\n  - [ ] Nested item\n## Notes\nFixed words stay.\n",
@@ -212,7 +214,7 @@ func TestPropertyBodyKeepsTheTemplateShape(t *testing.T) {
 		}
 		return out
 	}
-	const cases = 1200
+	cases := propertyCases
 	for ti, template := range templates {
 		tmpl := ParsePRTemplate(template)
 		wantHeadings := templateNames(tmpl)

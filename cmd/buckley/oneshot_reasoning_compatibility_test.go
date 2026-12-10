@@ -62,6 +62,32 @@ func TestOneshotReasoningCompatibility_ScopesKnownRoute(t *testing.T) {
 	}
 }
 
+func TestOneshotToolCompatibility_UsesAutomaticSelectionForEmber(t *testing.T) {
+	for _, tc := range []struct {
+		command, provider, modelID, effort string
+		state                              model.CapabilityState
+		wantRequired                       bool
+	}{
+		{"commit", "openrouter", "meta/muse-ember-1.1:free", "high", model.CapabilitySupported, false},
+		{"pr", "openrouter", "meta/muse-ember-1.1:free", "off", model.CapabilitySupported, false},
+		{"pr", "openrouter", "meta/muse-ember-1.1-20261208:free", "auto", model.CapabilityUnknown, false},
+		{"commit", "openrouter", "meta/muse-ember", "high", model.CapabilitySupported, true},
+		{"commit", "openai_compatible", "meta/muse-ember-1.1:free", "high", model.CapabilitySupported, true},
+	} {
+		t.Run(tc.command+"/"+tc.provider+"/"+tc.modelID, func(t *testing.T) {
+			cfg := config.DefaultConfig()
+			cfg.Models.Reasoning = tc.effort
+			checker := compatibilityReasoningChecker{model.CapabilityResolution{
+				Model: tc.modelID, ProviderID: tc.provider, State: tc.state,
+			}}
+			profile := resolveOneshotRequestProfile(tc.command, cfg, checker, "route-alias")
+			if profile.RequireTool != tc.wantRequired || profile.DisableReasoningForForcedTools {
+				t.Fatalf("profile = %+v, want RequireTool=%t and retained reasoning", profile, tc.wantRequired)
+			}
+		})
+	}
+}
+
 func TestOneshotReasoningCompatibility_OpenRouterWire(t *testing.T) {
 	for _, effort := range []string{"auto", "high", "off"} {
 		for _, stream := range []bool{false, true} {

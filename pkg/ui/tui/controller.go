@@ -45,6 +45,12 @@ import (
 type Controller struct {
 	mu sync.Mutex
 
+	// shutdownCtx is cancelled by Stop; background work such as
+	// consultations derives its context from it. Nil in tests that
+	// construct a Controller directly falls back to context.Background().
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+
 	// App is the TUI application
 	app *WidgetApp
 
@@ -313,7 +319,10 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	app.chatView.SetMemoryBudget(chatBudget - liveBudget)
 	app.live = newLivePresentation(liveBudget, 256)
 
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	ctrl := &Controller{
+		shutdownCtx:         shutdownCtx,
+		shutdownCancel:      shutdownCancel,
 		historyClock:        1,
 		app:                 app,
 		cfg:                 cfg.Config,
@@ -1689,8 +1698,20 @@ func (c *Controller) switchToSessionLocked(idx int) {
 	}
 }
 
+// shutdownContext returns the controller lifetime context, or
+// context.Background() for directly constructed controllers without one.
+func (c *Controller) shutdownContext() context.Context {
+	if c == nil || c.shutdownCtx == nil {
+		return context.Background()
+	}
+	return c.shutdownCtx
+}
+
 // Stop gracefully stops the controller.
 func (c *Controller) Stop() {
+	if c.shutdownCancel != nil {
+		c.shutdownCancel()
+	}
 	// Stop telemetry bridge
 	if c.telemetryBridge != nil {
 		c.telemetryBridge.Stop()

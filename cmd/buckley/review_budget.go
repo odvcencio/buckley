@@ -57,19 +57,54 @@ func (opts automatedReviewOptions) withSizeScaledBudget(changedLines int) automa
 }
 
 type reviewShardBudget struct {
-	mu        sync.Mutex
-	available float64
-	waiting   int
+	mu              sync.Mutex
+	available       float64
+	weights         []float64
+	remainingWeight float64
 }
 
-func (b *reviewShardBudget) reserve() float64 {
+func newReviewShardBudget(total float64, weights []float64) *reviewShardBudget {
+	b := &reviewShardBudget{available: total, weights: append([]float64(nil), weights...)}
+	for _, weight := range weights {
+		b.remainingWeight += weight
+	}
+	return b
+}
+
+// Include prompt overhead on every shard and extra headroom on the shard
+// responsible for feedback disposition.
+func reviewShardWeights(sizes []int, hasFeedback bool) []float64 {
+	if len(sizes) == 0 {
+		return nil
+	}
+	var total float64
+	for _, size := range sizes {
+		total += float64(size)
+	}
+	mean := total / float64(len(sizes))
+	floor := max(1, 0.05*mean)
+	weights := make([]float64, len(sizes))
+	for i, size := range sizes {
+		weights[i] = floor + float64(size)
+	}
+	if hasFeedback {
+		weights[0] += 0.25 * max(mean, floor)
+	}
+	return weights
+}
+
+func (b *reviewShardBudget) reserve(index int) float64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// Hold an equal share for every shard still waiting. Unused spend from
-	// completed shards becomes available to the next ones.
-	share := b.available / float64(b.waiting)
+	weight := b.weights[index]
+	remaining := b.remainingWeight
+	b.remainingWeight -= weight
+	b.weights[index] = 0
+	if b.available <= 0 || weight == 0 {
+		return 0
+	}
+	share := b.available * (weight / max(weight, remaining))
 	b.available -= share
-	b.waiting--
 	return share
 }
 
@@ -85,9 +120,14 @@ func (b *reviewShardBudget) settle(reserved float64, result *oneshot.RunResult) 
 		}
 	}
 	b.mu.Lock()
+	// Signed accounting: an overrun beyond the reservation is absorbed by
+	// unreserved pool slack, but the debt stays on the books (available may
+	// go negative) so later reservations are clamped at the reservation
+	// step rather than the debt being forgiven here.
 	b.available += reserved - spent
+	availableAfter := b.available
 	b.mu.Unlock()
-	if spent > reserved {
+	if spent > reserved && availableAfter < -1e-9 {
 		return fmt.Errorf("review cost budget exceeded: shard charged $%.6f against its $%.6f allocation", spent, reserved)
 	}
 	return nil

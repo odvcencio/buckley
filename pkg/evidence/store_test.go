@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -152,6 +153,165 @@ func TestSQLiteStore_PinRelease(t *testing.T) {
 	}
 	if pinned {
 		t.Fatalf("expected object to be unpinned after Release")
+	}
+}
+
+func pinReasons(t *testing.T, store *SQLiteStore, id string) map[string]bool {
+	t.Helper()
+	rows, err := store.DB().Query(`SELECT reason FROM evidence_pins WHERE evidence_id = ?`, id)
+	if err != nil {
+		t.Fatalf("query pins: %v", err)
+	}
+	defer rows.Close()
+	reasons := map[string]bool{}
+	for rows.Next() {
+		var reason string
+		if err := rows.Scan(&reason); err != nil {
+			t.Fatalf("scan pin: %v", err)
+		}
+		reasons[reason] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate pins: %v", err)
+	}
+	return reasons
+}
+
+func TestSQLiteStore_Put_PinsBothRunAndSession(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now()
+	old := now.Add(-40 * 24 * time.Hour)
+	body := []byte("dual pinned result")
+
+	assertBothPins := func(t *testing.T, store *SQLiteStore, id string) {
+		t.Helper()
+		reasons := pinReasons(t, store, id)
+		if !reasons["run:run-1"] || !reasons["session:sess-1"] {
+			t.Fatalf("pins = %v, want run:run-1 and session:sess-1", reasons)
+		}
+	}
+
+	t.Run("fresh", func(t *testing.T) {
+		store := newTestStore(t)
+		put, err := store.Put(ctx, Object{
+			Kind: KindToolResult, MediaType: "text/plain", InlineBody: body, CreatedAt: old,
+			Metadata: map[string]any{MetaRunID: "run-1", MetaSessionID: "sess-1"},
+		})
+		if err != nil {
+			t.Fatalf("Put() error = %v", err)
+		}
+		assertBothPins(t, store, put.ID)
+
+		// Releasing the run pin alone must not expose the object to a
+		// sweep while the session pin remains (existing lifecycle: the
+		// session pin is released separately, e.g. Release/ReleaseByReason).
+		if err := store.Release(ctx, put.ID, "run:run-1"); err != nil {
+			t.Fatalf("Release(run) error = %v", err)
+		}
+		removed, err := store.Sweep(ctx, DefaultRetentionPolicy(), now)
+		if err != nil {
+			t.Fatalf("Sweep() error = %v", err)
+		}
+		if len(removed) != 0 {
+			t.Fatalf("Sweep() removed session-pinned object: %v", removed)
+		}
+		if _, err := store.Get(ctx, put.ID); err != nil {
+			t.Fatalf("session-pinned object lost after run release: %v", err)
+		}
+
+		if err := store.Release(ctx, put.ID, "session:sess-1"); err != nil {
+			t.Fatalf("Release(session) error = %v", err)
+		}
+		removed, err = store.Sweep(ctx, DefaultRetentionPolicy(), now)
+		if err != nil {
+			t.Fatalf("Sweep() after session release error = %v", err)
+		}
+		if len(removed) != 1 || removed[0] != put.ID {
+			t.Fatalf("Sweep() after session release removed = %v, want [%s]", removed, put.ID)
+		}
+		if _, err := store.Get(ctx, put.ID); err == nil {
+			t.Fatalf("expected object to be swept once both pins released")
+		}
+	})
+
+	t.Run("deduplicated", func(t *testing.T) {
+		store := newTestStore(t)
+		first, err := store.Put(ctx, Object{
+			Kind: KindToolResult, MediaType: "text/plain", InlineBody: body, CreatedAt: old,
+			Metadata: map[string]any{MetaSessionID: "original"},
+		})
+		if err != nil {
+			t.Fatalf("first Put() error = %v", err)
+		}
+		second, err := store.Put(ctx, Object{
+			Kind: KindToolResult, MediaType: "application/octet-stream", InlineBody: body, CreatedAt: old,
+			Metadata: map[string]any{MetaRunID: "run-1", MetaSessionID: "sess-1"},
+		})
+		if err != nil {
+			t.Fatalf("second Put() error = %v", err)
+		}
+		if second.ID != first.ID {
+			t.Fatalf("deduplicated Put() ID = %s, want %s", second.ID, first.ID)
+		}
+		if second.Metadata[MetaSessionID] != "original" {
+			t.Fatalf("dedup changed stored metadata: %v", second.Metadata)
+		}
+		assertBothPins(t, store, first.ID)
+
+		if err := store.Release(ctx, first.ID, "run:run-1"); err != nil {
+			t.Fatalf("Release(run) error = %v", err)
+		}
+		// Also drop the first Put's pin so only session:sess-1 protects it.
+		if err := store.Release(ctx, first.ID, "session:original"); err != nil {
+			t.Fatalf("Release(original session) error = %v", err)
+		}
+		removed, err := store.Sweep(ctx, DefaultRetentionPolicy(), now)
+		if err != nil {
+			t.Fatalf("Sweep() error = %v", err)
+		}
+		if len(removed) != 0 {
+			t.Fatalf("Sweep() removed session-pinned deduplicated object: %v (pins %v)", removed, pinReasons(t, store, first.ID))
+		}
+	})
+}
+
+func TestSQLiteStore_PutDuplicate_MalformedMetadataStillDeduplicates(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+	body := []byte("malformed metadata duplicate")
+
+	first, err := store.Put(ctx, Object{
+		Kind: KindToolResult, MediaType: "text/plain", InlineBody: body,
+		Metadata: map[string]any{MetaSessionID: "original"},
+	})
+	if err != nil {
+		t.Fatalf("first Put() error = %v", err)
+	}
+
+	// Pre-marshal errors must not change dedup semantics: the dedup path
+	// previously ignored incoming metadata, so this reuses the stored
+	// object (and still records its run/session pin associations).
+	second, err := store.Put(ctx, Object{
+		Kind: KindToolResult, MediaType: "text/plain", InlineBody: body,
+		Metadata: map[string]any{MetaRunID: "run-1", MetaSessionID: "sess-1", "bad": func() {}},
+	})
+	if err != nil {
+		t.Fatalf("duplicate Put() with malformed metadata error = %v", err)
+	}
+	if second.ID != first.ID || second.Metadata[MetaSessionID] != "original" {
+		t.Fatalf("duplicate Put() = %+v, want stored object %s", second, first.ID)
+	}
+	reasons := pinReasons(t, store, first.ID)
+	if !reasons["run:run-1"] || !reasons["session:sess-1"] {
+		t.Fatalf("pins = %v, want run:run-1 and session:sess-1", reasons)
+	}
+
+	// A genuinely new object with malformed metadata still fails.
+	if _, err := store.Put(ctx, Object{
+		Kind: KindToolResult, MediaType: "text/plain", InlineBody: []byte("brand new"),
+		Metadata: map[string]any{"bad": func() {}},
+	}); err == nil || !strings.Contains(err.Error(), "marshal metadata") {
+		t.Fatalf("fresh Put() with malformed metadata error = %v, want marshal metadata error", err)
 	}
 }
 

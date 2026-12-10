@@ -994,38 +994,62 @@ func runPRReviewSharded(
 		termOut.Dim("The $%.4f review budget may leave some shards incomplete", opts.maxCostUSD)
 	}
 
+	// Use the PR-wide plan for intake reporting and evaluate depth once.
+	// Shard plans below still use the caller's unset limits as defaults.
 	plan := resolveReviewExecutionPlan(opts.engine, rules.ReviewPlanFacts{
 		FileCount:         len(prCtx.Files),
 		DiffBytes:         len(prCtx.Diff),
 		ContextIncomplete: prCtx.HasIncompleteContext(),
 		HasFeedback:       prCtx.HasReviewFeedback(),
 	})
-	opts = opts.withExecutionPlan(plan)
-	opts = applyReviewDepthGate(ctx, opts, prCtx)
-	if opts.contextReady != nil {
-		if err := opts.contextReady(ctx, prCtx.PR, opts); err != nil {
+	planOpts := opts.withExecutionPlan(plan)
+	reasoningBeforeGate := planOpts.reasoningEffort
+	planOpts = applyReviewDepthGate(ctx, planOpts, prCtx)
+	gateLoweredReasoning := planOpts.reasoningEffort != reasoningBeforeGate
+	if planOpts.contextReady != nil {
+		if err := planOpts.contextReady(ctx, prCtx.PR, planOpts); err != nil {
 			spinner.StopWithError(err.Error())
 			return nil, prCtx.PR, fmt.Errorf("prepare posted review: %w", err)
 		}
 	}
-	spinner.SetMessage(fmt.Sprintf("Running %s %d-shard review with %s reasoning...", reviewDepthLabel(opts.depth), len(shards.Shards), opts.reasoningEffort))
+	spinner.SetMessage(fmt.Sprintf("Running %s %d-shard review with %s reasoning...", reviewDepthLabel(opts.depth), len(shards.Shards), planOpts.reasoningEffort))
 
 	shardResults := make([]*reviewCommandResult, len(shards.Shards))
 	shardBudgetErrors := make([]error, len(shards.Shards))
-	budget := reviewShardBudget{available: opts.maxCostUSD, waiting: len(shards.Shards)}
+	shardSizes := make([]int, len(shards.Shards))
+	for i, shard := range shards.Shards {
+		shardSizes[i] = len(shard.Context)
+	}
+	budget := newReviewShardBudget(opts.maxCostUSD, reviewShardWeights(shardSizes, prCtx.HasReviewFeedback()))
 	run := func(shardCtx context.Context, shard diffsignal.Shard, index int) (*commands.ParsedReview, error) {
 		if err := shardCtx.Err(); err != nil {
 			return nil, err
 		}
 		primary := index == 0
-		shardOpts := opts.withVerificationTargetBudget(shard.Files)
+		shardPlan := resolveReviewExecutionPlan(opts.engine, rules.ReviewPlanFacts{
+			FileCount:         len(shard.Files),
+			DiffBytes:         len(shard.Context),
+			ContextIncomplete: prCtx.HasIncompleteContext(),
+			HasFeedback:       primary && prCtx.HasReviewFeedback(),
+		})
+		shardOpts := opts.withExecutionPlan(shardPlan)
+		if gateLoweredReasoning {
+			shardOpts.reasoningEffort = lowerReasoningEffort(shardOpts.reasoningEffort)
+		}
+		shardOpts = shardOpts.withVerificationTargetBudget(shard.Files)
 		if opts.maxCostUSD > 0 {
-			shardOpts.maxCostUSD = budget.reserve()
+			shardOpts.maxCostUSD = budget.reserve(index)
 			if shardOpts.maxCostUSD <= 0 {
 				return nil, fmt.Errorf("review cost budget exhausted before shard %d", index+1)
 			}
 		}
 		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files)
+		var shardImageParts []model.ContentPart
+		if primary {
+			shardImageParts = opts.imageParts
+		} else if len(opts.imageParts) > 0 {
+			prompt += "\n\nThe primary shard reviews the user-supplied screenshots. Identify any conclusions about this diff that need visual evidence.\n"
+		}
 		prompt = withVerificationPrompt(appendReviewExecutionPlan(prompt, shardOpts), opts.verification)
 		reviewDef := commands.ReviewPRDef{
 			SuppliedEvidenceOnly:   !opts.executeVerification,
@@ -1036,7 +1060,7 @@ func runPRReviewSharded(
 			CIProvenance:           prCtx.CIProvenance,
 			CIAdmission:            prCtx.CIAdmission,
 			CIAdmissionExpectation: prCtx.CIAdmissionExpectation(),
-			MaxIterations:          opts.maxIterations,
+			MaxIterations:          shardOpts.maxIterations,
 			Depth:                  string(shardOpts.depth),
 		}
 		if primary {
@@ -1045,7 +1069,7 @@ func runPRReviewSharded(
 		}
 		fwResult, runErr := framework.RunAgent(shardCtx, reviewDef, oneshot.AgentRunOpts{
 			UserPrompt:              prompt,
-			ImageParts:              opts.imageParts,
+			ImageParts:              shardImageParts,
 			MaxRetries:              opts.maxRetries,
 			MaxIterations:           shardOpts.maxIterations,
 			MaxToolCalls:            shardOpts.maxToolCalls,

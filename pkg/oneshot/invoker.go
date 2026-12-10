@@ -565,11 +565,15 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 	if err != nil || ctx.Err() != nil || !unusableResponse(resp) {
 		return result, trace, resultErr
 	}
+	retryRequest := withLowEffort(req)
+	if retryRequest.Reasoning == req.Reasoning {
+		return result, trace, resultErr
+	}
 
 	retryID := traceID + "-reasoning-retry"
 	retryBuilder := transparency.NewTraceBuilder(retryID, inv.model, inv.provider)
 	retryBuilder.WithContext(audit).WithRequest(&requestTrace)
-	retry, retryErr := inv.chatCompletion(ctx, withLowEffort(req))
+	retry, retryErr := inv.chatCompletion(ctx, retryRequest)
 	retryResult, retryTrace, retryErr := inv.finishInvocation(retryBuilder, retryID, retry, retryErr)
 	if retryErr == nil && !retryResult.HasToolCall() && strings.TrimSpace(retryResult.TextContent) == "" {
 		retryErr = errors.New("reasoning retry returned no answer")
@@ -586,7 +590,9 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 		{Phase: "reasoning retry", Attempt: 2, Trace: retryTrace},
 	})
 	selectInvokeTraceResponse(aggregate, selected)
-	result.Trace = aggregate
+	if result != nil {
+		result.Trace = aggregate
+	}
 	return result, aggregate, resultErr
 }
 
@@ -1244,18 +1250,34 @@ func unusableResponse(resp *model.ChatResponse) bool {
 	return len(choice.Message.ToolCalls) == 0 && strings.TrimSpace(text) == ""
 }
 
-// withLowEffort lowers a set reasoning effort so the retry leaves output for
-// the answer.
+// withLowEffort changes the reasoning pointer only when a retry would lower
+// effort or clear a reasoning token cap.
 func withLowEffort(req model.ChatRequest) model.ChatRequest {
-	if req.Reasoning == nil || strings.TrimSpace(req.Reasoning.Effort) == "" {
+	if req.Reasoning == nil {
 		return req
 	}
-	switch strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)) {
-	case "low", "minimal", "none", "off":
+	if req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
 		return req
 	}
-	reasoning := *req.Reasoning
-	reasoning.Effort = "low"
-	req.Reasoning = &reasoning
+	effort := strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+	switch effort {
+	case "none", "off":
+		return req
+	case "low", "minimal", "":
+		if req.Reasoning.MaxTokens <= 0 {
+			return req
+		}
+	}
+	reasoning := cloneReasoningConfig(req.Reasoning)
+	switch effort {
+	case "low", "minimal", "":
+		// Already at (or below) the retry effort, or provider-default
+		// reasoning with only a token cap: keep the effort as-is and just
+		// drop the cap below.
+	default:
+		reasoning.Effort = "low"
+	}
+	reasoning.MaxTokens = 0
+	req.Reasoning = reasoning
 	return req
 }

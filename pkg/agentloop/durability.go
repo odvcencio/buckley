@@ -323,7 +323,7 @@ func evidenceMetadata(c *Controller, stepID string, metadata map[string]any) map
 		}
 	}
 	if stepID != "" {
-		out["step_id"] = stepID
+		out[evidence.MetaStepID] = stepID
 	}
 	return out
 }
