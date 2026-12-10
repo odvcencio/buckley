@@ -36,9 +36,9 @@ Buckley loads configuration in this order (later sources override earlier):
 ```yaml
 # ~/.buckley/config.yaml
 models:
-  planning: anthropic/claude-sonnet-4-5
-  execution: anthropic/claude-sonnet-4-5
-  review: anthropic/claude-sonnet-4-5
+  planning: anthropic/claude-sonnet-5-5
+  execution: anthropic/claude-sonnet-5-5
+  review: anthropic/claude-sonnet-5-5
 ```
 
 ### Project-Specific Configuration
@@ -65,9 +65,9 @@ Model selection for different workflow phases.
 ```yaml
 models:
   # Primary models for each phase
-  planning: z-ai/glm-5.2
-  execution: z-ai/glm-5.2
-  review: moonshotai/kimi-k2.7-code
+  planning: z-ai/glm-5.4
+  execution: z-ai/glm-5.4
+  review: moonshotai/kimi-k3.1-pro
 
   # Default provider when model prefix doesn't specify
   default_provider: openrouter  # openrouter | openai | anthropic | google | codex
@@ -82,9 +82,9 @@ models:
 
   # Model fallback chains for resilience
   fallback_chains:
-    anthropic/claude-sonnet-4-5:
+    anthropic/claude-sonnet-5-5:
       - anthropic/claude-3-haiku
-      - openai/gpt-5.4-mini
+      - openai/gpt-6-luna
 
   # Utility models for lightweight tasks
   utility:
@@ -98,9 +98,9 @@ models:
 
 | Field | Default |
 |-------|---------|
-| `planning` | `z-ai/glm-5.2` |
-| `execution` | `z-ai/glm-5.2` |
-| `review` | `z-ai/glm-5.2` |
+| `planning` | `z-ai/glm-5.4` |
+| `execution` | `z-ai/glm-5.4` |
+| `review` | `z-ai/glm-5.4` |
 | `default_provider` | `openrouter` |
 | `reasoning` | `""` (auto-detect) |
 | `utility.commit` | `qwen/qwen3.8-flash` |
@@ -159,7 +159,7 @@ Buckbot is the general-purpose review runtime used by `buckley buckbot`,
 ```yaml
 buckbot:
   model: deepseek/deepseek-v4-pro-0813
-  critic_model: qwen/qwen3.8-max
+  critic_model: qwen/qwen4-max
   reasoning: auto
   openrouter_privacy_fallback: zdr_then_data_collection_deny
   per_review_budget_usd: 0 # 0 means no automatic per-review dollar ceiling
@@ -646,8 +646,13 @@ prompt_cache:
 ```
 
 **Selection & behavior:**
+- Caching is on by default for `anthropic`, `openrouter` and `openai`.
+  Generic `openai_compatible` and `litellm` endpoints opt in through
+  `providers`, because some reject `cache_control` content parts.
 - If `providers` is empty, caching applies to any provider that supports it.
-- `openrouter` and `openai_compatible` trim messages to the last `system_messages` + `tail_messages` for compatible caching.
+- `openrouter` and `openai_compatible` mark the last text part of the first
+  `system_messages` system messages and the last `tail_messages` turns with
+  `cache_control`, never more than four marks per request.
 - `openai` uses `prompt_cache_key` and `prompt_cache_retention` (no message trimming).
 - `openai` on GPT-5.6 and later also gets an explicit breakpoint after one-shot
   `--context-file` text, and a derived `prompt_cache_key` when `key` is unset.
@@ -668,9 +673,9 @@ prompt_cache:
   cache-write prices: the built-in Claude 5 entries carry them, and
   `providers.<name>.pricing` sets them for other models. The cap prices cache
   reads and writes; input whose cache state the provider does not report is
-  charged at the write price. Without cache prices a budgeted run is refused
-  with the missing key named, and a budgeted one-shot with context files runs
-  uncached instead.
+  charged at the write price, except on OpenRouter, whose reported charge is
+  the invoice. Without cache prices a budgeted run is sent uncached, with a
+  warning naming the missing key.
 
 ```yaml
 providers:
@@ -1405,7 +1410,7 @@ input:
 | `OPENROUTER_API_KEY` | OpenRouter API key |
 | `OPENAI_API_KEY` | OpenAI API key |
 | `ANTHROPIC_API_KEY` | Anthropic API key. Buckley also reads it from `~/.buckley/config.env` when YAML and the process environment supply no key. |
-| `GOOGLE_API_KEY` | Google AI API key |
+| `GOOGLE_API_KEY` or `GEMINI_API_KEY` | Gemini API key |
 
 ### Model Overrides
 

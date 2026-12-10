@@ -101,6 +101,7 @@ func TestExperimentExecutor_RunConversationProjectsLargeTranscript(t *testing.T)
 	cfg.Providers.OpenAI.Enabled = true
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
+	declarePricedGPT4o(cfg)
 	cfg.Models.DefaultProvider = "openai"
 	// Fund the large synthetic transcript so this test isolates projection.
 	cfg.Experiment.MaxCostPerRun = 10
@@ -135,24 +136,28 @@ func TestExperimentExecutor_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *tes
 	executions := 0
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"tool-less-model","name":"tool-less-model","context_length":4096,"supported_parameters":[]}]}`)
+			return
+		}
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Fatalf("read request: %v", err)
 		}
 		bodies = append(bodies, string(body))
-		w.Header().Set("Content-Type", "application/json")
 		switch len(bodies) {
 		case 1:
 			_, _ = io.WriteString(w, `{
 				"id":"chatcmpl-surprise",
-				"model":"o1-mini",
+				"model":"tool-less-model",
 				"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_surprise","type":"function","function":{"name":"count_tool","arguments":"{}"}}]},"finish_reason":"tool_calls"}],
 				"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
 			}`)
 		case 2:
 			_, _ = io.WriteString(w, `{
 				"id":"chatcmpl-final",
-				"model":"o1-mini",
+				"model":"tool-less-model",
 				"choices":[{"index":0,"message":{"role":"assistant","content":"I could not run that tool."},"finish_reason":"stop"}],
 				"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
 			}`)
@@ -162,17 +167,17 @@ func TestExperimentExecutor_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *tes
 	}))
 	defer server.Close()
 
-	executor := newOpenAIExperimentExecutor(t, server.URL, nil)
+	executor := newCompatibleExperimentExecutor(t, "openai_compatible", server.URL)
 	executor.modelManager.RoutingHooks().Register(func(decision *model.RoutingDecision) *model.RoutingDecision {
-		if decision != nil && decision.RequestedModel == "alias-o1-mini" {
-			decision.SelectedModel = "openai/o1-mini"
+		if decision != nil && decision.RequestedModel == "alias-tool-less-model" {
+			decision.SelectedModel = "openai_compatible/tool-less-model"
 		}
 		return decision
 	})
 	registry := tool.NewEmptyRegistry()
 	registry.Register(countingTool{name: "count_tool", executions: &executions})
 
-	conversation, err := executor.runConversation(context.Background(), "alias-o1-mini", registry, "try the counter", "", "", "")
+	conversation, err := executor.runConversation(context.Background(), "alias-tool-less-model", registry, "try the counter", "", "", "")
 	var incomplete *agentloop.IncompleteTurnError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("runConversation error = %T %v, want *agentloop.IncompleteTurnError", err, err)
@@ -728,6 +733,7 @@ func newOpenAIExperimentExecutor(t *testing.T, baseURL string, configure func(*c
 	cfg.Providers.OpenAI.Enabled = true
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = baseURL
+	declarePricedGPT4o(cfg)
 	cfg.Models.DefaultProvider = "openai"
 	cfg.Experiment.MaxCostPerRun = 0
 	cfg.Experiment.MaxTokensPerRun = 0
@@ -740,6 +746,15 @@ func newOpenAIExperimentExecutor(t *testing.T, baseURL string, configure func(*c
 		t.Fatalf("NewManager: %v", err)
 	}
 	return &experimentExecutor{config: cfg, modelManager: mgr}
+}
+
+// declarePricedGPT4o declares gpt-4o, which the native OpenAI catalog no
+// longer lists, with an authoritative price so cost-bounded runs admit it.
+func declarePricedGPT4o(cfg *config.Config) {
+	cfg.Providers.OpenAI.Models = []string{"gpt-4o"}
+	cfg.Providers.OpenAI.Pricing = map[string]config.ModelPricingOverride{
+		"gpt-4o": {InputPerMillion: 5, OutputPerMillion: 15},
+	}
 }
 
 func newCompatibleExperimentExecutor(t *testing.T, providerID string, baseURL string) *experimentExecutor {

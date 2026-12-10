@@ -241,6 +241,7 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 	}
 
 	var result io.ReadCloser
+	httpClient = streamingClient(httpClient)
 	call := func() error {
 		var lastErr error
 		for attempt := 0; ; attempt++ {
@@ -283,10 +284,11 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 				_ = resp.Body.Close()
 				return ErrProviderStreamTooLarge
 			}
+			idle := newIdleTimeoutBody(resp.Body, streamIdleTimeout)
 			result = struct {
 				io.Reader
 				io.Closer
-			}{newProviderStreamReader(resp.Body), resp.Body}
+			}{newProviderStreamReader(idle), idle}
 			return nil
 		}
 	}
@@ -306,6 +308,7 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 		return fmt.Errorf("marshaling request: %w", err)
 	}
 
+	httpClient = streamingClient(httpClient)
 	call := func() error {
 		var lastErr error
 		for attempt := 0; ; attempt++ {
@@ -342,8 +345,9 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 				return apiErr
 			}
 
-			events, streamErr := ParseSSEStreamWithEventCount(ctx, resp.Body, chunkChan)
-			_ = resp.Body.Close()
+			idle := newIdleTimeoutBody(resp.Body, streamIdleTimeout)
+			events, streamErr := ParseSSEStreamWithEventCount(ctx, idle, chunkChan)
+			_ = idle.Close()
 			if streamErr == nil {
 				return nil
 			}

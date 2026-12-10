@@ -22,92 +22,49 @@ type GoogleProvider struct {
 	transport  *ProviderTransport
 }
 
+// googleModels is the curated Gemini catalog, flagship first. Prices are
+// the paid tier per million tokens for global endpoints (ai.google.dev
+// pricing, Dec 2026); CacheRead is the implicit and explicit cache read price.
 var googleModels = []ModelInfo{
 	{
-		ID:                  "google/gemini-2.5-pro",
-		Name:                "Gemini 2.5 Pro",
+		ID:                  "google/gemini-4-carbon",
+		Name:                "Gemini 4 Carbon",
+		ContextLength:       1048576,
+		MaxCompletionTokens: 32768,
+		Pricing:             ModelPricing{Prompt: 4.0, Completion: 20.0, CacheRead: 0.2},
+		PricingKnown:        true,
+		Architecture:        Architecture{Modality: "text+image"},
+		SupportedParameters: googleModelParameters,
+	},
+	{
+		ID:                  "google/gemini-4-neon",
+		Name:                "Gemini 4 Neon",
 		ContextLength:       1048576,
 		MaxCompletionTokens: 65536,
-		Pricing: ModelPricing{
-			Prompt:     1.25,
-			Completion: 10.00,
-			CacheRead:  0.3125,
-		},
-		PricingKnown: true,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions", "tool_choice", "reasoning", "temperature", "structured_output"},
+		Pricing:             ModelPricing{Prompt: 3.0, Completion: 15.0, CacheRead: 0.15},
+		PricingKnown:        true,
+		Architecture:        Architecture{Modality: "text+image"},
+		SupportedParameters: googleModelParameters,
 	},
 	{
-		ID:                  "google/gemini-2.5-flash",
-		Name:                "Gemini 2.5 Flash",
+		ID:                  "google/gemini-4-hydrogen",
+		Name:                "Gemini 4 Hydrogen",
 		ContextLength:       1048576,
 		MaxCompletionTokens: 65536,
-		Pricing: ModelPricing{
-			Prompt:     0.15,
-			Completion: 0.60,
-			CacheRead:  0.0375,
-		},
-		PricingKnown: true,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions", "tool_choice", "reasoning", "temperature", "structured_output"},
-	},
-	{
-		ID:                  "google/gemini-2.0-flash",
-		Name:                "Gemini 2.0 Flash",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 8192,
-		Pricing: ModelPricing{
-			Prompt:     0.10,
-			Completion: 0.40,
-			CacheRead:  0.025,
-		},
-		PricingKnown: true,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions", "tool_choice", "temperature", "structured_output"},
-	},
-	{
-		ID:                  "google/gemini-2.0-pro",
-		Name:                "Gemini 2.0 Pro",
-		ContextLength:       2097152,
-		MaxCompletionTokens: 8192,
-		Pricing: ModelPricing{
-			Prompt:     3.50,
-			Completion: 10.50,
-		},
-		PricingKnown: true,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions", "tool_choice", "temperature", "structured_output"},
-	},
-	{
-		ID:                  "google/gemini-1.5-flash",
-		Name:                "Gemini 1.5 Flash",
-		ContextLength:       1048576,
-		MaxCompletionTokens: 8192,
-		Pricing: ModelPricing{
-			Prompt:     0.075,
-			Completion: 0.30,
-		},
-		PricingKnown: true,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions", "tool_choice", "temperature"},
+		Pricing:             ModelPricing{Prompt: 1.5, Completion: 7.5, CacheRead: 0.075},
+		PricingKnown:        true,
+		Architecture:        Architecture{Modality: "text+image"},
+		SupportedParameters: googleModelParameters,
 	},
 }
+
+var googleModelParameters = []string{"tools", "functions", "tool_choice", "reasoning", "temperature", "structured_output"}
 
 var googleModelIndex map[string]ModelInfo
 
 func init() {
-	googleModelIndex = make(map[string]ModelInfo, len(googleModels))
-	for _, m := range googleModels {
+	googleModelIndex = make(map[string]ModelInfo, len(googleModels)+len(googleImageModels))
+	for _, m := range append(append([]ModelInfo(nil), googleModels...), googleImageModels...) {
 		googleModelIndex[m.ID] = m
 	}
 }
@@ -137,8 +94,9 @@ func (p *GoogleProvider) ID() string {
 
 // FetchCatalog provides curated metadata.
 func (p *GoogleProvider) FetchCatalog() (*ModelCatalog, error) {
-	out := make([]ModelInfo, len(googleModels))
-	for i, m := range googleModels {
+	all := append(append([]ModelInfo(nil), googleModels...), googleImageModels...)
+	out := make([]ModelInfo, len(all))
+	for i, m := range all {
 		out[i] = m
 		out[i].SupportedParameters = append([]string(nil), m.SupportedParameters...)
 	}
@@ -286,6 +244,7 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 	sawToolCall := false
 	sentRole := false
 	events := 0
+	var nativeParts []googlePart
 
 	for scanner.Scan() {
 		select {
@@ -318,13 +277,19 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 			return googleInlineAPIError(ev.Error)
 		}
 
-		var textBuilder strings.Builder
+		var textBuilder, thoughtBuilder strings.Builder
 		var toolDeltas []ToolCallDelta
 		var finishReason *string
+		var details []ReasoningDetail
 
 		if len(ev.Candidates) > 0 {
 			cand := ev.Candidates[0]
 			for _, part := range cand.Content.Parts {
+				nativeParts = appendGooglePart(nativeParts, part)
+				if part.Thought {
+					thoughtBuilder.WriteString(part.Text)
+					continue
+				}
 				if part.Text != "" {
 					textBuilder.WriteString(part.Text)
 				}
@@ -350,20 +315,24 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 			if rawFinish := strings.TrimSpace(cand.FinishReason); rawFinish != "" {
 				normalized := normalizeGoogleFinishReason(rawFinish, sawToolCall)
 				finishReason = &normalized
+				details = googlePartsDetail(nativeParts)
 			}
 		}
 
 		usage := ev.toUsage()
 		hasUsage := usage.PromptTokens > 0 || usage.CompletionTokens > 0 || usage.TotalTokens > 0
 		content := textBuilder.String()
+		thought := thoughtBuilder.String()
 
-		if content == "" && len(toolDeltas) == 0 && finishReason == nil && !hasUsage {
+		if content == "" && thought == "" && len(toolDeltas) == 0 && finishReason == nil && !hasUsage {
 			continue
 		}
 
 		delta := MessageDelta{
-			Content:   content,
-			ToolCalls: toolDeltas,
+			Content:          content,
+			Reasoning:        thought,
+			ReasoningDetails: details,
+			ToolCalls:        toolDeltas,
 		}
 		if !sentRole && (content != "" || len(toolDeltas) > 0) {
 			delta.Role = "assistant"
@@ -422,15 +391,15 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 	payload := &googleRequest{
 		Model: normalizeModelForProvider(req.Model, "google"),
 	}
-	if req.MaxTokens > 0 || req.Temperature != 0 {
-		genCfg := &googleGenerationConfig{}
-		if req.MaxTokens > 0 {
-			genCfg.MaxOutputTokens = req.MaxTokens
-		}
-		if req.Temperature != 0 {
-			temp := req.Temperature
-			genCfg.Temperature = &temp
-		}
+	genCfg := &googleGenerationConfig{
+		MaxOutputTokens: req.MaxTokens,
+		ThinkingConfig:  googleThinking(payload.Model, req),
+	}
+	if req.Temperature != 0 {
+		temp := req.Temperature
+		genCfg.Temperature = &temp
+	}
+	if genCfg.MaxOutputTokens > 0 || genCfg.Temperature != nil || genCfg.ThinkingConfig != nil {
 		payload.GenerationConfig = genCfg
 	}
 
@@ -445,23 +414,57 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 	}
 
 	callIDToName := make(map[string]string)
+	nativeCallIDs := make(map[string]string)
 
+	leading := true
 	for _, msg := range req.Messages {
 		text := messageContentToText(msg.Content)
+		if msg.Role != "system" {
+			leading = false
+		}
 		switch msg.Role {
 		case "system":
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			if !leading {
+				// Keep the cached system prefix stable; see systemReminder.
+				payload.Contents = appendGoogleUserPart(payload.Contents, googlePart{Text: systemReminder(text)})
+				continue
+			}
 			if payload.SystemInstruction == nil {
 				payload.SystemInstruction = &googleContent{}
 			}
 			payload.SystemInstruction.Parts = append(payload.SystemInstruction.Parts, googlePart{Text: text})
 		case "user":
+			if n := len(payload.Contents); n > 0 && payload.Contents[n-1].Role == "user" {
+				// Turns must alternate; a system reminder or tool results
+				// already opened this user turn.
+				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, googleUserParts(msg.Content, text)...)
+				continue
+			}
 			payload.Contents = append(payload.Contents, googleContent{
-				Role: "user",
-				Parts: []googlePart{
-					{Text: text},
-				},
+				Role:  "user",
+				Parts: googleUserParts(msg.Content, text),
 			})
 		case "assistant":
+			if parts, ok := googleNativeParts(msg); ok {
+				// Tool results answer the call IDs Gemini sent, which may be
+				// empty where Buckley generated one.
+				call := 0
+				for _, part := range parts {
+					if part.FunctionCall == nil {
+						continue
+					}
+					if call < len(msg.ToolCalls) {
+						callIDToName[msg.ToolCalls[call].ID] = part.FunctionCall.Name
+						nativeCallIDs[msg.ToolCalls[call].ID] = part.FunctionCall.ID
+					}
+					call++
+				}
+				payload.Contents = append(payload.Contents, googleContent{Role: "model", Parts: parts})
+				continue
+			}
 			var parts []googlePart
 			if text != "" {
 				parts = append(parts, googlePart{Text: text})
@@ -494,9 +497,13 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 			if fnName == "" {
 				fnName = "tool"
 			}
+			responseID := msg.ToolCallID
+			if nativeID, ok := nativeCallIDs[responseID]; ok {
+				responseID = nativeID
+			}
 			part := googlePart{
 				FunctionResponse: &googleFunctionResponse{
-					ID:       msg.ToolCallID,
+					ID:       responseID,
 					Name:     fnName,
 					Response: decodeGoogleToolResponse(text),
 				},
@@ -504,7 +511,7 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 			// Merge consecutive tool responses into a single user turn to preserve
 			// Gemini's alternating model/user turn structure.
 			n := len(payload.Contents)
-			if n > 0 && payload.Contents[n-1].Role == "user" && contentIsFunctionResponses(payload.Contents[n-1]) {
+			if n > 0 && payload.Contents[n-1].Role == "user" {
 				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, part)
 			} else {
 				payload.Contents = append(payload.Contents, googleContent{
@@ -515,18 +522,6 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 		}
 	}
 	return payload, nil
-}
-
-func contentIsFunctionResponses(content googleContent) bool {
-	if len(content.Parts) == 0 {
-		return false
-	}
-	for _, part := range content.Parts {
-		if part.FunctionResponse == nil {
-			return false
-		}
-	}
-	return true
 }
 
 func toGoogleFunctionDeclarations(rawTools []map[string]any) []googleFunctionDeclaration {
@@ -641,10 +636,13 @@ func normalizeGoogleFinishReason(raw string, hasToolCalls bool) string {
 	if hasToolCalls && (raw == "" || strings.EqualFold(raw, "STOP")) {
 		return "tool_calls"
 	}
-	if raw == "" {
+	switch strings.ToUpper(raw) {
+	case "", "STOP":
 		return "stop"
+	case "MAX_TOKENS":
+		return "length"
 	}
-	return raw
+	return strings.ToLower(raw)
 }
 
 func googleInlineAPIError(errObj *googleErrorDetail) *APIError {
@@ -694,8 +692,14 @@ type googleFunctionCallingConfig struct {
 }
 
 type googleGenerationConfig struct {
-	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
-	Temperature     *float64 `json:"temperature,omitempty"`
+	MaxOutputTokens int                   `json:"maxOutputTokens,omitempty"`
+	Temperature     *float64              `json:"temperature,omitempty"`
+	ThinkingConfig  *googleThinkingConfig `json:"thinkingConfig,omitempty"`
+}
+
+type googleThinkingConfig struct {
+	ThinkingLevel   string `json:"thinkingLevel,omitempty"`
+	IncludeThoughts bool   `json:"includeThoughts,omitempty"`
 }
 
 type googleContent struct {
@@ -705,8 +709,22 @@ type googleContent struct {
 
 type googlePart struct {
 	Text             string                  `json:"text,omitempty"`
+	Thought          bool                    `json:"thought,omitempty"`
+	ThoughtSignature string                  `json:"thoughtSignature,omitempty"`
+	InlineData       *googleBlob             `json:"inlineData,omitempty"`
+	FileData         *googleFileData         `json:"fileData,omitempty"`
 	FunctionCall     *googleFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *googleFunctionResponse `json:"functionResponse,omitempty"`
+}
+
+type googleBlob struct {
+	MimeType string `json:"mimeType"`
+	Data     string `json:"data"`
+}
+
+type googleFileData struct {
+	MimeType string `json:"mimeType,omitempty"`
+	FileURI  string `json:"fileUri"`
 }
 
 type googleFunctionCall struct {
@@ -747,11 +765,12 @@ type googleResponse struct {
 func (g googleResponse) toUsage() Usage {
 	total := g.Usage.TotalTokens
 	if total == 0 && (g.Usage.PromptTokens > 0 || g.Usage.CandidateTokens > 0) {
-		total = g.Usage.PromptTokens + g.Usage.CandidateTokens
+		total = g.Usage.PromptTokens + g.Usage.CandidateTokens + g.Usage.ThoughtsTokens
 	}
+	// candidatesTokenCount leaves out thinking, which is billed as output.
 	usage := Usage{
 		PromptTokens:     g.Usage.PromptTokens,
-		CompletionTokens: g.Usage.CandidateTokens,
+		CompletionTokens: g.Usage.CandidateTokens + g.Usage.ThoughtsTokens,
 		TotalTokens:      total,
 	}
 	if g.Usage.CachedContentTokens > 0 {
@@ -771,9 +790,15 @@ func (g googleResponse) toChatResponse(model string) (*ChatResponse, error) {
 	if len(g.Candidates) == 0 {
 		return nil, fmt.Errorf("no candidates returned from google provider")
 	}
-	var textParts []string
+	var textParts, thoughtParts []string
 	var toolCalls []ToolCall
 	for idx, part := range g.Candidates[0].Content.Parts {
+		if part.Thought {
+			if part.Text != "" {
+				thoughtParts = append(thoughtParts, part.Text)
+			}
+			continue
+		}
 		if part.Text != "" {
 			textParts = append(textParts, part.Text)
 		}
@@ -795,9 +820,11 @@ func (g googleResponse) toChatResponse(model string) (*ChatResponse, error) {
 	content := strings.Join(textParts, "\n")
 	finishReason := normalizeGoogleFinishReason(g.Candidates[0].FinishReason, len(toolCalls) > 0)
 	msg := Message{
-		Role:      "assistant",
-		Content:   content,
-		ToolCalls: toolCalls,
+		Role:             "assistant",
+		Content:          content,
+		ToolCalls:        toolCalls,
+		Reasoning:        strings.Join(thoughtParts, "\n"),
+		ReasoningDetails: googlePartsDetail(g.Candidates[0].Content.Parts),
 	}
 
 	return &ChatResponse{
@@ -814,4 +841,139 @@ func (g googleResponse) toChatResponse(model string) (*ChatResponse, error) {
 		UsagePresent:      g.Usage.PromptTokens > 0 || g.Usage.CandidateTokens > 0 || g.Usage.TotalTokens > 0,
 		ExecutionIdentity: observedExecutionIdentity(g.ResponseID, g.ModelVersion, nil),
 	}, nil
+}
+
+// googlePartsFormat marks a ReasoningDetail holding a Gemini model turn's
+// native parts. Gemini 3 and later sign their thinking: a function call sent
+// back without its thoughtSignature is rejected, so the turn is replayed
+// verbatim.
+const googlePartsFormat = "google-gemini-parts-v1"
+
+// googlePartsDetail preserves a model turn's parts when any part carries a
+// thought signature.
+func googlePartsDetail(parts []googlePart) []ReasoningDetail {
+	signed := false
+	for _, part := range parts {
+		if part.ThoughtSignature != "" {
+			signed = true
+			break
+		}
+	}
+	if !signed {
+		return nil
+	}
+	data, err := json.Marshal(parts)
+	if err != nil {
+		return nil
+	}
+	return []ReasoningDetail{{Type: "reasoning.encrypted", Format: googlePartsFormat, Data: string(data)}}
+}
+
+// googleNativeParts restores a model turn preserved by googlePartsDetail.
+func googleNativeParts(msg Message) ([]googlePart, bool) {
+	for _, detail := range msg.ReasoningDetails {
+		if detail.Format != googlePartsFormat {
+			continue
+		}
+		var parts []googlePart
+		if err := json.Unmarshal([]byte(detail.Data), &parts); err != nil || len(parts) == 0 {
+			return nil, false
+		}
+		return parts, true
+	}
+	return nil, false
+}
+
+// appendGooglePart accumulates streamed parts, joining unsigned text
+// fragments of the same kind so the replayed turn matches the one Gemini sent.
+func appendGooglePart(parts []googlePart, part googlePart) []googlePart {
+	n := len(parts)
+	if part.Text == "" && part.FunctionCall == nil && part.InlineData == nil && part.FileData == nil {
+		// An empty part (Gemini ends a stream with {"text":""}) carries no
+		// data, which the API rejects on replay; a bare signature belongs to
+		// the part before it.
+		if n > 0 && part.ThoughtSignature != "" && parts[n-1].ThoughtSignature == "" {
+			parts[n-1].ThoughtSignature = part.ThoughtSignature
+		}
+		return parts
+	}
+	if n > 0 && part.Text != "" && part.FunctionCall == nil && part.InlineData == nil {
+		last := &parts[n-1]
+		if last.FunctionCall == nil && last.InlineData == nil && last.ThoughtSignature == "" && last.Thought == part.Thought && last.Text != "" {
+			last.Text += part.Text
+			last.ThoughtSignature = part.ThoughtSignature
+			return parts
+		}
+	}
+	return append(parts, part)
+}
+
+// googleThinking maps a reasoning effort to a Gemini thinking level. Gemini
+// 3 and later always think, so turning reasoning off asks for the lowest
+// level; only Gemini 4 takes xhigh.
+func googleThinking(model string, req ChatRequest) *googleThinkingConfig {
+	includeThoughts := req.IncludeReasoning != nil && *req.IncludeReasoning
+	if req.Reasoning == nil && !includeThoughts {
+		return nil
+	}
+	cfg := &googleThinkingConfig{IncludeThoughts: includeThoughts}
+	if req.Reasoning != nil {
+		if req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
+			cfg.ThinkingLevel = "low"
+		} else {
+			switch effort := strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)); effort {
+			case "minimal", "low":
+				cfg.ThinkingLevel = "low"
+			case "medium", "high":
+				cfg.ThinkingLevel = effort
+			case "xhigh", "max":
+				cfg.ThinkingLevel = "high"
+				if strings.HasPrefix(model, "gemini-4") {
+					cfg.ThinkingLevel = "xhigh"
+				}
+			}
+		}
+	}
+	if cfg.ThinkingLevel == "" && !cfg.IncludeThoughts {
+		return nil
+	}
+	return cfg
+}
+
+// googleUserParts converts a user message, keeping images as inline data
+// (data: URLs) or file references.
+func googleUserParts(content any, text string) []googlePart {
+	parts, ok := content.([]ContentPart)
+	if !ok || !contentHasImage(parts) {
+		return []googlePart{{Text: text}}
+	}
+	out := make([]googlePart, 0, len(parts))
+	for _, part := range parts {
+		switch {
+		case part.ImageURL != nil && part.ImageURL.URL != "":
+			out = append(out, googleImagePart(part.ImageURL.URL))
+		case (part.Type == "" || part.Type == "text") && part.Text != "":
+			out = append(out, googlePart{Text: part.Text})
+		}
+	}
+	return out
+}
+
+func googleImagePart(url string) googlePart {
+	if rest, ok := strings.CutPrefix(url, "data:"); ok {
+		if meta, data, ok := strings.Cut(rest, ","); ok {
+			if mimeType, ok := strings.CutSuffix(meta, ";base64"); ok {
+				return googlePart{InlineData: &googleBlob{MimeType: mimeType, Data: data}}
+			}
+		}
+	}
+	return googlePart{FileData: &googleFileData{FileURI: url}}
+}
+
+func appendGoogleUserPart(contents []googleContent, part googlePart) []googleContent {
+	if n := len(contents); n > 0 && contents[n-1].Role == "user" {
+		contents[n-1].Parts = append(contents[n-1].Parts, part)
+		return contents
+	}
+	return append(contents, googleContent{Role: "user", Parts: []googlePart{part}})
 }

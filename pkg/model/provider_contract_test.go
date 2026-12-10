@@ -176,7 +176,7 @@ func providerContractCases() []providerContractCase {
 		},
 		{
 			name:    "anthropic",
-			modelID: "anthropic/claude-3.5-haiku",
+			modelID: "anthropic/claude-haiku-5-5",
 			newProvider: func(baseURL string) model.Provider {
 				return model.NewAnthropicProvider("test-key", baseURL, false)
 			},
@@ -187,7 +187,7 @@ func providerContractCases() []providerContractCase {
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{
 					"id":"msg-contract",
-					"model":"claude-3.5-haiku",
+					"model":"claude-haiku-5-5",
 					"content":[{"type":"text","text":"contract ok"}],
 					"stop_reason":"end_turn",
 					"usage":{"input_tokens":7,"output_tokens":5}

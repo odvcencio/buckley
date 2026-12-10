@@ -619,11 +619,10 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 	if c.modelMgr != nil && c.modelMgr.ToolsCatalogConfirmedUnavailableForRoute(route) {
 		req.ToolsCatalogConfirmedUnavailable = true
 	}
-	if useContinuation {
-		req.Messages = c.buildContinuationMessagesForSession(sess)
-	} else {
-		req.Messages = c.buildMessagesForSession(sess)
-	}
+	// The raw transcript is compacted once, by the projection below, and only
+	// when it exceeds the context budget. A sliding compaction window here
+	// rewrote history every turn, so the prompt cache never got past it.
+	req.Messages = c.buildContinuationMessagesForSession(sess)
 
 	if useTools && sess.ToolRegistry != nil && (c.modelMgr == nil || c.modelMgr.OfferToolsForRoute(route)) {
 		if allowedTools != nil {

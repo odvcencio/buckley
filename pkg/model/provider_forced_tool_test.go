@@ -141,8 +141,11 @@ func TestAnthropicForcedToolIsAskedForOnModelsThatRejectIt(t *testing.T) {
 	if anthReq.Thinking != nil {
 		t.Fatal("thinking disabled was sent to a model that rejects it")
 	}
-	if system, _ := anthReq.System.(string); !strings.Contains(system, "Respond only by calling one of the provided tools") {
-		t.Fatalf("system = %q, want the tool instruction", anthReq.System)
+	// The instruction ends the last user turn, leaving the cached system
+	// prompt unchanged.
+	last := anthReq.Messages[len(anthReq.Messages)-1]
+	if system, _ := anthReq.System.(string); system != "Write a commit message." || last.Role != "user" || !strings.Contains(last.Content[len(last.Content)-1].Text, "Respond only by calling one of the provided tools") {
+		t.Fatalf("system = %q, last message = %#v, want the tool instruction in the last user turn", anthReq.System, last)
 	}
 	// Haiku 5.5 accepts a forced tool, so it still gets one.
 	req.Model = "anthropic/claude-haiku-5-5"

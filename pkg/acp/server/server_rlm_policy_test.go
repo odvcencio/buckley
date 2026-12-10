@@ -46,6 +46,7 @@ func TestBuildRLMRuntimeAppliesServerRulesEngineCoordinatorPolicy(t *testing.T) 
 			cfg.Providers.OpenAI.Enabled = true
 			cfg.Providers.OpenAI.APIKey = "test-key"
 			cfg.Providers.OpenAI.BaseURL = httpServer.URL
+			cfg.Providers.OpenAI.Models = []string{"gpt-4o"}
 			cfg.Models.DefaultProvider = "openai"
 			cfg.Models.Execution = "openai/gpt-4o"
 			cfg.RLM.Coordinator.Model = "openai/gpt-4o"

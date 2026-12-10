@@ -437,6 +437,11 @@ func TestRunACPLoopPriorDeliveredRoundDoesNotSuppressCurrentIncompleteDraft(t *t
 			`"usage":{"prompt_tokens":29,"completion_tokens":6,"total_tokens":35}}`+
 			"\n\ndata: [DONE]\n\n")
 	})
+	pricePinnedOpenAITestModel(cfg)
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
 	engine, err := rules.NewDefaultEngine()
 	if err != nil {
 		t.Fatalf("rules.NewDefaultEngine: %v", err)

@@ -40,7 +40,7 @@ func openAIContinuationTestServer(t *testing.T, requests *[]map[string]any, text
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_1",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[{
 				"id":"msg_1",
@@ -63,12 +63,12 @@ func TestRunner_ContinuationEligibleRequiresFlagAndProviderSupport(t *testing.T)
 	}
 	runner := &Runner{config: cfg, modelManager: mgr}
 
-	if runner.continuationEligible("gpt-5.4") {
+	if runner.continuationEligible("gpt-6.2-sol") {
 		t.Fatal("expected continuation to require the opt-in flag")
 	}
 
 	cfg.Models.ProviderContinuation = true
-	if !runner.continuationEligible("gpt-5.4") {
+	if !runner.continuationEligible("gpt-6.2-sol") {
 		t.Fatal("expected a continuation-capable model to be eligible once the flag is on")
 	}
 	if runner.continuationEligible("gpt-4o") {
@@ -105,7 +105,7 @@ func TestRunner_ContinuationHitsOnSecondTurnAndPersists(t *testing.T) {
 		modelManager:  mgr,
 		conv:          conv,
 		store:         store,
-		modelOverride: "gpt-5.4",
+		modelOverride: "gpt-6.2-sol",
 	}
 
 	req, useContinuation := runner.buildChatRequest()
@@ -150,7 +150,7 @@ func TestRunner_ContinuationHitsOnSecondTurnAndPersists(t *testing.T) {
 	// come back active without another round trip.
 	finalTranscript := append(append([]model.Message(nil), req2.Messages...), resp2.Choices[0].Message)
 	restored := model.NewContinuationCoordinator(mgr, store, "session-1")
-	restored.Restore("openai", "openai/gpt-5.4", finalTranscript)
+	restored.Restore("openai", "openai/gpt-6.2-sol", finalTranscript)
 	if !restored.Active() {
 		t.Fatal("expected restored coordinator to be active from persisted state")
 	}
@@ -183,7 +183,7 @@ func TestRunner_WorkingSetEvictionStartsNewContinuationEpoch(t *testing.T) {
 			conv := conversation.New("session-1")
 			conv.AddUserMessage("original task")
 			runner := &Runner{sessionID: "session-1", config: cfg, modelManager: mgr,
-				conv: conv, store: store, modelOverride: "gpt-5.4"}
+				conv: conv, store: store, modelOverride: "gpt-6.2-sol"}
 			req, useContinuation := runner.buildChatRequest()
 			if _, err := runner.callModel(context.Background(), req, useContinuation); err != nil {
 				t.Fatal(err)
@@ -283,7 +283,7 @@ func TestRunner_ContinuationErrorFallsBackToNormalChatCompletion(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"chatcmpl-1",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"choices":[{"index":0,"message":{"role":"assistant","content":"fallback ok"},"finish_reason":"stop"}]
 		}`)
 	}))
@@ -303,7 +303,7 @@ func TestRunner_ContinuationErrorFallsBackToNormalChatCompletion(t *testing.T) {
 		config:        cfg,
 		modelManager:  mgr,
 		conv:          conv,
-		modelOverride: "gpt-5.4",
+		modelOverride: "gpt-6.2-sol",
 	}
 
 	req, useContinuation := runner.buildChatRequest()

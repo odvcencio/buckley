@@ -172,27 +172,27 @@ func DefaultConfig() *Config {
 			Review:    defaultOpenRouterModel,
 			Curated: []string{
 				defaultOpenRouterChatModel,
-				defaultOpenRouterKimiCode,
+				defaultOpenRouterKimi,
 				defaultOpenRouterQwenMax,
 			},
 			VisionFallback: []string{
-				"openai/gpt-5.4-mini",
-				"google/gemini-3-flash",
+				"openai/gpt-6-luna",
+				"google/gemini-4-hydrogen",
 			},
 			FallbackChains: map[string][]string{
 				defaultOpenRouterChatModel: {
-					defaultOpenRouterKimiCode,
+					defaultOpenRouterKimi,
 					defaultOpenRouterQwenMax,
 					defaultOpenRouterUtilityModel,
 				},
-				defaultOpenRouterKimiCode: {
+				defaultOpenRouterKimi: {
 					defaultOpenRouterQwenMax,
 					defaultOpenRouterChatModel,
 					defaultOpenRouterUtilityModel,
 				},
 				defaultOpenRouterQwenMax: {
 					defaultOpenRouterChatModel,
-					defaultOpenRouterKimiCode,
+					defaultOpenRouterKimi,
 					defaultOpenRouterUtilityModel,
 				},
 			},
@@ -263,8 +263,10 @@ func DefaultConfig() *Config {
 			},
 		},
 		PromptCache: PromptCacheConfig{
-			Enabled:        false,
-			Providers:      []string{"anthropic", "openrouter", "openai_compatible", "litellm", "openai"},
+			// On for the APIs that cache; generic OpenAI-compatible endpoints
+			// may reject cache_control content parts, so they opt in.
+			Enabled:        true,
+			Providers:      []string{"anthropic", "openrouter", "openai"},
 			SystemMessages: 1,
 			TailMessages:   2,
 			Key:            "",

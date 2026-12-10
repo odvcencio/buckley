@@ -2606,10 +2606,11 @@ func assertNoPrivateReasoningLeak(t *testing.T, result *Result, history *recordi
 }
 
 // TestController_ReasoningOnlyTerminalRetriesExhaustIncomplete covers
-// Reasoning-only model replies carry private reasoning but no final-answer
-// content. Reasoning proves the model ran, so the controller uses the
-// bounded corrective-nudge path instead of transport backoff, but it must
-// never promote that reasoning into Result.Content or final history.
+// Reasoning-only model replies carry reasoning but no final-answer content.
+// Reasoning proves the model ran, so the controller uses the bounded
+// corrective-nudge path instead of transport backoff. When the nudges run
+// out, the reasoning is the only thing the turn produced: it is returned,
+// marked as an incomplete reasoning trace, and never enters history.
 func TestController_ReasoningOnlyTerminalRetriesExhaustIncomplete(t *testing.T) {
 	store, err := runledger.New(t.TempDir() + "/ledger.db")
 	if err != nil {
@@ -2716,7 +2717,12 @@ func TestController_ReasoningOnlyTerminalRetriesExhaustIncomplete(t *testing.T) 
 					t.Fatalf("history=%+v, want corrective nudge user messages", history.messages)
 				}
 			}
-			assertNoPrivateReasoningLeak(t, result, history, tt.raw)
+			if model.ReasoningText(tt.response(1).Choices[0].Message) != "" {
+				if !result.Partial || !strings.HasPrefix(result.Content, reasoningTraceNotice) || !strings.Contains(result.Content, tt.raw) {
+					t.Fatalf("result=%+v, want the reasoning trace marked as incomplete", result)
+				}
+			}
+			assertNoPrivateReasoningLeak(t, &Result{Termination: result.Termination, GuardDecision: result.GuardDecision}, history, tt.raw)
 		})
 	}
 

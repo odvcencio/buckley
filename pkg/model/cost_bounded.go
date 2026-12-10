@@ -1,7 +1,9 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 )
@@ -17,7 +19,10 @@ func (m *Manager) NormalizeCostBoundedRequest(req ChatRequest) (ChatRequest, err
 	req.Model = selectedModel
 	if source, active := m.costBoundedPromptCacheSource(req, providerID); active {
 		if err := m.costBoundedCachePricing(selectedModel, providerID); err != nil {
-			return req, fmt.Errorf("cost-bounded requests cannot use prompt caching (%s): %w", source, err)
+			// Without cache prices a cache write cannot be bounded, so the
+			// capped request runs uncached rather than not at all.
+			slog.Warn("cost-bounded request sent without prompt caching", "model", selectedModel, "cache_source", source, "reason", err)
+			req = withoutPromptCache(req)
 		}
 	}
 
@@ -71,6 +76,9 @@ func (m *Manager) NormalizeCostBoundedRequest(req ChatRequest) (ChatRequest, err
 				return req, fmt.Errorf("reasoning.max_tokens %d is below provider minimum %d", req.Reasoning.MaxTokens, minimum)
 			}
 		}
+		// Keep at least half the allowance for the visible answer where the
+		// provider minimum permits, so thinking cannot spend it all.
+		reasoningLimit = min(reasoningLimit, max(minimum, allowance/2))
 		if req.Reasoning.MaxTokens > reasoningLimit {
 			reasoning := *req.Reasoning
 			reasoning.MaxTokens = reasoningLimit
@@ -117,7 +125,7 @@ func (m *Manager) CalculateBoundedCost(modelID string, usage Usage) (float64, er
 	if err != nil {
 		return 0, fmt.Errorf("cost-bounded pricing unavailable for %s: %w", modelID, err)
 	}
-	pricing := boundedPricing(selectedModel, providerID, info.Pricing)
+	pricing := tieredPricing(selectedModel, providerID, info.Pricing, usage.PromptTokens)
 	if !finiteNonNegative(pricing.Prompt) || !finiteNonNegative(pricing.Completion) ||
 		!finiteNonNegative(pricing.CacheRead) || !finiteNonNegative(pricing.CacheWrite) || !finiteNonNegative(pricing.CacheWrite1h) {
 		return 0, fmt.Errorf("cost-bounded pricing invalid for %s", modelID)
@@ -165,8 +173,11 @@ func (m *Manager) CalculateBoundedCost(modelID string, usage Usage) (float64, er
 		// Without a read price a cache read costs at most the input price.
 		readPrice = pricing.Prompt
 	}
+	reported, invoiced := reportedOpenRouterCost(providerID, usage)
 	plainPrice := pricing.Prompt
-	if usage.AdmissionBound || providerID != "anthropic" {
+	// Input not reported as read or written may have been written at the
+	// write price, unless the provider counts writes or invoices the call.
+	if usage.AdmissionBound || !(reportsCacheWrites(providerID, selectedModel) || invoiced) {
 		plainPrice = max(plainPrice, pricing.CacheWrite)
 		if usage.AdmissionBound && m.promptCacheTTL(nil) == "1h" {
 			plainPrice = max(plainPrice, pricing.CacheWrite1h)
@@ -178,10 +189,11 @@ func (m *Manager) CalculateBoundedCost(modelID string, usage Usage) (float64, er
 		float64(shortWrites)*pricing.CacheWrite +
 		float64(usage.CacheWrite1hTokens)*pricing.CacheWrite1h +
 		float64(usage.CompletionTokens)*pricing.Completion) / 1_000_000
-	if reported, ok := reportedOpenRouterCost(providerID, usage); ok && !usage.AdmissionBound {
-		// OpenRouter's own charge is the invoice; the cap keeps the larger
-		// figure in case the report leaves something out.
-		cost = max(cost, reported)
+	if invoiced && !usage.AdmissionBound {
+		// OpenRouter's charge is the invoice. The catalog price can be higher
+		// than the endpoint OpenRouter chose (z-ai/glm-5.4 ran 17% under it
+		// on 9 Dec 2026), so the estimate would overcount against the cap.
+		cost = reported
 	}
 	return cost, nil
 }
@@ -211,7 +223,7 @@ func (m *Manager) costBoundedCachePricing(selectedModel, providerID string) erro
 	if err != nil {
 		return fmt.Errorf("model pricing unavailable: %w", err)
 	}
-	pricing := boundedPricing(selectedModel, providerID, info.Pricing)
+	pricing := tieredPricing(selectedModel, providerID, info.Pricing, 0)
 	missing := ""
 	switch {
 	case pricing.CacheRead <= 0:
@@ -248,12 +260,46 @@ func cachePriceHint(providerID, selectedModel, key string) string {
 	}
 }
 
-// boundedPricing returns the prices a spend cap uses. Anthropic models with a
-// long-prompt price tier use the higher tier.
-func boundedPricing(selectedModel, providerID string, catalog ModelPricing) ModelPricing {
-	if providerID == "anthropic" {
-		if tier, ok := nativeAnthropicPricing(selectedModel, 1000000); ok && tier.Prompt >= catalog.Prompt {
-			return tier
+// reportsCacheWrites reports whether a provider counts the input it writes
+// to the prompt cache: Anthropic, and OpenAI from GPT-5.6.
+func reportsCacheWrites(providerID, model string) bool {
+	switch providerID {
+	case "anthropic":
+		return true
+	case "openai":
+		return openAIExplicitCacheBreakpoints(model)
+	}
+	return false
+}
+
+// openAILongContextTokens is the prompt length above which GPT-6 models
+// charge their long-context rates: twice the input and cache prices and 1.5x
+// the output price (developers.openai.com/api/docs/pricing).
+const openAILongContextTokens = 272000
+
+// tieredPricing returns the prices for a prompt of promptTokens: the
+// long-prompt tier of the Anthropic and GPT-6 models that have one, else the
+// catalog price.
+func tieredPricing(modelID, providerID string, catalog ModelPricing, promptTokens int) ModelPricing {
+	switch {
+	case providerID == "anthropic" || providerID == "openrouter" && strings.HasPrefix(modelID, "anthropic/"):
+		if tier, ok := nativeAnthropicPricing(strings.ReplaceAll(modelID, ".", "-"), promptTokens); ok {
+			if tier.Prompt > catalog.Prompt {
+				return tier
+			}
+			if providerID == "anthropic" && tier.Prompt == catalog.Prompt {
+				catalog.CacheRead = cmp.Or(catalog.CacheRead, tier.CacheRead)
+				catalog.CacheWrite = cmp.Or(catalog.CacheWrite, tier.CacheWrite)
+				catalog.CacheWrite1h = cmp.Or(catalog.CacheWrite1h, tier.CacheWrite1h)
+			}
+		}
+	case providerID == "openai" || providerID == "openrouter" && strings.HasPrefix(modelID, "openai/"):
+		if promptTokens > openAILongContextTokens && openAIModelMajor(modelID) >= 6 {
+			catalog.Prompt *= 2
+			catalog.Completion *= 1.5
+			catalog.CacheRead *= 2
+			catalog.CacheWrite *= 2
+			catalog.CacheWrite1h *= 2
 		}
 	}
 	return catalog
@@ -282,7 +328,52 @@ func nativeAnthropicPricing(modelID string, promptTokens int) (ModelPricing, boo
 	return pricing, true
 }
 
+// withoutPromptCache strips every prompt-cache control from a request and
+// keeps the configured policy from adding them back.
+func withoutPromptCache(req ChatRequest) ChatRequest {
+	req.PromptCache = &PromptCache{Disabled: true}
+	req.CacheControl = nil
+	req.PromptCacheKey = ""
+	req.PromptCacheRetention = ""
+	var messages []Message
+	for i, msg := range req.Messages {
+		typed, _ := msg.Content.([]ContentPart)
+		if !contentHasCacheControl(msg.Content) && !partsHaveBreakpoint(typed) {
+			continue
+		}
+		cleared, ok := coerceContentParts(msg.Content)
+		if !ok {
+			continue
+		}
+		if messages == nil {
+			messages = append([]Message(nil), req.Messages...)
+		}
+		for j := range cleared {
+			cleared[j].CacheControl = nil
+			cleared[j].CacheBreakpoint = false
+			cleared[j].PromptCacheBreakpoint = nil
+		}
+		messages[i].Content = cleared
+	}
+	if messages != nil {
+		req.Messages = messages
+	}
+	return req
+}
+
+func partsHaveBreakpoint(parts []ContentPart) bool {
+	for _, part := range parts {
+		if part.CacheBreakpoint || part.PromptCacheBreakpoint != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Manager) costBoundedPromptCacheSource(req ChatRequest, providerID string) (string, bool) {
+	if req.PromptCache != nil && req.PromptCache.Disabled {
+		return "", false
+	}
 	if req.PromptCache != nil && req.PromptCache.Enabled {
 		return "request prompt-cache policy", true
 	}
@@ -293,7 +384,8 @@ func (m *Manager) costBoundedPromptCacheSource(req ChatRequest, providerID strin
 		return "OpenAI prompt-cache controls", true
 	}
 	for _, message := range req.Messages {
-		if contentHasCacheControl(message.Content) {
+		parts, _ := message.Content.([]ContentPart)
+		if contentHasCacheControl(message.Content) || partsHaveBreakpoint(parts) {
 			return "message cache_control", true
 		}
 	}

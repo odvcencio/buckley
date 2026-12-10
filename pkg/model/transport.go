@@ -290,7 +290,7 @@ func sanitizeHeaders(headers http.Header) map[string]string {
 			break
 		}
 		name := boundErrorText(key, 256)
-		if strings.EqualFold(key, "authorization") || strings.EqualFold(key, "x-api-key") {
+		if redactedHeader(key) {
 			result[name] = "[REDACTED]"
 			continue
 		}
@@ -318,4 +318,13 @@ func truncateBody(body string) string {
 		end--
 	}
 	return body[:end] + "\n...[truncated]"
+}
+
+// redactedHeader reports whether a header carries a credential.
+func redactedHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie", "proxy-authorization":
+		return true
+	}
+	return false
 }

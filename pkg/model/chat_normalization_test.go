@@ -367,8 +367,10 @@ func TestApplyProviderTransformsDropsEmptyAssistantMessages(t *testing.T) {
 	if got.Messages[1].Role != "assistant" || got.Messages[1].Content != "reasoned answer" {
 		t.Fatalf("expected reasoning-backed assistant message at index 1, got %+v", got.Messages[1])
 	}
-	if got.Messages[1].Reasoning != "" {
-		t.Fatalf("expected direct OpenAI request to strip reasoning metadata, got %+v", got.Messages[1])
+	// Reasoning survives normalization for Responses replay; the Chat
+	// Completions body, which rejects it, drops it.
+	if wire := openAIChatPayload(got); wire.Messages[1].Reasoning != "" || got.Messages[1].Reasoning == "" {
+		t.Fatalf("expected the OpenAI chat body to strip reasoning metadata, got %+v", wire.Messages[1])
 	}
 }
 

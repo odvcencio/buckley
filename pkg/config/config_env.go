@@ -278,10 +278,15 @@ func envAnthropicProvider(ctx envCtx, field reflect.Value, path []string) {
 	}
 }
 
-// envGoogleProvider applies GOOGLE_API_KEY, mirroring envOpenAIProvider.
+// envGoogleProvider applies GOOGLE_API_KEY, or GEMINI_API_KEY (the name the
+// Gemini API docs use), mirroring envOpenAIProvider.
 func envGoogleProvider(ctx envCtx, field reflect.Value, path []string) {
 	p := field.Addr().Interface().(*ProviderSettings)
-	if v := os.Getenv("GOOGLE_API_KEY"); v != "" {
+	v := os.Getenv("GOOGLE_API_KEY")
+	if v == "" {
+		v = os.Getenv("GEMINI_API_KEY")
+	}
+	if v != "" {
 		p.APIKey = v
 		p.Enabled = true
 	}

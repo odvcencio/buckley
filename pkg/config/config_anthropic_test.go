@@ -21,6 +21,7 @@ func TestLoad_AnthropicCredentialPrecedence(t *testing.T) {
 			t.Setenv("OPENROUTER_API_KEY", "router-key")
 			t.Setenv("OPENAI_API_KEY", "")
 			t.Setenv("GOOGLE_API_KEY", "")
+			t.Setenv("GEMINI_API_KEY", "")
 			t.Chdir(project)
 			dir := filepath.Join(home, ".buckley")
 			if err := os.MkdirAll(dir, 0o700); err != nil {

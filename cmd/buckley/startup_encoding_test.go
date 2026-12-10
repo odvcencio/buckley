@@ -43,8 +43,8 @@ func TestMain_EncodingOverrideReachesModel(t *testing.T) {
 				}
 				var request struct {
 					Messages []struct {
-						Role    string `json:"role"`
-						Content string `json:"content"`
+						Role    string          `json:"role"`
+						Content json.RawMessage `json:"content"`
 					} `json:"messages"`
 				}
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -57,7 +57,11 @@ func TestMain_EncodingOverrideReachesModel(t *testing.T) {
 				reason := "tool_calls"
 				for _, message := range request.Messages {
 					if message.Role == "tool" {
-						wire <- message.Content
+						var content string
+						if err := json.Unmarshal(message.Content, &content); err != nil {
+							t.Errorf("tool content %s: %v", message.Content, err)
+						}
+						wire <- content
 						delta, reason = map[string]any{"content": "Read complete."}, "stop"
 					}
 				}

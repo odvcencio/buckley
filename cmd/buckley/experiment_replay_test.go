@@ -64,6 +64,8 @@ func TestRunExperimentReplay_Result(t *testing.T) {
 			cfg.Providers.OpenAI.BaseURL = server.URL
 			cfg.Models.DefaultProvider = "openai"
 			cfg.Models.Execution = "gpt-4o"
+			cfg.Providers.OpenAI.Models = []string{"gpt-4o"}
+			cfg.Providers.OpenAI.Pricing = map[string]config.ModelPricingOverride{"gpt-4o": {InputPerMillion: 5, OutputPerMillion: 15}}
 			cfg.Experiment.Enabled = true
 			cfg.Experiment.WorktreeRoot = t.TempDir()
 			cfg.Experiment.CleanupOnDone = true

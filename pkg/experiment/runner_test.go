@@ -314,6 +314,7 @@ func TestRunExperimentPersistsExecutionIdentityThroughReport(t *testing.T) {
 	cfg.Providers.OpenAI.Enabled = true
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
+	declarePricedGPT4o(cfg)
 	cfg.Models.DefaultProvider = "openai"
 	mgr, err := model.NewManager(cfg)
 	if err != nil {

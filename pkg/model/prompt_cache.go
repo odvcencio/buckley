@@ -18,40 +18,45 @@ func applyOpenAICompatiblePromptCache(messages []Message, cache *PromptCache) []
 		return messages
 	}
 
-	indices := make(map[int]struct{})
+	// Candidates in priority order: the leading system messages, whose
+	// prefix every turn shares, then the newest turns. Anthropic rejects more
+	// than four breakpoints, so marks already placed count first and the
+	// oldest tail candidates are the ones dropped.
+	var order []int
 	if cache.SystemMessages > 0 {
-		count := 0
 		for i, msg := range messages {
 			if msg.Role != "system" {
 				continue
 			}
-			indices[i] = struct{}{}
-			count++
-			if count >= cache.SystemMessages {
+			order = append(order, i)
+			if len(order) >= cache.SystemMessages {
 				break
 			}
 		}
 	}
-
 	if cache.TailMessages > 0 {
-		eligible := make([]int, 0, len(messages))
-		for i, msg := range messages {
-			switch msg.Role {
+		taken := 0
+		for i := len(messages) - 1; i >= 0 && taken < cache.TailMessages; i-- {
+			switch messages[i].Role {
 			case "user", "assistant":
-				eligible = append(eligible, i)
-			}
-		}
-		if len(eligible) > 0 {
-			start := len(eligible) - cache.TailMessages
-			if start < 0 {
-				start = 0
-			}
-			for _, idx := range eligible[start:] {
-				indices[idx] = struct{}{}
+				order = append(order, i)
+				taken++
 			}
 		}
 	}
 
+	budget := maxCacheBreakpoints - countCacheBreakpoints(messages)
+	indices := make(map[int]struct{}, len(order))
+	for _, idx := range order {
+		if _, dup := indices[idx]; dup || contentHasCacheControl(messages[idx].Content) {
+			continue
+		}
+		if budget <= 0 {
+			break
+		}
+		indices[idx] = struct{}{}
+		budget--
+	}
 	if len(indices) == 0 {
 		return messages
 	}
@@ -84,8 +89,9 @@ func applyCacheControlToMessage(msg Message) (Message, bool) {
 		return msg, false
 	}
 
-	updated := false
-	for i := range parts {
+	// One breakpoint per message, on its last text part: a breakpoint caches
+	// everything before it, and Anthropic allows only four per request.
+	for i := len(parts) - 1; i >= 0; i-- {
 		partType := strings.TrimSpace(parts[i].Type)
 		if partType != "" && partType != "text" {
 			continue
@@ -93,14 +99,10 @@ func applyCacheControlToMessage(msg Message) (Message, bool) {
 		if parts[i].CacheControl == nil {
 			parts[i].CacheControl = &CacheControl{Type: promptCacheControlType}
 		}
-		updated = true
+		msg.Content = parts
+		return msg, true
 	}
-
-	if !updated {
-		return msg, false
-	}
-	msg.Content = parts
-	return msg, true
+	return msg, false
 }
 
 func coerceContentParts(content any) ([]ContentPart, bool) {
@@ -311,4 +313,26 @@ func applyLeadingSystemCacheBreakpoint(messages []Message, marker *CacheControl)
 	out := append([]Message(nil), messages...)
 	out[last].Content = parts
 	return out
+}
+
+// maxCacheBreakpoints is Anthropic's per-request limit on cache_control marks.
+const maxCacheBreakpoints = 4
+
+func countCacheBreakpoints(messages []Message) int {
+	n := 0
+	for _, msg := range messages {
+		if !contentHasCacheControl(msg.Content) {
+			continue
+		}
+		parts, ok := coerceContentParts(msg.Content)
+		if !ok {
+			continue
+		}
+		for _, part := range parts {
+			if part.CacheControl != nil {
+				n++
+			}
+		}
+	}
+	return n
 }

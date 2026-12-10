@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"m31labs.dev/buckley/pkg/agentloop"
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/storage"
@@ -108,6 +109,11 @@ func TestRunToolLoop_SecondRequestCarriesToolCallAndResult(t *testing.T) {
 func TestRunToolLoop_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToollessModel(t *testing.T) {
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"tool-less-model","name":"tool-less-model","context_length":4096,"supported_parameters":[]}]}`)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		bodies = append(bodies, string(body))
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -123,26 +129,30 @@ func TestRunToolLoop_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToo
 				t.Fatalf("first request included tool_choice for known toolless model: %s", body)
 			}
 			writeSSEToolLoopTest(t, w,
-				`{"id":"r1","model":"o1-mini","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_surprise","type":"function","function":{"name":"echo","arguments":"{\"text\":\"should not run\"}"}}]},"finish_reason":null}]}`,
-				`{"id":"r1","model":"o1-mini","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
+				`{"id":"r1","model":"tool-less-model","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_surprise","type":"function","function":{"name":"echo","arguments":"{\"text\":\"should not run\"}"}}]},"finish_reason":null}]}`,
+				`{"id":"r1","model":"tool-less-model","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`,
 			)
 			return
 		}
 		writeSSEToolLoopTest(t, w,
-			`{"id":"r2","model":"o1-mini","choices":[{"index":0,"delta":{"role":"assistant","content":"I could not run that tool."},"finish_reason":null}]}`,
-			`{"id":"r2","model":"o1-mini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			`{"id":"r2","model":"tool-less-model","choices":[{"index":0,"delta":{"role":"assistant","content":"I could not run that tool."},"finish_reason":null}]}`,
+			`{"id":"r2","model":"tool-less-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 		)
 	}))
 	defer server.Close()
 
-	cfg := newStreamIntegrationConfig(server.URL)
+	cfg := config.DefaultConfig()
+	cfg.Providers.OpenAICompatible.Enabled = true
+	cfg.Providers.OpenAICompatible.APIKey = "test-key"
+	cfg.Providers.OpenAICompatible.BaseURL = server.URL
+	cfg.Models.DefaultProvider = "openai_compatible"
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	mgr.RoutingHooks().Register(func(decision *model.RoutingDecision) *model.RoutingDecision {
-		if decision != nil && decision.RequestedModel == "alias-o1-mini" {
-			decision.SelectedModel = "openai/o1-mini"
+		if decision != nil && decision.RequestedModel == "alias-tool-less-model" {
+			decision.SelectedModel = "openai_compatible/tool-less-model"
 		}
 		return decision
 	})
@@ -158,7 +168,7 @@ func TestRunToolLoop_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToo
 	sess := &SessionState{ID: "session-toolless", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "alias-o1-mini")
+	result, err := ctrl.runToolLoop(context.Background(), sess, "alias-tool-less-model")
 	var incomplete *agentloop.IncompleteTurnError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("runToolLoop error = %T %v, want *agentloop.IncompleteTurnError", err, err)

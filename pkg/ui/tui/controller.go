@@ -1221,10 +1221,10 @@ func preferredModelIDs(execID, planID, reviewID string, catalog map[string]model
 	add(execID)
 	add(planID)
 	add(reviewID)
-	add("moonshotai/kimi-k3")
-	add("z-ai/glm-5.2")
-	add("moonshotai/kimi-k2.7-code")
-	add("qwen/qwen3.7-max")
+	add("z-ai/glm-5.4")
+	add("moonshotai/kimi-k3.1-pro")
+	add("qwen/qwen4-max")
+	add("deepseek/deepseek-v4-pro-0813")
 	return ids
 }
 

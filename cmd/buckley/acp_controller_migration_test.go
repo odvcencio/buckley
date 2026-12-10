@@ -391,6 +391,10 @@ func TestRunACPLoop_ControllerCrossRoundInvariants(t *testing.T) {
 	var requestBodies []string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
 		requestBodies = append(requestBodies, string(body))
@@ -418,17 +422,14 @@ func TestRunACPLoop_ControllerCrossRoundInvariants(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	cfg := config.DefaultConfig()
-	cfg.Providers.OpenAI.Enabled = true
-	cfg.Providers.OpenAI.APIKey = "test-key"
-	cfg.Providers.OpenAI.BaseURL = server.URL
-	cfg.Models.DefaultProvider = "openai"
+	useContextSizedTestModel(cfg, server.URL)
 
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	// "gpt-4o" is in the static catalog with SupportsTools true, so the
-	// governed tool-turn path runs and needs a real rules engine.
+	// "gpt-4o" is configured with tool support, so the governed
+	// tool-turn path runs and needs a real rules engine.
 	engine, err := rules.NewDefaultEngine()
 	if err != nil {
 		t.Fatalf("rules.NewDefaultEngine: %v", err)
@@ -999,6 +1000,7 @@ func TestRunACPLoop_CostBoundUsesOpenAIWireAllowance(t *testing.T) {
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
 	cfg.Models.DefaultProvider = "openai"
+	pricePinnedOpenAITestModel(cfg)
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1069,6 +1071,7 @@ func TestRunACPLoop_CostBoundFlushesOnlyAcceptedNoToolCandidateOnce(t *testing.T
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
 	cfg.Models.DefaultProvider = "openai"
+	pricePinnedOpenAITestModel(cfg)
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1120,7 +1123,11 @@ func TestRunACPLoop_CostBoundFlushesAcceptedToolCandidateOnce(t *testing.T) {
 	t.Parallel()
 
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		attempt := requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		if attempt == 1 {
@@ -1136,10 +1143,7 @@ func TestRunACPLoop_CostBoundFlushesAcceptedToolCandidateOnce(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	cfg := config.DefaultConfig()
-	cfg.Providers.OpenAI.Enabled = true
-	cfg.Providers.OpenAI.APIKey = "test-key"
-	cfg.Providers.OpenAI.BaseURL = server.URL
-	cfg.Models.DefaultProvider = "openai"
+	useContextSizedTestModel(cfg, server.URL)
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1245,7 +1249,7 @@ func TestRunACPLoop_CostBoundRejectsGoogleMaxTokensWithoutLeakingPartialAnswer(t
 
 	text, err := runACPLoopWithLimits(
 		context.Background(), cfg, mgr, conv, tool.NewEmptyRegistry(), nil, engine,
-		"google/gemini-2.0-flash", "", "session-google-truncated", nil,
+		"google/gemini-4-hydrogen", "", "session-google-truncated", nil,
 		func(string, ...interface{}) {}, collector.fn,
 		acpLoopLimits{MaxCostUSD: 0.25, MaxModelRequests: 1},
 	)
@@ -1283,6 +1287,7 @@ func TestRunACPLoop_CostBoundMissingUsageChargesReservation(t *testing.T) {
 			cfg.Providers.OpenAI.APIKey = "test-key"
 			cfg.Providers.OpenAI.BaseURL = server.URL
 			cfg.Models.DefaultProvider = "openai"
+			pricePinnedOpenAITestModel(cfg)
 			mgr, err := model.NewManager(cfg)
 			if err != nil {
 				t.Fatalf("NewManager: %v", err)
@@ -1333,6 +1338,7 @@ func TestRunACPLoop_CostBoundDoesNotLeakOverCeilingResponse(t *testing.T) {
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
 	cfg.Models.DefaultProvider = "openai"
+	pricePinnedOpenAITestModel(cfg)
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1387,6 +1393,7 @@ func TestRunACPLoop_CostBoundRejectsTruncatedReservedFinalization(t *testing.T) 
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
 	cfg.Models.DefaultProvider = "openai"
+	pricePinnedOpenAITestModel(cfg)
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -1417,4 +1424,31 @@ func TestRunACPLoop_CostBoundRejectsTruncatedReservedFinalization(t *testing.T) 
 	if got := strings.Join(collector.messageChunks(), ""); strings.Contains(got, "partial final synthesis") {
 		t.Fatalf("truncated final synthesis leaked to ACP client: %q", got)
 	}
+}
+
+// pricePinnedOpenAITestModel configures gpt-4o, which the native OpenAI
+// catalog no longer lists, as an operator-priced model so cost-bounded
+// requests admit it and still go to /chat/completions.
+func pricePinnedOpenAITestModel(cfg *config.Config) {
+	cfg.Providers.OpenAI.Models = []string{"gpt-4o"}
+	cfg.Providers.OpenAI.Pricing = map[string]config.ModelPricingOverride{"gpt-4o": {InputPerMillion: 5, OutputPerMillion: 15}}
+}
+
+// useContextSizedTestModel serves gpt-4o from an OpenAI-compatible endpoint
+// with a declared 128K context window and price, because the native OpenAI
+// catalog no longer lists it and configured native models carry no context
+// length. The endpoint answers GET /models with 404 so the provider uses the
+// configured model list.
+func useContextSizedTestModel(cfg *config.Config, baseURL string) {
+	cfg.Providers.OpenAI.Enabled = false
+	cfg.Providers.OpenAICompatible = config.OpenAICompatibleConfig{
+		Enabled:             true,
+		APIKey:              "test-key",
+		BaseURL:             baseURL,
+		Models:              []string{"gpt-4o"},
+		SupportedParameters: map[string][]string{"gpt-4o": {"tools"}},
+		ContextLengths:      map[string]int{"gpt-4o": 128000},
+		Pricing:             map[string]config.ModelPricingOverride{"gpt-4o": {InputPerMillion: 5, OutputPerMillion: 15}},
+	}
+	cfg.Models.DefaultProvider = "openai_compatible"
 }

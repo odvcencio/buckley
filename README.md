@@ -36,7 +36,7 @@ Agents working with Buckley should use the [using-buckley](https://github.com/od
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.9.0
+go install m31labs.dev/buckley/cmd/buckley@v0.10.0
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```
@@ -96,7 +96,7 @@ buckley review-pr 123
 buckley buckbot repo
 buckley hunt
 buckley dream
-buckley experiment run "compare-routing" -m z-ai/glm-5.2 -m moonshotai/kimi-k2.7-code -p "Implement feature X"
+buckley experiment run "compare-routing" -m z-ai/glm-5.4 -m moonshotai/kimi-k3.1-pro -p "Implement feature X"
 ```
 
 `buckley buckbot` is the general-purpose name for Buckley's review agent: use it for a local review, `buckley buckbot repo` for a repository-wide advisory assessment, or `buckley buckbot pr <PR> --post` for an explicitly posted GitHub review. Buckbot has no automatic dollar cap by default, so any configured model can complete a review at its normal depth; use `--budget <USD>` only when a specific run needs a spend ceiling. `buckley review` examines one immutable snapshot of the selected local scope. With unstaged review enabled, worktree and changes reviews automatically include safe non-ignored untracked text files; ignored, secret-like, binary, symlinked, instruction, and otherwise unsafe paths remain excluded and are disclosed in the boundary inventory. Use `--include-untracked path/to/new.go` to provide an explicit safe allowlist when needed. Native Codex verification receives a self-contained copy of only the captured commit plus patch; its JSONL command events must prove successful, classifiable build and test runs that cover the changed source paths. Use `--model codex/auto` to select Luna with xhigh reasoning for focused changes, Terra with medium reasoning for standard changes, and Sol with medium reasoning for broad or project reviews. An exact model override remains fixed. API-model inspection tools are rooted to an independently materialized snapshot. When bubblewrap is available, they also receive audited read-only `exec_program` composition with no network or live-workspace mount; deterministic build/test/check verification remains separately sealed. `buckley review-pr` adds the remote PR diff, CI state, submitted reviews, and unresolved inline feedback; run it from a checkout whose `HEAD` is the PR head so verification is pinned to the same revision. API approvals require actual successful verification tool calls—not prose claiming PASS—and build/test evidence must use one applicable toolchain and cover every changed source package. Branch and PR approvals require passing verification, complete evidence, an explicit disposition for every supplied feedback ID, and an independent approval-critic pass. `buckley review -project` is an advisory architecture assessment and cannot issue an approval verdict. `buckley commit` and `buckley pr` use transparent tool-first workflows rather than opaque text-only prompting. In the TUI, fenced code blocks use Tree-sitter highlighting when the language grammar is available. Use `Shift+Enter` to add a line without sending and `Alt+C` to copy the latest code block. Conversation projection searches for the largest compacted history that fits the provider request budget.
@@ -155,9 +155,9 @@ Buckley supports separate planning, execution, and review models:
 
 ```yaml
 models:
-  planning: z-ai/glm-5.2
-  execution: z-ai/glm-5.2
-  review: moonshotai/kimi-k2.7-code
+  planning: z-ai/glm-5.4
+  execution: z-ai/glm-5.4
+  review: moonshotai/kimi-k3.1-pro
   reasoning: xhigh
 ```
 

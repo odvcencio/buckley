@@ -191,6 +191,11 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 		return nil, fmt.Errorf("exec_program: %w", err)
 	}
 	source, _ := params["source"].(string)
+	if source == "" {
+		// Models often name the program "code"; accept it rather than fail
+		// the call.
+		source, _ = params["code"].(string)
+	}
 	language, _ := params["language"].(string)
 	language = strings.ToLower(strings.TrimSpace(language))
 

@@ -180,7 +180,12 @@ func normalizeModelForProvider(modelID, providerID string) string {
 
 	prefix := providerID + "/"
 	if strings.HasPrefix(modelID, prefix) {
-		return strings.TrimPrefix(modelID, prefix)
+		modelID = strings.TrimPrefix(modelID, prefix)
+	}
+	if strings.EqualFold(providerID, "anthropic") && strings.HasPrefix(modelID, "claude-") {
+		// OpenRouter writes versions with dots (claude-opus-5.5); the
+		// Messages API names the same model with hyphens.
+		modelID = strings.ReplaceAll(modelID, ".", "-")
 	}
 	return modelID
 }

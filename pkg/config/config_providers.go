@@ -103,13 +103,21 @@ func (c *Config) replaceModelIfDefault(field *string, fallback string) {
 	}
 }
 
+// openRouterDefaultModels are the current and former built-in OpenRouter
+// defaults. A config still holding one follows the selected provider's
+// defaults instead.
+var openRouterDefaultModels = map[string]bool{
+	defaultOpenRouterChatModel:    true,
+	defaultOpenRouterUtilityModel: true,
+	"z-ai/glm-5.2":                true,
+	"qwen/qwen3.6-flash":          true,
+	"qwen/qwen3.7-plus":           true,
+	"qwen/qwen3.6-max-preview":    true,
+	"moonshotai/kimi-k2.5":        true,
+}
+
 func isOpenRouterDefaultModel(modelID string) bool {
-	switch strings.TrimSpace(modelID) {
-	case defaultOpenRouterChatModel, defaultOpenRouterUtilityModel, defaultOpenRouterCommitModel, legacyOpenRouterCommitModel, legacyOpenRouterChatModel, legacyOpenRouterModel:
-		return true
-	default:
-		return false
-	}
+	return openRouterDefaultModels[strings.TrimSpace(modelID)]
 }
 
 func (c *Config) applyProviderModelDefaults(providerID string) {

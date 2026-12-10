@@ -252,14 +252,12 @@ func DefaultReviewBehaviorForModel(modelID string) *ReviewBehavior {
 
 func isQwenReviewModel(modelID string) bool {
 	modelID = strings.ToLower(strings.TrimSpace(modelID))
-	return modelID == "qwen/qwen3.7-plus" ||
-		strings.HasSuffix(modelID, "/qwen3.7-plus") ||
-		modelID == "qwen/qwen3.7-flash" ||
-		strings.HasSuffix(modelID, "/qwen3.7-flash") ||
-		modelID == "qwen/qwen3.8-flash" ||
-		strings.HasSuffix(modelID, "/qwen3.8-flash") ||
-		modelID == "qwen/qwen3.8-max" ||
-		strings.HasSuffix(modelID, "/qwen3.8-max")
+	for _, name := range []string{"qwen3.7-plus", "qwen3.7-flash", "qwen3.8-flash", "qwen3.8-max", "qwen4-max"} {
+		if modelID == "qwen/"+name || strings.HasSuffix(modelID, "/"+name) {
+			return true
+		}
+	}
+	return false
 }
 
 func isDeepSeekV4ProReviewModel(modelID string) bool {

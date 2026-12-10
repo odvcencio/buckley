@@ -20,7 +20,7 @@ func SplitReasoningSuffix(modelID string) (string, string) {
 		return "", ""
 	}
 	lower := strings.ToLower(modelID)
-	if !strings.Contains(lower, "gpt-5") && !strings.HasPrefix(lower, "qwen/qwen3.7-plus-") {
+	if !IsOpenAIReasoningModel(lower) && !strings.HasPrefix(lower, "qwen/qwen3.7-plus-") {
 		return modelID, ""
 	}
 	for _, candidate := range reasoningSuffixes {
@@ -108,10 +108,30 @@ func (c *Config) usesOpenAIReasoningProvider() bool {
 		c.Models.Utility.Compaction,
 		c.Models.Utility.TodoPlan,
 	} {
-		modelID = strings.ToLower(strings.TrimSpace(modelID))
-		if strings.HasPrefix(modelID, "openai/gpt-5") || strings.HasPrefix(modelID, "gpt-5") {
+		if IsOpenAIReasoningModel(modelID) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsOpenAIReasoningModel reports whether modelID names a GPT-5 or later
+// model, bare or qualified with openai/ or codex/.
+func IsOpenAIReasoningModel(modelID string) bool {
+	name := strings.ToLower(strings.TrimSpace(modelID))
+	for _, prefix := range []string{"openai/", "codex/"} {
+		name = strings.TrimPrefix(name, prefix)
+	}
+	version, ok := strings.CutPrefix(name, "gpt-")
+	if !ok || version == "" || version[0] < '0' || version[0] > '9' {
+		return false
+	}
+	major := 0
+	for _, r := range version {
+		if r < '0' || r > '9' {
+			break
+		}
+		major = major*10 + int(r-'0')
+	}
+	return major >= 5
 }

@@ -134,14 +134,14 @@ func TestRuntimeExecuteRetainsParallelBatchSiblingResultsOnCoordinatorError(t *t
 				}))
 				return
 			}
-			http.Error(w, "terminal coordinator transport error", http.StatusBadGateway)
+			http.Error(w, "terminal coordinator transport error", http.StatusBadRequest)
 			return
 		}
 		if strings.Contains(body, "coordinator–worker runtime") {
 			mu.Lock()
 			coordinatorRequests++
 			mu.Unlock()
-			http.Error(w, "terminal coordinator transport error", http.StatusBadGateway)
+			http.Error(w, "terminal coordinator transport error", http.StatusBadRequest)
 			return
 		}
 
@@ -357,15 +357,20 @@ func clearTestTierCostCaps(cfg *Config) {
 	preferChatCompletionsTiers(cfg)
 }
 
-// preferChatCompletionsTiers routes every tier to a Chat Completions model.
-// The fixtures answer in the Chat Completions shape, and the OpenAI catalog
-// also lists GPT-6 models, whose tool requests go to the Responses API.
+// preferChatCompletionsTiers routes every tier to the Chat Completions model
+// configured by newCoordinatorTestManager. The fixtures answer in the Chat
+// Completions shape, and the OpenAI catalog also lists GPT-6 models, whose
+// tool requests go to the Responses API. A configured catalog model carries
+// no context length or reasoning metadata, so the tier constraints that read
+// them are cleared.
 func preferChatCompletionsTiers(cfg *Config) {
 	if cfg.Tiers == nil {
 		cfg.Tiers = DefaultTiers()
 	}
 	for weight, tier := range cfg.Tiers {
-		tier.Models = append([]string{"openai/gpt-4o", "openai/gpt-5.5"}, tier.Models...)
+		tier.Models = append([]string{coordinatorTestModel}, tier.Models...)
+		tier.MinContextWindow = 0
+		tier.Requires = nil
 		cfg.Tiers[weight] = tier
 	}
 }

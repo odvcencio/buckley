@@ -630,7 +630,10 @@ func (p *OpenAICompatibleProvider) compatiblePayload(req ChatRequest) any {
 	req.Reasoning = NormalizeReasoningConfig(req.Reasoning)
 	reasoningEffort := ""
 	if req.Reasoning != nil && p.supportsParameter(req.Model, "reasoning_effort") {
-		if req.Reasoning.MaxTokens == 0 && req.Reasoning.Exclude == nil && (req.Reasoning.Enabled == nil || *req.Reasoning.Enabled) {
+		// Exclude false asks for visible reasoning, which reasoning_effort
+		// does not prevent.
+		excluded := req.Reasoning.Exclude != nil && *req.Reasoning.Exclude
+		if req.Reasoning.MaxTokens == 0 && !excluded && (req.Reasoning.Enabled == nil || *req.Reasoning.Enabled) {
 			reasoningEffort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
 			if reasoningEffort != "" {
 				req.Reasoning = nil

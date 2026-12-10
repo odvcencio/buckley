@@ -909,6 +909,7 @@ func printHelp() {
 	fmt.Println("  resume <session-id>              Resume a previous session")
 	fmt.Println("  session export <session-id>      Export a session transcript (--format json|markdown)")
 	fmt.Println("  models refresh [--dry-run]       Merge models.dev capability/pricing metadata into the catalog cache")
+	fmt.Println("  image [-o out.png] <prompt>      Generate or edit an image with Nano Banana 3 (Gemini API)")
 	fmt.Println()
 	fmt.Println("FLAGS:")
 	fmt.Println("  -p <prompt>                      Run prompt in one-shot mode")
@@ -919,7 +920,7 @@ func printHelp() {
 	fmt.Println("  --plain                          Use plain scrollback mode")
 	fmt.Println("  --code-mode                      Offer audited exec_program for batched repository analysis (requires bubblewrap)")
 	fmt.Println("  --agent <path>                   Load a buckley.agent/v1 runtime profile for this session")
-	fmt.Println("  -m, --model <id>                 Use model for this chat session (for example codex/gpt-5.4-mini)")
+	fmt.Println("  -m, --model <id>                 Use model for this chat session (for example codex/gpt-6.2-sol)")
 	fmt.Println("  --persist                       Continue one-shot mutation work until complete or blocked")
 	fmt.Println("  --task-intent <intent>           One-shot result contract: unknown, read_only, or mutation")
 	fmt.Println("  --tools <names>                  Limit one-shot model tools (comma-separated, repeatable)")
@@ -985,7 +986,7 @@ func printHelp() {
 	fmt.Println("CONFIGURATION:")
 	fmt.Println("  User config:    ~/.buckley/config.yaml")
 	fmt.Println("  Project config: ./.buckley/config.yaml")
-	fmt.Println("  Codex chat:     set models.execution: codex/gpt-5.4 and models.reasoning: xhigh")
+	fmt.Println("  Codex chat:     set models.execution: codex/gpt-6.2-sol and models.reasoning: xhigh")
 	fmt.Println("  Agy chat:       set models.execution: agy/gemini-4-neon-high and models.reasoning: high")
 	fmt.Println("  Run 'buckley config check' to validate your setup")
 	fmt.Println()
@@ -1636,6 +1637,8 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runSessionCommand, args[1:])
 	case "models":
 		return true, runCommand(runModelsCommand, args[1:])
+	case "image":
+		return true, runCommand(runImageCommand, args[1:])
 	case "agent-server":
 		return true, runCommand(runAgentServerCommand, args[1:])
 	case "lsp":
@@ -2091,7 +2094,7 @@ func applyStartupModelOverride(cfg *config.Config, modelID string) {
 		if cfg.Models.Review == "" || cfg.Models.Review == config.DefaultReviewModel {
 			cfg.Models.Review = modelID
 		}
-	} else if strings.HasPrefix(modelID, "openai/gpt-5") || strings.HasPrefix(modelID, "gpt-5") {
+	} else if config.IsOpenAIReasoningModel(modelID) {
 		if strings.TrimSpace(cfg.Models.Reasoning) == "" {
 			cfg.Models.Reasoning = "xhigh"
 		}

@@ -155,7 +155,7 @@ func TestRunToolLoopContinuationDoesNotStream(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_1",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[{
 				"id":"msg_1",
@@ -186,7 +186,7 @@ func TestRunToolLoopContinuationDoesNotStream(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-5.4")
+	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-6.2-sol")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
