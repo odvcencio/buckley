@@ -163,6 +163,7 @@ type startupOptions struct {
 	maxElapsed      time.Duration
 	maxOutputTokens int
 	budgetUSD       float64
+	budgetTokens    config.TokenBudget
 	taskIntent      agentloop.TaskIntent
 	taskIntentSet   bool
 	persist         bool
@@ -349,7 +350,7 @@ func main() {
 		ReadRoots:     opts.readRoots,
 		ContextFiles:  opts.contextFiles,
 		AllowShell:    opts.allowShell,
-		Caps:          oneShotCaps{MaxToolCalls: opts.maxToolCalls, MaxElapsed: opts.maxElapsed, MaxOutputTokens: opts.maxOutputTokens, BudgetUSD: opts.budgetUSD, Set: opts.capFlags},
+		Caps:          oneShotCaps{MaxToolCalls: opts.maxToolCalls, MaxElapsed: opts.maxElapsed, MaxOutputTokens: opts.maxOutputTokens, BudgetUSD: opts.budgetUSD, BudgetTokens: opts.budgetTokens, Set: opts.capFlags},
 		CodeMode:      opts.codeMode,
 		Limits:        acpLoopLimits{TaskIntent: opts.taskIntent, Persist: opts.persist},
 	}
@@ -935,6 +936,7 @@ func printHelp() {
 	fmt.Println("  --max-elapsed <duration>         Cap one-shot wall time, e.g. 90m (default: no cap)")
 	fmt.Println("  --max-output-tokens <n>          Cap tokens per model response (default: no cap)")
 	fmt.Println("  --budget <usd>                   Cap one-shot model spend (default: no cap)")
+	fmt.Println("  --budget-tokens <in>:<out>       Cap spend as a token allowance priced for the model, e.g. 2M:200k")
 	fmt.Println("  --read-root <path>               Let read-only tools read this directory or file (repeatable; also tools.read_roots)")
 	fmt.Println("                                   Approval rules and required protocol tools still apply")
 	fmt.Println("  --context-file <path>            Put a file before the one-shot question, in the order given (repeatable)")
@@ -1867,7 +1869,7 @@ func (s *startupFlagState) consumeStartupFlag(opts *startupOptions, arg string, 
 			return false, nil
 		}
 		opts.allowShell = true
-	case "--max-tool-calls", "--max-elapsed", "--max-output-tokens", "--budget":
+	case "--max-tool-calls", "--max-elapsed", "--max-output-tokens", "--budget", "--budget-tokens":
 		if !beforeCommand {
 			return false, nil
 		}
@@ -1916,7 +1918,7 @@ func (s *startupFlagState) consumeStartupValueFlag(opts *startupOptions, arg str
 		s.agentFlagSeen = true
 		return true, nil
 	}
-	for _, name := range []string{"--max-tool-calls", "--max-elapsed", "--max-output-tokens", "--budget"} {
+	for _, name := range []string{"--max-tool-calls", "--max-elapsed", "--max-output-tokens", "--budget", "--budget-tokens"} {
 		if strings.HasPrefix(arg, name+"=") && beforeCommand {
 			return true, opts.setCap(name, strings.TrimPrefix(arg, name+"="))
 		}
@@ -2025,6 +2027,12 @@ func (opts *startupOptions) setCap(flagName, raw string) error {
 			return fmt.Errorf("--budget needs a dollar amount of at least 0 (0 means no cap), got %q", raw)
 		}
 		opts.budgetUSD = v
+	case "--budget-tokens":
+		budget, err := config.ParseTokenBudget(raw)
+		if err != nil {
+			return fmt.Errorf("--budget-tokens: %w", err)
+		}
+		opts.budgetTokens = budget
 	}
 	if opts.capFlags == nil {
 		opts.capFlags = make(map[string]bool)

@@ -44,6 +44,7 @@ type reviewPRCommandOptions struct {
 	prRef                string
 	imagePaths           []string
 	budgetUSD            float64
+	budgetTokens         config.TokenBudget
 	noBudget             bool
 	maxTurns             int
 	maxToolCalls         int
@@ -71,6 +72,15 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	timeout := fs.Duration("timeout", reviewTimeoutDefault(), "total review timeout")
 	outputFile := fs.String("output", "", "write review to file instead of stdout")
 	budgetUSD := fs.Float64("budget", 0, "maximum model spend in USD (0 = configured policy; defaults to uncapped)")
+	var budgetTokens config.TokenBudget
+	fs.Func("budget-tokens", "cap model spend as a token allowance <input>:<output>, such as 2M:200k, priced for the review model", func(value string) error {
+		parsed, err := config.ParseTokenBudget(value)
+		if err != nil {
+			return err
+		}
+		budgetTokens = parsed
+		return nil
+	})
 	noBudget := fs.Bool("no-budget", false, "ignore a configured review cost cap for this run")
 	maxTurns := fs.Int("max-turns", 0, "hard model turn limit per review pass (0 = adaptive)")
 	maxToolCalls := fs.Int("max-tool-calls", 0, "maximum inspection/verification tool calls per review pass (0 = unlimited)")
@@ -111,6 +121,9 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	if *noBudget && *budgetUSD > 0 {
 		return reviewPRCommandOptions{}, fmt.Errorf("--no-budget cannot be combined with --budget")
 	}
+	if *noBudget && !budgetTokens.IsZero() {
+		return reviewPRCommandOptions{}, fmt.Errorf("--no-budget cannot be combined with --budget-tokens")
+	}
 	depthWasSet := false
 	fs.Visit(func(flag *flag.Flag) {
 		if flag.Name == "depth" {
@@ -146,6 +159,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		prRef:                fs.Arg(0),
 		imagePaths:           imagePaths,
 		budgetUSD:            *budgetUSD,
+		budgetTokens:         budgetTokens,
 		noBudget:             *noBudget,
 		maxTurns:             *maxTurns,
 		maxToolCalls:         *maxToolCalls,
@@ -326,7 +340,11 @@ func runReviewPRCommand(args []string) (returnErr error) {
 		termOut.Dim("Review depth: %s", reviewDepthLabel(opts.depth))
 	}
 
-	policy := runtime.policy.withOverrides(automatedReviewOptions{
+	basePolicy, explicitBudgetUSD, err := withReviewTokenBudgets(runtime.policy, runtime.mgr, runtime.modelID, cfg.Buckbot.PerReviewBudgetTokens, opts.budgetTokens, opts.budgetUSD, opts.noBudget, os.Stderr)
+	if err != nil {
+		return err
+	}
+	policy := basePolicy.withOverrides(automatedReviewOptions{
 		imageParts:                 imageParts,
 		maxIterations:              opts.maxTurns,
 		maxIterationsExplicit:      opts.maxTurns > 0,
@@ -338,7 +356,7 @@ func runReviewPRCommand(args []string) (returnErr error) {
 		requireVerification:        opts.requireVerification,
 		executeVerification:        opts.runVerification,
 		maxSupportingContextTokens: opts.maxSupportingContext,
-		maxCostUSD:                 opts.budgetUSD,
+		maxCostUSD:                 explicitBudgetUSD,
 		clearCostBudget:            opts.noBudget,
 		forceSinglePass:            opts.forceSinglePass,
 		forceShards:                opts.forceShards,

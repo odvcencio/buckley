@@ -97,6 +97,10 @@ var mergeStrategies = map[string]mergeStrategy{
 	// Treated as one atomic unit when present, not merged field-by-field.
 	"batch.job_template.resources": mergeWholeValueIfPresent,
 
+	// A token allowance may be a mapping or a string, so it merges whole.
+	"oneshot.budget_tokens":            mergeWholeValueIfPresent,
+	"buckbot.per_review_budget_tokens": mergeWholeValueIfPresent,
+
 	// The one pointer-target field whose nested slice the pre-reflection
 	// merger explicitly normalized to non-nil; every other pointer/map/
 	// slice-nested-in-a-clone field preserves nil-ness (see deepClone).

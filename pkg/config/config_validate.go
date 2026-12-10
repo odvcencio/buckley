@@ -84,6 +84,9 @@ func validateExecutionModes(c *Config) error {
 	if c.Oneshot.MaxToolCalls < 0 || c.Oneshot.MaxElapsed < 0 || c.Oneshot.MaxOutputTokens < 0 || c.Oneshot.BudgetUSD < 0 {
 		return fmt.Errorf("oneshot caps must be zero (no cap) or positive")
 	}
+	if err := c.Oneshot.BudgetTokens.Validate(); err != nil {
+		return fmt.Errorf("oneshot.budget_tokens: %w", err)
+	}
 	validBackends := map[string]bool{
 		DurableBackendLocal: true,
 		DurableBackendDapr:  true,
@@ -375,6 +378,9 @@ func validateAgentCostLimits(c *Config) error {
 		if limit.value < 0 || math.IsNaN(limit.value) || math.IsInf(limit.value, 0) {
 			return fmt.Errorf("%s must be finite and non-negative", limit.name)
 		}
+	}
+	if err := c.Buckbot.PerReviewBudgetTokens.Validate(); err != nil {
+		return fmt.Errorf("buckbot.per_review_budget_tokens: %w", err)
 	}
 	return nil
 }

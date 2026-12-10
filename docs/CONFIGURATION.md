@@ -351,15 +351,26 @@ oneshot:
   max_elapsed: 0s        # for example 90m
   max_output_tokens: 0
   budget_usd: 0
+  budget_tokens: 2M:200k # optional token allowance, priced for the run's model; unset means none
 ```
 
 The cap keys match the one-shot flags `--max-tool-calls`, `--max-elapsed`,
-`--max-output-tokens` and `--budget`; a flag overrides its key. Nothing is capped by
+`--max-output-tokens`, `--budget` and `--budget-tokens`; a flag overrides its key. Nothing is capped by
 default, including read-only intent and the durable goal engine. The distant
 `agent_controller.emergency_fuse` (500 model requests, 2,000 tool executions, 6 hours)
 still bounds runaway runs; raise or zero it to remove that bound. The model stream's
 first-content wait is `providers.openai_compatible.stream_first_content_timeout`,
 which is off (0) by default, so slow-thinking models are not cut off.
+
+A token allowance (`--budget-tokens <input>:<output>` or `oneshot.budget_tokens`)
+caps spend relative to the model's price. Each part is a number with an optional `k`
+or `m` suffix, such as `2M:200k` or `1.5m:250k`; in YAML you can also write
+`{input: 2000000, output: 200000}`. Buckley prices the allowance at the model's full
+prompt and completion rates per million tokens (no cache discount), prints the
+result once on stderr, and uses it as the dollar cap. `2M:200k` is $12.00 on a
+$4/$20 model and $0.30 on a $0.10/$0.50 model. If the model has no known price,
+Buckley stops and asks for `--budget`. When a dollar cap and a token allowance both
+apply, the smaller dollar amount wins.
 
 `data_policy` controls whether `buckley commit` and `buckley pr` (the one-shot
 `api` backend) attach OpenRouter privacy fields or enforce the durable-goal
@@ -473,13 +484,21 @@ Set `per_review_budget_usd` to a positive amount only when a project
 deliberately needs a cap. A caller can set `--budget <USD>` for one capped
 review or `--no-budget` to bypass an existing configured per-review cap.
 
+To cap by tokens instead, set `per_review_budget_tokens` (for example `2M:200k`, or
+`{input: 2000000, output: 200000}`) or pass `-budget-tokens 2M:200k`. Buckley prices
+the allowance for the review model's per-million-token rates and reports the result
+on stderr. With `per_review_budget_usd` also set, the smaller dollar amount applies.
+`-budget-tokens` cannot be combined with `--no-budget`, and a model with no known
+price is an error.
+
 When a per-review cap is set, it grows with the size of the review:
 `budget = per_review_budget_usd + budget_per_kloc_usd * (changed lines / 1000)`,
 clamped to `max_review_budget_usd` when that is above zero. Changed lines come
 from the prioritized diff, so generated, minified and binary files (including
 files matched by `generated_globs` or marked `linguist-generated` or `-diff` in
 `.gitattributes`) add nothing. With `per_review_budget_usd: 0` a review stays
-uncapped, and a base cap above the ceiling is kept. `--budget` and `--no-budget`
+uncapped, and a base cap above the ceiling is kept. A configured token allowance
+is a base cap and scales the same way. `--budget`, `-budget-tokens` and `--no-budget`
 are never rescaled.
 
 ### Verification evidence
