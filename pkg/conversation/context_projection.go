@@ -60,12 +60,13 @@ func ProjectModelMessagesForRequestPinned(messages []model.Message, req model.Ch
 	fullReq := req
 	fullReq.Messages = messages
 	originalEstimate := model.EstimateRequestTokens(fullReq)
+	originalBytes := modelMessagesBytes(messages)
 	stats := ContextProjectionStats{
 		ContextWindow:      contextWindow,
 		OriginalTokens:     originalEstimate.Total,
 		ProjectedTokens:    originalEstimate.Total,
-		OriginalBytes:      modelMessagesBytes(messages),
-		ProjectedBytes:     modelMessagesBytes(messages),
+		OriginalBytes:      originalBytes,
+		ProjectedBytes:     originalBytes,
 		MessagesBefore:     len(messages),
 		MessagesAfter:      len(messages),
 		Emergency:          scale < 0.999,
@@ -90,7 +91,8 @@ func ProjectModelMessagesForRequestPinned(messages []model.Message, req model.Ch
 
 	opts := adaptiveContextOptions(contextWindow, messageBudget, scale)
 	opts.PinnedFromIndex = pinnedFromIndex
-	projected := packProjectionToRequestBudget(messages, req, requestBudget, opts)
+	requestOverhead := originalEstimate.Tools + originalEstimate.Fixed
+	projected := packProjectionToRequestBudget(messages, requestBudget, requestOverhead, opts)
 	return finishProjectionStats(messages, projected, req, stats)
 }
 
@@ -98,9 +100,9 @@ func ProjectModelMessagesForRequestPinned(messages []model.Message, req model.Ch
 // exact request-token estimate fits. The old fixed 30% shrink loop could leave
 // sizeable usable context empty after a successful retry. Searching the
 // monotonic byte budget keeps as much durable evidence as the request allows.
-func packProjectionToRequestBudget(messages []model.Message, req model.ChatRequest, requestBudget int, opts EfficientContextOptions) []model.Message {
+func packProjectionToRequestBudget(messages []model.Message, requestBudget, requestOverhead int, opts EfficientContextOptions) []model.Message {
 	projected := CompactModelMessages(messages, opts)
-	if projectionFitsRequestBudget(projected, req, requestBudget) {
+	if projectionFitsRequestBudget(projected, requestBudget, requestOverhead) {
 		return projected
 	}
 	// Only MaxBytes changes during the search. Prepare the history once and
@@ -120,7 +122,7 @@ func packProjectionToRequestBudget(messages []model.Message, req model.ChatReque
 		candidateOpts := opts
 		candidateOpts.MaxBytes = mid
 		candidate := compactToBudget(cloneProjectionMessages(prepared), candidateOpts, protectedExchanges, rootTaskIndex)
-		if projectionFitsRequestBudget(candidate, req, requestBudget) {
+		if projectionFitsRequestBudget(candidate, requestBudget, requestOverhead) {
 			best = candidate
 			low = mid + 1
 			continue
@@ -137,7 +139,7 @@ func packProjectionToRequestBudget(messages []model.Message, req model.ChatReque
 	opts.MaxBytes = minimumBytes
 	for attempt := 0; attempt < 5; attempt++ {
 		projected = CompactModelMessages(messages, opts)
-		if projectionFitsRequestBudget(projected, req, requestBudget) {
+		if projectionFitsRequestBudget(projected, requestBudget, requestOverhead) {
 			break
 		}
 		opts.RecentMessages = maxProjectionInt(8, opts.RecentMessages*3/4)
@@ -149,10 +151,9 @@ func packProjectionToRequestBudget(messages []model.Message, req model.ChatReque
 	return projected
 }
 
-func projectionFitsRequestBudget(messages []model.Message, req model.ChatRequest, requestBudget int) bool {
-	projectedReq := req
-	projectedReq.Messages = messages
-	return model.EstimateRequestTokens(projectedReq).Total <= requestBudget
+func projectionFitsRequestBudget(messages []model.Message, requestBudget, requestOverhead int) bool {
+	messageTokens := model.EstimateRequestTokens(model.ChatRequest{Messages: messages}).Messages
+	return messageTokens+requestOverhead <= requestBudget
 }
 
 // projectionTokenBudget derives the request overhead (everything but message

@@ -477,3 +477,18 @@ func TestRunConsultation_WaitStatesAndReportFormatting(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatConsultationAdvisory_PrefersCapturedAnswer(t *testing.T) {
+	answer := "The delimiter is missing."
+	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunCompleted, Result: agentcoord.Result{
+		Summary: "runner diagnostic\n" + answer,
+		Answer:  &answer,
+	}}
+	advisory := formatConsultationAdvisory("google/model", run)
+	if !strings.Contains(advisory, answer) || strings.Contains(advisory, "runner diagnostic") {
+		t.Fatalf("advisory = %q", advisory)
+	}
+	if report := formatConsultationReport("google/model", run); !strings.Contains(report, run.Result.Summary) {
+		t.Fatalf("full report = %q", report)
+	}
+}

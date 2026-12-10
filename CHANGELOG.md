@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-10
+
+### Added
+- Add token allowances for one-shot runs and PR review with `--budget-tokens INPUT:OUTPUT`, priced per model. (#491)
+
+### Changed
+- Retry Google Gemini HTTP 503 responses starting at five seconds with exponential backoff and jitter and honor `Retry-After`. (#493)
+- Accept provider-qualified model IDs in the TUI, use minimal reasoning when reasoning is set to off for the always-reasoning Muse Ember 1.1 OpenRouter route, and make slash-command help easier to read.
+- Put the child answer in the parent chat for consultation advice and retain the full report through status and evidence.
+- Reuse fixed request estimates across repeated packing passes in context projection.
+
 ## [0.11.1] - 2026-12-10
 
 ### Changed
@@ -774,7 +785,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.1...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.2...HEAD
+[0.11.2]: https://github.com/odvcencio/buckley/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/odvcencio/buckley/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/odvcencio/buckley/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/odvcencio/buckley/compare/v0.9.0...v0.10.0

@@ -193,3 +193,27 @@ func TestProjectionTokenBudget_OverheadMatchesNilMessagesProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestProjectionFitsRequestBudget_MatchesFullEstimate(t *testing.T) {
+	req := model.ChatRequest{
+		Model: "test/reasoning", MaxTokens: 512,
+		Messages: []model.Message{{Role: "user", Content: strings.Repeat("Original context <>&\n", 128)}},
+		Tools: []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name": "read_file", "description": strings.Repeat("Read an evidence file.\n", 128),
+			},
+		}},
+		Reasoning: &model.ReasoningConfig{Effort: "low"},
+	}
+	estimate := model.EstimateRequestTokens(req)
+	overhead := estimate.Tools + estimate.Fixed
+	req.Messages = []model.Message{{Role: "user", Content: "Retained context <>&"}}
+	fullEstimate := model.EstimateRequestTokens(req).Total
+	if !projectionFitsRequestBudget(req.Messages, fullEstimate, overhead) {
+		t.Fatal("projection should fit at the full request estimate")
+	}
+	if projectionFitsRequestBudget(req.Messages, fullEstimate-1, overhead) {
+		t.Fatal("projection should not fit below the full request estimate")
+	}
+}

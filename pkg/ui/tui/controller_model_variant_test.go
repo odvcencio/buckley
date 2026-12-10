@@ -1,13 +1,71 @@
 package tui
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
+	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/fluffyui/backend/sim"
 )
+
+func TestModelControls_UsesTheSelectedProviderRoute(t *testing.T) {
+	const ember = "openrouter/meta/muse-ember-1.1:free"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"meta/muse-ember-1.1:free","context_length":4096,"supported_parameters":["reasoning","include_reasoning"]},
+			{"id":"test/other","context_length":4096,"supported_parameters":["reasoning"]}
+		]}`)
+	}))
+	t.Cleanup(server.Close)
+	ctrl, _ := newVariantTestController(t)
+	ctrl.cfg.Models.DefaultProvider = "openrouter"
+	ctrl.cfg.Models.Planning, ctrl.cfg.Models.Execution, ctrl.cfg.Models.Review = ember, ember, ember
+	ctrl.cfg.Providers.OpenRouter = config.ProviderSettings{Enabled: true, APIKey: "fixture", BaseURL: server.URL}
+	manager, err := model.NewManager(ctrl.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.modelMgr = manager
+
+	t.Run("qualified model selection", func(t *testing.T) {
+		ctrl.handleCommand("/model " + ember)
+		if ctrl.modelOverride != ember {
+			t.Fatalf("selected model = %q, want %q", ctrl.modelOverride, ember)
+		}
+		ctrl.handleCommand("/model openrouter/test/missing")
+		if ctrl.modelOverride != ember {
+			t.Fatalf("unknown model replaced %q with %q", ember, ctrl.modelOverride)
+		}
+	})
+	t.Run("mandatory reasoning floor", func(t *testing.T) {
+		ctrl.cfg.Models.Reasoning = "off"
+		sess := ctrl.sessions[0]
+		req, _ := ctrl.buildToolLoopRequest(sess, ember, false, nil)
+		if req.Reasoning == nil || req.Reasoning.Effort != "minimal" || req.Reasoning.Enabled != nil || req.Reasoning.Exclude != nil {
+			t.Fatalf("Ember reasoning = %+v, want minimal without disabling or excluding reasoning", req.Reasoning)
+		}
+		if req.IncludeReasoning == nil || !*req.IncludeReasoning {
+			t.Fatalf("Ember include_reasoning = %v, want true", req.IncludeReasoning)
+		}
+		req, _ = ctrl.buildToolLoopRequest(sess, "openrouter/test/other", false, nil)
+		if req.Reasoning == nil || req.Reasoning.Enabled == nil || *req.Reasoning.Enabled {
+			t.Fatalf("other model reasoning = %+v, want explicit off", req.Reasoning)
+		}
+	})
+}
 
 func newVariantTestController(t *testing.T) (*Controller, *WidgetApp) {
 	t.Helper()

@@ -191,6 +191,27 @@ func TestBuckleySubagentRunner_HighVolumeOutputUsesBoundedSpool(t *testing.T) {
 	}
 }
 
+func TestBuckleySubagentRunner_CapturesAnswerAndFullReport(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "child.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'runner diagnostic\\n' >&2\nprintf 'worker answer\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &buckleySubagentRunner{command: script, workDir: root}
+	capture, err := runner.RunCaptured(context.Background(), subagent.Request{Task: "answer briefly"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(capture.SpoolPath) })
+	if capture.Answer == nil || *capture.Answer != "worker answer\n" {
+		t.Fatalf("separate answer = %v", capture.Answer)
+	}
+	report, err := os.ReadFile(capture.SpoolPath)
+	if err != nil || !strings.Contains(string(report), "runner diagnostic\n") || !strings.Contains(string(report), "worker answer\n") {
+		t.Fatalf("spooled report = %q, err = %v", report, err)
+	}
+}
+
 func TestSubagentTool_SetDurabilityBuildsReplayableCoordinator(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "subagents.db")
 	evidenceStore, err := evidence.New(dbPath)

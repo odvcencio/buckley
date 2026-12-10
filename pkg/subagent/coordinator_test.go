@@ -984,6 +984,7 @@ func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing
 		t.Fatal(err)
 	}
 	const sentinel = "MIDDLE-FINDING-MUST-SURVIVE"
+	answer := "The finding is in the full report."
 	payload := strings.Repeat("a", 200*1024) + sentinel + strings.Repeat("z", 200*1024)
 	spoolPath := filepath.Join(root, "subagent-report.log")
 	if err := os.WriteFile(spoolPath, []byte(payload), 0o600); err != nil {
@@ -992,6 +993,7 @@ func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing
 	manager := NewManager(capturedRunnerFunc(func(context.Context, Request, func(int)) (CapturedOutput, error) {
 		return CapturedOutput{
 			Preview:       boundedOutput(payload),
+			Answer:        &answer,
 			SpoolPath:     spoolPath,
 			ObservedBytes: int64(len(payload)),
 			CapturedBytes: int64(len(payload)),
@@ -1020,6 +1022,14 @@ func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing
 	}
 	if strings.Contains(completed.Result.Summary, sentinel) {
 		t.Fatal("test sentinel unexpectedly fit in the bounded snapshot preview")
+	}
+	if completed.Result.Answer == nil || *completed.Result.Answer != answer {
+		t.Fatalf("live answer = %v", completed.Result.Answer)
+	}
+	recovered := NewCoordinator(nil, WithRunLedger(ledger), WithEvidence(evidenceStore))
+	stored, err := recovered.Status(context.Background(), run.ID)
+	if err != nil || stored.Result.Answer == nil || *stored.Result.Answer != answer {
+		t.Fatalf("stored answer = %v, err = %v", stored.Result.Answer, err)
 	}
 	found := false
 	for _, evidenceID := range completed.Result.EvidenceRefs {

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"m31labs.dev/buckley/internal/commandoutput"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/persona"
@@ -1146,7 +1147,8 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	if err != nil {
 		return subagent.CapturedOutput{}, err
 	}
-	cmd.Stdout = spool
+	answerCapture := commandoutput.NewCapture(4096)
+	cmd.Stdout = io.MultiWriter(spool, answerCapture)
 	cmd.Stderr = spool
 	if err := cmd.Start(); err != nil {
 		_ = spool.remove()
@@ -1166,6 +1168,8 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	close(stopRelay)
 	<-relayStopped
 	capture, captureErr := spool.finish()
+	answer := answerCapture.String()
+	capture.Answer = &answer
 	if captureErr != nil {
 		if runErr != nil {
 			return capture, fmt.Errorf("buckley subagent: %v; capture output: %w", runErr, captureErr)
