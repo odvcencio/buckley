@@ -117,9 +117,26 @@ func formatAccumulatedAgentEvidence(execution *AgentResult) string {
 		return ""
 	}
 	toolCalls := make([]AgentToolCall, 0, len(execution.ToolCalls))
+	type readEvidenceKey struct{ tool, arguments, output string }
+	var repeatedReads map[readEvidenceKey]struct{}
+	duplicateReads := 0
 	for _, call := range execution.ToolCalls {
 		if strings.HasPrefix(strings.TrimSpace(call.ID), "host-evidence-") {
 			continue
+		}
+		if call.Success {
+			switch call.Name {
+			case "read_file", "search_text", "list_directory":
+				key := readEvidenceKey{call.Name, call.Arguments, call.Result}
+				if _, seen := repeatedReads[key]; seen {
+					duplicateReads++
+					continue
+				}
+				if repeatedReads == nil {
+					repeatedReads = make(map[readEvidenceKey]struct{})
+				}
+				repeatedReads[key] = struct{}{}
+			}
 		}
 		toolCalls = append(toolCalls, call)
 	}
@@ -130,6 +147,9 @@ func formatAccumulatedAgentEvidence(execution *AgentResult) string {
 	var b strings.Builder
 	b.WriteString("## Durable Evidence From Earlier Attempts\n\n")
 	b.WriteString("These completed calls remain part of the current review execution. Preserve and use them during repair; do not report them as unavailable or discard them because the prior prose or schema was rejected.\n")
+	if duplicateReads > 0 {
+		fmt.Fprintf(&b, "%d repeated source reads returned identical results and share the same excerpts below.\n", duplicateReads)
+	}
 	appendAgentToolEvidence(&b, toolCalls)
 	for index, evidence := range execution.ExecutionEvidence {
 		fmt.Fprintf(&b, "\n- Native command %d: `%s`\n", index+1, boundedAgentEvidenceText(evidence.Command, 1200))

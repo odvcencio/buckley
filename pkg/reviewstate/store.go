@@ -271,8 +271,8 @@ func FindingFingerprint(path, category, title string) string {
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
-// SaveReview persists a ReviewRecord and its findings atomically.
-func (s *Store) SaveReview(ctx context.Context, rec ReviewRecord, findings []Finding) error {
+// SaveReview persists a review and its finding updates atomically.
+func (s *Store) SaveReview(ctx context.Context, rec ReviewRecord, findings []Finding, transitions ...FindingTransition) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("reviewstate: store is not initialized")
 	}
@@ -428,6 +428,20 @@ func (s *Store) SaveReview(ctx context.Context, rec ReviewRecord, findings []Fin
 		}
 	}
 
+	for _, transition := range transitions {
+		status, err := validateFindingStatus(transition.NewStatus)
+		if err != nil {
+			return fmt.Errorf("reviewstate: transition finding %q: %w", transition.FindingID, err)
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE review_findings
+			SET status = ?, resolved_in_sha = ?, updated_at = ?
+			WHERE id = ? AND repository = ? AND pr_number = ? AND status = ?`,
+			status, transition.ResolvedInSHA, formatTimestamp(rec.CreatedAt), transition.FindingID,
+			rec.Repository, rec.PRNumber, transition.OldStatus)
+		if err != nil {
+			return fmt.Errorf("reviewstate: transition finding %q: %w", transition.FindingID, err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("reviewstate: commit save review %q: %w", rec.ID, err)
 	}

@@ -157,9 +157,9 @@ func TestSetReasoningEffort_AppliesAndValidates(t *testing.T) {
 		wantMessage string
 	}{
 		{name: "sets level", start: "medium", args: []string{"HIGH"}, wantEffort: "high", wantHeader: "effort high", wantMessage: "set to high"},
-		{name: "rejects off", start: "medium", args: []string{"off"}, wantEffort: "medium", wantVariant: true, wantMessage: "Unknown effort"},
+		{name: "disables reasoning", start: "medium", args: []string{"off"}, wantEffort: "off", wantHeader: "effort off", wantMessage: "set to off"},
 		{name: "auto clears header", start: "high", args: []string{"auto"}, wantEffort: "auto", wantHeader: "", wantMessage: "set to auto"},
-		{name: "rejects unknown", start: "medium", args: []string{"turbo"}, wantEffort: "medium", wantVariant: true, wantMessage: "Unknown effort"},
+		{name: "rejects unknown", start: "medium", args: []string{"turbo"}, wantEffort: "medium", wantVariant: true, wantMessage: "invalid reasoning effort"},
 		{name: "shows current", start: "low", wantEffort: "low", wantVariant: true, wantMessage: "Reasoning effort: low"},
 	}
 	for _, tt := range tests {

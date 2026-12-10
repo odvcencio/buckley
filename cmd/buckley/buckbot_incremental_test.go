@@ -65,18 +65,12 @@ func TestBuckbotIncremental_OpenStoreAndLifecycle(t *testing.T) {
 	ctx := context.Background()
 
 	// Push 1: no prior review -> full review fallback.
-	scope1, prompt1, err := prepareIncrementalPRReview(ctx, store, repoDir, "acme/buckley", 42, sha1)
+	scope1, err := prepareIncrementalPRReview(ctx, store, repoDir, "acme/buckley", 42, "", sha1)
 	if err != nil {
 		t.Fatalf("prepareIncrementalPRReview push 1: %v", err)
 	}
-	if scope1.Incremental {
-		t.Fatalf("expected full review on first push")
-	}
-	if scope1.FallbackReason != reviewstate.FallbackNoPriorReview {
-		t.Fatalf("expected fallback %q, got %q", reviewstate.FallbackNoPriorReview, scope1.FallbackReason)
-	}
-	if prompt1 != "" {
-		t.Fatalf("expected empty incremental prompt on initial push, got %q", prompt1)
+	if scope1 != nil {
+		t.Fatalf("expected full review on first push, got %+v", scope1)
 	}
 
 	parsed1 := &commands.ParsedReview{
@@ -137,12 +131,12 @@ func TestBuckbotIncremental_OpenStoreAndLifecycle(t *testing.T) {
 	runGitCmd(t, repoDir, "commit", "-m", "fix auth check")
 	sha2 := runGitCmd(t, repoDir, "rev-parse", "HEAD")
 
-	scope2, prompt2, err := prepareIncrementalPRReview(ctx, store, repoDir, "acme/buckley", 42, sha2)
+	scope2, err := prepareIncrementalPRReview(ctx, store, repoDir, "acme/buckley", 42, "", sha2)
 	if err != nil {
 		t.Fatalf("prepareIncrementalPRReview push 2: %v", err)
 	}
-	if !scope2.Incremental {
-		t.Fatalf("expected incremental scope on push 2, fallback=%q", scope2.FallbackReason)
+	if scope2 == nil || !scope2.Incremental {
+		t.Fatalf("expected incremental scope on push 2, got %+v", scope2)
 	}
 	if len(scope2.TouchedOpenFindings) != 1 || scope2.TouchedOpenFindings[0].Path != "auth.go" {
 		t.Fatalf("expected 1 touched finding on auth.go, got %+v", scope2.TouchedOpenFindings)
@@ -150,8 +144,12 @@ func TestBuckbotIncremental_OpenStoreAndLifecycle(t *testing.T) {
 	if len(scope2.UntouchedOpenFindings) != 1 || scope2.UntouchedOpenFindings[0].Path != "cache.go" {
 		t.Fatalf("expected 1 untouched finding on cache.go, got %+v", scope2.UntouchedOpenFindings)
 	}
-	if !strings.Contains(prompt2, "rev-1:FINDING-001") || !strings.Contains(prompt2, "resolved") {
-		t.Fatalf("expected incremental prompt to request disposition for rev-1:FINDING-001:\n%s", prompt2)
+	prompt2 := appendPRReviewHistory("original PR prompt", scope2, []string{"auth.go"})
+	if !strings.Contains(prompt2, "rev-1:FINDING-001") || !strings.Contains(prompt2, "keep the required PR coverage") || strings.Contains(prompt2, "cache.go") || strings.Contains(prompt2, "```diff") {
+		t.Fatalf("expected bounded focus for the current shard:\n%s", prompt2)
+	}
+	if scope, err := prepareIncrementalPRReview(ctx, store, repoDir, "acme/buckley", 42, "changed-base", sha2); err != nil || scope != nil {
+		t.Fatalf("changed base yielded scope %+v, error %v", scope, err)
 	}
 
 	// Complete push 2: resolve FINDING-001, re-report FINDING-002 (should be suppressed as duplicate), add FINDING-003.

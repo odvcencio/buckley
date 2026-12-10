@@ -2,10 +2,38 @@ package builtin
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"m31labs.dev/buckley/pkg/evidence"
 )
+
+func TestShellCommandTool_RetainsOutputBeyondPreview(t *testing.T) {
+	store, err := evidence.New(filepath.Join(t.TempDir(), "shell.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	tool := &ShellCommandTool{}
+	tool.SetMaxOutputBytes(5)
+	ctx := evidence.WithCommandOutputScope(t.Context(), evidence.CommandOutputScope{Store: store, RunID: "test-run"})
+	result, err := tool.ExecuteWithContext(ctx, map[string]any{"command": "printf '1234567890'; printf 'abcdefghij' >&2; exit 2"})
+	if err != nil || result == nil || result.Success || result.Data["exit_code"] != 2 {
+		t.Fatalf("result = %+v, error = %v, want command exit 2", result, err)
+	}
+	for stream, want := range map[string]string{"stdout": "1234567890", "stderr": "abcdefghij"} {
+		id, _ := result.Data[stream+"_evidence_id"].(string)
+		got, err := store.Get(ctx, id)
+		if err != nil || string(got.InlineBody) != want || got.Metadata[evidence.MetaRunID] != "test-run" {
+			t.Fatalf("%s stored output = %+v, error = %v", stream, got, err)
+		}
+		if result.Data[stream] != want[:5] || result.Data[stream+"_omitted_bytes"] != int64(0) {
+			t.Fatalf("%s preview or capture counts = %+v", stream, result.Data)
+		}
+	}
+}
 
 func TestShellCommandTool(t *testing.T) {
 	t.Parallel()

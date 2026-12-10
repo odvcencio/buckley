@@ -383,12 +383,13 @@ const (
 // It remains populated after successful finalization so observability can
 // distinguish an ordinary model answer from an evidence-preserving recovery.
 type Termination struct {
-	Kind                  string
-	Code                  string
-	Reason                string
-	FinalizationAttempted bool
-	FinalizationError     string
-	ProviderError         string
+	Kind                        string
+	Code                        string
+	Reason                      string
+	FinalizationAttempted       bool
+	FinalizationError           string
+	ProviderError               string
+	finalizationBudgetExhausted bool
 }
 
 // StopReason exposes harness-generated detail without disclosing provider
@@ -745,13 +746,16 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 		CompletionStatus: CompletionIncomplete,
 	}
 	started := c.totals.startedAt
-	progress := progressTracker{snapshot: c.totals.progress}
+	progress := progressTracker{snapshot: c.totals.progress, captureBudgetEvidence: c.cfg.MaxCostUSD > 0}
 	contract, contractEnabled := c.completionContract()
 	defer func() {
 		if result.Termination.Kind != "" && !result.Termination.FinalizationAttempted && c.cfg.OnStop != nil {
 			c.cfg.OnStop(result.Termination)
 		}
 		result.Progress = progress.Snapshot()
+		if result.CompletionStatus == CompletionIncomplete && !result.Partial && (result.Termination.Kind == "cost_limit" || result.Termination.finalizationBudgetExhausted) {
+			result.appendBudgetProgress()
+		}
 		c.totals.usage = cloneControllerUsage(result.Usage)
 		c.totals.costUSD = result.CostUSD
 		c.totals.modelRequests = result.ModelRequests
@@ -1384,6 +1388,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 		return c.failFinalization(ctx, result, fmt.Errorf("explicit %d-request child limit left no request for final synthesis", c.cfg.MaxModelRequests))
 	}
 	if c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD {
+		result.Termination.finalizationBudgetExhausted = true
 		return c.failFinalization(ctx, result, fmt.Errorf("explicit $%.4f child limit left no spend allowance for final synthesis", c.cfg.MaxCostUSD))
 	}
 
@@ -1396,6 +1401,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (request limit reached before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
 		}
 		if c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD {
+			result.Termination.finalizationBudgetExhausted = true
 			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (spend limit reached before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
 		}
 		req, err := c.buildFinalizationRequest(ctx, round, result.Termination.Reason, correctionCause)
@@ -2526,6 +2532,10 @@ func (c *Controller) buildFinalizationRequest(ctx context.Context, round int, re
 	if err != nil {
 		return model.ChatRequest{}, fmt.Errorf("agentloop: build finalization request: %w", err)
 	}
+	return c.prepareFinalizationRequest(req, reason, malformedCause), nil
+}
+
+func (c *Controller) prepareFinalizationRequest(req model.ChatRequest, reason string, malformedCause error) model.ChatRequest {
 	req.Tools = nil
 	req.ToolChoice = "none"
 	req.ParallelToolCalls = nil
@@ -2560,8 +2570,7 @@ func (c *Controller) buildFinalizationRequest(ctx context.Context, round int, re
 	// Finalization deliberately sends a self-contained projected transcript.
 	// Reusing an opaque continuation after a harness intervention could omit the
 	// newest tool evidence from providers with stale cursor state.
-	req = ProjectForContinuation(req, contextWindow, nil, "", false)
-	return req, nil
+	return ProjectForContinuation(req, contextWindow, nil, "", false)
 }
 
 func (c *Controller) failFinalization(ctx context.Context, result *Result, cause error) (*Result, error) {
@@ -2569,6 +2578,10 @@ func (c *Controller) failFinalization(ctx context.Context, result *Result, cause
 		cause = fmt.Errorf("unknown finalization failure")
 	}
 	result.CompletionStatus = CompletionIncomplete
+	var ceiling *costCeilingError
+	if errors.As(cause, &ceiling) {
+		result.Termination.finalizationBudgetExhausted = true
+	}
 	result.Termination.FinalizationError = modelstep.NormalizeError(cause)
 	c.recordDecision(ctx, "finalization_failed", result.Termination.FinalizationError)
 	return result, result.RequireConclusive()
@@ -2592,6 +2605,43 @@ func (c *Controller) stopForCostLimit(ctx context.Context, result *Result, cause
 		return c.finalizeStoppedTurn(ctx, result, round)
 	}
 	return result, result.RequireConclusive()
+}
+
+func (r *Result) appendBudgetProgress() {
+	progress := r.Progress
+	if progress.ToolCalls == 0 {
+		return
+	}
+	var report strings.Builder
+	fmt.Fprintf(&report, "\n\nWork preserved before the budget stop\n- Tools: %d succeeded, %d failed.\n", progress.SuccessfulToolCalls, progress.FailedToolCalls)
+	switch {
+	case progress.LastVerificationSequence == 0:
+		report.WriteString("- Verification remains open. No check result was recorded.\n")
+	case progress.LastVerificationSequence < progress.LastStateChangeSequence || progress.LastVerificationSequence <= progress.LastStateFailureSequence:
+		report.WriteString("- Verification remains open for the latest workspace state.\n")
+	case progress.LastVerificationPassed:
+		report.WriteString("- The latest recorded check passed.\n")
+	default:
+		report.WriteString("- The latest recorded check failed.\n")
+	}
+	for _, outcome := range progress.recentTools {
+		if outcome.name == "" {
+			continue
+		}
+		status := "failed"
+		if outcome.success {
+			status = "succeeded"
+		}
+		fmt.Fprintf(&report, "- `%s` %s", outcome.name, status)
+		if outcome.evidenceID != "" {
+			fmt.Fprintf(&report, " · evidence `%s`", outcome.evidenceID)
+		}
+		if outcome.preview != "" {
+			fmt.Fprintf(&report, " · %s", outcome.preview)
+		}
+		report.WriteByte('\n')
+	}
+	r.Content = strings.TrimSpace(r.Content + report.String())
 }
 
 func (c *Controller) executePreparedModelRound(ctx context.Context, result *Result, req model.ChatRequest, round int, stepKind string, useContinuation bool) (*modelRoundResult, error) {
@@ -2649,7 +2699,9 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 		}
 	}
 
-	req, reservation, err := c.reserveModelRequest(req, resultCostUSD(result))
+	spent := resultCostUSD(result)
+	synthesisReserve := c.reserveForSynthesis(req, result, stepKind)
+	req, reservation, err := c.reserveModelRequest(req, spent+synthesisReserve)
 	if err != nil {
 		c.failStep(ctx, step, err)
 		return nil, err
@@ -2661,11 +2713,15 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 	}
 	planned = modelStepPayload(stepID, step.Attempt, inputDigest, req.Model, round, requestEvidenceID)
 	planned["phase"] = stepKind
+	planned["tool_schema_count"] = len(req.Tools)
 	if c.cfg.MaxCostUSD > 0 {
 		planned["estimated_prompt_tokens"] = reservation.inputTokens
 		planned["reserved_completion_tokens"] = reservation.outputTokens
 		planned["reserved_cost_usd"] = reservation.envelopeUSD
 		planned["remaining_cost_usd"] = reservation.remainingUSD
+		if synthesisReserve > 0 {
+			planned["synthesis_reserve_usd"] = synthesisReserve
+		}
 	}
 	if result != nil {
 		result.ModelRequests++
@@ -2673,6 +2729,26 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 	roundResult, err := c.callAndRecordModelStep(ctx, req, reservation, step, inputDigest, planned, round, stepKind, useContinuation)
 	appendModelExecutionIdentity(result, roundResult)
 	return roundResult, err
+}
+
+func (c *Controller) reserveForSynthesis(req model.ChatRequest, result *Result, stepKind string) float64 {
+	if c.cfg.MaxCostUSD <= 0 || !c.cfg.FinalizeOnStop || result == nil || result.ToolCalls == 0 || stepKind != "model" || !requestOffersTools(req) {
+		return 0
+	}
+	// Protect a short, tools-disabled answer before spending more on exploration.
+	// Reprice against the latest evidence each round rather than holding a fixed
+	// percentage of the original cap.
+	const synthesisOutputTokens = 512
+	allowance := synthesisOutputTokens
+	if explicit := explicitRequestOutputAllowance(req); explicit > 0 {
+		allowance = min(allowance, explicit)
+	}
+	synthesis := withLowReasoningEffort(c.prepareFinalizationRequest(req, "the review budget leaves one final synthesis request", nil))
+	quote, err := c.priceCostBoundedCandidate(synthesis, allowance)
+	if err != nil {
+		return 0
+	}
+	return quote.envelopeUSD
 }
 
 func appendModelExecutionIdentity(result *Result, roundResult *modelRoundResult) {
@@ -3032,6 +3108,19 @@ func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatR
 	completed["phase"] = stepKind
 	completed["prompt_tokens"] = response.Usage.PromptTokens
 	completed["completion_tokens"] = response.Usage.CompletionTokens
+	for _, key := range []string{"estimated_prompt_tokens", "tool_schema_count"} {
+		if value, ok := planned[key]; ok {
+			completed[key] = value
+		}
+	}
+	if details := response.Usage.PromptTokensDetails; details != nil {
+		completed["cached_prompt_tokens"] = details.CachedTokens
+	}
+	completed["cache_write_tokens"] = response.Usage.CacheWrites()
+	completed["cache_write_1h_tokens"] = response.Usage.CacheWrite1hTokens
+	if details := response.Usage.CompletionTokenDetails; details != nil {
+		completed["reasoning_tokens"] = details.ReasoningTokens
+	}
 	// usage_present distinguishes a response that never carried a usage
 	// object (an OpenRouter early-200 transport failure shell) from one
 	// with an honest, literally-zero usage object -- both otherwise render
@@ -3319,6 +3408,11 @@ func (c *Controller) dispatchToolRound(ctx context.Context, state *toolRoundStat
 }
 
 func (c *Controller) dispatchPendingTools(ctx context.Context, state *toolRoundState, round int) ([]ToolOutcome, error) {
+	if c.cfg.Evidence != nil {
+		ctx = evidence.WithCommandOutputScope(ctx, evidence.CommandOutputScope{
+			Store: c.cfg.Evidence, RunID: c.cfg.RunID, SessionID: c.cfg.SessionID, TaskID: c.cfg.TaskID,
+		})
+	}
 	if contextual, ok := c.cfg.DispatchTools.(ContextualToolDispatcher); ok {
 		calls := make([]ToolDispatchCall, len(state.pendingIndexes))
 		for position, index := range state.pendingIndexes {
@@ -3689,6 +3783,11 @@ func lifecycleEventFromLedger(c *Controller, eventType string, timestamp time.Ti
 	}
 	event.Usage.PromptTokens = payloadInt(payload, "prompt_tokens")
 	event.Usage.CompletionTokens = payloadInt(payload, "completion_tokens")
+	event.Usage.EstimatedPromptTokens = payloadInt(payload, "estimated_prompt_tokens")
+	event.Usage.ToolSchemaCount = payloadInt(payload, "tool_schema_count")
+	event.Usage.CachedPromptTokens = payloadInt(payload, "cached_prompt_tokens")
+	event.Usage.CacheWriteTokens = payloadInt(payload, "cache_write_tokens")
+	event.Usage.ReasoningTokens = payloadInt(payload, "reasoning_tokens")
 	event.Usage.TotalTokens = event.Usage.PromptTokens + event.Usage.CompletionTokens
 	event.Usage.Estimated = payloadBool(payload, "usage_estimated")
 	if event.CostUSD, _ = payloadFloat(payload, modelResponseCostMetadataKey); event.CostUSD < 0 {

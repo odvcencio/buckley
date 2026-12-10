@@ -1,6 +1,13 @@
 package main
 
-import "strings"
+import (
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+
+	"m31labs.dev/buckley/pkg/oneshot"
+)
 
 // countChangedLines counts added and removed lines in a unified diff, not the
 // file headers. Review diffs are already prioritized, so generated, minified
@@ -47,4 +54,41 @@ func (opts automatedReviewOptions) withSizeScaledBudget(changedLines int) automa
 		opts.criticReserveUSD = scaled * 0.12
 	}
 	return opts
+}
+
+type reviewShardBudget struct {
+	mu        sync.Mutex
+	available float64
+	waiting   int
+}
+
+func (b *reviewShardBudget) reserve() float64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Hold an equal share for every shard still waiting. Unused spend from
+	// completed shards becomes available to the next ones.
+	share := b.available / float64(b.waiting)
+	b.available -= share
+	b.waiting--
+	return share
+}
+
+func (b *reviewShardBudget) settle(reserved float64, result *oneshot.RunResult) error {
+	if result == nil || (result.Attempts > 0 && (result.Trace == nil || result.Trace.CostUnknown)) {
+		return nil // No reliable charge, so keep the reservation spent.
+	}
+	var spent float64
+	if result.Trace != nil {
+		spent = result.Trace.Cost
+		if spent < 0 || math.IsNaN(spent) || math.IsInf(spent, 0) {
+			return fmt.Errorf("review cost budget cannot be reconciled: invalid shard cost")
+		}
+	}
+	b.mu.Lock()
+	b.available += reserved - spent
+	b.mu.Unlock()
+	if spent > reserved {
+		return fmt.Errorf("review cost budget exceeded: shard charged $%.6f against its $%.6f allocation", spent, reserved)
+	}
+	return nil
 }

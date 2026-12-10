@@ -26,7 +26,7 @@ var buckleyTrustWriteVerbs = map[string]bool{
 var buckleyStartupValueFlags = map[string]bool{
 	"-p": true, "--encoding": true,
 	"-c": true, "--config": true,
-	"-m": true, "--model": true,
+	"-m": true, "--model": true, "--effort": true,
 	"--agent": true, "--tools": true,
 	"--max-tool-calls": true, "--max-elapsed": true,
 	"--max-output-tokens": true, "--budget": true,

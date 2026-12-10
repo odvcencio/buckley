@@ -41,7 +41,7 @@ func classifyReviewStop(reason string) (reviewStopKind, int) {
 		return false
 	}
 	switch {
-	case has("cost budget", "budget exhausted", "spent,"):
+	case has("cost budget", "budget exhausted", "cost ceiling", "spend allowance", "spent,"):
 		return reviewStopBudget, exitReviewBudget
 	case has("deadline exceeded", "timed out", "timeout"):
 		return reviewStopTimeout, exitReviewTimeout

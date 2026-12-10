@@ -730,6 +730,23 @@ providers:
 	}
 }
 
+func TestParseStartupOptions_ReasoningEffort(t *testing.T) {
+	for _, args := range [][]string{{"--effort", "HIGH", "-p", "question"}, {"--effort=high", "-p", "question"}} {
+		opts, err := parseStartupOptions(args)
+		if err != nil || opts.reasoningEffort != "high" || opts.prompt != "question" {
+			t.Fatalf("parse %v = %+v, %v", args, opts, err)
+		}
+	}
+	if _, err := parseStartupOptions([]string{"--effort", "turbo"}); err == nil {
+		t.Fatal("invalid effort was accepted")
+	}
+	args := []string{"review", "--effort", "high"}
+	opts, err := parseStartupOptions(args)
+	if err != nil || opts.reasoningEffort != "" || !reflect.DeepEqual(opts.args, args) {
+		t.Fatalf("subcommand effort was consumed: %+v, %v", opts, err)
+	}
+}
+
 func TestParseStartupOptionsMissingValues(t *testing.T) {
 	_, err := parseStartupOptions([]string{"-p"})
 	if err == nil {

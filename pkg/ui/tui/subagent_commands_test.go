@@ -5,8 +5,11 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	"m31labs.dev/buckley/pkg/conversation"
+	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 	"m31labs.dev/fluffyui/backend/sim"
@@ -39,6 +42,9 @@ func TestParseSubagentCommand(t *testing.T) {
 		{name: "invalid list page", args: []string{"list", "other"}, wantErr: "usage"},
 		{name: "generic spawn", args: []string{"spawn", "inspect", "the", "race"}, wantAction: "spawn", wantParams: map[string]any{"action": "spawn", "initial_task": "inspect the race"}},
 		{name: "named spawn", args: []string{"spawn", "@reviewer", "inspect", "this"}, wantAction: "spawn", wantParams: map[string]any{"action": "spawn", "agent": "reviewer", "initial_task": "inspect this"}},
+		{name: "pinned multiline spawn", args: subagentCommandArgs("spawn @reviewer --model google/model --effort=high -- Inspect:\n- one\n- two"), wantAction: "spawn", wantParams: map[string]any{"action": "spawn", "agent": "reviewer", "model": "google/model", "effort": "high", "initial_task": "Inspect:\n- one\n- two"}},
+		{name: "consultation", args: subagentCommandArgs("consult anthropic/model --effort low --budget 0.10 explain the tradeoff"), wantAction: "consult", wantParams: map[string]any{"action": "spawn", "model": "anthropic/model", "effort": "low", "max_cost_usd": 0.10, "allowed_tools": []string{}, "max_model_requests": 2, "timeout_seconds": consultationTimeoutSeconds, "initial_task": "explain the tradeoff"}},
+		{name: "invalid effort", args: subagentCommandArgs("spawn --effort turbo task"), wantErr: "invalid reasoning effort"},
 		{name: "group send", args: []string{"send", "agent:reviewer", "report", "blockers"}, wantAction: "send", wantParams: map[string]any{"action": "send", "id": "agent:reviewer", "message": "report blockers"}},
 		{name: "all cancel", args: []string{"cancel", "all", "stop", "now"}, wantAction: "cancel", wantParams: map[string]any{"action": "cancel", "id": "all", "reason": "stop now"}},
 		{name: "missing message", args: []string{"steer", "all"}, wantErr: "usage"},
@@ -59,6 +65,71 @@ func TestParseSubagentCommand(t *testing.T) {
 				t.Fatalf("command = %+v, want action=%s params=%v", got, test.wantAction, test.wantParams)
 			}
 		})
+	}
+}
+
+type consultationProbeTool struct {
+	subagentCommandProbeTool
+	launch chan map[string]any
+	ready  chan struct{}
+}
+
+func (p *consultationProbeTool) Execute(params map[string]any) (*builtin.Result, error) {
+	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunRunning}
+	if params["action"] == "spawn" {
+		p.launch <- maps.Clone(params)
+	} else {
+		<-p.ready
+		run.State = agentcoord.RunCompleted
+		run.Result = agentcoord.Result{Summary: "check the immutable revision", EvidenceRefs: []string{"ev-1"}}
+	}
+	return &builtin.Result{Success: true, Data: map[string]any{"run": run}}, nil
+}
+
+func TestHandleConsultation_QueuesEvidenceDuringAnActiveStream(t *testing.T) {
+	app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(app.finalizeBackend)
+	registry := tool.NewEmptyRegistry()
+	probe := &consultationProbeTool{launch: make(chan map[string]any, 1), ready: make(chan struct{})}
+	registry.Register(probe)
+	sess := &SessionState{ID: "current", ToolRegistry: registry, Conversation: conversation.New("current"), Streaming: true}
+	ctrl := &Controller{app: app, sessions: []*SessionState{sess}}
+	ctrl.handleCommand("/consult google/model --effort low What's the weakest assumption?")
+	select {
+	case launch := <-probe.launch:
+		if launch["model"] != "google/model" || launch["effort"] != "low" || !reflect.DeepEqual(launch["allowed_tools"], []string{}) {
+			t.Fatalf("child contract = %+v", launch)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("consultation did not launch")
+	}
+	close(probe.ready)
+	for _, want := range []string{"Consulting google/model", "check the immutable revision"} {
+		select {
+		case msg := <-app.messages:
+			posted, ok := msg.(AddMessageMsg)
+			if !ok || posted.SessionID != sess.ID || !strings.Contains(posted.Content, want) {
+				t.Fatalf("posted message = %+v, want %q for %s", msg, want, sess.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("consultation did not post %q", want)
+		}
+	}
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if !sess.Streaming || len(sess.Conversation.Messages) != 0 || len(sess.pendingConsultations) != 1 {
+		t.Fatal("consultation interrupted the active request instead of queuing its report")
+	}
+	ctrl.flushConsultationsLocked(sess)
+	if len(sess.Conversation.Messages) != 1 {
+		t.Fatalf("conversation did not receive one consultation: %+v", sess.Conversation.Messages)
+	}
+	content := model.ExtractTextContentOrEmpty(sess.Conversation.Messages[0].Content)
+	if !strings.Contains(content, "check the immutable revision") || !strings.Contains(content, "ev-1") {
+		t.Fatalf("conversation did not receive consultation evidence: %+v", sess.Conversation.Messages)
 	}
 }
 

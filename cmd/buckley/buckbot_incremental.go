@@ -81,39 +81,64 @@ func prepareIncrementalPRReview(
 	repoDir string,
 	repository string,
 	prNumber int,
+	baseSHA string,
 	newHeadSHA string,
-) (*reviewstate.IncrementalScope, string, error) {
+) (*reviewstate.IncrementalScope, error) {
 	if store == nil {
-		return nil, "", fmt.Errorf("prepare incremental PR review: review store is required")
+		return nil, fmt.Errorf("prepare incremental PR review: review store is required")
 	}
 
 	prior, _, err := store.LatestPRReview(ctx, repository, prNumber)
 	if err != nil && !errors.Is(err, reviewstate.ErrNotFound) {
-		return nil, "", fmt.Errorf("load prior PR review %s#%d: %w", repository, prNumber, err)
+		return nil, fmt.Errorf("load prior PR review %s#%d: %w", repository, prNumber, err)
+	}
+	if prior == nil || !strings.EqualFold(baseSHA, prior.BaseSHA) {
+		return nil, nil
 	}
 
-	var openFindings []reviewstate.Finding
-	if prior != nil {
-		openFindings, err = store.ListFindings(ctx, reviewstate.FindingFilter{
-			Repository: repository,
-			PRNumber:   prNumber,
-			Status:     reviewstate.FindingStatusOpen,
-		})
-		if err != nil {
-			return nil, "", fmt.Errorf("load open PR findings %s#%d: %w", repository, prNumber, err)
-		}
+	openFindings, err := store.ListFindings(ctx, reviewstate.FindingFilter{
+		Repository: repository,
+		PRNumber:   prNumber,
+		Status:     reviewstate.FindingStatusOpen,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("load open PR findings %s#%d: %w", repository, prNumber, err)
 	}
 
 	scope, err := reviewstate.ComputeIncrementalScope(ctx, repoDir, prior, openFindings, newHeadSHA)
 	if err != nil {
-		return nil, "", fmt.Errorf("compute incremental scope %s#%d: %w", repository, prNumber, err)
+		return nil, fmt.Errorf("compute incremental scope %s#%d: %w", repository, prNumber, err)
 	}
+	return scope, nil
+}
 
-	var prompt string
-	if scope.Incremental || len(scope.TouchedOpenFindings) > 0 {
-		prompt = reviewstate.BuildIncrementalPrompt(scope)
+func appendPRReviewHistory(prompt string, scope *reviewstate.IncrementalScope, currentFiles []string) string {
+	if scope == nil || !scope.Incremental || len(scope.ChangedFiles) == 0 {
+		return prompt
 	}
-	return scope, prompt, nil
+	const maxHistoryLines = 12
+	files := make(map[string]bool, len(currentFiles))
+	for _, file := range currentFiles {
+		files[file] = true
+	}
+	var focus strings.Builder
+	lines := 0
+	for _, finding := range scope.TouchedOpenFindings {
+		if files[finding.Path] && lines < maxHistoryLines {
+			fmt.Fprintf(&focus, "- Prior open finding %q at %q:%d. Check whether it still applies.\n", finding.ID, finding.Path, finding.Line)
+			lines++
+		}
+	}
+	for _, file := range scope.ChangedFiles {
+		if files[file] && lines < maxHistoryLines {
+			fmt.Fprintf(&focus, "- Changed since the previous review: %q\n", file)
+			lines++
+		}
+	}
+	if lines == 0 {
+		return prompt
+	}
+	return prompt + "\n\n## Prior review focus\n\nInspect these changes and open findings first. Use the current evidence for verification and keep the required PR coverage.\n\n" + focus.String()
 }
 
 func recordCompletedReview(
@@ -180,13 +205,7 @@ func recordCompletedReview(
 	dispositions := mergeBuckbotDispositions(input.Parsed, input.Dispositions)
 	reconciled := reviewstate.ReconcileFindings(priorOpen, rawFindings, dispositions, rec.HeadSHA)
 
-	for _, tr := range reconciled.Transitions {
-		if err := store.UpdateFindingStatus(ctx, tr.FindingID, tr.NewStatus, tr.ResolvedInSHA); err != nil {
-			return nil, nil, fmt.Errorf("apply finding transition %s -> %s: %w", tr.FindingID, tr.NewStatus, err)
-		}
-	}
-
-	if err := store.SaveReview(ctx, rec, reconciled.NetNewFindings); err != nil {
+	if err := store.SaveReview(ctx, rec, reconciled.NetNewFindings, reconciled.Transitions...); err != nil {
 		return nil, nil, fmt.Errorf("save completed review %s: %w", rec.ID, err)
 	}
 	return &rec, &reconciled, nil

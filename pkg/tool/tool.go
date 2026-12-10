@@ -129,6 +129,14 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 		if r.Error != "" {
 			compact["error"] = modelOutputPrefix(r.Error, 512)
 		}
+		for _, stream := range []string{"stdout", "stderr"} {
+			if id, ok := data[stream+"_evidence_id"].(string); ok && len(id) <= 128 {
+				compact[stream+"_evidence_id"] = id
+			}
+			if omitted, ok := data[stream+"_omitted_bytes"].(int64); ok {
+				compact[stream+"_omitted_bytes"] = omitted
+			}
+		}
 		encoded, err = codec.MarshalString(compact)
 		if err != nil {
 			return "", err

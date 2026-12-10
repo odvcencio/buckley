@@ -542,7 +542,7 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 	req, routeErr = inv.applyRoute(req)
 
 	// Capture request for tracing
-	builder.WithRequest(&transparency.RequestTrace{
+	requestTrace := transparency.RequestTrace{
 		Messages: []transparency.MessageTrace{
 			{Role: "system", Content: truncateForTrace(systemPrompt, 500), ContentLength: len(systemPrompt)},
 			{Role: "user", Content: truncateForTrace(userPrompt, 500), ContentLength: len(userPrompt)},
@@ -551,7 +551,8 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 		Temperature:        req.Temperature,
 		MaxTokens:          requestOutputTokens(req),
 		ReasoningMaxTokens: requestReasoningMaxTokens(req),
-	})
+	}
+	builder.WithRequest(&requestTrace)
 	if routeErr != nil {
 		return nil, inv.routeFailureTrace(builder, routeErr), routeErr
 	}
@@ -559,94 +560,86 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 		return nil, inv.routeFailureTrace(builder, err), err
 	}
 
-	// Make request
 	resp, err := inv.chatCompletion(ctx, req)
-	if err != nil {
-		if resp != nil {
-			tokens := modelusage.FromResponse(resp)
-			result := &Result{}
-			if len(resp.Choices) > 0 {
-				choice := resp.Choices[0]
-				builder.WithResponse(responseTraceForFinishReason(choice.FinishReason))
-				content, _ := applyMessageEvidence(builder, choice.Message, &tokens)
-				if content != "" {
-					result.TextContent = content
-				}
-			}
-			builder.WithError(err)
-			builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
-			trace := inv.completeTrace(builder, tokens, traceID, true)
-			result.Trace = trace
-			return result, trace, fmt.Errorf("model request failed after partial response: %w", err)
+	result, trace, resultErr := inv.finishInvocation(builder, traceID, resp, err)
+	if err != nil || ctx.Err() != nil || !unusableResponse(resp) {
+		return result, trace, resultErr
+	}
+
+	retryID := traceID + "-reasoning-retry"
+	retryBuilder := transparency.NewTraceBuilder(retryID, inv.model, inv.provider)
+	retryBuilder.WithContext(audit).WithRequest(&requestTrace)
+	retry, retryErr := inv.chatCompletion(ctx, withLowEffort(req))
+	retryResult, retryTrace, retryErr := inv.finishInvocation(retryBuilder, retryID, retry, retryErr)
+	if retryErr == nil && !retryResult.HasToolCall() && strings.TrimSpace(retryResult.TextContent) == "" {
+		retryErr = errors.New("reasoning retry returned no answer")
+		retryTrace = traceWithErrorIfBlank(retryTrace, retryErr)
+	}
+	selected := trace
+	if retryErr == nil || (trace.Content == "" && retryTrace.Content != "") {
+		result, selected, resultErr = retryResult, retryTrace, retryErr
+	} else {
+		resultErr = errors.Join(resultErr, retryErr)
+	}
+	aggregate := transparency.AggregateTraceAttempts([]transparency.TraceAttempt{
+		{Phase: "invoke", Attempt: 1, Trace: trace},
+		{Phase: "reasoning retry", Attempt: 2, Trace: retryTrace},
+	})
+	selectInvokeTraceResponse(aggregate, selected)
+	result.Trace = aggregate
+	return result, aggregate, resultErr
+}
+
+func (inv *DefaultInvoker) finishInvocation(builder *transparency.TraceBuilder, traceID string, resp *model.ChatResponse, err error) (*Result, *transparency.Trace, error) {
+	if resp == nil {
+		if err == nil {
+			err = errors.New("model returned no response")
 		}
 		builder.WithError(err)
-		trace := inv.buildTrace(builder)
-		return nil, trace, fmt.Errorf("model request failed: %w", err)
+		return nil, inv.buildTrace(builder), fmt.Errorf("model request failed: %w", err)
 	}
-
-	if unusableResponse(resp) {
-		// The reply ran out of output while thinking, or came back empty.
-		// Ask once more at low effort; both calls are billed.
-		again, againErr := inv.chatCompletion(ctx, withLowEffort(req))
-		switch {
-		case again != nil && againErr == nil:
-			again.Usage = model.AddUsage(resp.Usage, again.Usage)
-			again.UsagePresent = again.UsagePresent || resp.UsagePresent
-			resp = again
-		case again != nil:
-			// The retry failed after billing; keep the first reply but count
-			// what the retry used.
-			resp.Usage = model.AddUsage(resp.Usage, again.Usage)
-		}
+	if err != nil {
+		err = fmt.Errorf("model request failed after partial response: %w", err)
 	}
-
-	// Calculate tokens and cost
 	tokens := modelusage.FromResponse(resp)
-
-	// Extract response content
 	result := &Result{}
+	builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
 	if len(resp.Choices) > 0 {
 		choice := resp.Choices[0]
 		builder.WithResponse(responseTraceForFinishReason(choice.FinishReason))
-
 		content, calls := applyMessageEvidence(builder, choice.Message, &tokens)
-		if content == "" && len(calls) == 0 {
-			if reasoning := model.ReasoningText(choice.Message); reasoning != "" {
-				// The model never answered. Its reasoning is still worth
-				// showing, but only marked and as an incomplete result.
-				result.TextContent = reasoningOnlyNotice + reasoning
-				builder.WithError(errReasoningOnly)
-				builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
-				trace := inv.completeTrace(builder, tokens, traceID, true)
-				result.Trace = trace
-				return result, trace, errReasoningOnly
-			}
-		}
-		if model.IsTruncatedFinishReason(choice.FinishReason) {
+		reasoning := model.ReasoningText(choice.Message)
+		switch {
+		case err != nil:
 			result.TextContent = content
-			builder.WithError(completionTruncatedError(choice.FinishReason))
-			builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
-			trace := inv.completeTrace(builder, tokens, traceID, true)
-			result.Trace = trace
-			return result, trace, completionTruncatedError(choice.FinishReason)
-		}
-
-		if len(calls) > 0 {
+		case content == "" && len(calls) == 0 && reasoning != "":
+			result.TextContent = reasoningOnlyNotice + reasoning
+			err = errReasoningOnly
+		case model.IsTruncatedFinishReason(choice.FinishReason):
+			result.TextContent = content
+			err = completionTruncatedError(choice.FinishReason)
+		case len(calls) > 0:
 			toolCall := calls[0]
 			result.ToolCall = &toolCall
-		} else if content != "" {
+		default:
 			result.TextContent = content
 		}
 	}
-
-	// Complete trace
-	builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
+	if err != nil {
+		builder.WithError(err)
+	}
 	trace := inv.completeTrace(builder, tokens, traceID, true)
 	result.Trace = trace
+	return result, trace, err
+}
 
-	// Record in ledger if available
-
-	return result, trace, nil
+func selectInvokeTraceResponse(aggregate, selected *transparency.Trace) {
+	aggregate.Request = selected.Request
+	aggregate.Response = selected.Response
+	aggregate.Content = selected.Content
+	aggregate.Reasoning = selected.Reasoning
+	aggregate.ToolCalls = selected.ToolCalls
+	aggregate.Error = selected.Error
 }
 
 // InvokeStream executes a one-shot command with streaming output.
@@ -870,18 +863,8 @@ func (inv *DefaultInvoker) InvokeText(ctx context.Context, systemPrompt, userPro
 
 // InvokeWithRetry invokes with a single retry on tool call failure.
 func (inv *DefaultInvoker) InvokeWithRetry(ctx context.Context, systemPrompt, userPrompt string, tool tools.Definition, audit *transparency.ContextAudit) (*Result, *transparency.Trace, error) {
-	var attempts []transparency.TraceAttempt
 	result, trace, err := inv.Invoke(ctx, systemPrompt, userPrompt, tool, audit)
 	if err != nil {
-		trace = traceWithErrorIfBlank(trace, err)
-	}
-	if trace != nil {
-		attempts = append(attempts, transparency.TraceAttempt{Phase: "invoke", Attempt: 1, Trace: trace})
-	}
-	if err != nil {
-		if aggregate := transparency.AggregateTraceAttempts(attempts); aggregate != nil && len(attempts) > 1 {
-			trace = aggregate
-		}
 		if result != nil {
 			result.Trace = trace
 		}
@@ -892,32 +875,38 @@ func (inv *DefaultInvoker) InvokeWithRetry(ctx context.Context, systemPrompt, us
 	if result != nil && result.HasToolCall() {
 		return result, trace, nil
 	}
-	if len(attempts) > 0 {
-		attempts[len(attempts)-1].ValidationError = "model did not call the " + tool.Name + " tool"
-	}
+	attempts := appendInvocationAttempts(nil, trace, 1)
+	attempts[len(attempts)-1].ValidationError = "model did not call the " + tool.Name + " tool"
 
 	// If no tool call, try once more with a stronger hint
 	retryPrompt := userPrompt + "\n\nIMPORTANT: You MUST use the " + tool.Name + " tool to respond. Do not output text directly."
 
-	result, retryTrace, err := inv.Invoke(ctx, systemPrompt, retryPrompt, tool, audit)
-	if err != nil {
-		retryTrace = traceWithErrorIfBlank(retryTrace, err)
+	retryResult, retryTrace, err := inv.Invoke(ctx, systemPrompt, retryPrompt, tool, audit)
+	attempts = appendInvocationAttempts(attempts, retryTrace, 2)
+	selected := retryTrace
+	if err != nil && result != nil && result.TextContent != "" && (retryResult == nil || retryResult.TextContent == "") {
+		selected = trace
+	} else {
+		result = retryResult
 	}
-	if retryTrace != nil {
-		attempts = append(attempts, transparency.TraceAttempt{Phase: "invoke", Attempt: 2, Trace: retryTrace})
-	}
-	if aggregate := transparency.AggregateTraceAttempts(attempts); aggregate != nil && len(attempts) > 1 {
-		trace = aggregate
-	} else if retryTrace != nil {
-		trace = retryTrace
-	}
-	if err != nil {
-		trace = traceWithErrorIfBlank(trace, err)
-	}
+	trace = transparency.AggregateTraceAttempts(attempts)
+	selectInvokeTraceResponse(trace, selected)
+	trace = traceWithErrorIfBlank(trace, err)
 	if result != nil {
 		result.Trace = trace
 	}
 	return result, trace, err
+}
+
+func appendInvocationAttempts(attempts []transparency.TraceAttempt, trace *transparency.Trace, invocation int) []transparency.TraceAttempt {
+	if len(trace.Attempts) == 0 {
+		return append(attempts, transparency.TraceAttempt{Phase: "invoke", Attempt: invocation, Trace: trace})
+	}
+	for _, child := range trace.Attempts {
+		child.Phase = fmt.Sprintf("invoke %d/%s", invocation, child.Phase)
+		attempts = append(attempts, child)
+	}
+	return attempts
 }
 
 func traceWithErrorIfBlank(trace *transparency.Trace, err error) *transparency.Trace {

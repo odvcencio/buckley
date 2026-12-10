@@ -2,9 +2,9 @@ package tui
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 )
 
@@ -78,9 +78,6 @@ func (c *Controller) rememberRecentModel(modelID string) {
 	c.recentModels = filtered
 }
 
-// reasoningEfforts lists the values accepted by /effort, lowest first.
-var reasoningEfforts = []string{"auto", "low", "medium", "high", "xhigh", "max"}
-
 // setReasoningEffort applies an explicit effort for subsequent turns. It
 // replaces any variant preset, since the user is now choosing effort directly.
 func (c *Controller) setReasoningEffort(args []string) {
@@ -91,12 +88,12 @@ func (c *Controller) setReasoningEffort(args []string) {
 			current = c.cfg.Models.Reasoning
 		}
 		c.mu.Unlock()
-		c.app.AddMessage(fmt.Sprintf("Reasoning effort: %s. Usage: /effort <%s>", current, strings.Join(reasoningEfforts, "|")), "system")
+		c.app.AddMessage(fmt.Sprintf("Reasoning effort: %s. Use /effort <level> with %s.", current, config.ReasoningEffortChoices), "system")
 		return
 	}
-	effort := strings.ToLower(strings.TrimSpace(args[0]))
-	if !slices.Contains(reasoningEfforts, effort) {
-		c.app.AddMessage(fmt.Sprintf("Unknown effort %q. Choose one of: %s", args[0], strings.Join(reasoningEfforts, ", ")), "system")
+	effort, err := config.ParseReasoningEffort(strings.Join(args, " "))
+	if err != nil {
+		c.app.AddMessage(err.Error(), "system")
 		return
 	}
 

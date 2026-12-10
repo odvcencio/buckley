@@ -68,6 +68,11 @@ func NewAgentLoopObserver(hub *Hub) lifecycle.Observer {
 		putPositiveCounter(data, "prompt_tokens", source.Usage.PromptTokens)
 		putPositiveCounter(data, "completion_tokens", source.Usage.CompletionTokens)
 		putPositiveCounter(data, "total_tokens", source.Usage.TotalTokens)
+		putPositiveCounter(data, "estimated_prompt_tokens", source.Usage.EstimatedPromptTokens)
+		putPositiveCounter(data, "tool_schema_count", source.Usage.ToolSchemaCount)
+		putPositiveCounter(data, "cached_prompt_tokens", source.Usage.CachedPromptTokens)
+		putPositiveCounter(data, "cache_write_tokens", source.Usage.CacheWriteTokens)
+		putPositiveCounter(data, "reasoning_tokens", source.Usage.ReasoningTokens)
 		if source.Usage.Estimated {
 			data["usage_estimated"] = true
 		}

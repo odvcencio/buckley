@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/sandbox"
 )
 
@@ -75,6 +76,14 @@ type ShellCommandTool struct {
 	containerWorkDir string
 	sandboxConfig    sandbox.Config
 	sandboxEnabled   bool
+	outputEvidence   evidence.Store
+	outputSessionID  string
+}
+
+// SetOutputEvidence configures durable capture for shell output beyond the preview.
+func (t *ShellCommandTool) SetOutputEvidence(store evidence.Store, sessionID string) {
+	t.outputEvidence = store
+	t.outputSessionID = sessionID
 }
 
 // ConfigureContainerMode enables docker compose execution for commands.
@@ -226,10 +235,20 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	ctx, cancel := timeoutContext(ctx, timeout)
 	defer cancel()
 
-	stdout := newLimitedBuffer(t.maxOutputBytes)
-	stderr := newLimitedBuffer(t.maxOutputBytes)
-	out := io.MultiWriter(stdout, newShellProgressWriter(ctx, "stdout"))
-	diagnostic := io.MultiWriter(stderr, newShellProgressWriter(ctx, "stderr"))
+	scope := evidence.CommandOutputScopeFromContext(ctx)
+	if scope.Store == nil {
+		scope = evidence.CommandOutputScope{Store: t.outputEvidence, SessionID: t.outputSessionID}
+	}
+	previewBytes := t.maxOutputBytes
+	if scope.Store != nil && (previewBytes <= 0 || previewBytes > maxShellEvidencePreviewBytes) {
+		previewBytes = maxShellEvidencePreviewBytes
+	}
+	stdout := shellOutputCapture{preview: newLimitedBuffer(previewBytes), retain: scope.Store != nil}
+	stderr := shellOutputCapture{preview: newLimitedBuffer(previewBytes), retain: scope.Store != nil}
+	defer stdout.close()
+	defer stderr.close()
+	out := io.MultiWriter(&stdout, newShellProgressWriter(ctx, "stdout"))
+	diagnostic := io.MultiWriter(&stderr, newShellProgressWriter(ctx, "stderr"))
 	var err error
 	var remote containerCommandState
 	if t.containerEnabled {
@@ -271,8 +290,8 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 		}
 	}
 
-	stdoutStr := strings.TrimRight(stdout.String(), "\n")
-	stderrStr := strings.TrimRight(stderr.String(), "\n")
+	stdoutStr := strings.TrimRight(stdout.preview.String(), "\n")
+	stderrStr := strings.TrimRight(stderr.preview.String(), "\n")
 	data := map[string]any{
 		"command":   cmd,
 		"stdout":    stdoutStr,
@@ -292,11 +311,11 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 			executionError += "; remote termination could not be verified, inspect before retrying"
 		}
 	}
-	if stdout.Truncated() {
-		data["stdout_truncated"] = true
-	}
-	if stderr.Truncated() {
-		data["stderr_truncated"] = true
+	if stdout.preview.Truncated() || stderr.preview.Truncated() {
+		retainCtx, retainCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer retainCancel()
+		stdout.record(retainCtx, scope, "stdout", data)
+		stderr.record(retainCtx, scope, "stderr", data)
 	}
 
 	result := &Result{
@@ -304,7 +323,7 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 		Data:    data,
 		Error:   executionError,
 	}
-	if stdout.Truncated() || stderr.Truncated() {
+	if stdout.preview.Truncated() || stderr.preview.Truncated() {
 		result.ShouldAbridge = true
 		result.DisplayData = maps.Clone(data)
 	}

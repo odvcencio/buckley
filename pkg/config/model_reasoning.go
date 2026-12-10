@@ -1,6 +1,22 @@
 package config
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
+
+const ReasoningEffortChoices = "auto, off, minimal, low, medium, high, xhigh, or max"
+
+// ParseReasoningEffort validates an explicit user selection.
+func ParseReasoningEffort(value string) (string, error) {
+	effort := normalizeReasoningValue(value)
+	switch effort {
+	case "auto", "off", "minimal", "low", "medium", "high", "xhigh", "max":
+		return effort, nil
+	default:
+		return "", fmt.Errorf("invalid reasoning effort %q, choose %s", value, ReasoningEffortChoices)
+	}
+}
 
 var reasoningSuffixes = []struct {
 	suffix string

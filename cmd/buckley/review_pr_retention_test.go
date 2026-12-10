@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,57 @@ import (
 type retentionShardRunner struct {
 	responses map[string]retentionShardResponse
 	calls     atomic.Int32
+}
+
+type budgetShardRunner struct {
+	*retentionShardRunner
+	budgets chan float64
+}
+
+func (r *budgetShardRunner) Run(ctx context.Context, system, prompt string, tools []string, opts oneshot.AgentExecutionOpts) (*oneshot.AgentResult, error) {
+	r.budgets <- opts.MaxCostUSD
+	return r.retentionShardRunner.Run(ctx, system, prompt, tools, opts)
+}
+
+func TestRunPRReviewSharded_SharesOneSpendCeiling(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		concurrency   int
+		firstCost     float64
+		secondCost    float64
+		wantSecondCap float64
+	}{
+		{"concurrent reservations", 2, 0.25, 0.25, 0.25},
+		{"reclaims unused spend", 1, 0.10, 0.35, 0.40},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := retentionTempGitHead(t)
+			withFakeGH(t, head)
+			first, second := retentionTrace("first", 900, 100), retentionTrace("second", 900, 100)
+			first.Cost, second.Cost = tc.firstCost, tc.secondCost
+			runner := &budgetShardRunner{
+				retentionShardRunner: &retentionShardRunner{responses: map[string]retentionShardResponse{
+					"1": {review: retentionReview("a.go", "B", false), trace: first},
+					"2": {review: retentionReview("b.go", "B", false), trace: second},
+				}},
+				budgets: make(chan float64, 4),
+			}
+			framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+			opts := retentionOptions()
+			opts.concurrency, opts.maxCostUSD = tc.concurrency, 0.50
+			result, _, err := runPRReviewSharded(t.Context(), framework, opts, retentionPRContext(head, "a.go", "b.go"), nil, retentionShards("a.go", "b.go"), silentReviewProgress{})
+			if err != nil || result == nil || result.incomplete || result.trace == nil || result.trace.Cost > opts.maxCostUSD {
+				t.Fatalf("review = %+v, error = %v, want complete review within $%.2f", result, err, opts.maxCostUSD)
+			}
+			if len(runner.budgets) != 2 {
+				t.Fatalf("observed %d allocations, want two", len(runner.budgets))
+			}
+			firstCap, secondCap := <-runner.budgets, <-runner.budgets
+			if math.Abs(firstCap-0.25) > 1e-9 || math.Abs(secondCap-tc.wantSecondCap) > 1e-9 {
+				t.Fatalf("allocations = %.2f/%.2f, want 0.25/%.2f", firstCap, secondCap, tc.wantSecondCap)
+			}
+		})
+	}
 }
 
 type retentionShardResponse struct {

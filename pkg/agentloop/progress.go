@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"m31labs.dev/buckley/pkg/durability/modelstep"
 )
 
 // This file is the section-20 progress controller (goal-loop design G5):
@@ -115,10 +117,19 @@ type ProgressSnapshot struct {
 	sequence                       int
 	lastFailedVerificationSequence int
 	lastUnavailableReason          string
+	recentTools                    [4]toolProgress
+}
+
+type toolProgress struct {
+	name       string
+	success    bool
+	evidenceID string
+	preview    string
 }
 
 type progressTracker struct {
-	snapshot ProgressSnapshot
+	snapshot              ProgressSnapshot
+	captureBudgetEvidence bool
 }
 
 func (t *progressTracker) Observe(toolName string, outcome ToolOutcome) {
@@ -127,6 +138,15 @@ func (t *progressTracker) Observe(toolName string, outcome ToolOutcome) {
 	}
 	t.snapshot.ToolCalls++
 	t.snapshot.sequence++
+	if t.captureBudgetEvidence {
+		copy(t.snapshot.recentTools[:], t.snapshot.recentTools[1:])
+		t.snapshot.recentTools[len(t.snapshot.recentTools)-1] = toolProgress{
+			name:       toolName,
+			success:    outcome.Success,
+			evidenceID: outcome.EvidenceID,
+			preview:    truncateIncompleteNoticeText(modelstep.NormalizeErrorText(outcome.Content), 240),
+		}
+	}
 	if outcome.Success {
 		t.snapshot.SuccessfulToolCalls++
 	} else {

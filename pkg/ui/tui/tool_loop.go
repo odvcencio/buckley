@@ -299,6 +299,7 @@ func (c *Controller) newToolLoopController(sess *SessionState, modelID string, s
 
 	buildRequest := func(ctx context.Context, round int) (model.ChatRequest, error) {
 		c.mu.Lock()
+		c.flushConsultationsLocked(sess)
 		if sess.persistenceErr == nil {
 			sess.persistenceErr = c.boundSessionWorkingSetLocked(sess)
 		}
@@ -649,10 +650,20 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 		}
 	}
 
+	c.mu.Lock()
+	chatConfig := c.cfg
+	if chatConfig != nil {
+		snapshot := *chatConfig
+		chatConfig = &snapshot
+	}
+	c.mu.Unlock()
+	reasoningOff := chatConfig != nil && (strings.EqualFold(chatConfig.Models.Reasoning, "off") || strings.EqualFold(chatConfig.Models.Reasoning, "none"))
 	if c.modelMgr != nil && c.modelMgr.SupportsReasoningForRoute(route) {
-		exclude := false
-		req.Reasoning = &model.ReasoningConfig{Exclude: &exclude}
-		if effort := model.ResolveReasoningEffort(c.cfg, tuiRouteReasoningChecker{manager: c.modelMgr, route: route}, c.rulesEngine, route.SelectedModel, "execution"); effort != "" {
+		req.Reasoning = &model.ReasoningConfig{Exclude: &reasoningOff}
+		if reasoningOff {
+			enabled := false
+			req.Reasoning.Enabled = &enabled
+		} else if effort := model.ResolveReasoningEffort(chatConfig, tuiRouteReasoningChecker{manager: c.modelMgr, route: route}, c.rulesEngine, route.SelectedModel, "execution"); effort != "" {
 			req.Reasoning.Effort = effort
 		} else {
 			enabled := true
@@ -660,7 +671,7 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 		}
 	}
 	if c.modelMgr != nil && c.modelMgr.SupportsParameterForRoute(route, "include_reasoning") {
-		include := true
+		include := !reasoningOff
 		req.IncludeReasoning = &include
 	}
 	contextWindow := 0

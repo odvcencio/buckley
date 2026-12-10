@@ -75,10 +75,15 @@ type Event struct {
 // Usage is intentionally defined without importing pkg/model: model already
 // depends on telemetry, so this neutral contract must stay below both of them.
 type Usage struct {
-	PromptTokens     int  `json:"prompt_tokens,omitempty"`
-	CompletionTokens int  `json:"completion_tokens,omitempty"`
-	TotalTokens      int  `json:"total_tokens,omitempty"`
-	Estimated        bool `json:"estimated,omitempty"`
+	PromptTokens          int  `json:"prompt_tokens,omitempty"`
+	CompletionTokens      int  `json:"completion_tokens,omitempty"`
+	TotalTokens           int  `json:"total_tokens,omitempty"`
+	EstimatedPromptTokens int  `json:"estimated_prompt_tokens,omitempty"`
+	ToolSchemaCount       int  `json:"tool_schema_count,omitempty"`
+	CachedPromptTokens    int  `json:"cached_prompt_tokens,omitempty"`
+	CacheWriteTokens      int  `json:"cache_write_tokens,omitempty"`
+	ReasoningTokens       int  `json:"reasoning_tokens,omitempty"`
+	Estimated             bool `json:"estimated,omitempty"`
 }
 
 // Observer receives best-effort immutable metadata events. Observer failures

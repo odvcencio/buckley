@@ -12,7 +12,7 @@ import (
 )
 
 func TestParseAgentRunArgs_CostAndRequestCaps(t *testing.T) {
-	opts, err := parseAgentRunArgs([]string{"--budget", "0.05", "--max-model-requests", "6", "agent.yaml", "worker", "fix the function"})
+	opts, err := parseAgentRunArgs([]string{"--budget", "0.05", "--max-model-requests", "6", "--effort", "high", "agent.yaml", "worker", "fix the function"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,6 +22,9 @@ func TestParseAgentRunArgs_CostAndRequestCaps(t *testing.T) {
 	preview := buildAgentRunPreviewSnapshot(opts, nil)
 	if preview.MaxCostUSD != 0.05 || preview.MaxModelRequests != 6 {
 		t.Fatalf("dry-run omitted caps: %#v", preview)
+	}
+	if preview.ReasoningEffort != "high" {
+		t.Fatalf("dry-run effort = %q, want high", preview.ReasoningEffort)
 	}
 	for _, flag := range []string{"--budget=-1", "--budget=NaN", "--budget=Inf", "--max-model-requests=-1"} {
 		if _, err := parseAgentRunArgs([]string{flag, "agent.yaml", "worker", "fix"}); err == nil {

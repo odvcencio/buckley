@@ -1803,6 +1803,11 @@ func TestController_ExplicitCostCeilingDoesNotSpendAgainAfterExhaustion(t *testi
 	if result.CompletionStatus != CompletionIncomplete || result.Termination.Kind != "cost_limit" || result.CostUSD != 1 || modelCalls != 1 {
 		t.Fatalf("result=%+v model_calls=%d", result, modelCalls)
 	}
+	for _, want := range []string{"1 succeeded, 0 failed", "Verification remains open", "`search_text` succeeded", "evidence"} {
+		if !strings.Contains(result.Content, want) {
+			t.Fatalf("zero-spend progress report missing %q: %s", want, result.Content)
+		}
+	}
 }
 
 func TestController_CostCeilingPersistsAcrossRunContinuations(t *testing.T) {

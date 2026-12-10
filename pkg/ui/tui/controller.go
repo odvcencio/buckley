@@ -127,6 +127,7 @@ type SessionState struct {
 
 	DisableToolsNextTurn bool
 	subagentListCursor   string
+	pendingConsultations []string
 
 	// continuation lazily holds this session's provider continuation cursor
 	// (decision 0001), behind the models.provider_continuation flag.
@@ -240,6 +241,7 @@ func newSessionState(cfg *config.Config, store *storage.Store, workDir string, h
 		registry.SetToolKind(codeTool.Name(), "execute")
 	}
 	configureRegistrySubagentDurability(registry, subagentLedger, subagentEvidence)
+	registry.SetShellOutputEvidence(subagentEvidence, sessionID)
 
 	sess.ToolRegistry = registry
 	sess.HookCloser = hookCloser
@@ -691,6 +693,10 @@ func (c *Controller) handleCommand(text string) {
 		c.handleSubagentCommand(subagentCommandArgs(trimmed[commandEnd:]))
 		return
 	}
+	if command == "/consult" {
+		c.handleSubagentCommand(subagentCommandArgs("consult" + trimmed[commandEnd:]))
+		return
+	}
 	parts := strings.Fields(text)
 	if len(parts) == 0 {
 		return
@@ -800,7 +806,8 @@ func (c *Controller) handleCommand(text string) {
   /queue <message>     - Run a follow-up after the active response
   /task <intent> <request> - Run with unknown, read_only, or mutation intent
   /agents              - List active subagents
-  /agent spawn [@name] <task> - Start a generic or named subagent
+  /agent spawn [@name] [--model id] [--effort level] <task> - Start a subagent
+  /consult <model> [--effort level] <question> - Bring a second opinion into the chat
   /agent send <target> <message> - Command one, a group, or all subagents
   /agent steer <target> <message> - Send high-priority user steering
   /agent cancel <target> [reason] - Cancel one, a group, or all subagents
@@ -808,7 +815,7 @@ func (c *Controller) handleCommand(text string) {
   /next, /n            - Switch to next session
   /prev, /p            - Switch to previous session
   /model [id]          - Pick or set the execution model
-  /effort [level]      - Show or set reasoning effort (auto, low, medium, high, xhigh, max)
+  /effort [level]      - Show or set reasoning effort
   /model curate        - Curate models for ACP/editor pickers
   /skill [name|list]   - List or activate a skill
   /plans               - List saved plans

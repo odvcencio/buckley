@@ -97,6 +97,7 @@ func retainedIncompleteStreamResult(result toolLoopResult, err error) bool {
 
 func (c *Controller) finishStreamTurn(sess *SessionState, advance bool) (context.Context, QueuedMessage, bool) {
 	c.mu.Lock()
+	c.flushConsultationsLocked(sess)
 	if err := c.boundSessionWorkingSetLocked(sess); err != nil {
 		sess.persistenceErr = err
 		advance = false

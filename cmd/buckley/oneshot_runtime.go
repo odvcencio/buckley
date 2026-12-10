@@ -274,6 +274,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 				return 1
 			}
 		} else {
+			registry.SetShellOutputEvidence(codeRuntime.EvidenceStore(), "")
 			codeTool, toolErr := codeRuntime.Tool("oneshot")
 			if toolErr != nil {
 				codeModeFailure = toolErr

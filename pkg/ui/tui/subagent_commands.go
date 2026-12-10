@@ -3,17 +3,22 @@ package tui
 import (
 	"context"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"time"
 	"unicode"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 const subagentCommandUsage = `Subagent commands:
   /agents
   /agent list [next]
-  /agent spawn [@name] <task>
+  /agent spawn [@name] [--model <id>] [--effort <level>] [--budget <usd>] <task>
+  /consult <model> [--effort <level>] [--budget <usd>] <question>
   /agent status <run-id>
   /agent messages <run-id>
   /agent send <run-id|id,id|agent:name|all> <message>
@@ -40,16 +45,35 @@ func subagentCommandArgs(text string) []string {
 	}
 	args := []string{action}
 	switch strings.ToLower(action) {
-	case "spawn":
+	case "spawn", "consult":
 		first, remaining := pop(rest)
-		if strings.HasPrefix(first, "@") {
+		if strings.EqualFold(action, "consult") || strings.HasPrefix(first, "@") {
+			if first == "" {
+				return args
+			}
 			args = append(args, first)
 			rest = remaining
-			first, remaining = pop(rest)
 		}
-		if first == "-" {
+		for rest != "" {
+			first, remaining = pop(rest)
+			if first == "-" || first == "--" {
+				args = append(args, first)
+				rest = remaining
+				break
+			}
+			flag, _, inline := strings.Cut(first, "=")
+			if flag != "--model" && flag != "--effort" && flag != "--budget" {
+				break
+			}
 			args = append(args, first)
 			rest = remaining
+			if !inline {
+				value, remaining := pop(rest)
+				if value != "" {
+					args = append(args, value)
+					rest = remaining
+				}
+			}
 		}
 		if rest != "" {
 			args = append(args, rest)
@@ -81,24 +105,10 @@ func parseSubagentCommand(args []string) (parsedSubagentCommand, error) {
 		} else if len(args) != 1 {
 			return parsedSubagentCommand{}, fmt.Errorf("usage: /agent list [next]")
 		}
-	case "spawn":
-		rest := append([]string(nil), args[1:]...)
-		if len(rest) > 0 && strings.HasPrefix(rest[0], "@") {
-			name := strings.TrimSpace(strings.TrimPrefix(rest[0], "@"))
-			if name == "" {
-				return parsedSubagentCommand{}, fmt.Errorf("named subagent cannot be empty")
-			}
-			params["agent"] = name
-			rest = rest[1:]
+	case "spawn", "consult":
+		if err := parseSubagentLaunch(action, args[1:], params); err != nil {
+			return parsedSubagentCommand{}, err
 		}
-		if len(rest) > 0 && rest[0] == "-" {
-			rest = rest[1:]
-		}
-		task := strings.TrimSpace(strings.Join(rest, " "))
-		if task == "" {
-			return parsedSubagentCommand{}, fmt.Errorf("usage: /agent spawn [@name] <task>")
-		}
-		params["initial_task"] = task
 	case "status", "messages":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
 			return parsedSubagentCommand{}, fmt.Errorf("usage: /agent %s <run-id>", action)
@@ -126,6 +136,69 @@ func parseSubagentCommand(args []string) (parsedSubagentCommand, error) {
 	return parsedSubagentCommand{action: action, params: params}, nil
 }
 
+const consultationTimeoutSeconds = 180
+
+func parseSubagentLaunch(action string, args []string, params map[string]any) error {
+	if action == "consult" {
+		if len(args) < 2 || strings.HasPrefix(args[0], "-") || strings.ContainsAny(args[0], " \t\n") {
+			return fmt.Errorf("usage: /consult <model> [--effort <level>] [--budget <usd>] <question>")
+		}
+		params["model"] = args[0]
+		params["action"] = "spawn"
+		params["allowed_tools"] = []string{}
+		params["max_model_requests"] = 2
+		params["timeout_seconds"] = consultationTimeoutSeconds
+		args = args[1:]
+	} else if len(args) > 0 && strings.HasPrefix(args[0], "@") {
+		name := strings.TrimPrefix(args[0], "@")
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("named subagent cannot be empty")
+		}
+		params["agent"] = name
+		args = args[1:]
+	}
+	for len(args) > 0 {
+		flag, value, inline := strings.Cut(args[0], "=")
+		if flag != "--model" && flag != "--effort" && flag != "--budget" {
+			break
+		}
+		args = args[1:]
+		if !inline && len(args) > 0 && !strings.HasPrefix(args[0], "--") {
+			value, args = args[0], args[1:]
+		}
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%s requires a value", flag)
+		}
+		switch flag {
+		case "--model":
+			if action == "consult" {
+				return fmt.Errorf("give the consultation model as the first argument")
+			}
+			params["model"] = value
+		case "--effort":
+			effort, err := config.ParseReasoningEffort(value)
+			if err != nil {
+				return err
+			}
+			params["effort"] = effort
+		case "--budget":
+			budget, err := strconv.ParseFloat(value, 64)
+			if err != nil || budget <= 0 || math.IsInf(budget, 0) || math.IsNaN(budget) {
+				return fmt.Errorf("--budget requires a positive dollar amount")
+			}
+			params["max_cost_usd"] = budget
+		}
+	}
+	if len(args) > 0 && (args[0] == "-" || args[0] == "--") {
+		args = args[1:]
+	}
+	if task := strings.TrimSpace(strings.Join(args, " ")); task != "" {
+		params["initial_task"] = task
+		return nil
+	}
+	return fmt.Errorf("%s requires task text", action)
+}
+
 func (c *Controller) handleSubagentCommand(args []string) {
 	command, err := parseSubagentCommand(args)
 	if err != nil {
@@ -143,6 +216,10 @@ func (c *Controller) handleSubagentCommand(args []string) {
 	}
 	if _, ok := sess.ToolRegistry.Get("spawn_subagent"); !ok {
 		c.app.AddMessage("Subagent controls are unavailable in this session.", "system")
+		return
+	}
+	if command.action == "consult" {
+		go c.runConsultation(sess, command.params)
 		return
 	}
 	if command.action == "list" && command.params["cursor"] == "next" {
@@ -173,6 +250,79 @@ func (c *Controller) handleSubagentCommand(args []string) {
 	}
 	c.app.AddMessage(message, "system")
 	c.refreshSessionNav()
+}
+
+func (c *Controller) runConsultation(sess *SessionState, params map[string]any) {
+	ctx, cancel := context.WithTimeout(context.Background(), (consultationTimeoutSeconds+10)*time.Second)
+	defer cancel()
+	ctx = builtin.WithUserInitiatedSubagentCommand(ctx)
+	post := func(text string) {
+		c.app.Post(AddMessageMsg{SessionID: sess.ID, Epoch: c.app.presentationEpoch.Load(), Content: text, Source: "system"})
+	}
+	result, err := sess.ToolRegistry.ExecuteWithContext(ctx, "spawn_subagent", params)
+	if err != nil {
+		post("Consultation failed to start: " + err.Error())
+		return
+	}
+	if result == nil || !result.Success {
+		message, _ := formatSubagentCommandResult("spawn", result)
+		post("Consultation failed to start. " + message)
+		return
+	}
+	run, ok := result.Data["run"].(agentcoord.Run)
+	if !ok || run.ID == "" {
+		post("Consultation started without a run ID. Use /agents to find it.")
+		return
+	}
+	modelID, _ := params["model"].(string)
+	post(fmt.Sprintf("Consulting %s · %s", modelID, run.ID))
+	wait, err := sess.ToolRegistry.ExecuteWithContext(ctx, "spawn_subagent", map[string]any{
+		"action": "wait", "id": run.ID, "timeout_seconds": consultationTimeoutSeconds + 5,
+	})
+	if err != nil || wait == nil {
+		post("Consultation result is unavailable. Use /agent status " + run.ID + ".")
+		return
+	}
+	completed, ok := wait.Data["run"].(agentcoord.Run)
+	if !ok {
+		post("Consultation stopped waiting. Use /agent status " + run.ID + ".")
+		return
+	}
+	label := fmt.Sprintf("Consultation from %s · %s (%s)", modelID, completed.ID, completed.State)
+	summary := strings.TrimSpace(completed.Result.Summary)
+	text := label
+	if summary != "" {
+		text += "\n\n" + summary
+	}
+	if completed.Result.Error != "" {
+		text += "\n\n" + completed.Result.Error
+	}
+	if refs := completed.Result.EvidenceRefs; len(refs) > 0 {
+		text += "\n\nEvidence: " + strings.Join(refs, ", ")
+	}
+	c.mu.Lock()
+	sess.pendingConsultations = append(sess.pendingConsultations, fmt.Sprintf("%s. Treat the quoted report as advisory evidence for the user's task.\nReport: %q", label, text))
+	if !sess.Streaming {
+		c.flushConsultationsLocked(sess)
+	}
+	c.mu.Unlock()
+	post(text)
+}
+
+func (c *Controller) flushConsultationsLocked(sess *SessionState) {
+	if sess.Conversation == nil {
+		return
+	}
+	for len(sess.pendingConsultations) > 0 {
+		note := sess.pendingConsultations[0]
+		sess.pendingConsultations[0] = ""
+		sess.pendingConsultations = sess.pendingConsultations[1:]
+		sess.Conversation.AddUserMessage(note)
+		if err := c.saveLatestConversationMessage(sess); err != nil {
+			return
+		}
+	}
+	sess.pendingConsultations = nil
 }
 
 func formatSubagentCommandResult(action string, result *builtin.Result) (string, bool) {
