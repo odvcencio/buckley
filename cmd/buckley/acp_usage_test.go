@@ -73,6 +73,10 @@ func TestRunACPLoop_EmitsUsageUpdateAfterTurn(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "data: "+
@@ -87,10 +91,7 @@ func TestRunACPLoop_EmitsUsageUpdateAfterTurn(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	cfg := config.DefaultConfig()
-	cfg.Providers.OpenAI.Enabled = true
-	cfg.Providers.OpenAI.APIKey = "test-key"
-	cfg.Providers.OpenAI.BaseURL = server.URL
-	cfg.Models.DefaultProvider = "openai"
+	useContextSizedTestModel(cfg, server.URL)
 
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
@@ -99,10 +100,10 @@ func TestRunACPLoop_EmitsUsageUpdateAfterTurn(t *testing.T) {
 
 	// A real rules engine is required here (unlike the S1/S6 tests, which
 	// pick a model unknown to the static catalog to keep the tool-turn path
-	// disabled): "gpt-4o" is in the OpenAI provider's static catalog with a
-	// known context length, which this test needs for a non-zero usage
-	// window, but that also makes SupportsTools true and exercises the
-	// governed tool-turn path, which needs a non-nil evaluator.
+	// disabled): "gpt-4o" is configured with a known context length, which
+	// this test needs for a non-zero usage window, and with tool support,
+	// which exercises the governed tool-turn path and needs a non-nil
+	// evaluator.
 	engine, err := rules.NewDefaultEngine()
 	if err != nil {
 		t.Fatalf("rules.NewDefaultEngine: %v", err)
@@ -131,6 +132,6 @@ func TestRunACPLoop_EmitsUsageUpdateAfterTurn(t *testing.T) {
 		t.Fatalf("UsageUsed = %v, want 150", got.UsageUsed)
 	}
 	if got.UsageSize == nil || *got.UsageSize != 128000 {
-		t.Fatalf("UsageSize = %v, want 128000 (gpt-4o's static context length)", got.UsageSize)
+		t.Fatalf("UsageSize = %v, want 128000 (gpt-4o's configured context length)", got.UsageSize)
 	}
 }

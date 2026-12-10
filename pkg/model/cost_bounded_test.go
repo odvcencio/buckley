@@ -56,10 +56,8 @@ func TestManagerNormalizeCostBoundedRequest_UsesProviderWireField(t *testing.T) 
 			} else if got.StreamOptions != nil {
 				t.Fatalf("%s received incompatible stream options: %+v", tt.providerID, got.StreamOptions)
 			}
-			wantReasoning := 2080
-			if tt.providerID == "openrouter" || tt.providerID == "anthropic" {
-				wantReasoning = 2079
-			}
+			// Half the 2080-token allowance stays for the visible answer.
+			wantReasoning := 1040
 			if got.Reasoning == reasoning || got.Reasoning.MaxTokens != wantReasoning {
 				t.Fatalf("normalized reasoning = %#v, want copied %d-token cap", got.Reasoning, wantReasoning)
 			}
@@ -234,9 +232,14 @@ func TestManagerNormalizeCostBoundedRequest_RejectsPromptCaching(t *testing.T) {
 			}
 			tt.mutate(mgr, &req)
 
-			_, err := mgr.NormalizeCostBoundedRequest(req)
-			if err == nil || !strings.Contains(err.Error(), "cannot use prompt caching") || !strings.Contains(err.Error(), "no cache read price") {
-				t.Fatalf("error = %v, want explicit prompt-cache pricing rejection", err)
+			// Unpriced cache writes cannot be bounded, so the capped request
+			// is sent uncached instead of refused.
+			got, err := mgr.NormalizeCostBoundedRequest(req)
+			if err != nil {
+				t.Fatalf("NormalizeCostBoundedRequest() error = %v, want an uncached request", err)
+			}
+			if source, active := mgr.costBoundedPromptCacheSource(got, "openrouter"); active || got.CacheControl != nil || got.PromptCacheKey != "" || contentHasCacheControl(got.Messages[0].Content) {
+				t.Fatalf("request still caches (%s): %#v", source, got)
 			}
 		})
 	}

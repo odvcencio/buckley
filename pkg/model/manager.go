@@ -914,6 +914,9 @@ func (m *Manager) applyPromptCache(req ChatRequest, providerID string) ChatReque
 	}
 
 	cache := req.PromptCache
+	if cache != nil && cache.Disabled {
+		return req
+	}
 	cacheEnabled := cache != nil && cache.Enabled
 	if !cacheEnabled {
 		if !cfg.Enabled {
@@ -1421,16 +1424,15 @@ func (m *Manager) GetContextLengthForRoute(route ModelRoute) (int, error) {
 // charged at the model's cache prices when it has them; otherwise every input
 // token is charged at the input price.
 func (m *Manager) CalculateCost(modelID string, usage Usage) (float64, error) {
-	var pricing ModelPricing
-	if tier, ok := nativeAnthropicPricing(modelID, usage.PromptTokens); ok && m.ProviderIDForModel(modelID) == "anthropic" {
-		pricing = tier
-	} else {
-		catalog, err := m.GetPricing(modelID)
-		if err != nil {
-			return 0, err
-		}
-		pricing = *catalog
+	catalog, err := m.GetPricing(modelID)
+	if err != nil {
+		return 0, err
 	}
+	providerID := m.ProviderIDForModel(modelID)
+	if reported, ok := reportedOpenRouterCost(providerID, usage); ok {
+		return reported, nil
+	}
+	pricing := tieredPricing(modelID, providerID, *catalog, usage.PromptTokens)
 	reads := 0
 	if usage.PromptTokensDetails != nil {
 		reads = usage.PromptTokensDetails.CachedTokens
@@ -1540,8 +1542,8 @@ func (m *Manager) GetVisionFallbackModel() string {
 	// If no fallbacks configured, use defaults
 	if len(fallbacks) == 0 {
 		fallbacks = []string{
-			"openai/gpt-5-nano",
-			"google/gemini-2.5-flash-lite-preview-09-2025",
+			"openai/gpt-6-luna",
+			"google/gemini-4-hydrogen",
 		}
 	}
 

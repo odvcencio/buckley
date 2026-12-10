@@ -12,7 +12,7 @@ func TestAnthropicCatalogListsFableAndSonnetWithPrices(t *testing.T) {
 	p := &AnthropicProvider{}
 	for id, want := range map[string]ModelPricing{
 		"anthropic/claude-fable-5-2":  {Prompt: 8, Completion: 40, CacheRead: 0.20, CacheWrite: 10, CacheWrite1h: 16},
-		"anthropic/claude-fable-5-1":  {Prompt: 10, Completion: 50, CacheRead: 0.25, CacheWrite: 12.5, CacheWrite1h: 20},
+		"anthropic/claude-haiku-5-5":  {Prompt: 0.10, Completion: 0.50, CacheRead: 0.01, CacheWrite: 0.125, CacheWrite1h: 0.20},
 		"anthropic/claude-sonnet-5-5": {Prompt: 2, Completion: 10, CacheRead: 0.10, CacheWrite: 2.5, CacheWrite1h: 4},
 		"anthropic/claude-opus-5-5":   {Prompt: 4, Completion: 20, CacheRead: 0.20, CacheWrite: 5, CacheWrite1h: 8},
 	} {
@@ -35,7 +35,7 @@ func TestAnthropicCatalogListsFableAndSonnetWithPrices(t *testing.T) {
 
 func TestClaude5RequestRules(t *testing.T) {
 	disabled := false
-	for _, model := range []string{"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, model := range []string{"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"} {
 		req, err := (&AnthropicProvider{}).toAnthropicRequest(ChatRequest{Model: "anthropic/" + model, Temperature: .7, Reasoning: &ReasoningConfig{Effort: "max"}}, false)
 		if err != nil {
 			t.Fatalf("%s: %v", model, err)

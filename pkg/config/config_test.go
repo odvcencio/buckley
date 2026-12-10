@@ -15,17 +15,17 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Models.Planning == "" || cfg.Models.Execution == "" || cfg.Models.Review == "" {
 		t.Fatalf("default models should be populated: %+v", cfg.Models)
 	}
-	if cfg.Models.Execution != "z-ai/glm-5.2" {
-		t.Fatalf("expected default execution/chat model to be z-ai/glm-5.2, got %s", cfg.Models.Execution)
+	if cfg.Models.Execution != "z-ai/glm-5.4" {
+		t.Fatalf("expected default execution/chat model to be z-ai/glm-5.4, got %s", cfg.Models.Execution)
 	}
-	if cfg.Models.Review != "z-ai/glm-5.2" {
-		t.Fatalf("expected default review model to be z-ai/glm-5.2, got %s", cfg.Models.Review)
+	if cfg.Models.Review != "z-ai/glm-5.4" {
+		t.Fatalf("expected default review model to be z-ai/glm-5.4, got %s", cfg.Models.Review)
 	}
 	if cfg.Providers.ModelRouting["deepseek/"] != "openrouter" {
 		t.Fatalf("expected DeepSeek models to route through OpenRouter, got %q", cfg.Providers.ModelRouting["deepseek/"])
 	}
 	if cfg.Buckbot.Model != "deepseek/deepseek-v4-pro-0813" ||
-		cfg.Buckbot.CriticModel != "qwen/qwen3.8-max" ||
+		cfg.Buckbot.CriticModel != "qwen/qwen4-max" ||
 		cfg.Buckbot.Reasoning != "auto" ||
 		cfg.Buckbot.PerReviewBudgetUSD != 0 ||
 		cfg.Buckbot.MonthlyBudgetUSD != 0 ||
@@ -36,7 +36,7 @@ func TestDefaultConfig(t *testing.T) {
 		cfg.Buckbot.MaxSupportingContextTokens != 12_000 {
 		t.Fatalf("unexpected Buckbot efficiency defaults: %+v", cfg.Buckbot)
 	}
-	wantCurated := []string{"z-ai/glm-5.2", "moonshotai/kimi-k2.7-code", "qwen/qwen3.7-max"}
+	wantCurated := []string{"z-ai/glm-5.4", "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max"}
 	if len(cfg.Models.Curated) != len(wantCurated) {
 		t.Fatalf("expected curated defaults %v, got %v", wantCurated, cfg.Models.Curated)
 	}
@@ -45,8 +45,8 @@ func TestDefaultConfig(t *testing.T) {
 			t.Fatalf("expected curated[%d] to be %s, got %s", i, want, cfg.Models.Curated[i])
 		}
 	}
-	wantFallback := []string{"moonshotai/kimi-k2.7-code", "qwen/qwen3.7-max", "qwen/qwen3.6-flash"}
-	gotFallback := cfg.Models.FallbackChains["z-ai/glm-5.2"]
+	wantFallback := []string{"moonshotai/kimi-k3.1-pro", "qwen/qwen4-max", "qwen/qwen3.8-flash"}
+	gotFallback := cfg.Models.FallbackChains["z-ai/glm-5.4"]
 	if len(gotFallback) != len(wantFallback) {
 		t.Fatalf("expected GLM fallback chain %v, got %v", wantFallback, gotFallback)
 	}
@@ -315,23 +315,24 @@ func TestLoadAlignsModelsToOpenAIWhenOpenRouterDisabled(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-openai")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	cfg, err := config.Load()
 	if err != nil {
 		t.Fatalf("config.Load returned error: %v", err)
 	}
 
-	if cfg.Models.Planning != "openai/gpt-5.5" {
-		t.Fatalf("expected planning model to fall back to openai/gpt-5.5, got %s", cfg.Models.Planning)
+	if cfg.Models.Planning != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected planning model to fall back to openai/gpt-6.2-astra, got %s", cfg.Models.Planning)
 	}
-	if cfg.Models.Execution != "openai/gpt-5.4" {
-		t.Fatalf("expected execution model to fall back to openai/gpt-5.4, got %s", cfg.Models.Execution)
+	if cfg.Models.Execution != "openai/gpt-6.2-sol" {
+		t.Fatalf("expected execution model to fall back to openai/gpt-6.2-sol, got %s", cfg.Models.Execution)
 	}
-	if cfg.Models.Review != "openai/gpt-5.5" {
-		t.Fatalf("expected review model to fall back to openai/gpt-5.5, got %s", cfg.Models.Review)
+	if cfg.Models.Review != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected review model to fall back to openai/gpt-6.2-astra, got %s", cfg.Models.Review)
 	}
-	if cfg.Models.Utility.Commit != "openai/gpt-5.4-mini" {
-		t.Fatalf("expected commit utility model to fall back to openai/gpt-5.4-mini, got %s", cfg.Models.Utility.Commit)
+	if cfg.Models.Utility.Commit != "openai/gpt-6-luna" {
+		t.Fatalf("expected commit utility model to fall back to openai/gpt-6-luna, got %s", cfg.Models.Utility.Commit)
 	}
 	if cfg.Models.Reasoning != "xhigh" {
 		t.Fatalf("expected openai reasoning to default to xhigh, got %s", cfg.Models.Reasoning)
@@ -353,6 +354,7 @@ func TestLoadPrefersOpenRouterWhenAvailable(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-openai")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	cfg, err := config.Load()
 	if err != nil {
@@ -420,6 +422,7 @@ func TestEnvOverridesConfigureCodexProvider(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("BUCKLEY_CODEX_ENABLED", "1")
 	t.Setenv("BUCKLEY_CODEX_MODEL", "gpt-5.4-mini")
 	t.Setenv("BUCKLEY_CODEX_COMMAND", "/opt/bin/codex")
@@ -452,6 +455,7 @@ func TestEnvOverridesSplitLegacyReasoningModelSuffix(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("BUCKLEY_CODEX_ENABLED", "1")
 	t.Setenv("BUCKLEY_CODEX_MODEL", "gpt-5.4-mini-xhigh")
 
@@ -475,6 +479,7 @@ func TestLoadEnablesCodexFromDefaultProviderConfig(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	projectCfgDir := filepath.Join(project, ".buckley")
 	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
@@ -501,14 +506,14 @@ models:
 	if cfg.Models.DefaultProvider != "codex" {
 		t.Fatalf("default provider=%q want codex", cfg.Models.DefaultProvider)
 	}
-	if cfg.Models.Planning != "codex/gpt-5.5" {
-		t.Fatalf("planning model=%q want codex/gpt-5.5", cfg.Models.Planning)
+	if cfg.Models.Planning != "codex/gpt-6.2-astra" {
+		t.Fatalf("planning model=%q want codex/gpt-6.2-astra", cfg.Models.Planning)
 	}
-	if cfg.Models.Execution != "codex/gpt-5.4" {
-		t.Fatalf("execution model=%q want codex/gpt-5.4", cfg.Models.Execution)
+	if cfg.Models.Execution != "codex/gpt-6.2-sol" {
+		t.Fatalf("execution model=%q want codex/gpt-6.2-sol", cfg.Models.Execution)
 	}
-	if cfg.Models.Review != "codex/gpt-5.5" {
-		t.Fatalf("review model=%q want codex/gpt-5.5", cfg.Models.Review)
+	if cfg.Models.Review != "codex/gpt-6.2-astra" {
+		t.Fatalf("review model=%q want codex/gpt-6.2-astra", cfg.Models.Review)
 	}
 }
 
@@ -521,6 +526,7 @@ func TestLoadEnablesCodexFromExecutionModelConfig(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	projectCfgDir := filepath.Join(project, ".buckley")
 	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
@@ -550,8 +556,8 @@ models:
 	if cfg.Models.Execution != "codex/gpt-5.4-mini" {
 		t.Fatalf("execution model=%q want codex/gpt-5.4-mini", cfg.Models.Execution)
 	}
-	if cfg.Models.Planning != "codex/gpt-5.5" || cfg.Models.Review != "codex/gpt-5.5" {
-		t.Fatalf("planning/review should fall back to codex/gpt-5.5, got %q/%q", cfg.Models.Planning, cfg.Models.Review)
+	if cfg.Models.Planning != "codex/gpt-6.2-astra" || cfg.Models.Review != "codex/gpt-6.2-astra" {
+		t.Fatalf("planning/review should fall back to codex/gpt-6.2-astra, got %q/%q", cfg.Models.Planning, cfg.Models.Review)
 	}
 	if cfg.Models.Reasoning != "xhigh" {
 		t.Fatalf("reasoning=%q want xhigh", cfg.Models.Reasoning)
@@ -583,6 +589,7 @@ func TestEnvOverridesConfigureAgyProvider(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 	t.Setenv("BUCKLEY_AGY_ENABLED", "1")
 	t.Setenv("BUCKLEY_AGY_MODEL", "gemini-4-neon-xhigh")
 	t.Setenv("BUCKLEY_AGY_COMMAND", "/opt/bin/agy")
@@ -627,6 +634,7 @@ func TestLoadEnablesAgyFromDefaultProviderConfig(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	projectCfgDir := filepath.Join(project, ".buckley")
 	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
@@ -673,6 +681,7 @@ func TestLoadEnablesAgyFromExecutionModelConfig(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("ANTHROPIC_API_KEY", "")
 	t.Setenv("GOOGLE_API_KEY", "")
+	t.Setenv("GEMINI_API_KEY", "")
 
 	projectCfgDir := filepath.Join(project, ".buckley")
 	if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {

@@ -29,7 +29,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationTranslatesResponsesItems(t
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_123",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[
 				{
@@ -70,7 +70,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationTranslatesResponsesItems(t
 	parallel := true
 	result, err := provider.ChatCompletionWithContinuation(context.Background(), ContinuationRequest{
 		Request: ChatRequest{
-			Model: "gpt-5.4",
+			Model: "gpt-6.2-sol",
 			Messages: []Message{
 				{Role: "system", Content: "Follow repository instructions."},
 				{Role: "user", Content: []ContentPart{
@@ -103,7 +103,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationTranslatesResponsesItems(t
 		t.Fatalf("ChatCompletionWithContinuation: %v", err)
 	}
 
-	if captured["model"] != "gpt-5.4" || captured["store"] != false {
+	if captured["model"] != "gpt-6.2-sol" || captured["store"] != false {
 		t.Fatalf("request model/store = %v/%v", captured["model"], captured["store"])
 	}
 	if captured["max_output_tokens"] != float64(4096) {
@@ -159,7 +159,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationTranslatesResponsesItems(t
 		t.Fatalf("translated usage = %#v", chat.Usage)
 	}
 
-	if result.Continuation.ProviderID != "openai" || result.Continuation.ModelID != "openai/gpt-5.4" {
+	if result.Continuation.ProviderID != "openai" || result.Continuation.ModelID != "openai/gpt-6.2-sol" {
 		t.Fatalf("continuation scope = %#v", result.Continuation)
 	}
 	state, err := decodeOpenAIContinuation(result.Continuation.State)
@@ -194,7 +194,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationReplaysOpaqueItems(t *test
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_2",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[{
 				"id":"msg_2",
@@ -211,7 +211,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationReplaysOpaqueItems(t *test
 	provider.httpClient = server.Client()
 	result, err := provider.ChatCompletionWithContinuation(context.Background(), ContinuationRequest{
 		Request: ChatRequest{
-			Model: "gpt-5.4",
+			Model: "gpt-6.2-sol",
 			Messages: []Message{
 				{Role: "tool", ToolCallID: "call_1", Content: "package a"},
 				{Role: "user", Content: "Finish the task."},
@@ -219,7 +219,7 @@ func TestOpenAIProvider_ChatCompletionWithContinuationReplaysOpaqueItems(t *test
 		},
 		Continuation: &ProviderContinuation{
 			ProviderID: "openai",
-			ModelID:    "openai/gpt-5.4",
+			ModelID:    "openai/gpt-6.2-sol",
 			State:      priorState,
 		},
 	})
@@ -254,10 +254,10 @@ func TestOpenAIProvider_ChatCompletionWithContinuationReplaysOpaqueItems(t *test
 func TestOpenAIProvider_ChatCompletionWithContinuationRejectsForeignState(t *testing.T) {
 	provider := NewOpenAIProvider("test-key", "https://example.test", false)
 	_, err := provider.ChatCompletionWithContinuation(context.Background(), ContinuationRequest{
-		Request: ChatRequest{Model: "gpt-5.4"},
+		Request: ChatRequest{Model: "gpt-6.2-sol"},
 		Continuation: &ProviderContinuation{
 			ProviderID: "openrouter",
-			ModelID:    "openai/gpt-5.4",
+			ModelID:    "openai/gpt-6.2-sol",
 			State:      json.RawMessage(`{"version":1,"items":[]}`),
 		},
 	})
@@ -268,8 +268,8 @@ func TestOpenAIProvider_ChatCompletionWithContinuationRejectsForeignState(t *tes
 
 func TestOpenAIProvider_SupportsContinuationOnlyForReasoningModels(t *testing.T) {
 	provider := NewOpenAIProvider("test-key", "", false)
-	if !provider.SupportsContinuation("gpt-5.4") ||
-		!provider.SupportsContinuation("openai/gpt-5.4-mini") {
+	if !provider.SupportsContinuation("gpt-6.2-sol") ||
+		!provider.SupportsContinuation("openai/gpt-6-luna") {
 		t.Fatal("reasoning models should support native continuation")
 	}
 	if provider.SupportsContinuation("gpt-4o") || provider.SupportsContinuation("unknown") {

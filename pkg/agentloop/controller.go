@@ -79,6 +79,9 @@ type Controller struct {
 	lifecycleTurnStarted   bool
 	lifecycleTurnCompleted bool
 	runAttempts            int
+	// reasoningRelief lowers reasoning effort after a reply spent its output
+	// allowance thinking, so the retry has room left for an answer.
+	reasoningRelief bool
 }
 
 // controllerTotals is the turn-lifetime accounting owned by one Controller.
@@ -834,10 +837,12 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				stopped, stopErr := c.stopForCostLimit(ctx, result, ceilingErr, result.Rounds)
 				if providerPartial {
 					stopped.Termination.ProviderError = providerError
-					if stopped.CompletionStatus != CompletionConclusive {
-						c.capturePartialResponse(stopped, roundResult.response)
-						stopErr = stopped.RequireConclusive()
-					}
+				}
+				// The response that crossed the ceiling is paid for: show it,
+				// marked incomplete, rather than only a stop notice.
+				if stopped.CompletionStatus != CompletionConclusive && (providerPartial || responseHasMaterial(roundResult.response)) {
+					c.capturePartialResponse(stopped, roundResult.response)
+					stopErr = stopped.RequireConclusive()
 				}
 				if roundErr != nil && stopErr != nil {
 					return stopped, errors.Join(stopErr, roundErr, accountingErr)
@@ -887,7 +892,10 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			// not an OpenRouter-side limit) must never abort the run on its
 			// first occurrence: back off and retry like any other
 			// transport-classified failure.
-			if isSharedPoolRateLimitErr(roundErr) && transportTerminalRetries < maxTransportRetries {
+			// A transient failure (5xx, network, stream stall) that outlived
+			// the client's own retries gets the same backoff: no response was
+			// accepted, so asking again is safe.
+			if transientRoundError(roundErr) && !errors.Is(roundErr, context.DeadlineExceeded) && ctx.Err() == nil && transportTerminalRetries < maxTransportRetries && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
 				transportTerminalRetries++
 				c.recordDecision(ctx, "transport_retry", roundErr.Error())
 				if waitErr := transportRetrySleep(ctx, transportTerminalRetries); waitErr != nil {
@@ -912,9 +920,26 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 
 		choice := resp.Choices[0]
 		if isTruncatedFinishReason(choice.FinishReason) {
+			// A reply that spent its whole allowance thinking, leaving no
+			// visible text, is retried at lower effort and asked to be
+			// concise before Buckley surrenders the reasoning it produced.
+			visible, _ := model.ExtractTextContent(choice.Message.Content)
+			if strings.TrimSpace(visible) == "" && len(choice.Message.ToolCalls) == 0 && model.ReasoningText(choice.Message) != "" && emptyTerminalRetries < maxEmptyTerminalRetries && ctx.Err() == nil && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+				emptyTerminalRetries++
+				c.reasoningRelief = true
+				c.recordDecision(ctx, "truncated_terminal_retry", "model response was truncated at its output limit")
+				if c.cfg.History != nil {
+					c.cfg.History.Append(model.Message{
+						Role:    "user",
+						Content: "Your previous reply hit the output limit before it was complete. Think briefly, then call a tool or give your complete answer concisely.",
+					})
+				}
+				continue
+			}
 			result.FinishReason = FinishReasonInvalidCompletion
 			result.Termination = Termination{Kind: FinishReasonInvalidCompletion, Reason: "model response was truncated at its output limit"}
 			preserveTruncatedPublicPrefix(result, choice)
+			preserveReasoningTrace(result, choice.Message)
 			if c.cfg.Governor.ToolCalls() > 0 {
 				return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 			}
@@ -971,6 +996,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				// first round with no work done.
 				if emptyTerminalRetries < maxEmptyTerminalRetries {
 					emptyTerminalRetries++
+					if model.ReasoningText(msg) != "" {
+						c.reasoningRelief = true
+					}
 					c.recordDecision(ctx, "empty_terminal_retry", candidateErr.Error())
 					if c.cfg.History != nil {
 						c.cfg.History.Append(model.Message{
@@ -983,6 +1011,7 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				}
 				result.FinishReason = FinishReasonInvalidCompletion
 				result.Termination = Termination{Kind: FinishReasonInvalidCompletion, Reason: candidateErr.Error()}
+				preserveReasoningTrace(result, msg)
 				if c.cfg.Governor.ToolCalls() > 0 {
 					return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 				}
@@ -1592,6 +1621,27 @@ var transportRetrySleep = func(ctx context.Context, attempt int) error {
 	}
 }
 
+// transientRoundError reports a round failure that only transient errors
+// caused. A joined error that also carries a policy stop, such as a route
+// that changed before a safe retry, is final.
+func transientRoundError(err error) bool {
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		errs := wrapped.Unwrap()
+		for _, e := range errs {
+			if !transientRoundError(e) {
+				return false
+			}
+		}
+		return len(errs) > 0
+	case interface{ Unwrap() error }:
+		if inner := wrapped.Unwrap(); inner != nil {
+			return transientRoundError(inner)
+		}
+	}
+	return transientPartialResponseError(err)
+}
+
 // transientPartialResponseError excludes permanent API and resource-limit failures.
 func transientPartialResponseError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, model.ErrProviderResponseTooLarge) || errors.Is(err, model.ErrProviderStreamTooLarge) || errors.Is(err, model.ErrProviderStreamFrameTooLarge) {
@@ -1766,6 +1816,9 @@ func (c *Controller) capturePartialResponse(result *Result, response *model.Chat
 			result.Content = fmt.Sprintf("Partial model response preserved with %d unexecuted tool call(s); the provider request failed before Buckley could safely continue.", len(response.Choices[0].Message.ToolCalls))
 			return
 		}
+		if preserveReasoningTrace(result, response.Choices[0].Message) {
+			return
+		}
 	}
 	result.Content = fmt.Sprintf("The provider reported billable usage (%d token(s)) but returned no usable answer; Buckley preserved the raw response evidence.", response.Usage.TotalTokens)
 }
@@ -1827,6 +1880,51 @@ func (c *Controller) rejectUnofferedToolCalls(ctx context.Context, result *Resul
 	result.Termination = Termination{Kind: FinishReasonInvalidCompletion, Code: "unoffered_tool_call", Reason: reason}
 	c.recordDecision(ctx, "unoffered_tool_call", reason)
 	return result, result.RequireConclusive()
+}
+
+// preserveReasoningTrace makes the model's reasoning the result when the
+// reply has no usable text, so a turn that spent its allowance thinking still
+// hands back what the model worked out. It reports whether it did.
+func preserveReasoningTrace(result *Result, msg model.Message) bool {
+	if result == nil || strings.TrimSpace(result.Content) != "" {
+		return false
+	}
+	reasoning := model.ReasoningText(msg)
+	if reasoning == "" {
+		return false
+	}
+	result.Partial = true
+	result.Content = reasoningTraceNotice + reasoning
+	result.Message = model.Message{Role: "assistant", Content: result.Content, Reasoning: msg.Reasoning, ReasoningDetails: msg.ReasoningDetails}
+	return true
+}
+
+const reasoningTraceNotice = "The model stopped before giving a final answer. Its reasoning so far:\n\n"
+
+// responseHasMaterial reports whether a response carries text or reasoning
+// worth showing; unexecuted tool calls are not an answer.
+func responseHasMaterial(response *model.ChatResponse) bool {
+	choice := firstResponseChoice(response)
+	if choice == nil {
+		return false
+	}
+	text, _ := model.ExtractTextContent(choice.Message.Content)
+	return strings.TrimSpace(text) != "" || model.ReasoningText(choice.Message) != ""
+}
+
+// withLowReasoningEffort asks for the lowest effort every provider accepts.
+func withLowReasoningEffort(req model.ChatRequest) model.ChatRequest {
+	if req.Reasoning == nil || strings.TrimSpace(req.Reasoning.Effort) == "" {
+		return req
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)) {
+	case "low", "minimal", "none", "off":
+		return req
+	}
+	reasoning := *req.Reasoning
+	reasoning.Effort = "low"
+	req.Reasoning = &reasoning
+	return req
 }
 
 func preserveTruncatedPublicPrefix(result *Result, choice model.Choice) {
@@ -2040,6 +2138,12 @@ func (c *Controller) reserveModelRequest(req model.ChatRequest, spentUSD float64
 	}
 	if affordable.envelopeUSD > remainingUSD {
 		return req, modelCostReservation{}, &costCeilingError{reason: "model output allowance could not be clamped safely within the remaining child cost ceiling"}
+	}
+	if affordable.outputTokens < lowEffortOutputTokens {
+		// A clamped allowance this small leaves nothing for an answer at a
+		// high effort. "low" is no longer than any effort it replaces, so the
+		// priced input bound still holds.
+		affordable.request = withLowReasoningEffort(affordable.request)
 	}
 	return affordable.request, modelCostReservation{
 		inputTokens:  affordable.inputTokens,
@@ -2366,6 +2470,10 @@ func explicitRequestOutputAllowance(req model.ChatRequest) int {
 	return allowance
 }
 
+// lowEffortOutputTokens is the clamped output allowance below which reasoning
+// effort drops to low.
+const lowEffortOutputTokens = 4096
+
 func defaultCostBoundedOutputAllowance(inputTokens, contextWindow int) int {
 	if contextWindow > 0 {
 		// Use the context-derived remainder when it is useful, but never turn
@@ -2596,6 +2704,9 @@ func (c *Controller) projectedModelRequest(ctx context.Context, round int) (mode
 	req, err := c.cfg.BuildRequest(ctx, round)
 	if err != nil {
 		return model.ChatRequest{}, 0, false, fmt.Errorf("agentloop: build request: %w", err)
+	}
+	if c.reasoningRelief {
+		req = withLowReasoningEffort(req)
 	}
 	contextWindow := 0
 	if c.cfg.ContextWindow != nil {

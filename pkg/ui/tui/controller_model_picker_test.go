@@ -50,17 +50,17 @@ func TestModelRoleTags(t *testing.T) {
 
 func TestPreferredModelIDs(t *testing.T) {
 	catalog := map[string]model.ModelInfo{
-		"moonshotai/kimi-k2.7-code": {},
-		"moonshotai/kimi-k3":        {},
-		"openai/gpt-4o":             {},
-		"qwen/qwen3.7-max":          {},
-		"z-ai/glm-5.2":              {},
+		"deepseek/deepseek-v4-pro-0813": {},
+		"moonshotai/kimi-k3.1-pro":      {},
+		"openai/gpt-4o":                 {},
+		"qwen/qwen4-max":                {},
+		"z-ai/glm-5.4":                  {},
 	}
 	ids := preferredModelIDs("openai/gpt-4o", "", "", catalog)
 	if len(ids) != 5 {
 		t.Fatalf("expected 5 preferred models, got %d", len(ids))
 	}
-	want := []string{"openai/gpt-4o", "moonshotai/kimi-k3", "z-ai/glm-5.2", "moonshotai/kimi-k2.7-code", "qwen/qwen3.7-max"}
+	want := []string{"openai/gpt-4o", "z-ai/glm-5.4", "moonshotai/kimi-k3.1-pro", "qwen/qwen4-max", "deepseek/deepseek-v4-pro-0813"}
 	for i := range want {
 		if ids[i] != want[i] {
 			t.Fatalf("unexpected preferred model order: %v", ids)
@@ -70,21 +70,21 @@ func TestPreferredModelIDs(t *testing.T) {
 
 func TestBuildModelPickerItems_PinsConfiguredAndHotModels(t *testing.T) {
 	catalog := []model.ModelInfo{
-		{ID: "moonshotai/kimi-k3"},
-		{ID: "z-ai/glm-5.2"},
+		{ID: "moonshotai/kimi-k3.1-pro"},
+		{ID: "z-ai/glm-5.4"},
 		{ID: "openai/gpt-4o"},
 		{ID: "anthropic/claude-3.5"},
-		{ID: "qwen/qwen3.7-max"},
-		{ID: "moonshotai/kimi-k2.7-code"},
+		{ID: "qwen/qwen4-max"},
+		{ID: "deepseek/deepseek-v4-pro-0813"},
 	}
 
 	items, index := buildModelPickerItems(
 		catalog,
 		nil,
 		"openai/gpt-4o",
-		"z-ai/glm-5.2",
-		"moonshotai/kimi-k2.7-code",
-		map[string]struct{}{"qwen/qwen3.7-max": {}},
+		"z-ai/glm-5.4",
+		"deepseek/deepseek-v4-pro-0813",
+		map[string]struct{}{"qwen/qwen4-max": {}},
 	)
 
 	if len(index) != len(catalog) {
@@ -92,10 +92,10 @@ func TestBuildModelPickerItems_PinsConfiguredAndHotModels(t *testing.T) {
 	}
 	wantIDs := []string{
 		"openai/gpt-4o",
-		"z-ai/glm-5.2",
-		"moonshotai/kimi-k2.7-code",
-		"moonshotai/kimi-k3",
-		"qwen/qwen3.7-max",
+		"z-ai/glm-5.4",
+		"deepseek/deepseek-v4-pro-0813",
+		"moonshotai/kimi-k3.1-pro",
+		"qwen/qwen4-max",
 		"anthropic/claude-3.5",
 	}
 	if len(items) != len(wantIDs) {

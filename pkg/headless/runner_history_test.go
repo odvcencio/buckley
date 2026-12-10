@@ -149,9 +149,13 @@ func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToolless
 	executions := 0
 	var bodies []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/models" {
+			_, _ = io.WriteString(w, `{"data":[{"id":"tool-less-model","name":"tool-less-model","context_length":4096,"supported_parameters":[]}]}`)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		bodies = append(bodies, string(body))
-		w.Header().Set("Content-Type", "application/json")
 		if len(bodies) == 1 {
 			var first map[string]any
 			if err := json.Unmarshal(body, &first); err != nil {
@@ -164,14 +168,14 @@ func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToolless
 				t.Fatalf("first request included tool_choice for known toolless model: %s", body)
 			}
 			_, _ = io.WriteString(w, `{
-				"id":"chatcmpl-1","model":"o1-mini",
+				"id":"chatcmpl-1","model":"tool-less-model",
 				"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_surprise","type":"function","function":{"name":"echo_tool","arguments":"{\"text\":\"should not run\"}"}}]},"finish_reason":"tool_calls"}],
 				"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
 			}`)
 			return
 		}
 		_, _ = io.WriteString(w, `{
-			"id":"chatcmpl-2","model":"o1-mini",
+			"id":"chatcmpl-2","model":"tool-less-model",
 			"choices":[{"index":0,"message":{"role":"assistant","content":"I could not run that tool."},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
 		}`)
@@ -179,18 +183,19 @@ func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToolless
 	defer server.Close()
 
 	cfg := config.DefaultConfig()
-	cfg.Providers.OpenAI.Enabled = true
-	cfg.Providers.OpenAI.APIKey = "test-key"
-	cfg.Providers.OpenAI.BaseURL = server.URL
-	cfg.Models.DefaultProvider = "openai"
-	cfg.Models.Execution = "alias-o1-mini"
+	cfg.Providers.OpenAI.Enabled = false
+	cfg.Providers.OpenAICompatible.Enabled = true
+	cfg.Providers.OpenAICompatible.APIKey = "test-key"
+	cfg.Providers.OpenAICompatible.BaseURL = server.URL
+	cfg.Models.DefaultProvider = "openai_compatible"
+	cfg.Models.Execution = "alias-tool-less-model"
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
 	mgr.RoutingHooks().Register(func(decision *model.RoutingDecision) *model.RoutingDecision {
-		if decision != nil && decision.RequestedModel == "alias-o1-mini" {
-			decision.SelectedModel = "openai/o1-mini"
+		if decision != nil && decision.RequestedModel == "alias-tool-less-model" {
+			decision.SelectedModel = "openai_compatible/tool-less-model"
 		}
 		return decision
 	})
@@ -214,7 +219,7 @@ func TestRunner_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToolless
 		config:        cfg,
 		modelManager:  mgr,
 		tools:         registry,
-		modelOverride: "alias-o1-mini",
+		modelOverride: "alias-tool-less-model",
 		approvalChan:  make(chan ApprovalResponse, 1),
 	}
 

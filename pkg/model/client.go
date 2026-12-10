@@ -40,6 +40,7 @@ const (
 // DefaultTransport returns an optimized http.Transport with tuned connection pool settings.
 func DefaultTransport() *http.Transport {
 	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
 		MaxIdleConns:          100,
 		MaxIdleConnsPerHost:   20,
 		MaxConnsPerHost:       50,
@@ -760,7 +761,7 @@ func (c *Client) ValidateAPIKey() error {
 
 	// Try a minimal completion to verify full access
 	req := ChatRequest{
-		Model: "openai/gpt-3.5-turbo",
+		Model: "openai/gpt-6-luna",
 		Messages: []Message{
 			{Role: "user", Content: "Hi"},
 		},

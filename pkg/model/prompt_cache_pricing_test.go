@@ -73,7 +73,7 @@ func TestBudgetedRequestWithCachingIsAdmittedWhenCachePricesAreKnown(t *testing.
 	}
 }
 
-func TestBudgetedRequestWithCachingNamesTheMissingPrice(t *testing.T) {
+func TestBudgetedRequestWithoutCachePricesRunsUncached(t *testing.T) {
 	tests := []struct {
 		name      string
 		pricing   ModelPricing
@@ -88,9 +88,15 @@ func TestBudgetedRequestWithCachingNamesTheMissingPrice(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			mgr := newCostBoundedTestManager("openai", ModelInfo{ID: "openai/gpt-next", Pricing: tt.pricing, PricingKnown: true})
 			mgr.config.PromptCache.Retention = tt.retention
-			_, err := mgr.NormalizeCostBoundedRequest(ChatRequest{Model: "openai/gpt-next", MaxTokens: 100, PromptCache: &PromptCache{Enabled: true}})
-			if err == nil || !strings.Contains(err.Error(), "providers.openai.pricing.gpt-next."+tt.want) || !strings.Contains(err.Error(), "drop --budget") {
-				t.Fatalf("error = %v, want the config key %s and the uncapped option", err, tt.want)
+			if err := mgr.costBoundedCachePricing("openai/gpt-next", "openai"); err == nil || !strings.Contains(err.Error(), "providers.openai.pricing.gpt-next."+tt.want) {
+				t.Fatalf("cache pricing error = %v, want the config key %s", err, tt.want)
+			}
+			out, err := mgr.NormalizeCostBoundedRequest(ChatRequest{Model: "openai/gpt-next", MaxTokens: 100, PromptCache: &PromptCache{Enabled: true}})
+			if err != nil {
+				t.Fatalf("budgeted request refused: %v", err)
+			}
+			if out.PromptCache == nil || !out.PromptCache.Disabled || out.PromptCacheKey != "" || out.PromptCacheRetention != "" {
+				t.Fatalf("request still caches: %#v", out)
 			}
 			if mgr.CachePricingKnown("openai/gpt-next") {
 				t.Fatal("CachePricingKnown = true with a missing price")
@@ -483,19 +489,27 @@ func TestAddUsageSumsReportedCost(t *testing.T) {
 	}
 }
 
-func TestCalculateBoundedCostKeepsOpenRouterReportedCost(t *testing.T) {
+func TestCalculateBoundedCostUsesOpenRouterInvoice(t *testing.T) {
 	cost := func(v float64) *float64 { return &v }
 	mgr := newCostBoundedTestManager("openrouter", ModelInfo{ID: "google/gemini-4-neon", Pricing: ModelPricing{Prompt: 3, Completion: 15}, PricingKnown: true})
 	usage := Usage{PromptTokens: 1_000_000, CompletionTokens: 0}
-	// A report above Buckley's figure wins; one below does not lower the cap.
-	usage.Cost = cost(4)
-	if got, err := mgr.CalculateBoundedCost("google/gemini-4-neon", usage); err != nil || !closeTo(got, 4) {
-		t.Fatalf("reported higher: %v, %v", got, err)
+	// OpenRouter's charge is the invoice, above or below the catalog figure:
+	// it may route to an endpoint cheaper than the catalog price.
+	for _, reported := range []float64{4, 1} {
+		usage.Cost = cost(reported)
+		if got, err := mgr.CalculateBoundedCost("google/gemini-4-neon", usage); err != nil || !closeTo(got, reported) {
+			t.Fatalf("reported %v: got %v, %v", reported, got, err)
+		}
+		if got, err := mgr.CalculateCost("google/gemini-4-neon", usage); err != nil || !closeTo(got, reported) {
+			t.Fatalf("reported %v: reporting cost %v, %v", reported, got, err)
+		}
 	}
-	usage.Cost = cost(1)
+	// An admission bound has no invoice yet and keeps the catalog figure.
+	usage.AdmissionBound = true
 	if got, err := mgr.CalculateBoundedCost("google/gemini-4-neon", usage); err != nil || !closeTo(got, 3) {
-		t.Fatalf("reported lower: %v, %v", got, err)
+		t.Fatalf("admission bound: %v, %v", got, err)
 	}
+	usage.AdmissionBound = false
 	// A BYOK report without the upstream charge is only OpenRouter's fee.
 	usage.Cost, usage.IsBYOK = cost(0.0001), true
 	if _, ok := reportedOpenRouterCost("openrouter", usage); ok {
@@ -509,9 +523,6 @@ func TestOpenAICatalogPricesTheGPT6Family(t *testing.T) {
 		"openai/gpt-6.2-sol":   {Prompt: 2, Completion: 10, CacheRead: 0.10, CacheWrite: 2.5},
 		"openai/gpt-6.2-astra": {Prompt: 8, Completion: 40, CacheRead: 0.40, CacheWrite: 10},
 		"openai/gpt-6.1-terra": {Prompt: 1, Completion: 5, CacheRead: 0.05, CacheWrite: 1.25},
-		"openai/gpt-6.1-sol":   {Prompt: 2, Completion: 10, CacheRead: 0.10, CacheWrite: 2.5},
-		"openai/gpt-6-sol":     {Prompt: 2, Completion: 10, CacheRead: 0.20, CacheWrite: 2.5},
-		"openai/gpt-6-astra":   {Prompt: 10, Completion: 50, CacheRead: 1, CacheWrite: 12.5},
 		"openai/gpt-6-luna":    {Prompt: 0.10, Completion: 0.50, CacheRead: 0.01, CacheWrite: 0.125},
 	} {
 		info, err := (&OpenAIProvider{}).GetModelInfo(strings.TrimPrefix(id, "openai/"))

@@ -13,34 +13,34 @@ import (
 
 const (
 	defaultOpenRouterModel        = defaultOpenRouterChatModel
-	defaultOpenRouterChatModel    = "z-ai/glm-5.2"
-	defaultOpenRouterUtilityModel = "qwen/qwen3.6-flash"
-	defaultOpenRouterCommitModel  = "qwen/qwen3.8-flash"
-	legacyOpenRouterCommitModel   = "qwen/qwen3.7-plus"
+	defaultOpenRouterChatModel    = "z-ai/glm-5.4"
+	defaultOpenRouterUtilityModel = "qwen/qwen3.8-flash"
+	defaultOpenRouterCommitModel  = defaultOpenRouterUtilityModel
 	defaultBuckbotModel           = "deepseek/deepseek-v4-pro-0813"
-	defaultBuckbotCriticModel     = "qwen/qwen3.8-max"
+	defaultBuckbotCriticModel     = "qwen/qwen4-max"
 	// defaultDecisionsModel pins the OpenRouter Decisions API model. Only
 	// exact matches, or a dated served variant such as
 	// "typesafe/jev-1.13-20260917", are accepted from a response.
-	defaultDecisionsModel       = "typesafe/jev-1.13"
-	defaultDecisionsEndpoint    = "https://openrouter.ai/api/alpha/decisions"
-	defaultOpenRouterKimiCode   = "moonshotai/kimi-k2.7-code"
-	defaultOpenRouterQwenMax    = "qwen/qwen3.7-max"
-	legacyOpenRouterChatModel   = "qwen/qwen3.6-max-preview"
-	legacyOpenRouterModel       = "moonshotai/kimi-k2.5"
-	defaultOpenAIPlanningModel  = "openai/gpt-5.5"
-	defaultOpenAIExecutionModel = "openai/gpt-5.4"
-	defaultOpenAIReviewModel    = "openai/gpt-5.5"
-	defaultOpenAIUtilityModel   = "openai/gpt-5.4-mini"
-	defaultOpenAIReasoning      = "xhigh"
-	defaultAnthropicModel       = "anthropic/claude-sonnet-4-5"
-	defaultGoogleModel          = "google/gemini-3-pro"
-	defaultCodexPlanningModel   = "codex/gpt-5.5"
-	defaultCodexExecutionModel  = "codex/gpt-5.4"
-	defaultCodexReviewModel     = "codex/gpt-5.5"
-	defaultCodexModel           = "codex/gpt-5.4-mini"
-	defaultAgyModel             = "agy/gemini-4-neon-high"
-	defaultAgyReasoning         = "high"
+	defaultDecisionsModel          = "typesafe/jev-1.13"
+	defaultDecisionsEndpoint       = "https://openrouter.ai/api/alpha/decisions"
+	defaultOpenRouterKimi          = "moonshotai/kimi-k3.1-pro"
+	defaultOpenRouterQwenMax       = "qwen/qwen4-max"
+	defaultOpenAIPlanningModel     = "openai/gpt-6.2-astra"
+	defaultOpenAIExecutionModel    = "openai/gpt-6.2-sol"
+	defaultOpenAIReviewModel       = "openai/gpt-6.2-astra"
+	defaultOpenAIUtilityModel      = "openai/gpt-6-luna"
+	defaultOpenAIReasoning         = "xhigh"
+	defaultAnthropicPlanningModel  = "anthropic/claude-opus-5-5"
+	defaultAnthropicExecutionModel = "anthropic/claude-sonnet-5-5"
+	defaultAnthropicUtilityModel   = "anthropic/claude-haiku-5-5"
+	defaultGoogleModel             = "google/gemini-4-neon"
+	defaultGoogleUtilityModel      = "google/gemini-4-hydrogen"
+	defaultCodexPlanningModel      = "codex/gpt-6.2-astra"
+	defaultCodexExecutionModel     = "codex/gpt-6.2-sol"
+	defaultCodexReviewModel        = "codex/gpt-6.2-astra"
+	defaultCodexModel              = "codex/gpt-6-luna"
+	defaultAgyModel                = "agy/gemini-4-neon-high"
+	defaultAgyReasoning            = "high"
 
 	// MinTokenLength is the minimum recommended length for IPC authentication tokens
 	MinTokenLength = 32
@@ -104,8 +104,8 @@ var providerDefaultModels = map[string]providerModelDefaults{
 		UtilityCompaction: defaultOpenAIUtilityModel,
 		UtilityTodoPlan:   defaultOpenAIUtilityModel,
 	},
-	"anthropic": providerDefaults(defaultAnthropicModel),
-	"google":    providerDefaults(defaultGoogleModel),
+	"anthropic": tieredDefaults(defaultAnthropicPlanningModel, defaultAnthropicExecutionModel, defaultAnthropicUtilityModel),
+	"google":    tieredDefaults(defaultGoogleModel, defaultGoogleModel, defaultGoogleUtilityModel),
 	"codex": {
 		Planning:          defaultCodexPlanningModel,
 		Execution:         defaultCodexExecutionModel,
@@ -133,6 +133,20 @@ func providerDefaults(modelID string) providerModelDefaults {
 		UtilityPR:         modelID,
 		UtilityCompaction: modelID,
 		UtilityTodoPlan:   modelID,
+	}
+}
+
+// tieredDefaults uses planning for planning and review, execution for
+// execution, and utility for the utility roles.
+func tieredDefaults(planning, execution, utility string) providerModelDefaults {
+	return providerModelDefaults{
+		Planning:          planning,
+		Execution:         execution,
+		Review:            planning,
+		UtilityCommit:     utility,
+		UtilityPR:         utility,
+		UtilityCompaction: utility,
+		UtilityTodoPlan:   utility,
 	}
 }
 

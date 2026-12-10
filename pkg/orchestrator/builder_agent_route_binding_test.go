@@ -67,6 +67,38 @@ func newBuilderRouteBindingManager(t *testing.T, server *httptest.Server, hook m
 	return mgr
 }
 
+// newBuilderToollessRouteManager serves a compatible catalog that lists
+// tool-less-model with complete, tool-free supported parameters, so the
+// selected route is known to be toolless.
+func newBuilderToollessRouteManager(t *testing.T, chat http.HandlerFunc, hook model.RoutingHook) *model.Manager {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"tool-less-model","name":"tool-less-model","context_length":4096,"supported_parameters":[]}]}`)
+			return
+		}
+		chat(w, r)
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := config.DefaultConfig()
+	cfg.Models.Execution = "builder-alias"
+	cfg.Models.DefaultProvider = "openai_compatible"
+	cfg.Providers.OpenAI.Enabled = false
+	cfg.Providers.OpenAICompatible.Enabled = true
+	cfg.Providers.OpenAICompatible.APIKey = "test-key"
+	cfg.Providers.OpenAICompatible.BaseURL = server.URL
+	cfg.Providers.ModelRouting["builder-alias"] = "openai_compatible"
+
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.RoutingHooks().Register(hook)
+	return mgr
+}
+
 func newBuilderRouteBindingAgent(cfg *config.Config, client ModelClient, probe *builderRouteProbeTool) *BuilderAgent {
 	registry := tool.NewEmptyRegistry()
 	registry.Register(probe)
@@ -77,19 +109,18 @@ func newBuilderRouteBindingAgent(cfg *config.Config, client ModelClient, probe *
 
 func TestBuilderRouteBinding_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *testing.T) {
 	var body map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chat := func(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":"chatcmpl-toolless-builder","model":"o1-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-surprise","type":"function","function":{"name":"modify_probe","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`)
-	}))
-	defer server.Close()
+		_, _ = io.WriteString(w, `{"id":"chatcmpl-toolless-builder","model":"tool-less-model","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call-surprise","type":"function","function":{"name":"modify_probe","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`)
+	}
 
 	hookCalls := 0
-	mgr := newBuilderRouteBindingManager(t, server, func(decision *model.RoutingDecision) *model.RoutingDecision {
+	mgr := newBuilderToollessRouteManager(t, chat, func(decision *model.RoutingDecision) *model.RoutingDecision {
 		hookCalls++
-		decision.SelectedModel = "openai/o1-mini"
+		decision.SelectedModel = "openai_compatible/tool-less-model"
 		return decision
 	})
 	client := &builderRouteCaptureClient{Manager: mgr}
@@ -107,7 +138,7 @@ func TestBuilderRouteBinding_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *te
 	if len(client.requests) != 1 || !client.requests[0].ToolsCatalogConfirmedUnavailable {
 		t.Fatalf("pre-wire requests = %+v, want one catalog-toolless marker", client.requests)
 	}
-	if req := client.requests[0]; req.Model != "builder-alias" || req.Route != (model.ModelRoute{RequestedModel: "builder-alias", SelectedModel: "openai/o1-mini", ProviderID: "openai"}) {
+	if req := client.requests[0]; req.Model != "builder-alias" || req.Route != (model.ModelRoute{RequestedModel: "builder-alias", SelectedModel: "openai_compatible/tool-less-model", ProviderID: "openai_compatible"}) {
 		t.Fatalf("pre-wire route request = %+v, want pinned builder alias route", req)
 	}
 	if _, ok := body["tools"]; ok {
@@ -116,8 +147,8 @@ func TestBuilderRouteBinding_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *te
 	if _, ok := body["tool_choice"]; ok {
 		t.Fatalf("catalog-toolless request included tool_choice: %#v", body["tool_choice"])
 	}
-	if body["model"] != "o1-mini" {
-		t.Fatalf("wire model = %#v, want selected o1-mini", body["model"])
+	if body["model"] != "tool-less-model" {
+		t.Fatalf("wire model = %#v, want selected tool-less-model", body["model"])
 	}
 	if got := countBuilderSystemInstruction(body, builderToollessInstruction); got != 1 {
 		t.Fatalf("honest no-tools instruction count = %d, want 1", got)
@@ -130,17 +161,16 @@ func TestBuilderRouteBinding_ToollessRouteOmitsToolsAndRejectsSurpriseCall(t *te
 func TestBuilderRouteBinding_ToollessUnsupportedToolsErrorDoesNotRetry(t *testing.T) {
 	requests := 0
 	var body map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	chat := func(w http.ResponseWriter, r *http.Request) {
 		requests++
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
 		writeBuilderUnsupportedToolsError(w)
-	}))
-	defer server.Close()
+	}
 
-	mgr := newBuilderRouteBindingManager(t, server, func(decision *model.RoutingDecision) *model.RoutingDecision {
-		decision.SelectedModel = "openai/o1-mini"
+	mgr := newBuilderToollessRouteManager(t, chat, func(decision *model.RoutingDecision) *model.RoutingDecision {
+		decision.SelectedModel = "openai_compatible/tool-less-model"
 		return decision
 	})
 	client := &builderRouteCaptureClient{Manager: mgr}

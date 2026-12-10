@@ -68,7 +68,7 @@ func newContinuationTestManager(t *testing.T, handler http.HandlerFunc) (*Manage
 		providerOrder:  []string{"openai"},
 		catalog:        map[string]ModelInfo{},
 		providerModels: map[string][]string{},
-		modelProviders: map[string]string{"gpt-5.4": "openai"},
+		modelProviders: map[string]string{"gpt-6.2-sol": "openai"},
 	}
 	return manager, server
 }
@@ -87,7 +87,7 @@ func openAIContinuationResponseHandler(t *testing.T, text string) http.HandlerFu
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_1",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[{
 				"id":"msg_1",
@@ -104,7 +104,7 @@ func TestContinuationCoordinator_EligibleChecksProviderCapability(t *testing.T) 
 	manager, _ := newContinuationTestManager(t, openAIContinuationResponseHandler(t, "ok"))
 	cc := NewContinuationCoordinator(manager, nil, "session-1")
 
-	if !cc.Eligible("gpt-5.4") {
+	if !cc.Eligible("gpt-6.2-sol") {
 		t.Fatal("expected reasoning model to be continuation-eligible")
 	}
 	if cc.Eligible("gpt-4o") {
@@ -118,7 +118,7 @@ func TestContinuationCoordinator_CallAccumulatesHitsAndPersists(t *testing.T) {
 	cc := NewContinuationCoordinator(manager, store, "session-1")
 
 	req := ChatRequest{
-		Model: "gpt-5.4",
+		Model: "gpt-6.2-sol",
 		Messages: []Message{
 			{Role: "system", Content: "system"},
 			{Role: "user", Content: "hello"},
@@ -138,7 +138,7 @@ func TestContinuationCoordinator_CallAccumulatesHitsAndPersists(t *testing.T) {
 		t.Fatal("expected coordinator to hold continuation state after first call")
 	}
 
-	raw, err := store.LoadProviderContinuation("session-1", "openai", "gpt-5.4")
+	raw, err := store.LoadProviderContinuation("session-1", "openai", "gpt-6.2-sol")
 	if err != nil || strings.TrimSpace(raw) == "" {
 		t.Fatalf("expected continuation state persisted under the caller's model key, got %q, err %v", raw, err)
 	}
@@ -166,7 +166,7 @@ func TestContinuationCoordinator_ResetClearsRuntimeAndPersistedState(t *testing.
 	store := newFakeContinuationStore()
 	cc := NewContinuationCoordinator(manager, store, "session-1")
 
-	req := ChatRequest{Model: "gpt-5.4", Messages: []Message{{Role: "user", Content: "hi"}}}
+	req := ChatRequest{Model: "gpt-6.2-sol", Messages: []Message{{Role: "user", Content: "hi"}}}
 	if _, err := cc.Call(context.Background(), req); err != nil {
 		t.Fatalf("Call: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestContinuationCoordinator_ResetClearsRuntimeAndPersistedState(t *testing.
 	if cc.PinnedFromIndex() != 0 {
 		t.Fatalf("PinnedFromIndex after reset = %d, want 0", cc.PinnedFromIndex())
 	}
-	raw, err := store.LoadProviderContinuation("session-1", "openai", "openai/gpt-5.4")
+	raw, err := store.LoadProviderContinuation("session-1", "openai", "openai/gpt-6.2-sol")
 	if err != nil || raw != "" {
 		t.Fatalf("expected persisted state cleared after Reset, got %q, err %v", raw, err)
 	}
@@ -198,7 +198,7 @@ func TestContinuationCoordinator_CallErrorResetsCursor(t *testing.T) {
 	store := newFakeContinuationStore()
 	cc := NewContinuationCoordinator(manager, store, "session-1")
 
-	req := ChatRequest{Model: "gpt-5.4", Messages: []Message{{Role: "user", Content: "hi"}}}
+	req := ChatRequest{Model: "gpt-6.2-sol", Messages: []Message{{Role: "user", Content: "hi"}}}
 	if _, err := cc.Call(context.Background(), req); err == nil {
 		t.Fatal("expected Call to surface the provider error")
 	}
@@ -255,7 +255,7 @@ func TestContinuationCoordinator_TransientRetryDoesNotResetCursor(t *testing.T) 
 	store := newFakeContinuationStore()
 	cc := NewContinuationCoordinator(manager, store, "session-1")
 
-	req := ChatRequest{Model: "gpt-5.4", Messages: []Message{{Role: "user", Content: "hi"}}}
+	req := ChatRequest{Model: "gpt-6.2-sol", Messages: []Message{{Role: "user", Content: "hi"}}}
 	resp, err := cc.Call(context.Background(), req)
 	if err != nil {
 		t.Fatalf("Call() error = %v, want the transient 429 retried transparently", err)
@@ -273,7 +273,7 @@ func TestContinuationCoordinator_TransientRetryDoesNotResetCursor(t *testing.T) 
 		t.Fatal("first turn should not itself be a continuation hit (no represented prefix yet)")
 	}
 
-	raw, err := store.LoadProviderContinuation("session-1", "openai", "gpt-5.4")
+	raw, err := store.LoadProviderContinuation("session-1", "openai", "gpt-6.2-sol")
 	if err != nil || strings.TrimSpace(raw) == "" {
 		t.Fatalf("expected continuation state persisted despite the transient 429, got %q, err %v", raw, err)
 	}
@@ -290,7 +290,7 @@ func TestContinuationCoordinator_RestoreReDerivesFingerprintsFromTranscript(t *t
 	persisted := persistedContinuation{
 		Continuation: ProviderContinuation{
 			ProviderID: "openai",
-			ModelID:    "openai/gpt-5.4",
+			ModelID:    "openai/gpt-6.2-sol",
 			State:      json.RawMessage(`{"version":1,"items":[]}`),
 		},
 		RepresentedCount: len(transcript),
@@ -299,12 +299,12 @@ func TestContinuationCoordinator_RestoreReDerivesFingerprintsFromTranscript(t *t
 	if err != nil {
 		t.Fatalf("marshal persisted continuation: %v", err)
 	}
-	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-5.4", string(encoded)); err != nil {
+	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-6.2-sol", string(encoded)); err != nil {
 		t.Fatalf("seed store: %v", err)
 	}
 
 	cc := NewContinuationCoordinator(manager, store, "session-1")
-	cc.Restore("openai", "openai/gpt-5.4", transcript)
+	cc.Restore("openai", "openai/gpt-6.2-sol", transcript)
 
 	if !cc.Active() {
 		t.Fatal("expected Restore to seed an active cursor")
@@ -321,13 +321,13 @@ func TestContinuationCoordinator_RestoreSkipsIncompatibleProviderOrModel(t *test
 	persisted := persistedContinuation{
 		Continuation: ProviderContinuation{
 			ProviderID: "openai",
-			ModelID:    "openai/gpt-5.4",
+			ModelID:    "openai/gpt-6.2-sol",
 			State:      json.RawMessage(`{"version":1,"items":[]}`),
 		},
 		RepresentedCount: 1,
 	}
 	encoded, _ := json.Marshal(persisted)
-	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-5.4", string(encoded)); err != nil {
+	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-6.2-sol", string(encoded)); err != nil {
 		t.Fatalf("seed store: %v", err)
 	}
 
@@ -345,18 +345,18 @@ func TestContinuationCoordinator_RestoreSkipsWhenRepresentedCountExceedsTranscri
 	persisted := persistedContinuation{
 		Continuation: ProviderContinuation{
 			ProviderID: "openai",
-			ModelID:    "openai/gpt-5.4",
+			ModelID:    "openai/gpt-6.2-sol",
 			State:      json.RawMessage(`{"version":1,"items":[]}`),
 		},
 		RepresentedCount: 5,
 	}
 	encoded, _ := json.Marshal(persisted)
-	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-5.4", string(encoded)); err != nil {
+	if err := store.SaveProviderContinuation("session-1", "openai", "openai/gpt-6.2-sol", string(encoded)); err != nil {
 		t.Fatalf("seed store: %v", err)
 	}
 
 	cc := NewContinuationCoordinator(manager, store, "session-1")
-	cc.Restore("openai", "openai/gpt-5.4", []Message{{Role: "user", Content: "hi"}})
+	cc.Restore("openai", "openai/gpt-6.2-sol", []Message{{Role: "user", Content: "hi"}})
 	if cc.Active() {
 		t.Fatal("expected Restore to skip state whose prefix no longer fits the transcript")
 	}
@@ -366,18 +366,18 @@ func TestCoordinatorPersistsUnderCallerModelKeyAndRestores(t *testing.T) {
 	store := newFakeContinuationStore()
 	mgr := &Manager{}
 	cc := NewContinuationCoordinator(mgr, store, "sess-1")
-	cc.requestModel = "gpt-5.4"
+	cc.requestModel = "gpt-6.2-sol"
 	cc.cursor = &ContinuationCursor{
-		continuation: &ProviderContinuation{ProviderID: "openai", ModelID: "openai/gpt-5.4", State: json.RawMessage(`{"v":1}`)},
+		continuation: &ProviderContinuation{ProviderID: "openai", ModelID: "openai/gpt-6.2-sol", State: json.RawMessage(`{"v":1}`)},
 	}
 	cc.persist()
 
-	if _, err := store.LoadProviderContinuation("sess-1", "openai", "gpt-5.4"); err != nil {
+	if _, err := store.LoadProviderContinuation("sess-1", "openai", "gpt-6.2-sol"); err != nil {
 		t.Fatalf("state not stored under the caller's model key: %v", err)
 	}
 
 	restored := NewContinuationCoordinator(mgr, store, "sess-1")
-	restored.Restore("openai", "gpt-5.4", nil)
+	restored.Restore("openai", "gpt-6.2-sol", nil)
 	if !restored.Active() {
 		t.Fatal("production-shaped Restore(gpt-5.4) failed to load state persisted from a canonical-model continuation")
 	}

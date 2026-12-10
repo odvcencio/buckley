@@ -42,6 +42,8 @@ func TestRuntimeExecuteCoordinatorTools_RecoversWrappersWithoutExecutingMalforme
 	}
 }
 
+const coordinatorTestModel = "openai/gpt-4o"
+
 func newCoordinatorTestManager(t *testing.T, server *httptest.Server) *model.Manager {
 	t.Helper()
 	cfg := config.DefaultConfig()
@@ -49,6 +51,16 @@ func newCoordinatorTestManager(t *testing.T, server *httptest.Server) *model.Man
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = server.URL
 	cfg.Models.DefaultProvider = "openai"
+	// The fixtures answer in the Chat Completions shape. GPT-6 tool requests
+	// go to the Responses API, so route every role to a configured
+	// pre-GPT-6 model with an authoritative price.
+	cfg.Providers.OpenAI.Models = []string{coordinatorTestModel}
+	cfg.Providers.OpenAI.Pricing = map[string]config.ModelPricingOverride{
+		coordinatorTestModel: {InputPerMillion: 2.5, OutputPerMillion: 10},
+	}
+	cfg.Models.Planning = coordinatorTestModel
+	cfg.Models.Execution = coordinatorTestModel
+	cfg.Models.Review = coordinatorTestModel
 
 	mgr, err := model.NewManager(cfg)
 	if err != nil {
@@ -57,6 +69,46 @@ func newCoordinatorTestManager(t *testing.T, server *httptest.Server) *model.Man
 	// NewRuntime requires a non-empty catalog (ModelRouter validates
 	// against it); the OpenAI provider's catalog is a static list, so this
 	// never touches the test server.
+	if err := mgr.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	return mgr
+}
+
+const toollessCoordinatorTestModel = "openai_compatible/tiny-toolless"
+
+// newToollessCoordinatorTestManager serves an openai_compatible catalog whose
+// only model advertises no parameters, so its route is catalog-confirmed
+// toolless. Chat Completions requests go to chat.
+func newToollessCoordinatorTestManager(t *testing.T, chat http.HandlerFunc) *model.Manager {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"`+toollessCoordinatorTestModel+`","name":"tiny-toolless","context_length":128000,"supported_parameters":[]}]}`)
+		case "/chat/completions":
+			chat(w, r)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := config.DefaultConfig()
+	cfg.Models.DefaultProvider = "openai_compatible"
+	cfg.Models.Planning = toollessCoordinatorTestModel
+	cfg.Models.Execution = toollessCoordinatorTestModel
+	cfg.Models.Review = toollessCoordinatorTestModel
+	cfg.Models.FallbackChains = map[string][]string{}
+	cfg.Providers.OpenAICompatible.Enabled = true
+	cfg.Providers.OpenAICompatible.APIKey = "test-key"
+	cfg.Providers.OpenAICompatible.BaseURL = server.URL
+
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
 	if err := mgr.Initialize(); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
@@ -279,7 +331,7 @@ func TestRuntimeExecute_CompactsCoordinatorContextWithSelectedRoute(t *testing.T
 
 func TestRuntimeExecute_ToollessCoordinatorOmitsToolsAndAcceptsStopText(t *testing.T) {
 	var body map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mgr := newToollessCoordinatorTestManager(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
@@ -289,12 +341,9 @@ func TestRuntimeExecute_ToollessCoordinatorOmitsToolsAndAcceptsStopText(t *testi
 			"choices":[{"index":0,"message":{"role":"assistant","content":"direct coordinator answer"},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":9,"completion_tokens":4,"total_tokens":13}
 		}`)
-	}))
-	defer server.Close()
-
-	mgr := newCoordinatorTestManager(t, server)
+	})
 	cfg := DefaultConfig()
-	cfg.Coordinator.Model = "openai/o1-mini"
+	cfg.Coordinator.Model = toollessCoordinatorTestModel
 	rt, err := NewRuntime(cfg, RuntimeDeps{Models: mgr})
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
@@ -328,7 +377,7 @@ func TestRuntimeExecute_ToollessCoordinatorOmitsToolsAndAcceptsStopText(t *testi
 
 func TestRuntimeExecute_ToollessCoordinatorUnexpectedToolCallDoesNotExecute(t *testing.T) {
 	var bodies []map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mgr := newToollessCoordinatorTestManager(t, func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
@@ -348,12 +397,9 @@ func TestRuntimeExecute_ToollessCoordinatorUnexpectedToolCallDoesNotExecute(t *t
 			"choices":[{"index":0,"message":{"role":"assistant","content":"direct answer after rejected tool"},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}
 		}`)
-	}))
-	defer server.Close()
-
-	mgr := newCoordinatorTestManager(t, server)
+	})
 	cfg := DefaultConfig()
-	cfg.Coordinator.Model = "openai/o1-mini"
+	cfg.Coordinator.Model = toollessCoordinatorTestModel
 	rt, err := NewRuntime(cfg, RuntimeDeps{Models: mgr})
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)

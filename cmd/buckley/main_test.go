@@ -1076,16 +1076,16 @@ func TestProviderLockFromModel_Agy(t *testing.T) {
 
 func TestApplyStartupModelOverrideDisablesConfiguredFallbacks(t *testing.T) {
 	cfg := config.DefaultConfig()
-	if len(cfg.Models.FallbackChains["z-ai/glm-5.2"]) == 0 {
+	if len(cfg.Models.FallbackChains["z-ai/glm-5.4"]) == 0 {
 		t.Fatal("default GLM fallback chain missing from test setup")
 	}
 
-	applyStartupModelOverride(cfg, "z-ai/glm-5.2")
+	applyStartupModelOverride(cfg, "z-ai/glm-5.4")
 
-	if cfg.Models.Execution != "z-ai/glm-5.2" {
+	if cfg.Models.Execution != "z-ai/glm-5.4" {
 		t.Fatalf("execution model = %q, want exact normalized override", cfg.Models.Execution)
 	}
-	if _, exists := cfg.Models.FallbackChains["z-ai/glm-5.2"]; exists {
+	if _, exists := cfg.Models.FallbackChains["z-ai/glm-5.4"]; exists {
 		t.Fatal("explicit command model retained a configured fallback chain")
 	}
 }

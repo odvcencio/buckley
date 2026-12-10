@@ -142,7 +142,9 @@ type ReasoningConfig struct {
 
 // PromptCache configures provider-specific prompt caching behavior.
 type PromptCache struct {
-	Enabled        bool
+	Enabled bool
+	// Disabled turns caching off for this request, whatever the config says.
+	Disabled       bool
 	SystemMessages int
 	TailMessages   int
 	// TTL is the Anthropic cache lifetime for explicit breakpoints: "" for

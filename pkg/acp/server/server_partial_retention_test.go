@@ -522,6 +522,7 @@ func newRLMPartialServer(t *testing.T, handler http.HandlerFunc) *Server {
 	cfg.Providers.OpenAI.Enabled = true
 	cfg.Providers.OpenAI.APIKey = "test-key"
 	cfg.Providers.OpenAI.BaseURL = httpServer.URL
+	cfg.Providers.OpenAI.Models = []string{"gpt-5.4"}
 	cfg.Models.DefaultProvider = "openai"
 	cfg.Models.Execution = "openai/gpt-5.4"
 	cfg.Execution.Mode = config.ExecutionModeRLM

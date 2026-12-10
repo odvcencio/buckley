@@ -183,7 +183,7 @@ func TestGoogleProvider_GenerateContentWireOmitsSystemInstructionWhenAbsent(t *t
 	assertNoGoogleHandlerErrors(t, handlerErrs)
 }
 
-func TestGoogleProvider_CatalogIncludesGemini25Models(t *testing.T) {
+func TestGoogleProvider_CatalogListsCurrentGeminiModels(t *testing.T) {
 	provider := NewGoogleProvider("test-key", "", false)
 	catalog, err := provider.FetchCatalog()
 	if err != nil {
@@ -195,8 +195,9 @@ func TestGoogleProvider_CatalogIncludesGemini25Models(t *testing.T) {
 		wantVision bool
 		wantTools  bool
 	}{
-		"google/gemini-2.5-pro":   {minContext: 1000000, wantVision: true, wantTools: true},
-		"google/gemini-2.5-flash": {minContext: 1000000, wantVision: true, wantTools: true},
+		"google/gemini-4-neon":     {minContext: 1000000, wantVision: true, wantTools: true},
+		"google/gemini-4-hydrogen": {minContext: 1000000, wantVision: true, wantTools: true},
+		"google/gemini-4-carbon":   {minContext: 1000000, wantVision: true, wantTools: true},
 	}
 
 	byID := make(map[string]ModelInfo, len(catalog.Data))
@@ -224,7 +225,7 @@ func TestGoogleProvider_CatalogIncludesGemini25Models(t *testing.T) {
 		}
 	}
 
-	if info, err := provider.GetModelInfo("gemini-2.5-flash"); err != nil || info.ID != "google/gemini-2.5-flash" {
+	if info, err := provider.GetModelInfo("gemini-4-neon"); err != nil || info.ID != "google/gemini-4-neon" {
 		t.Fatalf("GetModelInfo(unqualified) = %+v, %v", info, err)
 	}
 }
@@ -493,8 +494,8 @@ func TestGoogleResponse_PropagatesMaxTokensFinishReason(t *testing.T) {
 	if err != nil {
 		t.Fatalf("toChatResponse: %v", err)
 	}
-	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "MAX_TOKENS" {
-		t.Fatalf("finish reason = %#v, want MAX_TOKENS", resp.Choices)
+	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "length" || !IsTruncatedFinishReason(resp.Choices[0].FinishReason) {
+		t.Fatalf("finish reason = %#v, want MAX_TOKENS normalized to length", resp.Choices)
 	}
 }
 

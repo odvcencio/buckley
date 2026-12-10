@@ -578,6 +578,16 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 		return nil, trace, fmt.Errorf("model request failed: %w", err)
 	}
 
+	if unusableResponse(resp) {
+		// The reply ran out of output while thinking, or came back empty.
+		// Ask once more at low effort; both calls are billed.
+		if again, againErr := inv.chatCompletion(ctx, withLowEffort(req)); againErr == nil && again != nil {
+			again.Usage = model.AddUsage(resp.Usage, again.Usage)
+			again.UsagePresent = again.UsagePresent || resp.UsagePresent
+			resp = again
+		}
+	}
+
 	// Calculate tokens and cost
 	tokens := modelusage.FromResponse(resp)
 
@@ -588,6 +598,10 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 		builder.WithResponse(responseTraceForFinishReason(choice.FinishReason))
 
 		content, calls := applyMessageEvidence(builder, choice.Message, &tokens)
+		if content == "" && len(calls) == 0 {
+			// A reasoning trace is still something to show.
+			content = model.ReasoningText(choice.Message)
+		}
 		if model.IsTruncatedFinishReason(choice.FinishReason) {
 			result.TextContent = content
 			builder.WithError(completionTruncatedError(choice.FinishReason))
@@ -1200,4 +1214,35 @@ func (inv *DefaultInvoker) InvokeWithTools(ctx context.Context, systemPrompt, us
 	trace := inv.completeTraceWithCostUnknown(builder, totalTokens, traceID, observedResponse, observedCostUnknown)
 
 	return content, trace, nil
+}
+
+// unusableResponse reports a reply whose thinking left it without a usable
+// answer: cut off at its output limit, or with neither a tool call nor text.
+func unusableResponse(resp *model.ChatResponse) bool {
+	if resp == nil || len(resp.Choices) == 0 {
+		return false
+	}
+	choice := resp.Choices[0]
+	thought := model.ReasoningText(choice.Message) != "" ||
+		resp.Usage.CompletionTokenDetails != nil && resp.Usage.CompletionTokenDetails.ReasoningTokens > 0
+	if !thought {
+		return false
+	}
+	if model.IsTruncatedFinishReason(choice.FinishReason) {
+		return true
+	}
+	text, _ := model.ExtractTextContent(choice.Message.Content)
+	return len(choice.Message.ToolCalls) == 0 && strings.TrimSpace(text) == ""
+}
+
+// withLowEffort lowers a set reasoning effort so the retry leaves output for
+// the answer.
+func withLowEffort(req model.ChatRequest) model.ChatRequest {
+	if req.Reasoning == nil || strings.TrimSpace(req.Reasoning.Effort) == "" {
+		return req
+	}
+	reasoning := *req.Reasoning
+	reasoning.Effort = "low"
+	req.Reasoning = &reasoning
+	return req
 }

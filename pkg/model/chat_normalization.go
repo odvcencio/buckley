@@ -169,7 +169,7 @@ func preservesReasoningMessages(providerID string, opts providerTransformOptions
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(providerID)) {
-	case "openrouter", "anthropic":
+	case "openrouter", "anthropic", "openai", "google":
 		return true
 	default:
 		return false

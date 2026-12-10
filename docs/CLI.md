@@ -19,7 +19,7 @@ buckley [FLAGS] [COMMAND] [ARGS...]
 | `--no-color` | | Disable colored output (also respects `NO_COLOR` env) |
 | `--tui` | | Force rich TUI interface (default when interactive) |
 | `--plain` | | Read piped stdin as a non-interactive one-shot prompt (default when stdin is not a TTY; interactive TTY sessions without `-p` still launch the TUI) |
-| `--model <id>` | `-m` | Override the model for the chat or one-shot session (for example `codex/gpt-5.4-mini`) |
+| `--model <id>` | `-m` | Override the model for the chat or one-shot session (for example `codex/gpt-6-luna`) |
 | `--agent <path>` | | Load a `buckley.agent/v1` runtime profile for the session |
 | `--task-intent <intent>` | | One-shot completion contract: `unknown`, `read_only`, or `mutation` (`-p` or piped input only) |
 | `--tools <names>` | | Limit one-shot model tools (comma-separated, repeatable; approval rules and required protocol tools still apply) |
@@ -42,7 +42,7 @@ buckley [FLAGS] [COMMAND] [ARGS...]
 
 ```bash
 buckley                    # Start interactive TUI
-buckley -m codex/gpt-5.4   # Start TUI with a specific model override
+buckley -m codex/gpt-6.2-sol   # Start TUI with a specific model override
 buckley -p "your prompt"   # One-shot mode: run prompt and exit
 ```
 
@@ -1535,6 +1535,21 @@ Refresh cached model capability and pricing metadata from `models.dev`.
 buckley models refresh [--dry-run]
 ```
 
+### image
+
+Generate or edit an image with Nano Banana 3 (`google/gemini-nano-banana-3`)
+through the Gemini API. Needs `GEMINI_API_KEY` or `GOOGLE_API_KEY`. Prints
+each written path, then the token usage and cost.
+
+```bash
+buckley image -o banner.png -aspect 16:9 -size 2K "flat vector banner of a robot"
+buckley image -o edited.png -ref photo.jpg "remove the background"
+```
+
+The file extension follows the returned format (often JPEG). Flags: `-aspect`,
+`-size` (1K, 2K, 4K, 8K), `-effort` (minimal, medium, high), `-ref`
+(repeatable), `-model`, `-timeout`.
+
 ## Interactive Commands
 
 When running in interactive mode, use `/` prefix for commands:
@@ -1584,7 +1599,7 @@ When running in interactive mode, use `/` prefix for commands:
 **Alternative providers** (set one or more):
 - `OPENAI_API_KEY` - OpenAI API key
 - `ANTHROPIC_API_KEY` - Anthropic API key
-- `GOOGLE_API_KEY` - Google AI API key
+- `GOOGLE_API_KEY` or `GEMINI_API_KEY` - Gemini API key
 
 ### Optional
 

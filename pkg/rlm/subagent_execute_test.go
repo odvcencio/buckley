@@ -214,7 +214,7 @@ func TestSubAgentExecute_SecondRequestCarriesToolCallAndResult(t *testing.T) {
 
 func TestSubAgentExecute_ToollessModelOmitsToolsAndDoesNotExecuteAllowedTool(t *testing.T) {
 	var body map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mgr := newToollessCoordinatorTestManager(t, func(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatalf("decode request: %v", err)
 		}
@@ -224,16 +224,13 @@ func TestSubAgentExecute_ToollessModelOmitsToolsAndDoesNotExecuteAllowedTool(t *
 			"choices":[{"index":0,"message":{"role":"assistant","content":"direct sub-agent summary"},"finish_reason":"stop"}],
 			"usage":{"prompt_tokens":8,"completion_tokens":5,"total_tokens":13}
 		}`)
-	}))
-	defer server.Close()
-
-	mgr := newSubAgentTestManager(t, server)
+	})
 	registry := tool.NewEmptyRegistry()
 	readTool := &countingReadTool{fakeReadTool: fakeReadTool{name: "read_file", body: "should not execute"}}
 	registry.Register(readTool)
 	agent, err := NewSubAgent(SubAgentConfig{
 		ID:            "toolless-agent",
-		Model:         "openai/o1-mini",
+		Model:         toollessCoordinatorTestModel,
 		MaxIterations: 3,
 		AllowedTools:  []string{"read_file"},
 	}, SubAgentDeps{Models: mgr, Registry: registry})

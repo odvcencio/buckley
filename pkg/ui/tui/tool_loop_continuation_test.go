@@ -32,12 +32,12 @@ func TestContinuationEligible_RequiresFlagAndProviderSupport(t *testing.T) {
 	}
 	ctrl := &Controller{cfg: cfg, modelMgr: mgr}
 
-	if ctrl.continuationEligible("gpt-5.4") {
+	if ctrl.continuationEligible("gpt-6.2-sol") {
 		t.Fatal("expected continuation to require the opt-in flag")
 	}
 
 	cfg.Models.ProviderContinuation = true
-	if !ctrl.continuationEligible("gpt-5.4") {
+	if !ctrl.continuationEligible("gpt-6.2-sol") {
 		t.Fatal("expected a continuation-capable model to be eligible once the flag is on")
 	}
 	if ctrl.continuationEligible("gpt-4o") {
@@ -85,7 +85,7 @@ func openAIContinuationTestServer(t *testing.T, requests *[]map[string]any, text
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"resp_1",
-			"model":"gpt-5.4",
+			"model":"gpt-6.2-sol",
 			"status":"completed",
 			"output":[{
 				"id":"msg_1",
@@ -127,8 +127,8 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 	conv.AddUserMessage("hello")
 	sess := &SessionState{ID: "session-1", Conversation: conv}
 
-	state := ctrl.newToolLoopState(sess, "gpt-5.4")
-	req, useTools := ctrl.buildToolLoopRequestWithState(sess, "gpt-5.4", false, nil, &state)
+	state := ctrl.newToolLoopState(sess, "gpt-6.2-sol")
+	req, useTools := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
 	if useTools {
 		t.Fatal("expected tools to stay disabled for this test")
 	}
@@ -136,7 +136,7 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 		t.Fatal("expected continuation to be used for a reasoning-capable model")
 	}
 
-	resp, err := ctrl.callToolLoopTurn(context.Background(), sess, "gpt-5.4", 0, req, &state)
+	resp, err := ctrl.callToolLoopTurn(context.Background(), sess, "gpt-6.2-sol", 0, req, &state)
 	if err != nil {
 		t.Fatalf("callToolLoopTurn(first) error = %v", err)
 	}
@@ -154,8 +154,8 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 	conv.AddAssistantMessageWithReasoningDetails(text, resp.Choices[0].Message.Reasoning, resp.Choices[0].Message.ReasoningDetails)
 	conv.AddUserMessage("continue")
 
-	req2, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-5.4", false, nil, &state)
-	resp2, err := ctrl.callToolLoopTurn(context.Background(), sess, "gpt-5.4", 1, req2, &state)
+	req2, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
+	resp2, err := ctrl.callToolLoopTurn(context.Background(), sess, "gpt-6.2-sol", 1, req2, &state)
 	if err != nil {
 		t.Fatalf("callToolLoopTurn(second) error = %v", err)
 	}
@@ -180,7 +180,7 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 	// come back active without another round trip.
 	finalTranscript := append(append([]model.Message(nil), req2.Messages...), resp2.Choices[0].Message)
 	restored := model.NewContinuationCoordinator(mgr, store, "session-1")
-	restored.Restore("openai", "openai/gpt-5.4", finalTranscript)
+	restored.Restore("openai", "openai/gpt-6.2-sol", finalTranscript)
 	if !restored.Active() {
 		t.Fatal("expected restored coordinator to be active from persisted state")
 	}
@@ -209,8 +209,8 @@ func TestToolLoopContinuation_ErrorFallsBackToStreamingWithoutFailingTurn(t *tes
 	conv.AddUserMessage("hello")
 	sess := &SessionState{ID: "session-1", Conversation: conv}
 
-	state := ctrl.newToolLoopState(sess, "gpt-5.4")
-	req, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-5.4", false, nil, &state)
+	state := ctrl.newToolLoopState(sess, "gpt-6.2-sol")
+	req, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
 	if !state.useContinuation {
 		t.Fatal("expected continuation to be attempted")
 	}
@@ -219,7 +219,7 @@ func TestToolLoopContinuation_ErrorFallsBackToStreamingWithoutFailingTurn(t *tes
 	// available in this test, so the fallback attempt errors too -- but the
 	// cursor must still be reset rather than left in a broken state, proving
 	// continuation failure alone never corrupts session state.
-	_, err = ctrl.callToolLoopTurn(context.Background(), sess, "gpt-5.4", 0, req, &state)
+	_, err = ctrl.callToolLoopTurn(context.Background(), sess, "gpt-6.2-sol", 0, req, &state)
 	if err == nil {
 		t.Fatal("expected an error once both the continuation and fallback calls fail")
 	}

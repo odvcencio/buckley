@@ -114,7 +114,7 @@ func TestOpenAIProvider_CostBoundedStreamRequestsUsage(t *testing.T) {
 	}
 }
 
-func TestOpenAIProvider_UnboundedStreamOmitsUsageOption(t *testing.T) {
+func TestOpenAIProvider_StreamRequestsUsage(t *testing.T) {
 	requestBody := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -140,8 +140,8 @@ func TestOpenAIProvider_UnboundedStreamOmitsUsageOption(t *testing.T) {
 	if err := json.Unmarshal(<-requestBody, &wire); err != nil {
 		t.Fatalf("decode request: %v", err)
 	}
-	if _, ok := wire["stream_options"]; ok {
-		t.Fatalf("unbounded stream unexpectedly changed wire shape: %s", wire["stream_options"])
+	if got := string(wire["stream_options"]); got != `{"include_usage":true}` {
+		t.Fatalf("stream_options = %s, want include_usage so streamed turns are costed", got)
 	}
 }
 

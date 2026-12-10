@@ -91,8 +91,8 @@ func TestMergeConfigsClosesLegacyCoverageGaps(t *testing.T) {
 	if base.Notify.Enabled {
 		t.Fatalf("expected notify disabled by default")
 	}
-	if base.PromptCache.Enabled {
-		t.Fatalf("expected prompt cache disabled by default")
+	if !base.PromptCache.Enabled {
+		t.Fatalf("expected prompt cache enabled by default")
 	}
 
 	override := &Config{}

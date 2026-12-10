@@ -1,9 +1,11 @@
 package model
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 )
@@ -21,6 +23,8 @@ type openAIResponsesRequest struct {
 	Model                string            `json:"model"`
 	Input                []json.RawMessage `json:"input"`
 	Store                bool              `json:"store"`
+	Stream               bool              `json:"stream,omitempty"`
+	Include              []string          `json:"include,omitempty"`
 	Tools                []map[string]any  `json:"tools,omitempty"`
 	ToolChoice           any               `json:"tool_choice,omitempty"`
 	ParallelToolCalls    *bool             `json:"parallel_tool_calls,omitempty"`
@@ -210,6 +214,11 @@ func openAIResponseRequest(req ChatRequest, input []json.RawMessage) (openAIResp
 		PromptCacheKey:       req.PromptCacheKey,
 		PromptCacheRetention: req.PromptCacheRetention,
 	}
+	if openAIReasoningModel(apiReq.Model) {
+		// Nothing is stored, so reasoning carries across turns only as
+		// encrypted items the next request sends back.
+		apiReq.Include = []string{"reasoning.encrypted_content"}
+	}
 	switch choice := strings.TrimSpace(req.ToolChoice); choice {
 	case "":
 	case "auto", "none", "required":
@@ -319,6 +328,9 @@ func openAIResponseInputItems(messages []Message) ([]json.RawMessage, error) {
 			return nil, fmt.Errorf("openai responses message role is not supported: %s", msg.Role)
 		}
 
+		if msg.Role == "assistant" {
+			items = append(items, openAIReasoningItems(msg)...)
+		}
 		if content := openAIResponseMessageContent(msg); content != nil {
 			item, err := marshalOpenAIResponseItem(map[string]any{
 				"type":    "message",
@@ -462,6 +474,14 @@ func translateOpenAIResponse(response *openAIResponsesResponse) (*ChatResponse, 
 				},
 			})
 		case "reasoning":
+			if item.EncryptedContent != "" {
+				reasoningDetails = append(reasoningDetails, ReasoningDetail{
+					Type:   "reasoning.encrypted",
+					ID:     item.ID,
+					Format: openAIResponsesItemFormat,
+					Data:   string(raw),
+				})
+			}
 			for index, summary := range item.Summary {
 				if summary.Text == "" {
 					continue
@@ -535,27 +555,9 @@ func openAIUsesResponses(req ChatRequest) bool {
 // returns it as a chat completion. Reasoning models reject temperature on
 // the Responses API, so it is not sent to them.
 func (p *OpenAIProvider) chatCompletionViaResponses(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	input, err := openAIResponseInputItems(req.Messages)
+	apiReq, err := openAIResponsesTurn(req)
 	if err != nil {
 		return nil, err
-	}
-	base, pro := openAIProModel(normalizeModelForProvider(req.Model, "openai"))
-	req.Model = base
-	if openAIReasoningModel(req.Model) {
-		req.Temperature = 0
-	}
-	if req.Reasoning != nil && req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
-		req.Reasoning = nil
-	}
-	apiReq, err := openAIResponseRequest(req, input)
-	if err != nil {
-		return nil, err
-	}
-	if pro {
-		if apiReq.Reasoning == nil {
-			apiReq.Reasoning = map[string]any{}
-		}
-		apiReq.Reasoning["mode"] = "pro"
 	}
 	apiResp, err := p.invokeResponse(ctx, apiReq)
 	if err != nil {
@@ -567,4 +569,194 @@ func (p *OpenAIProvider) chatCompletionViaResponses(ctx context.Context, req Cha
 	}
 	resp.ExecutionIdentity = observedExecutionIdentity(resp.ID, resp.Model, nil)
 	return resp, nil
+}
+
+// openAIResponsesTurn builds a stateless Responses request for a chat turn.
+func openAIResponsesTurn(req ChatRequest) (openAIResponsesRequest, error) {
+	input, err := openAIResponseInputItems(req.Messages)
+	if err != nil {
+		return openAIResponsesRequest{}, err
+	}
+	base, pro := openAIProModel(normalizeModelForProvider(req.Model, "openai"))
+	req.Model = base
+	if openAIReasoningModel(req.Model) {
+		req.Temperature = 0
+	}
+	if req.Reasoning != nil && req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
+		req.Reasoning = nil
+	}
+	apiReq, err := openAIResponseRequest(req, input)
+	if err != nil {
+		return openAIResponsesRequest{}, err
+	}
+	if pro {
+		if apiReq.Reasoning == nil {
+			apiReq.Reasoning = map[string]any{}
+		}
+		apiReq.Reasoning["mode"] = "pro"
+	}
+	return apiReq, nil
+}
+
+// streamResponses streams a Responses turn: text and reasoning summaries as
+// they arrive, then tool calls, encrypted reasoning and usage from the
+// completed response.
+func (p *OpenAIProvider) streamResponses(ctx context.Context, req ChatRequest, out chan<- StreamChunk) error {
+	apiReq, err := openAIResponsesTurn(req)
+	if err != nil {
+		return err
+	}
+	apiReq.Stream = true
+	body, err := p.transport.DoStream(ctx, p.httpClient, http.MethodPost, p.baseURL+"/responses", apiReq, p.setAuthHeaders)
+	if err != nil {
+		return err
+	}
+	defer body.Close()
+	return parseOpenAIResponsesStream(ctx, body, out)
+}
+
+type openAIResponsesStreamEvent struct {
+	Type     string                   `json:"type"`
+	Delta    string                   `json:"delta"`
+	Response *openAIResponsesResponse `json:"response"`
+	Code     string                   `json:"code"`
+	Message  string                   `json:"message"`
+	Error    *ErrorDetail             `json:"error"`
+}
+
+func parseOpenAIResponsesStream(ctx context.Context, r io.Reader, out chan<- StreamChunk) error {
+	send := func(chunk StreamChunk) error {
+		select {
+		case out <- chunk:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxResponsesStreamLine)
+	sentText := false
+	for scanner.Scan() {
+		data, ok := strings.CutPrefix(scanner.Text(), "data:")
+		if !ok {
+			continue
+		}
+		data = strings.TrimSpace(data)
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var ev openAIResponsesStreamEvent
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			return fmt.Errorf("decoding openai responses stream event: %w", err)
+		}
+		switch ev.Type {
+		case "response.output_text.delta", "response.refusal.delta":
+			if ev.Delta == "" {
+				continue
+			}
+			sentText = true
+			if err := send(StreamChunk{Choices: []StreamChoice{{Delta: MessageDelta{Role: "assistant", Content: ev.Delta}}}}); err != nil {
+				return err
+			}
+		case "response.reasoning_summary_text.delta":
+			if ev.Delta == "" {
+				continue
+			}
+			if err := send(StreamChunk{Choices: []StreamChoice{{Delta: MessageDelta{Reasoning: ev.Delta}}}}); err != nil {
+				return err
+			}
+		case "response.completed", "response.incomplete":
+			resp, err := translateOpenAIResponse(ev.Response)
+			if err != nil {
+				return err
+			}
+			choice := resp.Choices[0]
+			delta := MessageDelta{
+				Role:             "assistant",
+				ToolCalls:        toStreamDelta(choice.Message).ToolCalls,
+				ReasoningDetails: encryptedReasoningDetails(choice.Message.ReasoningDetails),
+			}
+			if !sentText {
+				delta.Content = messageContentToText(choice.Message.Content)
+			}
+			usage := resp.Usage
+			return send(StreamChunk{
+				ID:                resp.ID,
+				Model:             resp.Model,
+				ExecutionIdentity: observedExecutionIdentity(resp.ID, resp.Model, nil),
+				Choices:           []StreamChoice{{Delta: delta, FinishReason: &choice.FinishReason}},
+				Usage:             &usage,
+			})
+		case "response.failed", "error":
+			message := ev.Message
+			switch {
+			case ev.Error != nil && ev.Error.Message != "":
+				message = ev.Error.Message
+			case ev.Response != nil && ev.Response.Error != nil && ev.Response.Error.Message != "":
+				message = ev.Response.Error.Message
+			case message == "":
+				message = data
+			}
+			code := ev.Code
+			if ev.Error != nil && ev.Error.Code != "" {
+				code = ev.Error.Code
+			}
+			return &APIError{
+				Message:   "openai responses stream failed: " + boundErrorText(message, maxProviderErrorMessageBytes),
+				Type:      code,
+				Provider:  "openai",
+				Retryable: openAIStreamErrorRetryable(code),
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("reading openai responses stream: %w", err)
+	}
+	return fmt.Errorf("openai responses stream ended before the response completed")
+}
+
+// maxResponsesStreamLine bounds one SSE line; the completed event carries
+// the whole response, encrypted reasoning included.
+const maxResponsesStreamLine = 32 << 20
+
+// encryptedReasoningDetails keeps the replayable reasoning items; summaries
+// were already streamed as text.
+func encryptedReasoningDetails(details []ReasoningDetail) []ReasoningDetail {
+	var out []ReasoningDetail
+	for _, detail := range details {
+		if detail.Format == openAIResponsesItemFormat {
+			out = append(out, detail)
+		}
+	}
+	return out
+}
+
+// openAIResponsesItemFormat marks a ReasoningDetail holding a complete
+// Responses API reasoning item, encrypted content included.
+const openAIResponsesItemFormat = "openai-responses-item-v1"
+
+// openAIReasoningItems returns the encrypted reasoning items an assistant
+// turn produced, to be replayed ahead of its message and function calls.
+// Reasoning the model did before a tool call then informs the turn after it,
+// and the replayed prefix keeps the prompt cache warm.
+func openAIReasoningItems(msg Message) []json.RawMessage {
+	var items []json.RawMessage
+	for _, detail := range msg.ReasoningDetails {
+		if detail.Format == openAIResponsesItemFormat && json.Valid([]byte(detail.Data)) {
+			items = append(items, json.RawMessage(detail.Data))
+		}
+	}
+	return items
+}
+
+// openAIStreamErrorRetryable reports whether an error event's code names a
+// transient failure.
+func openAIStreamErrorRetryable(code string) bool {
+	code = strings.ToLower(code)
+	for _, transient := range []string{"server_error", "rate_limit", "overloaded", "timeout", "unavailable"} {
+		if strings.Contains(code, transient) {
+			return true
+		}
+	}
+	return false
 }

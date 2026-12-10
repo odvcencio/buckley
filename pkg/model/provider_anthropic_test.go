@@ -17,7 +17,7 @@ func TestAnthropicProvider_ToAnthropicRequest_WithTools(t *testing.T) {
 	provider := &AnthropicProvider{}
 
 	req := ChatRequest{
-		Model: "anthropic/claude-3.5-sonnet",
+		Model: "anthropic/claude-haiku-5-5",
 		Messages: []Message{
 			{Role: "system", Content: "system prompt"},
 			{Role: "user", Content: "inspect the repo"},
@@ -57,7 +57,7 @@ func TestAnthropicProvider_ToAnthropicRequest_WithTools(t *testing.T) {
 		t.Fatalf("toAnthropicRequest() error = %v", err)
 	}
 
-	if anthReq.Model != "claude-3.5-sonnet" {
+	if anthReq.Model != "claude-haiku-5-5" {
 		t.Fatalf("expected normalized model ID, got %q", anthReq.Model)
 	}
 	if anthReq.System != "system prompt" {
@@ -87,7 +87,7 @@ func TestAnthropicProvider_ToAnthropicRequest_ToolCallWithoutText(t *testing.T) 
 	provider := &AnthropicProvider{}
 
 	req := ChatRequest{
-		Model: "anthropic/claude-3.5-sonnet",
+		Model: "anthropic/claude-haiku-5-5",
 		Messages: []Message{
 			{Role: "user", Content: "inspect the repo"},
 			{
@@ -127,7 +127,7 @@ func TestAnthropicProvider_ToAnthropicRequest_ToolCallWithoutText(t *testing.T) 
 func TestAnthropicResponse_ToChatResponse_WithToolUse(t *testing.T) {
 	resp, err := anthropicResponse{
 		ID:    "msg_1",
-		Model: "claude-3.5-sonnet",
+		Model: "claude-haiku-5-5",
 		Content: []anthropicContent{
 			{Type: "text", Text: "done"},
 			{
@@ -147,7 +147,7 @@ func TestAnthropicResponse_ToChatResponse_WithToolUse(t *testing.T) {
 		t.Fatalf("toChatResponse() error = %v", err)
 	}
 
-	if resp.Model != "anthropic/claude-3.5-sonnet" {
+	if resp.Model != "anthropic/claude-haiku-5-5" {
 		t.Fatalf("unexpected model ID: %q", resp.Model)
 	}
 	if len(resp.Choices) != 1 {
@@ -200,7 +200,7 @@ func TestAnthropicProvider_ChatCompletionRetriesTransientError(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"id":"msg_1",
-			"model":"claude-3.5-sonnet",
+			"model":"claude-haiku-5-5",
 			"content":[{"type":"text","text":"recovered"}],
 			"stop_reason":"end_turn",
 			"usage":{"input_tokens":3,"output_tokens":2}
@@ -219,7 +219,7 @@ func TestAnthropicProvider_ChatCompletionRetriesTransientError(t *testing.T) {
 	})
 
 	resp, err := provider.ChatCompletion(context.Background(), ChatRequest{
-		Model:    "anthropic/claude-3.5-sonnet",
+		Model:    "anthropic/claude-haiku-5-5",
 		Messages: []Message{{Role: "user", Content: "hi"}},
 	})
 	if err != nil {
@@ -248,7 +248,7 @@ func TestAnthropicProvider_ChatCompletionSurfacesStructuredError(t *testing.T) {
 	provider.httpClient = server.Client()
 
 	_, err := provider.ChatCompletion(context.Background(), ChatRequest{
-		Model:    "anthropic/claude-3.5-sonnet",
+		Model:    "anthropic/claude-haiku-5-5",
 		Messages: []Message{{Role: "user", Content: "hi"}},
 	})
 	if err == nil {

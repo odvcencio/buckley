@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -56,6 +57,28 @@ func applyOpenAICompatiblePromptCache(messages []Message, cache *PromptCache) []
 		return messages
 	}
 
+	// Anthropic rejects more than four breakpoints. Keep the earliest marks
+	// already placed (system prompt, stable context) and drop the oldest
+	// tail candidates that would exceed the limit.
+	budget := maxCacheBreakpoints - countCacheBreakpoints(messages)
+	order := make([]int, 0, len(indices))
+	for idx := range indices {
+		order = append(order, idx)
+	}
+	sort.Sort(sort.Reverse(sort.IntSlice(order)))
+	selected := make(map[int]struct{}, len(order))
+	for _, idx := range order {
+		if contentHasCacheControl(messages[idx].Content) {
+			continue
+		}
+		if budget <= 0 {
+			break
+		}
+		selected[idx] = struct{}{}
+		budget--
+	}
+	indices = selected
+
 	updated := false
 	out := make([]Message, len(messages))
 	for i, msg := range messages {
@@ -84,8 +107,9 @@ func applyCacheControlToMessage(msg Message) (Message, bool) {
 		return msg, false
 	}
 
-	updated := false
-	for i := range parts {
+	// One breakpoint per message, on its last text part: a breakpoint caches
+	// everything before it, and Anthropic allows only four per request.
+	for i := len(parts) - 1; i >= 0; i-- {
 		partType := strings.TrimSpace(parts[i].Type)
 		if partType != "" && partType != "text" {
 			continue
@@ -93,14 +117,10 @@ func applyCacheControlToMessage(msg Message) (Message, bool) {
 		if parts[i].CacheControl == nil {
 			parts[i].CacheControl = &CacheControl{Type: promptCacheControlType}
 		}
-		updated = true
+		msg.Content = parts
+		return msg, true
 	}
-
-	if !updated {
-		return msg, false
-	}
-	msg.Content = parts
-	return msg, true
+	return msg, false
 }
 
 func coerceContentParts(content any) ([]ContentPart, bool) {
@@ -311,4 +331,23 @@ func applyLeadingSystemCacheBreakpoint(messages []Message, marker *CacheControl)
 	out := append([]Message(nil), messages...)
 	out[last].Content = parts
 	return out
+}
+
+// maxCacheBreakpoints is Anthropic's per-request limit on cache_control marks.
+const maxCacheBreakpoints = 4
+
+func countCacheBreakpoints(messages []Message) int {
+	n := 0
+	for _, msg := range messages {
+		parts, ok := msg.Content.([]ContentPart)
+		if !ok {
+			continue
+		}
+		for _, part := range parts {
+			if part.CacheControl != nil {
+				n++
+			}
+		}
+	}
+	return n
 }

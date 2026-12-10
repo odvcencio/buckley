@@ -20,109 +20,24 @@ type OpenAIProvider struct {
 	overrides  catalogOverrides
 }
 
-// openAIModels enumerates a curated subset of models with pricing/context info.
-// The first entry is the fallback when a configured model is missing, so the
-// GPT-6 family is listed last.
+// openAIModels is the curated native catalog: the current GPT-6 lineup,
+// flagship first. Older OpenAI models stay usable as forward-compatible IDs
+// (see GetModelInfo) or as configured models with prices.
 //
-// GPT-6 prices are the Standard tier for prompts up to 272K tokens, per
-// million tokens, from developers.openai.com/api/docs/pricing (20 Nov 2026).
+// Prices are the Standard tier for prompts up to 272K tokens, per million
+// tokens, from developers.openai.com/api/docs/pricing (20 Nov 2026).
 // CacheWrite is the 30-minute write price; Buckley does not request the
-// 12-hour lifetime. The context window of gpt-6.1-sol, gpt-6-sol and
-// gpt-6-astra is not shown on the models page; 1.05M is assumed from the
-// others.
+// 12-hour lifetime.
 var openAIModels = []ModelInfo{
 	{
-		ID:            "openai/gpt-5.5",
-		Name:          "GPT-5.5",
-		ContextLength: 400000,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "reasoning"},
-	},
-	{
-		ID:            "openai/gpt-5.4",
-		Name:          "GPT-5.4",
-		ContextLength: 400000,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "reasoning"},
-	},
-	{
-		ID:            "openai/gpt-5.4-mini",
-		Name:          "GPT-5.4 mini",
-		ContextLength: 400000,
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "reasoning"},
-	},
-	{
-		ID:            "openai/gpt-4.1",
-		Name:          "GPT-4.1",
-		ContextLength: 128000,
-		Pricing: ModelPricing{
-			Prompt:     30.0,
-			Completion: 60.0,
-		},
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools"},
-	},
-	{
-		ID:            "openai/gpt-4o",
-		Name:          "GPT-4o",
-		ContextLength: 128000,
-		Pricing: ModelPricing{
-			Prompt:     5.0,
-			Completion: 15.0,
-		},
-		Architecture: Architecture{
-			Modality: "multimodal",
-		},
-		SupportedParameters: []string{"tools", "functions"},
-	},
-	{
-		ID:            "openai/gpt-4o-mini",
-		Name:          "GPT-4o mini",
-		ContextLength: 128000,
-		Pricing: ModelPricing{
-			Prompt:     0.15,
-			Completion: 0.60,
-		},
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions"},
-	},
-	{
-		ID:            "openai/o1-mini",
-		Name:          "o1-mini",
-		ContextLength: 128000,
-		Pricing: ModelPricing{
-			Prompt:     15.0,
-			Completion: 60.0,
-		},
-		Architecture: Architecture{
-			Modality: "text",
-		},
-		SupportedParameters:         []string{},
-		supportedParametersComplete: true,
-	},
-	{
-		ID:            "openai/o3-mini",
-		Name:          "o3-mini",
-		ContextLength: 200000,
-		Pricing: ModelPricing{
-			Prompt:     45.0,
-			Completion: 90.0,
-		},
-		Architecture: Architecture{
-			Modality: "text",
-		},
-		SupportedParameters: []string{"tools", "reasoning_effort"},
+		ID:                  "openai/gpt-6.2-astra",
+		Name:                "GPT-6.2 Astra",
+		ContextLength:       1050000,
+		MaxCompletionTokens: 128000,
+		Pricing:             ModelPricing{Prompt: 8.0, Completion: 40.0, CacheRead: 0.4, CacheWrite: 10.0},
+		PricingKnown:        true,
+		Architecture:        Architecture{Modality: "text+image"},
+		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6.2-sol",
@@ -132,17 +47,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 2.0, Completion: 10.0, CacheRead: 0.1, CacheWrite: 2.5},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
-	},
-	{
-		ID:                  "openai/gpt-6.2-astra",
-		Name:                "GPT-6.2 Astra",
-		ContextLength:       1050000,
-		MaxCompletionTokens: 128000,
-		Pricing:             ModelPricing{Prompt: 8.0, Completion: 40.0, CacheRead: 0.4, CacheWrite: 10.0},
-		PricingKnown:        true,
-		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
+		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6.1-terra",
@@ -152,37 +57,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 1.0, Completion: 5.0, CacheRead: 0.05, CacheWrite: 1.25},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
-	},
-	{
-		ID:                  "openai/gpt-6.1-sol",
-		Name:                "GPT-6.1 Sol",
-		ContextLength:       1050000,
-		MaxCompletionTokens: 128000,
-		Pricing:             ModelPricing{Prompt: 2.0, Completion: 10.0, CacheRead: 0.1, CacheWrite: 2.5},
-		PricingKnown:        true,
-		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
-	},
-	{
-		ID:                  "openai/gpt-6-sol",
-		Name:                "GPT-6 Sol",
-		ContextLength:       1050000,
-		MaxCompletionTokens: 128000,
-		Pricing:             ModelPricing{Prompt: 2.0, Completion: 10.0, CacheRead: 0.2, CacheWrite: 2.5},
-		PricingKnown:        true,
-		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
-	},
-	{
-		ID:                  "openai/gpt-6-astra",
-		Name:                "GPT-6 Astra",
-		ContextLength:       1050000,
-		MaxCompletionTokens: 128000,
-		Pricing:             ModelPricing{Prompt: 10.0, Completion: 50.0, CacheRead: 1.0, CacheWrite: 12.5},
-		PricingKnown:        true,
-		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
+		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6-luna",
@@ -192,7 +67,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 0.1, Completion: 0.5, CacheRead: 0.01, CacheWrite: 0.125},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools"},
+		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
 	},
 }
 
@@ -299,22 +174,8 @@ func (p *OpenAIProvider) ChatCompletionStream(ctx context.Context, req ChatReque
 		defer close(chunkChan)
 		defer close(errChan)
 		if openAIUsesResponses(req) {
-			// The Responses turn is not streamed: one chunk carries it all.
-			resp, err := p.chatCompletionViaResponses(ctx, req)
-			if err != nil {
+			if err := p.streamResponses(ctx, req, chunkChan); err != nil {
 				errChan <- err
-				return
-			}
-			chunkChan <- StreamChunk{
-				ID:                resp.ID,
-				Model:             resp.Model,
-				ExecutionIdentity: cloneExecutionIdentity(resp.ExecutionIdentity),
-				Choices: []StreamChoice{{
-					Index:        0,
-					Delta:        toStreamDelta(resp.Choices[0].Message),
-					FinishReason: &resp.Choices[0].FinishReason,
-				}},
-				Usage: &resp.Usage,
 			}
 			return
 		}
@@ -382,6 +243,7 @@ func openAIChatPayload(req ChatRequest) openAIChatRequest {
 	req.Usage = nil
 	req.IncludeReasoning = nil
 	req.CacheControl = nil
+	req.Messages = withoutReasoning(req.Messages)
 	payload := openAIChatRequest{}
 	if req.Reasoning != nil && openAIReasoningModel(req.Model) && (req.Reasoning.Enabled == nil || *req.Reasoning.Enabled) {
 		payload.ReasoningEffort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
@@ -409,6 +271,9 @@ func (p *OpenAIProvider) invoke(ctx context.Context, req ChatRequest) (*ChatResp
 }
 
 func (p *OpenAIProvider) invokeStream(ctx context.Context, req ChatRequest, chunkChan chan<- StreamChunk) error {
+	// Without include_usage the stream reports no tokens, so cost and cache
+	// accounting would be blind.
+	req.StreamOptions = &StreamOptions{IncludeUsage: true}
 	return p.transport.Stream(ctx, p.httpClient, "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders, chunkChan)
 }
 
@@ -437,4 +302,24 @@ func openAIModelMajor(model string) int {
 		major = major*10 + int(r-'0')
 	}
 	return major
+}
+
+// withoutReasoning drops the reasoning fields Chat Completions does not
+// accept on input messages, copying only when one is set.
+func withoutReasoning(messages []Message) []Message {
+	var out []Message
+	for i, msg := range messages {
+		if msg.Reasoning == "" && len(msg.ReasoningDetails) == 0 {
+			continue
+		}
+		if out == nil {
+			out = append([]Message(nil), messages...)
+		}
+		out[i].Reasoning = ""
+		out[i].ReasoningDetails = nil
+	}
+	if out == nil {
+		return messages
+	}
+	return out
 }

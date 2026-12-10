@@ -852,10 +852,26 @@ func TestGoalTurnEngine_BlockedParksWithReason(t *testing.T) {
 func TestGoalTurnEngine_RouteSelectedCatalogToollessBlocksBeforeDispatch(t *testing.T) {
 	t.Parallel()
 	engine, _, calls := newGoalEngineUnderTestWithCalls(t, []string{goalEngineToolCallResponse("write_file", `{}`)})
-	engine.cfg.Models.Execution = "alias-o1-mini"
+	toollessProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			t.Errorf("toolless provider received %s %s, want catalog lookup only", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"toolless-model","name":"toolless-model","context_length":4096,"supported_parameters":[]}]}`))
+	}))
+	t.Cleanup(toollessProvider.Close)
+	engine.cfg.Providers.OpenAICompatible = config.OpenAICompatibleConfig{Enabled: true, APIKey: "test-key", BaseURL: toollessProvider.URL}
+	mgr, err := model.NewManager(engine.cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	engine.mgr = mgr
+	engine.cfg.Models.Execution = "alias-toolless"
 	engine.mgr.RoutingHooks().Register(func(decision *model.RoutingDecision) *model.RoutingDecision {
-		if decision != nil && decision.RequestedModel == "alias-o1-mini" {
-			decision.SelectedModel = "openai/o1-mini"
+		if decision != nil && decision.RequestedModel == "alias-toolless" {
+			decision.SelectedModel = "openai_compatible/toolless-model"
 		}
 		return decision
 	})

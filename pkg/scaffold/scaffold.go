@@ -320,7 +320,7 @@ func renderTaskPhaseSection(phases []orchestrator.TaskPhase) string {
 
 func renderSubAgentSection(ctx *projectcontext.ProjectContext) string {
 	if ctx == nil || len(ctx.SubAgents) == 0 {
-		return "## Sub-Agents\n\n[Define delegation targets here. Example:\n\n### reviewer\n- **Description:** Code review specialist\n- **Model:** anthropic/claude-3.5-sonnet\n- **Tools:** [read_file, git_diff]\n- **Max Cost:** $1.00\n- **Instructions:** Focus on security, performance, and regressions\n]\n"
+		return "## Sub-Agents\n\n[Define delegation targets here. Example:\n\n### reviewer\n- **Description:** Code review specialist\n- **Model:** anthropic/claude-sonnet-5-5\n- **Tools:** [read_file, git_diff]\n- **Max Cost:** $1.00\n- **Instructions:** Focus on security, performance, and regressions\n]\n"
 	}
 	var b strings.Builder
 	b.WriteString("## Sub-Agents\n\n")

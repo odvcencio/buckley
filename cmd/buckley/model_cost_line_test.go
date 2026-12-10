@@ -30,8 +30,8 @@ func TestEveryModelWeUseHasAPricedCostLine(t *testing.T) {
 		CompletionTokenDetails: &model.CompletionTokenDetails{ReasoningTokens: reasoning}}
 	for _, id := range []string{
 		"openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.2-astra-pro",
-		"openai/gpt-6.1-terra", "openai/gpt-6.1-terra-pro", "openai/gpt-6.1-sol",
-		"openai/gpt-6-sol", "openai/gpt-6-astra", "openai/gpt-6-luna", "openai/gpt-6-luna-pro",
+		"openai/gpt-6.1-terra", "openai/gpt-6.1-terra-pro",
+		"openai/gpt-6-luna", "openai/gpt-6-luna-pro",
 		"anthropic/claude-fable-5-2", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5", "anthropic/claude-haiku-5-5",
 	} {
 		route, err := mgr.ResolveModelRoute(id)

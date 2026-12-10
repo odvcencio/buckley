@@ -25,10 +25,42 @@ type claudeRule struct {
 // Opus 5.5 and Sonnet 5.5 return a 400 for a forced tool_choice.
 var claudeRules = map[string]claudeRule{
 	"claude-fable-5-2":  {name: "Claude Fable 5.2"},
-	"claude-fable-5-1":  {name: "Claude Fable 5.1"},
 	"claude-opus-5-5":   {name: "Claude Opus 5.5"},
 	"claude-sonnet-5-5": {name: "Claude Sonnet 5.5"},
 	"claude-haiku-5-5":  {name: "Claude Haiku 5.5", canDisableThinking: true, canForceTool: true},
+}
+
+// claude5DefaultMaxTokens is the output limit sent when the caller sets none.
+const claude5DefaultMaxTokens = 32000
+
+// retiredClaudeModel reports a Claude model older than the supported line:
+// Opus, Sonnet and Haiku before 5.5, and Fable before 5.2. Names Buckley
+// cannot parse, including future families, are not retired.
+func retiredClaudeModel(model string) bool {
+	rest, ok := strings.CutPrefix(model, "claude-")
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(rest, "2") || strings.HasPrefix(rest, "3") || strings.HasPrefix(rest, "instant") {
+		return true
+	}
+	family, version, ok := strings.Cut(rest, "-")
+	if !ok {
+		return false
+	}
+	major, minor := 0, 0
+	parts := strings.SplitN(version, "-", 3)
+	if _, err := fmt.Sscanf(parts[0], "%d", &major); err != nil {
+		return false
+	}
+	if len(parts) > 1 && len(parts[1]) <= 2 {
+		fmt.Sscanf(parts[1], "%d", &minor)
+	}
+	floor := map[string][2]int{"opus": {5, 5}, "sonnet": {5, 5}, "haiku": {5, 5}, "fable": {5, 2}}[family]
+	if floor == [2]int{} {
+		return false
+	}
+	return major < floor[0] || major == floor[0] && minor < floor[1]
 }
 
 func claudeRequestRules(model string) (claudeRule, bool) {
@@ -53,16 +85,6 @@ var anthropicModels = []ModelInfo{
 		ContextLength:       1000000,
 		MaxCompletionTokens: 128000,
 		Pricing:             ModelPricing{Prompt: 8.0, Completion: 40.0, CacheRead: 0.20, CacheWrite: 10.0, CacheWrite1h: 16.0},
-		PricingKnown:        true,
-		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools", "tool_choice", "reasoning"},
-	},
-	{
-		ID:                  "anthropic/claude-fable-5-1",
-		Name:                "Claude Fable 5.1",
-		ContextLength:       1000000,
-		MaxCompletionTokens: 128000,
-		Pricing:             ModelPricing{Prompt: 10.0, Completion: 50.0, CacheRead: 0.25, CacheWrite: 12.5, CacheWrite1h: 20.0},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
 		SupportedParameters: []string{"tools", "tool_choice", "reasoning"},
@@ -96,45 +118,6 @@ var anthropicModels = []ModelInfo{
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
 		SupportedParameters: []string{"tools", "tool_choice", "reasoning"},
-	},
-	{
-		ID:            "anthropic/claude-3.5-sonnet",
-		Name:          "Claude 3.5 Sonnet",
-		ContextLength: 200000,
-		Pricing: ModelPricing{
-			Prompt:     3.0,
-			Completion: 15.0,
-		},
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions"},
-	},
-	{
-		ID:            "anthropic/claude-3.5-haiku",
-		Name:          "Claude 3.5 Haiku",
-		ContextLength: 200000,
-		Pricing: ModelPricing{
-			Prompt:     1.0,
-			Completion: 5.0,
-		},
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions"},
-	},
-	{
-		ID:            "anthropic/claude-3-opus",
-		Name:          "Claude 3 Opus",
-		ContextLength: 200000,
-		Pricing: ModelPricing{
-			Prompt:     15.0,
-			Completion: 75.0,
-		},
-		Architecture: Architecture{
-			Modality: "text+image",
-		},
-		SupportedParameters: []string{"tools", "functions"},
 	},
 }
 
@@ -190,6 +173,7 @@ func (p *AnthropicProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
 	if strings.Contains(modelID, "/") && !strings.HasPrefix(modelID, "anthropic/") {
 		return nil, fmt.Errorf("anthropic model not found: %s", modelID)
 	}
+	modelID = normalizeModelForProvider(modelID, "anthropic")
 	if info, ok := p.catalog().lookup(anthropicModels, anthropicModelIndex, modelID); ok {
 		return &info, nil
 	}
@@ -374,11 +358,20 @@ func (p *AnthropicProvider) toAnthropicRequest(req ChatRequest, stream bool) (*a
 		Stream:       stream,
 		CacheControl: req.CacheControl,
 	}
+	if retiredClaudeModel(anthReq.Model) {
+		return nil, fmt.Errorf("anthropic: %s is retired in Buckley; use claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5 or claude-fable-5-2", anthReq.Model)
+	}
+	rule, claude5 := claudeRequestRules(anthReq.Model)
 	if anthReq.MaxTokens == 0 {
-		anthReq.MaxTokens = 4096
+		// Claude 5 models think adaptively inside max_tokens; a small limit
+		// lets thinking spend it all and the answer comes back empty.
+		anthReq.MaxTokens = 8192
+		if claude5 {
+			anthReq.MaxTokens = claude5DefaultMaxTokens
+		}
 	}
 	forcedTool := ""
-	if rule, ok := claudeRequestRules(anthReq.Model); ok {
+	if claude5 {
 		// Claude 5 models think adaptively and reject sampling parameters.
 		anthReq.Temperature = 0
 		if !rule.canForceTool && len(req.Tools) > 0 && req.ToolChoice != "" && req.ToolChoice != "auto" && req.ToolChoice != "none" {
@@ -418,12 +411,25 @@ func (p *AnthropicProvider) toAnthropicRequest(req ChatRequest, stream bool) (*a
 	}
 
 	var systemParts []string
+	leading := true
 	for _, msg := range req.Messages {
+		if msg.Role != "system" {
+			leading = false
+		}
 		switch msg.Role {
 		case "system":
-			if text := messageContentToText(msg.Content); strings.TrimSpace(text) != "" {
-				systemParts = append(systemParts, text)
+			text := messageContentToText(msg.Content)
+			if strings.TrimSpace(text) == "" {
+				continue
 			}
+			if leading {
+				systemParts = append(systemParts, text)
+				continue
+			}
+			// A later system message (a summary or a harness note) goes in
+			// the conversation; folding it into the top-level system would
+			// rewrite the cached tools and system prefix every turn.
+			anthReq.Messages = appendAnthropicUserBlock(anthReq.Messages, anthropicContent{Type: "text", Text: systemReminder(text)})
 		case "user", "assistant":
 			content, err := anthropicMessageContent(msg)
 			if err != nil {
@@ -459,7 +465,12 @@ func (p *AnthropicProvider) toAnthropicRequest(req ChatRequest, stream bool) (*a
 
 	if forcedTool != "" {
 		anthReq.requiredTool = forcedTool
-		systemParts = append(systemParts, forcedToolInstruction(forcedTool))
+		instruction := anthropicContent{Type: "text", Text: forcedToolInstruction(forcedTool)}
+		if n := len(anthReq.Messages); n > 0 && anthReq.Messages[n-1].Role == "user" {
+			anthReq.Messages = appendAnthropicUserBlock(anthReq.Messages, instruction)
+		} else {
+			systemParts = append(systemParts, instruction.Text)
+		}
 	}
 	if len(systemParts) > 0 {
 		system := strings.Join(systemParts, "\n\n")
@@ -843,4 +854,19 @@ func contentHasImage(parts []ContentPart) bool {
 		}
 	}
 	return false
+}
+
+// systemReminder marks harness text that arrives mid-conversation.
+func systemReminder(text string) string {
+	return "<system-reminder>\n" + text + "\n</system-reminder>"
+}
+
+// appendAnthropicUserBlock adds block to a trailing user message, or starts
+// one, keeping user and assistant turns alternating.
+func appendAnthropicUserBlock(messages []anthropicMessage, block anthropicContent) []anthropicMessage {
+	if n := len(messages); n > 0 && messages[n-1].Role == "user" {
+		messages[n-1].Content = append(messages[n-1].Content, block)
+		return messages
+	}
+	return append(messages, anthropicMessage{Role: "user", Content: []anthropicContent{block}})
 }

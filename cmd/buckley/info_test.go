@@ -25,7 +25,7 @@ func TestRunInfoCommandJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &snapshot); err != nil {
 		t.Fatalf("unmarshal info json: %v\n%s", err, out)
 	}
-	if snapshot.Models.Execution != "z-ai/glm-5.2" {
+	if snapshot.Models.Execution != "z-ai/glm-5.4" {
 		t.Fatalf("execution model = %q, want GLM default", snapshot.Models.Execution)
 	}
 	if snapshot.Config.ProjectTrust != "unknown" {
