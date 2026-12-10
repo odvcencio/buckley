@@ -29,7 +29,7 @@ var buckleyStartupValueFlags = map[string]bool{
 	"-m": true, "--model": true, "--effort": true,
 	"--agent": true, "--tools": true,
 	"--max-tool-calls": true, "--max-elapsed": true,
-	"--max-output-tokens": true, "--budget": true,
+	"--max-output-tokens": true, "--budget": true, "--budget-tokens": true,
 	"--read-root": true, "--task-intent": true, "--context-file": true,
 }
 
