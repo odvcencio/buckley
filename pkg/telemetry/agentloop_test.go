@@ -38,7 +38,10 @@ func TestNewAgentLoopObserverPublishesCategoricalLifecycleMetadataOnce(t *testin
 		Error:          "provider failed after arbitrary output",
 		FinishReason:   "model_error",
 		StopReason:     "model_error",
-		Usage:          lifecycle.Usage{PromptTokens: 11, CompletionTokens: 13, TotalTokens: 24, Estimated: true},
+		Usage: lifecycle.Usage{
+			PromptTokens: 11, CompletionTokens: 13, TotalTokens: 24, Estimated: true,
+			EstimatedPromptTokens: 16, ToolSchemaCount: 2, CachedPromptTokens: 6, CacheWriteTokens: 3, ReasoningTokens: 9,
+		},
 	})
 
 	select {
@@ -58,6 +61,9 @@ func TestNewAgentLoopObserverPublishesCategoricalLifecycleMetadataOnce(t *testin
 		}
 		if event.Data["prompt_tokens"] != 11 || event.Data["total_tokens"] != 24 {
 			t.Fatalf("usage metadata = %+v", event.Data)
+		}
+		if event.Data["estimated_prompt_tokens"] != 16 || event.Data["tool_schema_count"] != 2 || event.Data["cached_prompt_tokens"] != 6 || event.Data["cache_write_tokens"] != 3 || event.Data["reasoning_tokens"] != 9 {
+			t.Fatalf("cache and reasoning metadata = %+v", event.Data)
 		}
 		if event.Data["usage_estimated"] != true {
 			t.Fatalf("usage provenance = %+v", event.Data)

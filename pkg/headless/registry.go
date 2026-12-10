@@ -985,6 +985,7 @@ func (r *Registry) buildToolRegistry(sessionID string, project string, ledger ru
 		_ = handles.Close()
 		return nil, nil, err
 	}
+	tools.SetShellOutputEvidence(evidenceStore, sessionID)
 
 	if customPrepareHooks != nil {
 		hooksEnabled := false

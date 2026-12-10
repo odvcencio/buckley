@@ -150,6 +150,7 @@ type startupOptions struct {
 	noColor          bool
 	configPath       string
 	modelOverride    string
+	reasoningEffort  string
 	agentPath        string
 	tools            []string
 	toolsSet         bool
@@ -178,6 +179,7 @@ const (
 	startupPendingEncoding
 	startupPendingConfig
 	startupPendingModel
+	startupPendingEffort
 	startupPendingAgent
 	startupPendingTools
 	startupPendingReadRoot
@@ -266,6 +268,9 @@ func main() {
 		agentProfile.ApplyToConfig(cfg)
 	}
 	applyStartupModelOverride(cfg, modelOverrideFlag)
+	if opts.reasoningEffort != "" {
+		cfg.Models.Reasoning = opts.reasoningEffort
+	}
 	configureToolEncoding(cfg)
 
 	cwd, err := os.Getwd()
@@ -924,6 +929,7 @@ func printHelp() {
 	fmt.Println("  --persist                       Continue one-shot mutation work until complete or blocked")
 	fmt.Println("  --task-intent <intent>           One-shot result contract: unknown, read_only, or mutation")
 	fmt.Println("  --tools <names>                  Limit one-shot model tools (comma-separated, repeatable)")
+	fmt.Println("  --effort <level>                 Reasoning effort for chat or one-shot input: " + config.ReasoningEffortChoices)
 	fmt.Println("  --allow-shell                    Offer run_shell to a one-shot mutation run in a trusted project (or name it in --tools)")
 	fmt.Println("  --max-tool-calls <n>             Cap one-shot tool calls (default: no cap)")
 	fmt.Println("  --max-elapsed <duration>         Cap one-shot wall time, e.g. 90m (default: no cap)")
@@ -1747,6 +1753,12 @@ func (s *startupFlagState) consumePending(opts *startupOptions, arg string) (boo
 		opts.configPath = arg
 	case startupPendingModel:
 		opts.modelOverride = strings.TrimSpace(arg)
+	case startupPendingEffort:
+		effort, err := config.ParseReasoningEffort(arg)
+		if err != nil {
+			return true, fmt.Errorf("--effort: %w", err)
+		}
+		opts.reasoningEffort = effort
 	case startupPendingAgent:
 		opts.agentPath = strings.TrimSpace(arg)
 	case startupPendingTools:
@@ -1834,6 +1846,11 @@ func (s *startupFlagState) consumeStartupFlag(opts *startupOptions, arg string, 
 		}
 		s.pending = startupPendingModel
 		s.modelFlagSeen = true
+	case "--effort":
+		if !beforeCommand {
+			return false, nil
+		}
+		s.pending = startupPendingEffort
 	case "--agent":
 		if !beforeCommand {
 			return false, nil
@@ -1884,6 +1901,14 @@ func (s *startupFlagState) consumeStartupValueFlag(opts *startupOptions, arg str
 	if strings.HasPrefix(arg, "--model=") && beforeCommand {
 		opts.modelOverride = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
 		s.modelFlagSeen = true
+		return true, nil
+	}
+	if value, ok := strings.CutPrefix(arg, "--effort="); ok && beforeCommand {
+		effort, err := config.ParseReasoningEffort(value)
+		if err != nil {
+			return true, fmt.Errorf("--effort: %w", err)
+		}
+		opts.reasoningEffort = effort
 		return true, nil
 	}
 	if strings.HasPrefix(arg, "--agent=") && beforeCommand {
@@ -1940,6 +1965,8 @@ func (s startupFlagState) validate(opts *startupOptions) error {
 		return fmt.Errorf("--config requires a path argument")
 	case startupPendingModel:
 		return fmt.Errorf("--model requires a value")
+	case startupPendingEffort:
+		return fmt.Errorf("--effort requires a value")
 	case startupPendingAgent:
 		return fmt.Errorf("--agent requires a path")
 	case startupPendingTools:
@@ -1964,6 +1991,9 @@ func (s startupFlagState) validate(opts *startupOptions) error {
 	}
 	if opts.toolsSet && len(opts.args) > 0 {
 		return fmt.Errorf("--tools is only supported with -p or piped one-shot input")
+	}
+	if opts.reasoningEffort != "" && len(opts.args) > 0 {
+		return fmt.Errorf("place --effort after the subcommand, or use it with chat or one-shot input")
 	}
 	return nil
 }

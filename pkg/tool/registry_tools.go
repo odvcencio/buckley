@@ -1,5 +1,19 @@
 package tool
 
+import (
+	"m31labs.dev/buckley/pkg/evidence"
+	"m31labs.dev/buckley/pkg/tool/builtin"
+)
+
+// SetShellOutputEvidence enables durable capture for the built-in shell tool.
+func (r *Registry) SetShellOutputEvidence(store evidence.Store, sessionID string) {
+	if candidate, ok := r.Get("run_shell"); ok {
+		if shell, ok := candidate.(*builtin.ShellCommandTool); ok {
+			shell.SetOutputEvidence(store, sessionID)
+		}
+	}
+}
+
 // Register registers a tool
 func (r *Registry) Register(t Tool) {
 	if r == nil || t == nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"m31labs.dev/buckley/pkg/modelprofile"
 	"m31labs.dev/buckley/pkg/oneshot"
 	"m31labs.dev/buckley/pkg/oneshot/commands"
+	"m31labs.dev/buckley/pkg/reviewstate"
 	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/transparency"
 )
@@ -347,6 +349,12 @@ func runReviewPRCommand(args []string) (returnErr error) {
 	if err := runtime.preflightApprovalCritic(policy); err != nil {
 		return err
 	}
+	if history, err := openBuckbotReviewStore(cfg); err != nil {
+		warnReviewLedger("open Buckbot review history", err)
+	} else {
+		defer history.Close()
+		policy.reviewHistory = history
+	}
 	if opts.post {
 		policy.contextReady = func(ctx context.Context, prInfo *commands.PRInfo, plan automatedReviewOptions) error {
 			if prInfo == nil {
@@ -450,6 +458,8 @@ func postCompletedPRReview(ctx context.Context, prInfo *commands.PRInfo, reviewT
 const defaultShardConcurrency = 4
 
 type automatedReviewOptions struct {
+	reviewHistory              *reviewstate.Store
+	reviewHistoryScope         *reviewstate.IncrementalScope
 	imageParts                 []model.ContentPart
 	maxIterations              int
 	maxIterationsExplicit      bool
@@ -740,7 +750,7 @@ func reviewSupportingContextBudgetForBehavior(modelID string, requested int, beh
 // A posted review (willPost=true) that exceeds the gate's high-signal-byte
 // threshold requires a core maintainer or owner author; otherwise it
 // declines before running any shard (see commands.EvaluatePostingGate).
-func runPRReviewWithOptions(ctx context.Context, prRef string, framework *oneshot.Framework, opts automatedReviewOptions, willPost bool) (*reviewCommandResult, *commands.PRInfo, error) {
+func runPRReviewWithOptions(ctx context.Context, prRef string, framework *oneshot.Framework, opts automatedReviewOptions, willPost bool) (result *reviewCommandResult, pr *commands.PRInfo, runErr error) {
 	spinner := newReviewProgress("Fetching PR details...")
 	spinner.Start()
 
@@ -780,6 +790,39 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 			return &reviewCommandResult{reviewText: comment, contextAudit: audit}, prCtx.PR, nil
 		}
 	}
+	if opts.reviewHistory != nil {
+		if strings.EqualFold(prCtx.CheckoutSHA, prCtx.PR.HeadSHA) && prCtx.CheckoutSHA != "" {
+			if cwd, err := os.Getwd(); err == nil {
+				opts.reviewHistoryScope, err = prepareIncrementalPRReview(ctx, opts.reviewHistory, cwd, prCtx.PR.Repository, prCtx.PR.Number, prCtx.PR.BaseSHA, prCtx.PR.HeadSHA)
+				if err != nil {
+					warnReviewLedger("read Buckbot review history", err)
+				}
+			}
+		}
+		started := time.Now()
+		defer func() {
+			if runErr != nil || result == nil || result.incomplete || result.parsed == nil {
+				return
+			}
+			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			input := buckbotCompletedReviewInput{
+				Forge: prCtx.PR.Host, Repository: prCtx.PR.Repository, PRNumber: prCtx.PR.Number,
+				BaseSHA: prCtx.PR.BaseSHA, HeadSHA: prCtx.PR.HeadSHA, Depth: string(opts.depth), Model: opts.modelID,
+				EvidenceDigest: prCtx.CIAdmission.Digest, Duration: time.Since(started), Parsed: result.parsed, Scope: opts.reviewHistoryScope,
+			}
+			if result.trace != nil {
+				input.TokensUsed = result.trace.Tokens.Total()
+				if !result.trace.CostUnknown {
+					input.CostUSD = result.trace.Cost
+				}
+			}
+			_, _, err := recordCompletedReview(saveCtx, opts.reviewHistory, input)
+			if err != nil {
+				warnReviewLedger("save Buckbot review history", err)
+			}
+		}()
+	}
 	shards := effectivePRShards(prCtx, opts)
 	if len(shards.Shards) > 1 {
 		return runPRReviewSharded(ctx, framework, opts, prCtx, audit, shards, spinner)
@@ -803,7 +846,8 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		}
 	}
 	spinner.SetMessage(fmt.Sprintf("Running %s %s review with %s reasoning...", reviewDepthLabel(opts.depth), opts.sizeClass, opts.reasoningEffort))
-	userPrompt := withVerificationPrompt(appendReviewExecutionPlan(commands.BuildPRPrompt(prCtx), opts), opts.verification)
+	userPrompt := appendPRReviewHistory(commands.BuildPRPrompt(prCtx), opts.reviewHistoryScope, prCtx.Files)
+	userPrompt = withVerificationPrompt(appendReviewExecutionPlan(userPrompt, opts), opts.verification)
 	reviewDef := commands.ReviewPRDef{
 		SuppliedEvidenceOnly:        !opts.executeVerification,
 		Verification:                opts.verification,
@@ -937,6 +981,7 @@ func runPRReviewSharded(
 		concurrency = defaultShardConcurrency
 	}
 
+	opts = opts.withSizeScaledBudget(countChangedLines(prCtx.Diff))
 	projection := commands.ProjectShardCostWithContext(shards, prCtx, opts.costPerMillionTokens)
 	if !quietMode {
 		termOut.Dim("PR fan-out: %d shards, %d high-signal bytes across %d files, concurrency %d, ~%d estimated tokens",
@@ -945,12 +990,8 @@ func runPRReviewSharded(
 			termOut.Dim("Estimated shard review cost: $%.4f", projection.EstimatedTotalCostUSD)
 		}
 	}
-	if opts.maxCostUSD > 0 && projection.EstimatedTotalCostUSD > opts.maxCostUSD {
-		spinner.StopWithError("projected shard review cost exceeds budget")
-		return nil, prCtx.PR, fmt.Errorf(
-			"refusing to run: reviewing all %d shards is projected to cost $%.4f, which exceeds the $%.4f budget; "+
-				"raise -budget to at least $%.4f for full coverage, or split the pull request",
-			projection.ShardCount, projection.EstimatedTotalCostUSD, opts.maxCostUSD, projection.EstimatedTotalCostUSD)
+	if !quietMode && opts.maxCostUSD > 0 && projection.EstimatedTotalCostUSD > opts.maxCostUSD {
+		termOut.Dim("The $%.4f review budget may leave some shards incomplete", opts.maxCostUSD)
 	}
 
 	plan := resolveReviewExecutionPlan(opts.engine, rules.ReviewPlanFacts{
@@ -970,10 +1011,22 @@ func runPRReviewSharded(
 	spinner.SetMessage(fmt.Sprintf("Running %s %d-shard review with %s reasoning...", reviewDepthLabel(opts.depth), len(shards.Shards), opts.reasoningEffort))
 
 	shardResults := make([]*reviewCommandResult, len(shards.Shards))
+	shardBudgetErrors := make([]error, len(shards.Shards))
+	budget := reviewShardBudget{available: opts.maxCostUSD, waiting: len(shards.Shards)}
 	run := func(shardCtx context.Context, shard diffsignal.Shard, index int) (*commands.ParsedReview, error) {
+		if err := shardCtx.Err(); err != nil {
+			return nil, err
+		}
 		primary := index == 0
 		shardOpts := opts.withVerificationTargetBudget(shard.Files)
-		prompt := withVerificationPrompt(appendReviewExecutionPlan(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), shardOpts), opts.verification)
+		if opts.maxCostUSD > 0 {
+			shardOpts.maxCostUSD = budget.reserve()
+			if shardOpts.maxCostUSD <= 0 {
+				return nil, fmt.Errorf("review cost budget exhausted before shard %d", index+1)
+			}
+		}
+		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files)
+		prompt = withVerificationPrompt(appendReviewExecutionPlan(prompt, shardOpts), opts.verification)
 		reviewDef := commands.ReviewPRDef{
 			SuppliedEvidenceOnly:   !opts.executeVerification,
 			Verification:           opts.verification,
@@ -1015,7 +1068,16 @@ func runPRReviewSharded(
 		})
 		shardResult := reviewResultFromAgent(fwResult, audit)
 		shardResults[index] = shardResult
+		if opts.maxCostUSD > 0 {
+			if err := budget.settle(shardOpts.maxCostUSD, fwResult); err != nil {
+				return nil, errors.Join(err, runErr)
+			}
+		}
 		if runErr != nil {
+			if kind, _ := classifyReviewStop(runErr.Error()); opts.maxCostUSD > 0 && kind == reviewStopBudget {
+				shardBudgetErrors[index] = fmt.Errorf("shard %d: %w", index+1, runErr)
+				return nil, nil
+			}
 			return nil, runErr
 		}
 		if shardResult.parsed == nil {
@@ -1025,6 +1087,7 @@ func runPRReviewSharded(
 	}
 
 	shardReviews, runErr := commands.RunPRShardsConcurrently(ctx, shards.Shards, concurrency, run)
+	runErr = errors.Join(runErr, errors.Join(shardBudgetErrors...))
 	if runErr != nil {
 		spinner.StopWithError(runErr.Error())
 		reviewErr := fmt.Errorf("sharded review failed: %w", runErr)

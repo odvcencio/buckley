@@ -9,6 +9,22 @@ import (
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
+func TestToModelOutputWithLimit_RetainsShellEvidenceReferences(t *testing.T) {
+	SetResultEncoding(false)
+	t.Cleanup(func() { SetResultEncoding(true) })
+	result := &builtin.Result{Success: true, Data: map[string]any{
+		"stdout": strings.Repeat("preview", 1024), "stdout_evidence_id": "evidence-output", "stdout_omitted_bytes": int64(12),
+	}}
+	encoded, err := ToModelOutputWithLimit(result, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(encoded), &payload); err != nil || payload["stdout_evidence_id"] != "evidence-output" || payload["stdout_omitted_bytes"] != float64(12) {
+		t.Fatalf("compact output = %s, error = %v", encoded, err)
+	}
+}
+
 func TestToModelOutput_ExecutionEvidence(t *testing.T) {
 	SetResultEncoding(false)
 	t.Cleanup(func() { SetResultEncoding(true) })

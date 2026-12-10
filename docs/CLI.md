@@ -20,6 +20,7 @@ buckley [FLAGS] [COMMAND] [ARGS...]
 | `--tui` | | Force rich TUI interface (default when interactive) |
 | `--plain` | | Read piped stdin as a non-interactive one-shot prompt (default when stdin is not a TTY; interactive TTY sessions without `-p` still launch the TUI) |
 | `--model <id>` | `-m` | Override the model for the chat or one-shot session (for example `codex/gpt-6-luna`) |
+| `--effort <level>` | | Set reasoning effort for chat or one-shot input (`auto`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `--agent <path>` | | Load a `buckley.agent/v1` runtime profile for the session |
 | `--task-intent <intent>` | | One-shot completion contract: `unknown`, `read_only`, or `mutation` (`-p` or piped input only) |
 | `--tools <names>` | | Limit one-shot model tools (comma-separated, repeatable; approval rules and required protocol tools still apply) |
@@ -1408,7 +1409,7 @@ buckley agent check [--project|path]
 buckley agent show [--project|path]
 buckley agent info [--project|path]
 buckley agent subagents [--project|path]
-buckley agent run [--project|--dry-run|--no-tools] <subagent>
+buckley agent run [--project|--dry-run|--no-tools] [--effort <level>] <subagent>
 ```
 
 ### acp
@@ -1571,7 +1572,10 @@ When running in interactive mode, use `/` prefix for commands:
 | `/search <query>` | Semantic code search |
 | `/tools` | List available tools |
 | `/models [filter]` | List available models |
-| `/model <id>` | Switch to a different model |
+| `/model <id>` | Switch models for subsequent turns in this conversation |
+| `/effort [level]` | Show or change reasoning effort |
+| `/agent spawn [@name] [--model <id>] [--effort <level>] [--budget <usd>] <task>` | Start a subagent with its own model, effort and spend limit |
+| `/consult <model> [--effort <level>] [--budget <usd>] <question>` | Ask another model without interrupting the active request. The consultant receives the question only, with tools disabled, and the report enters the conversation at the next request boundary. |
 | `/usage` | Show token/cost statistics |
 | `/history [count]` | Show conversation history |
 | `/export [file]` | Export conversation |

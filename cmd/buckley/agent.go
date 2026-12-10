@@ -1014,6 +1014,7 @@ type agentRunOptions struct {
 	subagent          string
 	task              string
 	model             string
+	effort            string
 	toolTier          string
 	maxOutputTokens   int
 	maxToolCalls      int
@@ -1080,6 +1081,9 @@ func runAgentRun(args []string) error {
 		if err := applyAgentRunChildContract(subProfile, childContract); err != nil {
 			return err
 		}
+		if childContract.Effort != "" {
+			opts.effort = childContract.Effort
+		}
 	}
 	if len(opts.requiredSourceText) > 0 && strings.TrimSpace(subProfile.Spec.Metadata["buckley.output_schema"]) != artifactv1.SchemaVersion {
 		return fmt.Errorf("--require-source-text requires the buckley.artifact/v1 output schema")
@@ -1121,8 +1125,8 @@ func runAgentRun(args []string) error {
 	defer store.Close()
 
 	subProfile.ApplyToConfig(cfg)
-	if contractPresent && childContract.Effort != "" {
-		cfg.Models.Reasoning = childContract.Effort
+	if opts.effort != "" {
+		cfg.Models.Reasoning = opts.effort
 	}
 	modelOverride = normalizeModelIDWithReasoning(cfg, modelOverride)
 	disableConfiguredModelFallbacks(cfg, modelOverride)
@@ -1248,6 +1252,14 @@ func parseAgentRunArgs(args []string) (agentRunOptions, error) {
 	specSelect := fs.String("spec", "", "project agent spec name or path to use with --project")
 	subagent := fs.String("subagent", "", "subagent name from the agent spec")
 	modelID := fs.String("model", "", "override model for this subagent task")
+	effort := ""
+	fs.Func("effort", "reasoning effort: "+config.ReasoningEffortChoices, func(value string) error {
+		selected, err := config.ParseReasoningEffort(value)
+		if err == nil {
+			effort = selected
+		}
+		return err
+	})
 	toolTier := fs.String("tool-tier", "", "override tool tier: none, read_only, standard, or full")
 	maxOutputTokens := fs.Int("max-output-tokens", 0, "maximum output tokens per model request (0 = unlimited)")
 	maxToolCalls := fs.Int("max-tool-calls", 0, "maximum tool calls for this run (0 = no additional limit)")
@@ -1302,6 +1314,7 @@ func parseAgentRunArgs(args []string) (agentRunOptions, error) {
 		specSelect:         strings.TrimSpace(*specSelect),
 		subagent:           strings.TrimSpace(*subagent),
 		model:              strings.TrimSpace(*modelID),
+		effort:             effort,
 		toolTier:           strings.TrimSpace(*toolTier),
 		maxOutputTokens:    *maxOutputTokens,
 		maxToolCalls:       *maxToolCalls,
@@ -1484,12 +1497,8 @@ func intersectAgentRunTools(left, right []string) []string {
 }
 
 func validAgentRunReasoningEffort(value string) bool {
-	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "auto", "off", "none", "minimal", "low", "medium", "high", "xhigh":
-		return true
-	default:
-		return false
-	}
+	_, err := config.ParseReasoningEffort(value)
+	return err == nil
 }
 
 func resolveProjectAgentSpecPath(selector string) (string, error) {
@@ -1642,6 +1651,7 @@ func buildAgentRunPreviewSnapshot(opts agentRunOptions, profile *agentspec.Runti
 		SpecSelector:       strings.TrimSpace(opts.specSelect),
 		AgentPath:          strings.TrimSpace(opts.agentPath),
 		Model:              previewAgentRunModel(opts, profile),
+		ReasoningEffort:    opts.effort,
 		ToolTier:           previewAgentRunToolTier(profile),
 		MaxOutputTokens:    opts.maxOutputTokens,
 		MaxModelRequests:   opts.maxModelRequests,
@@ -1665,7 +1675,9 @@ func buildAgentRunPreviewSnapshot(opts agentRunOptions, profile *agentspec.Runti
 		snapshot.MaxToolCalls = minPositiveLimit(profile.Spec.Policies.MaxToolCalls, opts.maxToolCalls)
 		snapshot.MaxElapsedSeconds = opts.maxElapsedSeconds
 		snapshot.ResolvedTier = strings.TrimSpace(profile.Spec.Metadata["buckley.resolved_tier"])
-		snapshot.ReasoningEffort = strings.TrimSpace(profile.Spec.Metadata["buckley.reasoning_effort"])
+		if snapshot.ReasoningEffort == "" {
+			snapshot.ReasoningEffort = strings.TrimSpace(profile.Spec.Metadata["buckley.reasoning_effort"])
+		}
 		snapshot.OutputSchema = strings.TrimSpace(profile.Spec.Metadata["buckley.output_schema"])
 		if value := strings.TrimSpace(profile.Spec.Metadata["buckley.step_cap"]); value != "" {
 			snapshot.StepCap, _ = strconv.Atoi(value)

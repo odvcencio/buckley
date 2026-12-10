@@ -104,6 +104,37 @@ func TestInvokeWithRetryRetainsPartialResultWhenRetryFails(t *testing.T) {
 	}
 }
 
+func TestInvoke_ReasoningRetryRetainsBothBilledDrafts(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"completed retry", nil, "second draft"},
+		{"interrupted retry", errors.New("connection dropped"), "first draft"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := retentionChatResponse("first", &model.ExecutionIdentity{ResponseID: "first"}, model.Message{Role: "assistant", Content: "first draft", Reasoning: "draft notes"}, "length", 100, 20)
+			second := retentionChatResponse("second", &model.ExecutionIdentity{ResponseID: "second"}, model.Message{Role: "assistant", Content: "second draft"}, "stop", 100, 10)
+			client := &retentionInvokerClient{responses: []retentionInvokerResponse{{resp: first}, {resp: second, err: tc.err}}}
+			invoker := NewInvoker(InvokerConfig{Client: client, Model: "test-model", Provider: "openai"})
+			result, trace, err := invoker.Invoke(t.Context(), "system", "user", retentionToolDef(), nil)
+			if (err == nil) != (tc.err == nil) || tc.err != nil && !errors.Is(err, tc.err) {
+				t.Fatalf("Invoke error = %v, retry error = %v", err, tc.err)
+			}
+			if result == nil || result.TextContent != tc.want || trace.Content != tc.want || result.Trace != trace {
+				t.Fatalf("selected result = %+v, want %q", result, tc.want)
+			}
+			if len(trace.Attempts) != 2 || trace.Attempts[0].Trace.Content != "first draft" || trace.Attempts[1].Trace.Content != "second draft" {
+				t.Fatalf("attempts = %+v, want both public drafts", trace.Attempts)
+			}
+			if trace.Tokens.Input != 200 || trace.Tokens.Output != 30 || len(trace.ModelExecutions) != 2 {
+				t.Fatalf("usage = %+v and identities = %+v, want both calls counted once", trace.Tokens, trace.ModelExecutions)
+			}
+		})
+	}
+}
+
 func TestInvokerMethodsAttachIdentityToTrace(t *testing.T) {
 	identity := &model.ExecutionIdentity{RequestedModel: "req", SelectedModel: "sel", ProviderID: "prov", ResponseModel: "wire", ResponseID: "resp-text"}
 	client := &retentionInvokerClient{responses: []retentionInvokerResponse{
