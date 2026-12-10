@@ -424,6 +424,9 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 		}
 		switch msg.Role {
 		case "system":
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
 			if !leading {
 				// Keep the cached system prefix stable; see systemReminder.
 				payload.Contents = appendGoogleUserPart(payload.Contents, googlePart{Text: systemReminder(text)})
@@ -434,6 +437,12 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 			}
 			payload.SystemInstruction.Parts = append(payload.SystemInstruction.Parts, googlePart{Text: text})
 		case "user":
+			if n := len(payload.Contents); n > 0 && payload.Contents[n-1].Role == "user" {
+				// Turns must alternate; a system reminder or tool results
+				// already opened this user turn.
+				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, googleUserParts(msg.Content, text)...)
+				continue
+			}
 			payload.Contents = append(payload.Contents, googleContent{
 				Role:  "user",
 				Parts: googleUserParts(msg.Content, text),
@@ -502,7 +511,7 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 			// Merge consecutive tool responses into a single user turn to preserve
 			// Gemini's alternating model/user turn structure.
 			n := len(payload.Contents)
-			if n > 0 && payload.Contents[n-1].Role == "user" && contentIsFunctionResponses(payload.Contents[n-1]) {
+			if n > 0 && payload.Contents[n-1].Role == "user" {
 				payload.Contents[n-1].Parts = append(payload.Contents[n-1].Parts, part)
 			} else {
 				payload.Contents = append(payload.Contents, googleContent{
@@ -513,18 +522,6 @@ func (p *GoogleProvider) toGenerateContentRequest(req ChatRequest) (*googleReque
 		}
 	}
 	return payload, nil
-}
-
-func contentIsFunctionResponses(content googleContent) bool {
-	if len(content.Parts) == 0 {
-		return false
-	}
-	for _, part := range content.Parts {
-		if part.FunctionResponse == nil {
-			return false
-		}
-	}
-	return true
 }
 
 func toGoogleFunctionDeclarations(rawTools []map[string]any) []googleFunctionDeclaration {

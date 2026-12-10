@@ -294,3 +294,55 @@ func TestGoogleProvider_GenerateImage(t *testing.T) {
 		t.Fatalf("image model info = %+v, %v; want priced and without tools", info, err)
 	}
 }
+
+func TestProviderRequests_SystemReminderBeforeUserKeepsTurnsAlternating(t *testing.T) {
+	messages := []Message{
+		{Role: "system", Content: "rules"},
+		{Role: "user", Content: "first"},
+		{Role: "assistant", Content: "reply"},
+		{Role: "system", Content: "summary"},
+		{Role: "user", Content: "second"},
+	}
+	anth, err := (&AnthropicProvider{}).toAnthropicRequest(ChatRequest{Model: "anthropic/claude-haiku-5-5", Messages: messages}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(anth.Messages); i++ {
+		if anth.Messages[i].Role == anth.Messages[i-1].Role {
+			t.Fatalf("anthropic turns %d and %d are both %s: %#v", i-1, i, anth.Messages[i].Role, anth.Messages)
+		}
+	}
+	if last := anth.Messages[len(anth.Messages)-1]; len(last.Content) != 2 || last.Content[1].Text != "second" {
+		t.Fatalf("last anthropic turn = %#v, want the reminder and the question together", last)
+	}
+	google, err := (&GoogleProvider{}).toGenerateContentRequest(ChatRequest{Model: "google/gemini-4-neon", Messages: messages})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < len(google.Contents); i++ {
+		if google.Contents[i].Role == google.Contents[i-1].Role {
+			t.Fatalf("gemini turns %d and %d are both %s", i-1, i, google.Contents[i].Role)
+		}
+	}
+}
+
+func TestApplyOpenAICompatiblePromptCache_PrefersSystemPromptOverOldTail(t *testing.T) {
+	marked := func(text string) []ContentPart {
+		return []ContentPart{{Type: "text", Text: text, CacheControl: &CacheControl{Type: "ephemeral"}}}
+	}
+	messages := []Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: marked("ctx-1")},
+		{Role: "user", Content: []any{map[string]any{"type": "text", "text": "ctx-2", "cache_control": map[string]any{"type": "ephemeral"}}}},
+		{Role: "assistant", Content: "a"},
+		{Role: "user", Content: "q"},
+	}
+	out := applyOpenAICompatiblePromptCache(messages, &PromptCache{Enabled: true, SystemMessages: 1, TailMessages: 2})
+	if got := countCacheBreakpoints(out); got != maxCacheBreakpoints {
+		t.Fatalf("breakpoints = %d, want %d (the []any mark counts)", got, maxCacheBreakpoints)
+	}
+	if !contentHasCacheControl(out[0].Content) || !contentHasCacheControl(out[4].Content) || contentHasCacheControl(out[3].Content) {
+		t.Fatalf("marks: system %v, newest %v, older tail %v; want system and newest only",
+			contentHasCacheControl(out[0].Content), contentHasCacheControl(out[4].Content), contentHasCacheControl(out[3].Content))
+	}
+}

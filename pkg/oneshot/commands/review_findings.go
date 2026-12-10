@@ -1393,12 +1393,19 @@ func parseVerdictDecision(section string) (string, error) {
 			return value, nil
 		case "REQUEST CHANGES", "NEEDS DISCUSSION":
 			return value, nil
-		default:
-			return "", fmt.Errorf(
-				"**Recommendation** must be exactly APPROVE, REQUEST CHANGES, or NEEDS DISCUSSION, got %q",
-				matches[0][2],
-			)
 		}
+		// A qualifier such as "(unverified)" on a decision that withholds
+		// approval changes nothing; an approval must stay exact.
+		if base, _, ok := strings.Cut(value, "("); ok && strings.HasSuffix(value, ")") {
+			switch base = strings.TrimSpace(base); base {
+			case "REQUEST CHANGES", "NEEDS DISCUSSION":
+				return base, nil
+			}
+		}
+		return "", fmt.Errorf(
+			"**Recommendation** must be exactly APPROVE, REQUEST CHANGES, or NEEDS DISCUSSION, got %q",
+			matches[0][2],
+		)
 	default:
 		return "", fmt.Errorf("unsupported Verdict decision field %q", matches[0][1])
 	}

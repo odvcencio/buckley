@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -19,65 +18,48 @@ func applyOpenAICompatiblePromptCache(messages []Message, cache *PromptCache) []
 		return messages
 	}
 
-	indices := make(map[int]struct{})
+	// Candidates in priority order: the leading system messages, whose
+	// prefix every turn shares, then the newest turns. Anthropic rejects more
+	// than four breakpoints, so marks already placed count first and the
+	// oldest tail candidates are the ones dropped.
+	var order []int
 	if cache.SystemMessages > 0 {
-		count := 0
 		for i, msg := range messages {
 			if msg.Role != "system" {
 				continue
 			}
-			indices[i] = struct{}{}
-			count++
-			if count >= cache.SystemMessages {
+			order = append(order, i)
+			if len(order) >= cache.SystemMessages {
 				break
 			}
 		}
 	}
-
 	if cache.TailMessages > 0 {
-		eligible := make([]int, 0, len(messages))
-		for i, msg := range messages {
-			switch msg.Role {
+		taken := 0
+		for i := len(messages) - 1; i >= 0 && taken < cache.TailMessages; i-- {
+			switch messages[i].Role {
 			case "user", "assistant":
-				eligible = append(eligible, i)
-			}
-		}
-		if len(eligible) > 0 {
-			start := len(eligible) - cache.TailMessages
-			if start < 0 {
-				start = 0
-			}
-			for _, idx := range eligible[start:] {
-				indices[idx] = struct{}{}
+				order = append(order, i)
+				taken++
 			}
 		}
 	}
 
-	if len(indices) == 0 {
-		return messages
-	}
-
-	// Anthropic rejects more than four breakpoints. Keep the earliest marks
-	// already placed (system prompt, stable context) and drop the oldest
-	// tail candidates that would exceed the limit.
 	budget := maxCacheBreakpoints - countCacheBreakpoints(messages)
-	order := make([]int, 0, len(indices))
-	for idx := range indices {
-		order = append(order, idx)
-	}
-	sort.Sort(sort.Reverse(sort.IntSlice(order)))
-	selected := make(map[int]struct{}, len(order))
+	indices := make(map[int]struct{}, len(order))
 	for _, idx := range order {
-		if contentHasCacheControl(messages[idx].Content) {
+		if _, dup := indices[idx]; dup || contentHasCacheControl(messages[idx].Content) {
 			continue
 		}
 		if budget <= 0 {
 			break
 		}
-		selected[idx] = struct{}{}
+		indices[idx] = struct{}{}
 		budget--
 	}
-	indices = selected
+	if len(indices) == 0 {
+		return messages
+	}
 
 	updated := false
 	out := make([]Message, len(messages))
@@ -339,7 +321,10 @@ const maxCacheBreakpoints = 4
 func countCacheBreakpoints(messages []Message) int {
 	n := 0
 	for _, msg := range messages {
-		parts, ok := msg.Content.([]ContentPart)
+		if !contentHasCacheControl(msg.Content) {
+			continue
+		}
+		parts, ok := coerceContentParts(msg.Content)
 		if !ok {
 			continue
 		}

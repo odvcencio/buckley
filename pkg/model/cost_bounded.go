@@ -282,7 +282,9 @@ const openAILongContextTokens = 272000
 func tieredPricing(modelID, providerID string, catalog ModelPricing, promptTokens int) ModelPricing {
 	switch {
 	case providerID == "anthropic" || providerID == "openrouter" && strings.HasPrefix(modelID, "anthropic/"):
-		if tier, ok := nativeAnthropicPricing(strings.ReplaceAll(modelID, ".", "-"), promptTokens); ok && (providerID == "anthropic" || tier.Prompt >= catalog.Prompt) {
+		// The long-prompt tier only raises prices; a configured price
+		// otherwise stands.
+		if tier, ok := nativeAnthropicPricing(strings.ReplaceAll(modelID, ".", "-"), promptTokens); ok && tier.Prompt > catalog.Prompt {
 			return tier
 		}
 	case providerID == "openai" || providerID == "openrouter" && strings.HasPrefix(modelID, "openai/"):
@@ -376,7 +378,8 @@ func (m *Manager) costBoundedPromptCacheSource(req ChatRequest, providerID strin
 		return "OpenAI prompt-cache controls", true
 	}
 	for _, message := range req.Messages {
-		if contentHasCacheControl(message.Content) {
+		parts, _ := message.Content.([]ContentPart)
+		if contentHasCacheControl(message.Content) || partsHaveBreakpoint(parts) {
 			return "message cache_control", true
 		}
 	}

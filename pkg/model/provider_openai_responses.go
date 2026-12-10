@@ -635,7 +635,7 @@ func parseOpenAIResponsesStream(ctx context.Context, r io.Reader, out chan<- Str
 	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxResponsesStreamLine)
-	sentText := false
+	sentText, sentReasoning := false, false
 	for scanner.Scan() {
 		data, ok := strings.CutPrefix(scanner.Text(), "data:")
 		if !ok {
@@ -662,6 +662,7 @@ func parseOpenAIResponsesStream(ctx context.Context, r io.Reader, out chan<- Str
 			if ev.Delta == "" {
 				continue
 			}
+			sentReasoning = true
 			if err := send(StreamChunk{Choices: []StreamChoice{{Delta: MessageDelta{Reasoning: ev.Delta}}}}); err != nil {
 				return err
 			}
@@ -678,6 +679,9 @@ func parseOpenAIResponsesStream(ctx context.Context, r io.Reader, out chan<- Str
 			}
 			if !sentText {
 				delta.Content = messageContentToText(choice.Message.Content)
+			}
+			if !sentReasoning {
+				delta.Reasoning = choice.Message.Reasoning
 			}
 			usage := resp.Usage
 			return send(StreamChunk{

@@ -438,6 +438,12 @@ func (p *AnthropicProvider) toAnthropicRequest(req ChatRequest, stream bool) (*a
 			if len(content) == 0 {
 				continue
 			}
+			if n := len(anthReq.Messages); msg.Role == "user" && n > 0 && anthReq.Messages[n-1].Role == "user" {
+				// A system reminder or tool results already opened this
+				// user turn; turns must alternate.
+				anthReq.Messages[n-1].Content = append(anthReq.Messages[n-1].Content, content...)
+				continue
+			}
 			anthReq.Messages = append(anthReq.Messages, anthropicMessage{
 				Role:    msg.Role,
 				Content: content,

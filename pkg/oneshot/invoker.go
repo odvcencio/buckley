@@ -3,6 +3,7 @@ package oneshot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -379,6 +380,11 @@ func normalizeInvokerReasoningEffort(effort string) string {
 	}
 }
 
+// errReasoningOnly reports a reply that carried reasoning but no answer.
+var errReasoningOnly = errors.New("model returned reasoning but no answer")
+
+const reasoningOnlyNotice = "The model stopped before giving a final answer. Its reasoning so far:\n\n"
+
 func completionTruncatedError(reason string) error {
 	return fmt.Errorf("model response truncated with finish_reason=%q", reason)
 }
@@ -581,10 +587,16 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 	if unusableResponse(resp) {
 		// The reply ran out of output while thinking, or came back empty.
 		// Ask once more at low effort; both calls are billed.
-		if again, againErr := inv.chatCompletion(ctx, withLowEffort(req)); againErr == nil && again != nil {
+		again, againErr := inv.chatCompletion(ctx, withLowEffort(req))
+		switch {
+		case again != nil && againErr == nil:
 			again.Usage = model.AddUsage(resp.Usage, again.Usage)
 			again.UsagePresent = again.UsagePresent || resp.UsagePresent
 			resp = again
+		case again != nil:
+			// The retry failed after billing; keep the first reply but count
+			// what the retry used.
+			resp.Usage = model.AddUsage(resp.Usage, again.Usage)
 		}
 	}
 
@@ -599,8 +611,16 @@ func (inv *DefaultInvoker) Invoke(ctx context.Context, systemPrompt, userPrompt 
 
 		content, calls := applyMessageEvidence(builder, choice.Message, &tokens)
 		if content == "" && len(calls) == 0 {
-			// A reasoning trace is still something to show.
-			content = model.ReasoningText(choice.Message)
+			if reasoning := model.ReasoningText(choice.Message); reasoning != "" {
+				// The model never answered. Its reasoning is still worth
+				// showing, but only marked and as an incomplete result.
+				result.TextContent = reasoningOnlyNotice + reasoning
+				builder.WithError(errReasoningOnly)
+				builder.WithModelExecutions(modelExecutionTrace(resp.ExecutionIdentity))
+				trace := inv.completeTrace(builder, tokens, traceID, true)
+				result.Trace = trace
+				return result, trace, errReasoningOnly
+			}
 		}
 		if model.IsTruncatedFinishReason(choice.FinishReason) {
 			result.TextContent = content
@@ -1239,6 +1259,10 @@ func unusableResponse(resp *model.ChatResponse) bool {
 // the answer.
 func withLowEffort(req model.ChatRequest) model.ChatRequest {
 	if req.Reasoning == nil || strings.TrimSpace(req.Reasoning.Effort) == "" {
+		return req
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)) {
+	case "low", "minimal", "none", "off":
 		return req
 	}
 	reasoning := *req.Reasoning

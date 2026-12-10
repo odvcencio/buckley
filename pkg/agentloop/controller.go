@@ -924,7 +924,7 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			// visible text, is retried at lower effort and asked to be
 			// concise before Buckley surrenders the reasoning it produced.
 			visible, _ := model.ExtractTextContent(choice.Message.Content)
-			if strings.TrimSpace(visible) == "" && len(choice.Message.ToolCalls) == 0 && model.ReasoningText(choice.Message) != "" && emptyTerminalRetries < maxEmptyTerminalRetries && ctx.Err() == nil && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+			if strings.TrimSpace(visible) == "" && len(choice.Message.ToolCalls) == 0 && responseThought(resp) && emptyTerminalRetries < maxEmptyTerminalRetries && ctx.Err() == nil && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
 				emptyTerminalRetries++
 				c.reasoningRelief = true
 				c.recordDecision(ctx, "truncated_terminal_retry", "model response was truncated at its output limit")
@@ -996,7 +996,7 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				// first round with no work done.
 				if emptyTerminalRetries < maxEmptyTerminalRetries {
 					emptyTerminalRetries++
-					if model.ReasoningText(msg) != "" {
+					if responseThought(resp) {
 						c.reasoningRelief = true
 					}
 					c.recordDecision(ctx, "empty_terminal_retry", candidateErr.Error())
@@ -1910,6 +1910,17 @@ func responseHasMaterial(response *model.ChatResponse) bool {
 	}
 	text, _ := model.ExtractTextContent(choice.Message.Content)
 	return strings.TrimSpace(text) != "" || model.ReasoningText(choice.Message) != ""
+}
+
+// responseThought reports whether a reply spent output on reasoning, readable
+// or encrypted.
+func responseThought(resp *model.ChatResponse) bool {
+	choice := firstResponseChoice(resp)
+	if choice == nil {
+		return false
+	}
+	details := resp.Usage.CompletionTokenDetails
+	return model.ReasoningText(choice.Message) != "" || details != nil && details.ReasoningTokens > 0
 }
 
 // withLowReasoningEffort asks for the lowest effort every provider accepts.
