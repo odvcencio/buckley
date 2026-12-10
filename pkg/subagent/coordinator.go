@@ -1953,6 +1953,9 @@ func (c *Coordinator) finishDurably(ctx context.Context, spec agentcoord.AgentTa
 		"lease_generation": spec.LeaseGeneration,
 		"pid":              snapshot.PID,
 	}
+	if snapshot.Answer != nil {
+		outcome["answer"] = *snapshot.Answer
+	}
 	endedAt := snapshot.FinishedAt
 	if endedAt.IsZero() {
 		endedAt = c.now()
@@ -2253,6 +2256,7 @@ func (c *Coordinator) agentRunFromSnapshot(ctx context.Context, snapshot Snapsho
 	state := stateFromSnapshot(snapshot.State)
 	result := agentcoord.AgentResult{
 		Summary:      boundedCoordinatorText(snapshot.Output, 4096),
+		Answer:       snapshot.Answer,
 		Error:        terminalErrorProjection(snapshot.Error, nil),
 		EvidenceRefs: refs,
 	}
@@ -2288,6 +2292,9 @@ func (c *Coordinator) agentRunFromLedger(durable runledger.AgentRun, spec agentc
 		Summary:      boundedCoordinatorText(mapString(durable.Outcome, "summary"), 4096),
 		Error:        terminalErrorProjection(mapString(durable.Outcome, "error"), nil),
 		EvidenceRefs: mapStrings(durable.Outcome, "evidence_refs"),
+	}
+	if answer, ok := durable.Outcome["answer"].(string); ok {
+		result.Answer = &answer
 	}
 	if durabilityErr := c.durabilityErrorFor(durable.RunID); durabilityErr != "" {
 		state = agentcoord.AgentRunFailed

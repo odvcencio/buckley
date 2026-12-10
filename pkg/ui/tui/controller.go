@@ -801,40 +801,44 @@ func (c *Controller) handleCommand(text string) {
 		c.showConfigSummary()
 
 	case "/help":
-		c.app.AddMessage(`Commands:
-  /new                 - Start a new session
-  /clear, /reset       - Clear the current session
-  /tokens, /context    - Show context, token, and tool-output budget
-  /compact             - Summarize older context in the current session
-  /history             - Show recent conversation turns
-  /export [file]       - Export the current conversation to Markdown
-  /cancel, /stop       - Cancel the current response and clear queued input
-  /undo                - Revert the last assistant turn's messages and file changes
-  /redo                - Restore a turn /undo reverted
-  /steer <message>     - Interrupt and redirect the active response
-  /queue <message>     - Run a follow-up after the active response
-  /task <intent> <request> - Run with unknown, read_only, or mutation intent
-  /agents              - List active subagents
-  /agent spawn [@name] [--model id] [--effort level] <task> - Start a subagent
-  /consult <model> [--effort level] <question> - Bring a second opinion into the chat
-  /agent send <target> <message> - Command one, a group, or all subagents
-  /agent steer <target> <message> - Send high-priority user steering
-  /agent cancel <target> [reason] - Cancel one, a group, or all subagents
-  /sessions, /tabs     - List active sessions
-  /next, /n            - Switch to next session
-  /prev, /p            - Switch to previous session
-  /model [id]          - Pick or set the execution model
-  /effort [level]      - Show or set reasoning effort
-  /model curate        - Curate models for ACP/editor pickers
-  /skill [name|list]   - List or activate a skill
-  /plans               - List saved plans
-  /config              - Show active Buckley config summary
-  /review              - Review current git diff
-  /commit              - Generate commit message for staged changes
-  /help                - Show this help
-  /quit, /exit         - Exit Buckley
+		c.app.AddMessage(`**Commands**
 
-Shortcuts: Shift+Enter (new line), Ctrl+C (interrupt active work), Alt+Right (next), Alt+Left (prev), Alt+C (copy last code), Alt+M (cycle model variant), Alt+R (cycle recent model), Ctrl+F (search)`, "system")
+- /new — Start a new session
+- /clear, /reset — Clear the current session
+- /tokens, /context — Show context, token, and tool-output budget
+- /compact — Summarize older context in the current session
+- /history — Show recent conversation turns
+- /export [file] — Export the current conversation to Markdown
+- /cancel, /stop — Cancel the current response and clear queued input
+- /undo — Revert the last assistant turn's messages and file changes
+- /redo — Restore a turn /undo reverted
+- /steer \<message\> — Interrupt and redirect the active response
+- /queue \<message\> — Run a follow-up after the active response
+- /task \<intent\> \<request\> — Run with unknown, read_only, or mutation intent
+- /agents — List active subagents
+- /agent spawn [@name] [--model id] [--effort level] [--budget usd] \<task\> — Start a subagent
+- /consult \<model\> [--effort level] [--budget usd] \<question\> — Bring a second opinion into the chat
+- /agent send \<target\> \<message\> — Send a message to one, a group, or all subagents
+- /agent steer \<target\> \<message\> — Send high-priority user steering
+- /agent cancel \<target\> [reason] — Cancel one, a group, or all subagents
+- /sessions, /tabs — List active sessions
+- /resume \<session\> — Open a saved session by number or ID
+- /next, /n — Switch to next session
+- /prev, /p — Switch to previous session
+- /model [id] — Pick or set the execution model
+- /effort [level] — Show or set reasoning effort
+- /model curate — Curate models for ACP/editor pickers
+- /skill [name|list] — List or activate a skill
+- /plans — List saved plans
+- /config — Show active Buckley config summary
+- /review — Review current git diff
+- /commit — Generate commit message for staged changes
+- /help — Show this help
+- /quit, /exit — Exit Buckley
+
+**Shortcuts**
+
+Shift+Enter (new line), Ctrl+C (interrupt active work), Alt+Right (next), Alt+Left (prev), Alt+C (copy last code), Alt+M (cycle model variant), Alt+R (cycle recent model), Ctrl+F (search)`, "system")
 
 	case "/quit", "/exit":
 		c.app.Quit()
@@ -1164,16 +1168,12 @@ func catalogHasModel(mgr *model.Manager, modelID string) bool {
 	if mgr == nil {
 		return true
 	}
-	catalog := mgr.GetCatalog()
-	if catalog == nil {
+	route, err := mgr.ResolveModelRoute(modelID)
+	if err != nil {
 		return false
 	}
-	for _, info := range catalog.Data {
-		if info.ID == modelID {
-			return true
-		}
-	}
-	return false
+	_, err = mgr.GetModelInfoForRoute(route)
+	return err == nil
 }
 
 func modelGroupKey(modelID string, mgr *model.Manager) string {

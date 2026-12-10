@@ -86,6 +86,7 @@ type TaskSpec struct {
 // bounded; full replayable bodies belong in EvidenceRefs.
 type Result struct {
 	Summary      string   `json:"summary,omitempty"`
+	Answer       *string  `json:"-"` // nil when the adapter did not capture a separate answer
 	Error        string   `json:"error,omitempty"`
 	EvidenceRefs []string `json:"evidence_refs,omitempty"`
 }

@@ -102,6 +102,7 @@ type InteractiveRunner interface {
 // only while the terminal lifecycle observer is running and is then removed.
 type CapturedOutput struct {
 	Preview       string
+	Answer        *string
 	SpoolPath     string
 	ObservedBytes int64
 	CapturedBytes int64
@@ -169,6 +170,7 @@ type Snapshot struct {
 	StartedAt       time.Time `json:"started_at"`
 	FinishedAt      time.Time `json:"finished_at,omitempty"`
 	Output          string    `json:"output,omitempty"`
+	Answer          *string   `json:"-"`
 	Error           string    `json:"error,omitempty"`
 	OutputBytes     int64     `json:"output_bytes,omitempty"`
 	CapturedBytes   int64     `json:"captured_output_bytes,omitempty"`
@@ -601,6 +603,7 @@ func (m *Manager) run(ctx context.Context, current *run, request Request) {
 	m.mu.Lock()
 	current.snapshot.FinishedAt = time.Now()
 	current.snapshot.Output = boundedOutput(capture.Preview)
+	current.snapshot.Answer = capture.Answer
 	current.snapshot.OutputBytes = capture.ObservedBytes
 	current.snapshot.CapturedBytes = capture.CapturedBytes
 	current.snapshot.OutputTruncated = capture.Truncated
@@ -1041,6 +1044,10 @@ func (m *Manager) observe(snapshot Snapshot) {
 
 func cloneSnapshot(snapshot Snapshot) Snapshot {
 	snapshot.SourceScope = agentcoord.CloneSourceScope(snapshot.SourceScope)
+	if snapshot.Answer != nil {
+		answer := *snapshot.Answer
+		snapshot.Answer = &answer
+	}
 	return snapshot
 }
 

@@ -30,6 +30,8 @@ type toolLoopState struct {
 	projection     conversation.ContextProjectionStats
 	route          model.ModelRoute
 
+	reasoningFloorReported bool
+
 	// lastProviderFinishReason is the raw finish_reason string the provider
 	// reported on the most recent model call (e.g. "stop", "length",
 	// "tool_calls"), captured by newToolLoopController's CallModel hook.
@@ -658,7 +660,21 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 	}
 	c.mu.Unlock()
 	reasoningOff := chatConfig != nil && (strings.EqualFold(chatConfig.Models.Reasoning, "off") || strings.EqualFold(chatConfig.Models.Reasoning, "none"))
-	if c.modelMgr != nil && c.modelMgr.SupportsReasoningForRoute(route) {
+	upstreamModel := strings.TrimPrefix(route.SelectedModel, "openrouter/")
+	if reasoningOff && route.ProviderID == "openrouter" &&
+		(upstreamModel == "meta/muse-ember-1.1:free" || upstreamModel == "meta/muse-ember-1.1-20261208:free") {
+		// OpenRouter rejects disabled reasoning on Ember. Keep its replay data
+		// at the lowest supported effort instead.
+		reasoningOff = false
+		req.Reasoning = &model.ReasoningConfig{Effort: "minimal"}
+		if state != nil && !state.reasoningFloorReported {
+			state.reasoningFloorReported = true
+			c.app.Post(AddMessageMsg{
+				SessionID: sess.ID, Epoch: c.app.presentationEpoch.Load(), Source: "system",
+				Content: "Muse Ember requires reasoning. Using minimal effort for this turn.",
+			})
+		}
+	} else if c.modelMgr != nil && c.modelMgr.SupportsReasoningForRoute(route) {
 		req.Reasoning = &model.ReasoningConfig{Exclude: &reasoningOff}
 		if reasoningOff {
 			enabled := false
