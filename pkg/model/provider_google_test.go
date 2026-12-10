@@ -593,6 +593,41 @@ func TestGoogleProvider_ChatCompletionRetriesTransientError(t *testing.T) {
 	}
 }
 
+func TestGoogleProvider_ChatCompletionStreamRecoversAfterHighDemand(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"recovered\"}]},\"finishReason\":\"STOP\"}]}\n\n")
+	}))
+	t.Cleanup(server.Close)
+	provider := NewGoogleProvider("test-key", server.URL, false)
+	retry := provider.transport.retryConfigOrDefault()
+	retry.ServiceUnavailableInitialInterval = time.Millisecond
+	provider.transport.SetRetryConfig(retry)
+
+	chunks, errs := provider.ChatCompletionStream(t.Context(), ChatRequest{
+		Model: "google/gemini-4-carbon", Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	var output strings.Builder
+	for chunk := range chunks {
+		for _, choice := range chunk.Choices {
+			output.WriteString(choice.Delta.Content)
+		}
+	}
+	for err := range errs {
+		t.Fatalf("stream after 503: %v", err)
+	}
+	if requests.Load() != 2 || output.String() != "recovered" {
+		t.Fatalf("got %d requests and output %q, want 2 requests and a single recovered response", requests.Load(), output.String())
+	}
+}
+
 // TestGoogleProvider_ChatCompletionSurfacesStructuredError proves a
 // non-retryable error status becomes a structured *APIError instead of the
 // prior implementation's plain fmt.Errorf(status, body).

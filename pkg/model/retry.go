@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/http"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,8 @@ type RetryConfig struct {
 	InitialInterval     time.Duration
 	MaxInterval         time.Duration
 	Multiplier          float64
+	// ServiceUnavailableInitialInterval optionally overrides the initial delay for HTTP 503.
+	ServiceUnavailableInitialInterval time.Duration
 }
 
 // DefaultRetryConfig returns the default retry configuration.
@@ -105,19 +108,24 @@ func looksLikeTransientProviderError(detail *ErrorDetail) bool {
 func (c RetryConfig) retryDelay(attempt int, lastErr error) time.Duration {
 	// Check if error has Retry-After header
 	var apiErr *APIError
-	if errors.As(lastErr, &apiErr) && apiErr.RetryAfter > 0 {
+	hasAPIError := errors.As(lastErr, &apiErr)
+	if hasAPIError && apiErr.RetryAfter > 0 {
 		// Retry-After is the provider's earliest acceptable retry time, not a
 		// backoff suggestion. The caller's context remains the upper bound.
 		return apiErr.RetryAfter
 	}
 
+	initial := c.InitialInterval
+	if hasAPIError && apiErr.StatusCode == http.StatusServiceUnavailable && c.ServiceUnavailableInitialInterval > 0 {
+		initial = c.ServiceUnavailableInitialInterval
+	}
 	if attempt <= 0 {
-		return c.InitialInterval
+		return initial
 	}
 
 	// Exponential backoff with positive jitter avoids retrying before the
 	// calculated delay while spreading concurrent clients across the window.
-	delay := float64(c.InitialInterval)
+	delay := float64(initial)
 	for i := 0; i < attempt-1; i++ {
 		delay *= c.Multiplier
 	}
