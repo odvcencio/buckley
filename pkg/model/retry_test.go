@@ -1,6 +1,8 @@
 package model
 
 import (
+	"fmt"
+	"net/http"
 	"testing"
 	"time"
 )
@@ -73,5 +75,27 @@ func TestRetryConfig_RetryDelay(t *testing.T) {
 					delay, tt.expectedMin, tt.expectedMax)
 			}
 		})
+	}
+}
+
+func TestGoogleRetryDelay_ServiceUnavailableBackoff(t *testing.T) {
+	config := NewGoogleProvider("test-key", "", false).transport.retryConfigOrDefault()
+	for _, tc := range []struct {
+		attempt    int
+		status     int
+		retryAfter time.Duration
+		min, max   time.Duration
+	}{
+		{1, http.StatusServiceUnavailable, 0, 5 * time.Second, 6 * time.Second},
+		{2, http.StatusServiceUnavailable, 0, 10 * time.Second, 12 * time.Second},
+		{3, http.StatusServiceUnavailable, 0, 20 * time.Second, 24 * time.Second},
+		{4, http.StatusServiceUnavailable, 0, 30 * time.Second, 30 * time.Second},
+		{1, http.StatusServiceUnavailable, 45 * time.Second, 45 * time.Second, 45 * time.Second},
+		{1, http.StatusTooManyRequests, 0, time.Second, 1200 * time.Millisecond},
+	} {
+		err := fmt.Errorf("provider overloaded: %w", &APIError{StatusCode: tc.status, RetryAfter: tc.retryAfter})
+		if got := config.retryDelay(tc.attempt, err); got < tc.min || got > tc.max {
+			t.Errorf("status %d attempt %d Retry-After %s: got %v, want [%v, %v]", tc.status, tc.attempt, tc.retryAfter, got, tc.min, tc.max)
+		}
 	}
 }

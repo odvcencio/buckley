@@ -76,6 +76,8 @@ func NewGoogleProvider(apiKey, baseURL string, networkLogsEnabled bool) *GoogleP
 		baseURL = googleBaseURL
 	}
 	transport := NewLoggingTransportWithEnabled(nil, networkLogsEnabled)
+	retry := DefaultRetryConfig()
+	retry.ServiceUnavailableInitialInterval = 5 * time.Second
 	return &GoogleProvider{
 		apiKey:  apiKey,
 		baseURL: baseURL,
@@ -83,7 +85,7 @@ func NewGoogleProvider(apiKey, baseURL string, networkLogsEnabled bool) *GoogleP
 			Timeout:   defaultTimeout,
 			Transport: transport,
 		},
-		transport: NewProviderTransport(ProviderTransportOptions{}),
+		transport: NewProviderTransport(ProviderTransportOptions{RetryConfig: &retry}),
 	}
 }
 
