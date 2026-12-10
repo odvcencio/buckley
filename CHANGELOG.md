@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-10
+
+### Changed
+- Allocate the shared PR review budget by shard size and give feedback disposition extra headroom. Size execution limits per shard and review PR-wide images on the primary shard.
+- Keep session-facing evidence available after its producing run is pruned. Prepare evidence hashes and metadata before taking the database write lock.
+- Make timing-sensitive verification checks more reliable under the race detector.
+
+### Fixed
+- Let Muse Ember 1.1 select the structured commit and PR functions automatically on OpenRouter.
+- Skip one-shot reasoning retries that would repeat the same request. Keep both drafts when a lower-effort retry runs.
+- Show a recovery message when a TUI consultation is still running. Keep the full report visible, bound the copy sent to the main model, and cancel waits on shutdown.
+
 ## [0.11.0] - 2026-12-10
 
 ### Added
@@ -761,7 +773,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.1...HEAD
+[0.11.1]: https://github.com/odvcencio/buckley/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/odvcencio/buckley/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/odvcencio/buckley/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/odvcencio/buckley/compare/v0.8.4...v0.9.0
