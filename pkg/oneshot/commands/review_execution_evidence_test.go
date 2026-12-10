@@ -28,6 +28,7 @@ func TestClassifyReviewCommandEvidence(t *testing.T) {
 		{name: "go recursive tests with testless utility package", command: "go test ./...", output: "?   example.test/cmd/tool [no test files]\nok  example.test/pkg/core 0.123s", want: reviewEvidenceTest},
 		{name: "nested Go module build", command: `go -C cgo_harness test -run '^$' .`, want: reviewEvidenceBuild},
 		{name: "nested Go module tests", command: "go -C=cgo_harness test .", output: "ok  example.test/cgo_harness", want: reviewEvidenceTest},
+		{name: "tagged test compile requires recorded receipt", command: "go -C cgo_harness test -c -tags cgo,treesitter_c_parity -o /tmp/harness.test ."},
 		{name: "cargo check", command: "cargo check --workspace", want: reviewEvidenceBuild},
 		{name: "cargo tests", command: "cargo test --workspace", output: "running 2 tests\ntest result: ok", want: reviewEvidenceTest},
 		{name: "pytest", command: "python3 -m pytest .", output: "12 passed", want: reviewEvidenceTest},

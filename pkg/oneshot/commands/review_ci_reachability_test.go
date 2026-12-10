@@ -12,6 +12,19 @@ import (
 	"m31labs.dev/buckley/pkg/reviewpolicy"
 )
 
+func TestVerifyPRCIContract_RecognizesWorkflowBeforeReadingScript(t *testing.T) {
+	pr := reachabilityTestPR()
+	run := func(name string, args ...string) ([]byte, error) {
+		if name != "gh" || len(args) < 2 || !strings.Contains(args[1], "/contents/.github/workflows/ci.yml?") {
+			t.Fatalf("read outside the unsupported workflow: %s %v", name, args)
+		}
+		return []byte("name: Different workflow\n"), nil
+	}
+	if err := verifyPRCIContract(run, pr, "merge-sha"); err == nil || !strings.Contains(err.Error(), "CI contract .github/workflows/ci.yml differs") {
+		t.Fatalf("contract error = %v", err)
+	}
+}
+
 func TestCapturePRCIAdmission_GoTestEvidenceCoversChangedTest(t *testing.T) {
 	pr := reachabilityTestPR()
 	files := []string{"pkg/tool/builtin/git_test.go"}
