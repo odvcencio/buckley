@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"math"
@@ -282,10 +283,15 @@ const openAILongContextTokens = 272000
 func tieredPricing(modelID, providerID string, catalog ModelPricing, promptTokens int) ModelPricing {
 	switch {
 	case providerID == "anthropic" || providerID == "openrouter" && strings.HasPrefix(modelID, "anthropic/"):
-		// The long-prompt tier only raises prices; a configured price
-		// otherwise stands.
-		if tier, ok := nativeAnthropicPricing(strings.ReplaceAll(modelID, ".", "-"), promptTokens); ok && tier.Prompt > catalog.Prompt {
-			return tier
+		if tier, ok := nativeAnthropicPricing(strings.ReplaceAll(modelID, ".", "-"), promptTokens); ok {
+			if tier.Prompt > catalog.Prompt {
+				return tier
+			}
+			if providerID == "anthropic" && tier.Prompt == catalog.Prompt {
+				catalog.CacheRead = cmp.Or(catalog.CacheRead, tier.CacheRead)
+				catalog.CacheWrite = cmp.Or(catalog.CacheWrite, tier.CacheWrite)
+				catalog.CacheWrite1h = cmp.Or(catalog.CacheWrite1h, tier.CacheWrite1h)
+			}
 		}
 	case providerID == "openai" || providerID == "openrouter" && strings.HasPrefix(modelID, "openai/"):
 		if promptTokens > openAILongContextTokens && openAIModelMajor(modelID) >= 6 {

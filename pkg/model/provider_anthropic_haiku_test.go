@@ -70,6 +70,14 @@ func TestTieredPricing_GPT6LongContext(t *testing.T) {
 	}
 }
 
+func TestTieredPricing_AnthropicKeepsExplicitRates(t *testing.T) {
+	id := "anthropic/claude-haiku-5-5"
+	catalog := ModelPricing{Prompt: 0.10, Completion: 0.60, CacheRead: 0.02, CacheWrite: 0.15, CacheWrite1h: 0.25}
+	if got := tieredPricing(id, "anthropic", catalog, 100000); got != catalog {
+		t.Fatalf("Anthropic pricing = %#v, want configured rates %#v", got, catalog)
+	}
+}
+
 func TestAnthropicProvider_CacheUsageAndBoundedPricing(t *testing.T) {
 	var response anthropicResponse
 	if err := json.Unmarshal([]byte(`{"id":"cached","model":"claude-haiku-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":100,"cache_read_input_tokens":2000,"cache_creation_input_tokens":400,"cache_creation":{"ephemeral_1h_input_tokens":100},"output_tokens":50,"output_tokens_details":{"thinking_tokens":10}}}`), &response); err != nil {
