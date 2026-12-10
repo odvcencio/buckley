@@ -563,6 +563,10 @@ type OneshotModeConfig struct {
 	MaxElapsed      time.Duration `yaml:"max_elapsed"`
 	MaxOutputTokens int           `yaml:"max_output_tokens"`
 	BudgetUSD       float64       `yaml:"budget_usd"`
+	// BudgetTokens caps spend as a token allowance priced for the run's
+	// model; --budget-tokens overrides it. With BudgetUSD the smaller
+	// dollar amount applies.
+	BudgetTokens TokenBudget `yaml:"budget_tokens,omitempty"`
 }
 
 // RLMConfig controls Buckley's coordinator–worker runtime. The historical
@@ -1196,6 +1200,10 @@ type BuckbotConfig struct {
 	// PerReviewBudgetUSD is an optional explicit cap. Zero lets a review run
 	// without a dollar ceiling, subject to its normal time and safety controls.
 	PerReviewBudgetUSD float64 `yaml:"per_review_budget_usd"`
+	// PerReviewBudgetTokens is the same cap as a token allowance priced for
+	// the review model. With PerReviewBudgetUSD the smaller dollar amount
+	// applies, and size scaling treats the result as the base.
+	PerReviewBudgetTokens TokenBudget `yaml:"per_review_budget_tokens,omitempty"`
 	// Verification sets the evidence policy (see BuckbotVerificationConfig).
 	Verification BuckbotVerificationConfig `yaml:"verification"`
 	// BudgetPerKlocUSD adds this much to PerReviewBudgetUSD for every 1,000

@@ -48,6 +48,7 @@ type oneShotCaps struct {
 	MaxElapsed      time.Duration
 	MaxOutputTokens int
 	BudgetUSD       float64
+	BudgetTokens    config.TokenBudget
 }
 
 // applyOneShotCaps sets limits from flags, then config. It never adds a cap
@@ -138,6 +139,16 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	}
 
 	resolvedModel, err := model.ResolvePhaseModelRequired(cfg, mgr, engine, "execution", opts.ModelOverride)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	var pricer modelPricer
+	if mgr != nil {
+		pricer = mgr
+	}
+	limits, err = applyOneShotTokenBudget(limits, cfg, opts.Caps, pricer, resolvedModel, os.Stderr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
@@ -552,7 +563,7 @@ func oneShotCapHint(err error, limits acpLoopLimits) string {
 		return fmt.Sprintf("Stopped at the %s elapsed-time cap (--max-elapsed or oneshot.max_elapsed). Raise it, or set 0 to remove it.", time.Duration(limits.MaxElapsedSeconds)*time.Second)
 	case limits.MaxCostUSD > 0 && strings.Contains(err.Error(), "limit"):
 		if strings.Contains(err.Error(), "spend") || strings.Contains(err.Error(), "cost") {
-			return fmt.Sprintf("Stopped at the $%.4f spend cap (--budget or oneshot.budget_usd). Raise it, or set 0 to remove it.", limits.MaxCostUSD)
+			return fmt.Sprintf("Stopped at the $%.4f spend cap (--budget, --budget-tokens, oneshot.budget_usd or oneshot.budget_tokens). Raise it, or set 0 to remove it.", limits.MaxCostUSD)
 		}
 	}
 	return ""
