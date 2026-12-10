@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-10
+
+### Added
+- Set reasoning effort with `--effort` for CLI chat, one-shot prompts, and `agent run`. Change it in the TUI with `/effort`.
+- Choose a model, reasoning effort, and spend limit when starting a TUI subagent. Use `/consult` to get an advisory report from a different model during an active response.
+- Save shell output beyond the prompt preview as evidence when durable storage is configured. Report how many bytes were omitted.
+
+### Changed
+- Use verified review history to prioritize changed files and open findings in Buckbot. Reuse identical source excerpts in repair prompts.
+- Record cache usage, reasoning tokens, and tool schema counts in agent-loop telemetry.
+
+### Fixed
+- Share one spend limit across parallel PR review shards and keep evidence from shards that stop early.
+- Retain both public drafts and their usage when a reasoning retry runs. Report gathered evidence without another model call when a capped tool run cannot afford synthesis.
+
 ## [0.10.0] - 2026-12-10
 
 ### Added
@@ -746,7 +761,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/odvcencio/buckley/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/odvcencio/buckley/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/odvcencio/buckley/compare/v0.8.4...v0.9.0
 [0.8.4]: https://github.com/odvcencio/buckley/compare/v0.8.3...v0.8.4
