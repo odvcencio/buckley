@@ -1148,7 +1148,7 @@ func (r *Runner) newTurnControllerForCommand(command *sessionexec.Command, taskI
 	} else if err := sessionexec.ValidateTaskIntent(taskIntent); err != nil {
 		return nil, err
 	}
-	dispatchTools := agentloop.ToolDispatcher(agentloop.ToolDispatcherFunc(r.dispatchToolCalls))
+	var dispatchTools agentloop.ToolDispatcher
 	callModel := agentloop.ModelCaller(agentloop.ModelCallerFunc(r.callModel))
 	offeredToolsThisRound := false
 	if command != nil {

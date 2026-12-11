@@ -110,7 +110,10 @@ type TurnResponse struct {
 	Drive        json.RawMessage `json:"drive,omitempty"`
 	TurnSpentUSD float64         `json:"turn_spent_usd,omitempty"`
 	Rounds       int             `json:"rounds,omitempty"`
-	ToolCalls    int             `json:"tool_calls,omitempty"`
+	// ModelRequests is the measured per-turn model-request count when
+	// present; nil keeps legacy history unchanged (account by Rounds).
+	ModelRequests *int `json:"model_requests,omitempty"`
+	ToolCalls     int  `json:"tool_calls,omitempty"`
 	// BlockerCategory and BlockerReasonCode are governed, bounded labels.
 	// They deliberately exclude the human blocker text and any provider
 	// response body from workflow history.
@@ -132,6 +135,15 @@ type TurnResponse struct {
 	ExpectedCheckpointID      string `json:"expected_checkpoint_id,omitempty"`
 	ExpectedCheckpointVersion int    `json:"expected_checkpoint_version,omitempty"`
 	BlockerDigest             string `json:"blocker_digest,omitempty"`
+}
+
+// ModelRequestCount returns the measured model-request count for this
+// turn when present, otherwise the legacy Rounds count.
+func (r TurnResponse) ModelRequestCount() int {
+	if r.ModelRequests != nil {
+		return *r.ModelRequests
+	}
+	return r.Rounds
 }
 
 // TaskRunner is the activity host: it owns every Buckley side effect a

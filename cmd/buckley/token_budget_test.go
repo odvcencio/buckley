@@ -233,3 +233,13 @@ func TestWithReviewTokenBudgets_Policies(t *testing.T) {
 		}
 	})
 }
+
+func TestWithReviewTokenBudgets_FreeOpenRouterRoute(t *testing.T) {
+	const modelID = "openrouter/meta/muse-ember-1.1:free"
+	tokens := config.TokenBudget{Input: 40_000, Output: 8_000}
+	var output bytes.Buffer
+	policy, usd, err := withReviewTokenBudgets(automatedReviewOptions{}, fakePricer{modelID: {}}, modelID, config.TokenBudget{}, tokens, 0, false, &output)
+	if err != nil || policy.tokenBudget == nil || usd != 0 || !strings.Contains(output.String(), "40,000 input + 8,000 output tokens") {
+		t.Fatalf("budget = %v, dollars = %v, output = %s, error = %v", policy.tokenBudget, usd, output.String(), err)
+	}
+}

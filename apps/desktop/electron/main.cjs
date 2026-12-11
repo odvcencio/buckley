@@ -1,6 +1,6 @@
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
-const http = require('node:http');
+const { parseBind, formatHost, normalizeURL, waitForBackend: waitForBackendImpl } = require('./backend.cjs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
@@ -47,42 +47,6 @@ function stopBackend() {
 
 let mainWindow;
 
-function parseBind(bind) {
-  try {
-    const parsed = new URL(`http://${bind}`);
-    let host = parsed.hostname;
-    if (host === '0.0.0.0') {
-      host = '127.0.0.1';
-    }
-    if (host === '::') {
-      host = '::1';
-    }
-    return {
-      host,
-      port: parsed.port || '80',
-    };
-  } catch {
-    return { host: '127.0.0.1', port: '4488' };
-  }
-}
-
-function formatHost(host) {
-  if (host.includes(':') && !host.startsWith('[')) {
-    return `[${host}]`;
-  }
-  return host;
-}
-
-function normalizeURL(raw) {
-  if (!raw) {
-    return raw;
-  }
-  if (!/^https?:\/\//i.test(raw)) {
-    return `http://${raw}`;
-  }
-  return raw;
-}
-
 function resolveBuckleyBin(explicitPath) {
   const trimmed = typeof explicitPath === 'string' ? explicitPath.trim() : '';
   if (trimmed) {
@@ -112,50 +76,7 @@ function resolveBuckleyBin(explicitPath) {
 }
 
 async function waitForBackend(timeoutMs = 15000) {
-  if (!SPAWN_BACKEND) {
-    return;
-  }
-
-  const start = Date.now();
-
-  await new Promise((resolve) => {
-    const tick = () => {
-      const req = http.request(
-        {
-          method: 'GET',
-          hostname: bindInfo.host,
-          port: bindInfo.port,
-          path: '/healthz',
-          timeout: 1000,
-        },
-        (res) => {
-          res.resume();
-          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 500) {
-            resolve();
-            return;
-          }
-          schedule();
-        }
-      );
-
-      req.on('error', schedule);
-      req.on('timeout', () => {
-        req.destroy();
-        schedule();
-      });
-      req.end();
-    };
-
-    const schedule = () => {
-      if (Date.now() - start > timeoutMs) {
-        resolve();
-        return;
-      }
-      setTimeout(tick, 300);
-    };
-
-    tick();
-  });
+  await waitForBackendImpl({ timeoutMs, hostname: bindInfo.host, port: bindInfo.port, enabled: SPAWN_BACKEND });
 }
 
 async function createWindow() {

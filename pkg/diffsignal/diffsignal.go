@@ -501,10 +501,8 @@ func HighSignalStats(raw string) (bytes, files int) {
 	return bytes, files
 }
 
-// EffectiveShardBudget returns the per-shard budget that targets exactly
-// wantShards shards for a diff whose HighSignalBytes total is known. Callers
-// that need to force a specific shard count (for example, a CLI testing
-// flag) compute HighSignalStats once and pass the byte total here.
+// EffectiveShardBudget returns the rounded-up average byte allocation for
+// wantShards shards. Whole files can make individual shards exceed it.
 func EffectiveShardBudget(highSignalBytes, wantShards int) int {
 	if wantShards <= 0 || highSignalBytes <= 0 {
 		return 0
@@ -566,6 +564,16 @@ func splitForShardPrioritization(raw string) (preamble string, files []FileDiff,
 //
 // shardBudget <= 0 uses ReviewShardBudget.
 func PrioritizeShards(raw string, shardBudget int) ShardResult {
+	return prioritizeShards(raw, shardBudget, 0)
+}
+
+// PrioritizeShardsByCount partitions high-signal files into the requested
+// number of nonempty shards, up to the number of available files.
+func PrioritizeShardsByCount(raw string, count int) ShardResult {
+	return prioritizeShards(raw, 0, count)
+}
+
+func prioritizeShards(raw string, shardBudget, count int) ShardResult {
 	if shardBudget <= 0 {
 		shardBudget = ReviewShardBudget
 	}
@@ -586,7 +594,13 @@ func PrioritizeShards(raw string, shardBudget int) ShardResult {
 		highSignalBytes += highSignalFileBytes(f)
 	}
 
-	shards, capTruncated := packShards(highSignal, shardBudget)
+	var shards []Shard
+	var capTruncated bool
+	if count > 0 {
+		shards, capTruncated = packShardsByCount(highSignal, count)
+	} else {
+		shards, capTruncated = packShards(highSignal, shardBudget)
+	}
 	if capTruncated {
 		truncated = true
 	}
@@ -599,6 +613,47 @@ func PrioritizeShards(raw string, shardBudget int) ShardResult {
 		HighSignalFiles: len(highSignal),
 		Truncated:       truncated,
 	}
+}
+
+func packShardsByCount(files []FileDiff, count int) ([]Shard, bool) {
+	count = min(count, len(files))
+	var truncated bool
+	remainingBytes := 0
+	for i, file := range files {
+		capped, cut := capShardFile(file)
+		files[i] = capped
+		remainingBytes += len(capped.Segment)
+		truncated = truncated || cut
+	}
+	shards := make([]Shard, 0, count)
+	for left := count; left > 0; left-- {
+		targetBytes := EffectiveShardBudget(remainingBytes, left)
+		// Reserve one file for each remaining shard.
+		maxFiles := len(files) - left + 1
+		var shard Shard
+		var content strings.Builder
+		for _, file := range files[:maxFiles] {
+			shard.Files = append(shard.Files, file.Path)
+			content.WriteString(file.Segment)
+			if left > 1 && content.Len() >= targetBytes {
+				break
+			}
+		}
+		shard.Context = content.String()
+		shards = append(shards, shard)
+		remainingBytes -= content.Len()
+		files = files[len(shard.Files):]
+	}
+	return shards, truncated
+}
+
+func capShardFile(file FileDiff) (FileDiff, bool) {
+	if len(file.Segment) <= MaxFileDiffBytes {
+		return file, false
+	}
+	file.Segment = cutAtLineBoundary(file.Segment, MaxFileDiffBytes) +
+		fmt.Sprintf("\n[... %s: diff truncated at %d bytes ...]\n", file.Path, MaxFileDiffBytes)
+	return file, true
 }
 
 // packShards groups high-signal files by directory (stably, preserving each
@@ -621,13 +676,8 @@ func packShards(highSignal []FileDiff, shardBudget int) (shards []Shard, truncat
 	order := make([]string, 0)
 	groups := make(map[string]*group)
 	for _, f := range highSignal {
-		seg := f.Segment
-		if len(seg) > MaxFileDiffBytes {
-			seg = cutAtLineBoundary(seg, MaxFileDiffBytes) +
-				fmt.Sprintf("\n[... %s: diff truncated at %d bytes ...]\n", f.Path, MaxFileDiffBytes)
-			f.Segment = seg
-			truncated = true
-		}
+		f, cut := capShardFile(f)
+		truncated = truncated || cut
 		dir := path.Dir(f.Path)
 		g, ok := groups[dir]
 		if !ok {
@@ -636,7 +686,7 @@ func packShards(highSignal []FileDiff, shardBudget int) (shards []Shard, truncat
 			order = append(order, dir)
 		}
 		g.files = append(g.files, f)
-		g.size += len(seg)
+		g.size += len(f.Segment)
 	}
 
 	var currentFiles []string

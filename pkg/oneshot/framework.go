@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/modelusage"
 	"m31labs.dev/buckley/pkg/rules"
@@ -73,7 +74,10 @@ type AgentExecutionOpts struct {
 	// reasoning tokens when the provider counts reasoning against completion.
 	// Zero preserves the legacy reasoning-derived limit.
 	MaxOutputTokens     int
+	FixedOutputLimit    bool
 	MaxCostUSD          float64
+	RequestBudget       *agentloop.RequestBudget
+	TokenBudget         *agentloop.TokenBudget
 	ExplorationTimeout  time.Duration
 	SynthesisLead       time.Duration
 	VerificationTimeout time.Duration
@@ -539,10 +543,15 @@ type AgentRunOpts struct {
 	// project review can raise this above the small default used by concise
 	// branch reviews; provider metadata still clamps it to a safe maximum.
 	MaxOutputTokens int
+	// FixedOutputLimit prevents a clean repair from increasing MaxOutputTokens.
+	FixedOutputLimit bool
 
 	// MaxCostUSD is a hard best-effort cost ceiling shared by validation
 	// retries and the approval critic. Zero leaves cost unconstrained.
 	MaxCostUSD float64
+	// RequestBudget optionally shares one model-request allowance across the primary, shards, retries, and critic. Nil is unlimited.
+	RequestBudget *agentloop.RequestBudget
+	TokenBudget   *agentloop.TokenBudget
 
 	// ApprovalCriticReserveUSD protects enough of MaxCostUSD for an
 	// independent approval critic. It is unused for non-approval results.
@@ -674,6 +683,9 @@ func (f *Framework) RunAgent(ctx context.Context, def AgentDefinition, opts Agen
 		MaxToolCalls:            opts.MaxToolCalls,
 		MaxVerificationCalls:    opts.MaxVerificationCalls,
 		MaxOutputTokens:         opts.MaxOutputTokens,
+		FixedOutputLimit:        opts.FixedOutputLimit,
+		RequestBudget:           opts.RequestBudget,
+		TokenBudget:             opts.TokenBudget,
 		ExplorationTimeout:      opts.ExplorationTimeout,
 		SynthesisLead:           opts.SynthesisLead,
 		VerificationTimeout:     opts.VerificationTimeout,
@@ -979,7 +991,7 @@ func agentPhaseAttemptOptions(base AgentExecutionOpts, retryMode agentValidation
 				opts.MaxOutputTokens = reviewAgentOutputTokenLimit(opts.ReasoningMaxTokens)
 			}
 			opts.ReasoningMaxTokens = boundedPositiveLimit(opts.ReasoningMaxTokens, textRepairReasoningMaxTokens)
-			if retryMode == agentValidationRetryClean {
+			if retryMode == agentValidationRetryClean && !opts.FixedOutputLimit {
 				// The provider has already demonstrated that the original ceiling
 				// cannot hold a complete report. A clean repair is prose-only and
 				// receives a larger explicit ceiling; AgentRunner still clamps it
@@ -1025,6 +1037,10 @@ func recordAgentPhaseTrace(result *agentPhaseResult, current *AgentResult, phase
 	trace := current.Trace
 	if trace == nil {
 		trace = minimalAgentResultTrace(current, phase, attempt)
+	} else if trace.Content == "" && current.Response != "" {
+		retained := *trace
+		retained.Content = current.Response
+		trace = &retained
 	}
 	if trace == nil {
 		result.costUnknown = true

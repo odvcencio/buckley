@@ -101,17 +101,24 @@ func ProjectModelMessagesForRequestPinned(messages []model.Message, req model.Ch
 // sizeable usable context empty after a successful retry. Searching the
 // monotonic byte budget keeps as much durable evidence as the request allows.
 func packProjectionToRequestBudget(messages []model.Message, requestBudget, requestOverhead int, opts EfficientContextOptions) []model.Message {
-	projected := CompactModelMessages(messages, opts)
+	// Prepare the history once. Each mutable squeeze gets an independent
+	// clone so earlier attempts cannot prune evidence from a later candidate
+	// and the prepared history stays reusable.
+	prepared, protectedExchanges, rootTaskIndex := prepareModelMessages(messages, opts)
+	ensureProtected := func() {
+		if protectedExchanges == nil {
+			protectedExchanges = protectedToolExchangeIndices(prepared)
+		}
+	}
+	projected := prepared
+	if modelMessagesBytes(prepared) > opts.MaxBytes {
+		ensureProtected()
+		projected = compactToBudget(cloneProjectionMessages(prepared), opts, protectedExchanges, rootTaskIndex)
+	}
 	if projectionFitsRequestBudget(projected, requestBudget, requestOverhead) {
 		return projected
 	}
-	// Only MaxBytes changes during the search. Prepare the history once and
-	// give each squeeze an independent copy so earlier attempts cannot prune
-	// evidence from a later candidate.
-	prepared, protectedExchanges, rootTaskIndex := prepareModelMessages(messages, opts)
-	if protectedExchanges == nil {
-		protectedExchanges = protectedToolExchangeIndices(prepared)
-	}
+	ensureProtected()
 
 	const minimumBytes = 4 * 1024
 	low := minimumBytes
@@ -138,8 +145,15 @@ func packProjectionToRequestBudget(messages []model.Message, requestBudget, requ
 	// that exceptional case, rather than relaxing those correctness invariants.
 	opts.MaxBytes = minimumBytes
 	for attempt := 0; attempt < 5; attempt++ {
-		projected = CompactModelMessages(messages, opts)
+		if attempt == 0 {
+			projected = compactToBudget(cloneProjectionMessages(prepared), opts, protectedExchanges, rootTaskIndex)
+		} else {
+			projected = CompactModelMessages(messages, opts)
+		}
 		if projectionFitsRequestBudget(projected, requestBudget, requestOverhead) {
+			break
+		}
+		if opts.RecentMessages <= 8 && opts.KeepReasoningRecent <= 2 && opts.OldToolBytes <= 192 && opts.OldToolArgumentBytes <= 192 && opts.OldAssistantBytes <= 240 {
 			break
 		}
 		opts.RecentMessages = maxProjectionInt(8, opts.RecentMessages*3/4)
@@ -280,9 +294,35 @@ func projectionReductions(original, projected []model.Message) (toolResults, too
 func cloneProjectionMessages(messages []model.Message) []model.Message {
 	cloned := make([]model.Message, len(messages))
 	copy(cloned, messages)
+	toolTotal, reasoningTotal := 0, 0
+	for i := range messages {
+		toolTotal += len(messages[i].ToolCalls)
+		reasoningTotal += len(messages[i].ReasoningDetails)
+	}
+	var toolBuf []model.ToolCall
+	if toolTotal > 0 {
+		toolBuf = make([]model.ToolCall, toolTotal)
+	}
+	var reasoningBuf []model.ReasoningDetail
+	if reasoningTotal > 0 {
+		reasoningBuf = make([]model.ReasoningDetail, reasoningTotal)
+	}
+	toolOffset, reasoningOffset := 0, 0
 	for i := range cloned {
-		cloned[i].ToolCalls = append([]model.ToolCall(nil), messages[i].ToolCalls...)
-		cloned[i].ReasoningDetails = append([]model.ReasoningDetail(nil), messages[i].ReasoningDetails...)
+		if n := len(messages[i].ToolCalls); n > 0 {
+			cloned[i].ToolCalls = toolBuf[toolOffset : toolOffset+n : toolOffset+n]
+			copy(cloned[i].ToolCalls, messages[i].ToolCalls)
+			toolOffset += n
+		} else {
+			cloned[i].ToolCalls = nil
+		}
+		if n := len(messages[i].ReasoningDetails); n > 0 {
+			cloned[i].ReasoningDetails = reasoningBuf[reasoningOffset : reasoningOffset+n : reasoningOffset+n]
+			copy(cloned[i].ReasoningDetails, messages[i].ReasoningDetails)
+			reasoningOffset += n
+		} else {
+			cloned[i].ReasoningDetails = nil
+		}
 	}
 	return cloned
 }

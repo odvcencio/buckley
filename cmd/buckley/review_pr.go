@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/diffsignal"
 	"m31labs.dev/buckley/pkg/gitwatcher"
@@ -48,6 +49,8 @@ type reviewPRCommandOptions struct {
 	noBudget             bool
 	maxTurns             int
 	maxToolCalls         int
+	outputTokenLimit     int
+	maxModelRequests     int
 	maxDiff              int
 	evidenceTimeout      time.Duration
 	requireVerification  string
@@ -73,7 +76,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	outputFile := fs.String("output", "", "write review to file instead of stdout")
 	budgetUSD := fs.Float64("budget", 0, "maximum model spend in USD (0 = configured policy; defaults to uncapped)")
 	var budgetTokens config.TokenBudget
-	fs.Func("budget-tokens", "cap model spend as a token allowance <input>:<output>, such as 2M:200k, priced for the review model", func(value string) error {
+	fs.Func("budget-tokens", "review allowance <input>:<output>, such as 2M:200k; counted directly on free OpenRouter routes", func(value string) error {
 		parsed, err := config.ParseTokenBudget(value)
 		if err != nil {
 			return err
@@ -84,6 +87,8 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	noBudget := fs.Bool("no-budget", false, "ignore a configured review cost cap for this run")
 	maxTurns := fs.Int("max-turns", 0, "hard model turn limit per review pass (0 = adaptive)")
 	maxToolCalls := fs.Int("max-tool-calls", 0, "maximum inspection/verification tool calls per review pass (0 = unlimited)")
+	outputTokenLimit := fs.Int("max-output-tokens", 0, "maximum completion tokens per model request, including reasoning (0 = adaptive)")
+	maxModelRequests := fs.Int("max-model-requests", 0, "maximum model requests across the whole review, including shards, retries, synthesis, and critic (0 = unlimited)")
 	maxDiff := fs.Int("max-diff-bytes", 0, "maximum prioritized diff bytes (0 = Buckbot default)")
 	requireVerification := fs.String("require-verification", "", "evidence required before the review starts: none, receipt, or receipt-or-ci (overrides PR labels and config)")
 	runVerification := fs.Bool("run-verification", false, "let the review run build and test commands in its sandbox (off by default, not recommended: record receipts with `buckley verify record` instead)")
@@ -101,7 +106,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	depthFlag := fs.String("depth", string(reviewDepthSpot), "review depth: spot, balanced, or in-depth")
 	inDepth := fs.Bool("in-depth", false, "alias for --depth in-depth")
 	singlePass := fs.Bool("single-pass", false, "force one review pass even if the diff would otherwise fan out into shards")
-	shards := fs.Int("shards", 0, "force fan-out into exactly this many shards, for testing (0 = derive from content)")
+	shards := fs.Int("shards", 0, "number of review shards, up to the number of high-signal files (0 = derive from content)")
 	concurrency := fs.Int("concurrency", defaultShardConcurrency, "maximum number of shards reviewed at once")
 	fullDepth := fs.Bool("full-depth", false, "disable the review-depth Decisions gate and always run at full configured reasoning")
 
@@ -117,6 +122,12 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	}
 	if *maxToolCalls < 0 {
 		return reviewPRCommandOptions{}, fmt.Errorf("--max-tool-calls must be zero or greater")
+	}
+	if *outputTokenLimit < 0 {
+		return reviewPRCommandOptions{}, fmt.Errorf("--max-output-tokens must be zero or greater")
+	}
+	if *maxModelRequests < 0 {
+		return reviewPRCommandOptions{}, fmt.Errorf("--max-model-requests must be zero or greater")
 	}
 	if *noBudget && *budgetUSD > 0 {
 		return reviewPRCommandOptions{}, fmt.Errorf("--no-budget cannot be combined with --budget")
@@ -163,6 +174,8 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		noBudget:             *noBudget,
 		maxTurns:             *maxTurns,
 		maxToolCalls:         *maxToolCalls,
+		outputTokenLimit:     *outputTokenLimit,
+		maxModelRequests:     *maxModelRequests,
 		maxDiff:              *maxDiff,
 		evidenceTimeout:      *evidenceTimeout,
 		requireVerification:  *requireVerification,
@@ -344,12 +357,18 @@ func runReviewPRCommand(args []string) (returnErr error) {
 	if err != nil {
 		return err
 	}
+	var requestBudget *agentloop.RequestBudget
+	if opts.maxModelRequests > 0 {
+		requestBudget = agentloop.NewRequestBudget(opts.maxModelRequests)
+	}
 	policy := basePolicy.withOverrides(automatedReviewOptions{
 		imageParts:                 imageParts,
 		maxIterations:              opts.maxTurns,
 		maxIterationsExplicit:      opts.maxTurns > 0,
 		maxToolCalls:               opts.maxToolCalls,
 		maxToolCallsExplicit:       opts.maxToolCalls > 0,
+		outputTokenLimit:           opts.outputTokenLimit,
+		requestBudget:              requestBudget,
 		maxRetries:                 opts.maxRetries,
 		maxDiffBytes:               opts.maxDiff,
 		hostEvidenceTimeout:        opts.evidenceTimeout,
@@ -487,7 +506,9 @@ type automatedReviewOptions struct {
 	maxRetries                 int
 	maxDiffBytes               int
 	maxSupportingContextTokens int
+	requestBudget              *agentloop.RequestBudget
 	maxCostUSD                 float64
+	tokenBudget                *agentloop.TokenBudget
 	clearCostBudget            bool
 	criticReserveUSD           float64
 	approvalCritic             bool
@@ -534,6 +555,7 @@ type automatedReviewOptions struct {
 	reasoningEffort         string
 	reasoningMaxTokens      int
 	maxOutputTokens         int
+	outputTokenLimit        int
 	reviewBehavior          *modelprofile.ReviewBehavior
 	depth                   reviewDepth
 	adaptiveCodexModel      bool
@@ -547,8 +569,8 @@ type automatedReviewOptions struct {
 	decisionsGate reviewDepthGateConfig
 
 	// forceSinglePass and forceShards are CLI testing knobs (see -single-pass
-	// and -shards on review-pr). forceShards > 0 targets that many shards by
-	// computing an effective per-shard budget; forceSinglePass overrides it
+	// and -shards on review-pr). forceShards > 0 partitions the diff by count;
+	// forceSinglePass overrides it
 	// back to exactly one shard covering the whole diff.
 	forceSinglePass bool
 	forceShards     int
@@ -679,6 +701,12 @@ func (defaults automatedReviewOptions) withOverrides(overrides automatedReviewOp
 	}
 	if overrides.maxToolCallsExplicit {
 		defaults.maxToolCallsExplicit = true
+	}
+	if overrides.outputTokenLimit > 0 {
+		defaults.outputTokenLimit = overrides.outputTokenLimit
+	}
+	if overrides.requestBudget != nil {
+		defaults.requestBudget = overrides.requestBudget
 	}
 	if overrides.maxRetries > 0 {
 		defaults.maxRetries = overrides.maxRetries
@@ -892,6 +920,8 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		MaxToolCalls:             opts.maxToolCalls,
 		MaxVerificationCalls:     opts.maxVerificationCalls,
 		MaxCostUSD:               opts.maxCostUSD,
+		RequestBudget:            opts.requestBudget,
+		TokenBudget:              opts.tokenBudget,
 		ApprovalCriticReserveUSD: opts.criticReserveUSD,
 		ApprovalCriticReserve:    enabledReviewDuration(opts.approvalCritic, opts.criticReserve),
 		CriticMaxIterations:      opts.criticMaxIterations,
@@ -909,6 +939,7 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		ReasoningEffort:          opts.reasoningEffort,
 		ReasoningMaxTokens:       opts.reasoningMaxTokens,
 		MaxOutputTokens:          opts.maxOutputTokens,
+		FixedOutputLimit:         opts.outputTokenLimit > 0,
 		SnapshotPolicy: model.ReviewSnapshotPolicy{
 			Mode:           model.ReviewSnapshotHead,
 			ExpectedCommit: prCtx.PR.HeadSHA,
@@ -970,8 +1001,7 @@ func effectivePRShards(prCtx *commands.PRContext, opts automatedReviewOptions) d
 			Truncated:       prCtx.Shards.Truncated,
 		}
 	case opts.forceShards > 0 && prCtx.Shards.HighSignalBytes > 0:
-		budget := diffsignal.EffectiveShardBudget(prCtx.Shards.HighSignalBytes, opts.forceShards)
-		return diffsignal.PrioritizeShards(prCtx.RawDiff, budget)
+		return diffsignal.PrioritizeShardsByCount(prCtx.RawDiff, opts.forceShards)
 	default:
 		return prCtx.Shards
 	}
@@ -1033,12 +1063,13 @@ func runPRReviewSharded(
 	spinner.SetMessage(fmt.Sprintf("Running %s %d-shard review with %s reasoning...", reviewDepthLabel(opts.depth), len(shards.Shards), planOpts.reasoningEffort))
 
 	shardResults := make([]*reviewCommandResult, len(shards.Shards))
-	shardBudgetErrors := make([]error, len(shards.Shards))
+	shardIncompleteErrors := make([]error, len(shards.Shards))
 	shardSizes := make([]int, len(shards.Shards))
 	for i, shard := range shards.Shards {
 		shardSizes[i] = len(shard.Context)
 	}
 	budget := newReviewShardBudget(opts.maxCostUSD, reviewShardWeights(shardSizes, prCtx.HasReviewFeedback()))
+	shardTokenBudgets := opts.tokenBudget.SplitOutput(len(shards.Shards))
 	run := func(shardCtx context.Context, shard diffsignal.Shard, index int) (*commands.ParsedReview, error) {
 		if err := shardCtx.Err(); err != nil {
 			return nil, err
@@ -1051,6 +1082,9 @@ func runPRReviewSharded(
 			HasFeedback:       primary && prCtx.HasReviewFeedback(),
 		})
 		shardOpts := opts.withExecutionPlan(shardPlan)
+		if opts.tokenBudget != nil {
+			shardOpts.tokenBudget = shardTokenBudgets[index]
+		}
 		if gateLoweredReasoning {
 			shardOpts.reasoningEffort = lowerReasoningEffort(shardOpts.reasoningEffort)
 		}
@@ -1093,6 +1127,8 @@ func runPRReviewSharded(
 			MaxToolCalls:            shardOpts.maxToolCalls,
 			MaxVerificationCalls:    shardOpts.maxVerificationCalls,
 			MaxCostUSD:              shardOpts.maxCostUSD,
+			RequestBudget:           opts.requestBudget,
+			TokenBudget:             shardOpts.tokenBudget,
 			ExplorationTimeout:      shardOpts.explorationTimeout,
 			SynthesisLead:           shardOpts.synthesisLead,
 			VerificationTimeout:     shardOpts.verificationTimeout,
@@ -1103,6 +1139,7 @@ func runPRReviewSharded(
 			ReasoningEffort:         shardOpts.reasoningEffort,
 			ReasoningMaxTokens:      shardOpts.reasoningMaxTokens,
 			MaxOutputTokens:         shardOpts.maxOutputTokens,
+			FixedOutputLimit:        shardOpts.outputTokenLimit > 0,
 			SnapshotPolicy: model.ReviewSnapshotPolicy{
 				Mode:           model.ReviewSnapshotHead,
 				ExpectedCommit: prCtx.PR.HeadSHA,
@@ -1116,8 +1153,9 @@ func runPRReviewSharded(
 			}
 		}
 		if runErr != nil {
-			if kind, _ := classifyReviewStop(runErr.Error()); opts.maxCostUSD > 0 && kind == reviewStopBudget {
-				shardBudgetErrors[index] = fmt.Errorf("shard %d: %w", index+1, runErr)
+			kind, _ := classifyReviewStop(runErr.Error())
+			if kind == reviewStopOutputLimit || ((opts.maxCostUSD > 0 || opts.tokenBudget != nil || opts.requestBudget != nil) && kind == reviewStopBudget) {
+				shardIncompleteErrors[index] = fmt.Errorf("shard %d: %w", index+1, runErr)
 				return nil, nil
 			}
 			return nil, runErr
@@ -1129,7 +1167,7 @@ func runPRReviewSharded(
 	}
 
 	shardReviews, runErr := commands.RunPRShardsConcurrently(ctx, shards.Shards, concurrency, run)
-	runErr = errors.Join(runErr, errors.Join(shardBudgetErrors...))
+	runErr = errors.Join(runErr, errors.Join(shardIncompleteErrors...))
 	if runErr != nil {
 		spinner.StopWithError(runErr.Error())
 		reviewErr := fmt.Errorf("sharded review failed: %w", runErr)

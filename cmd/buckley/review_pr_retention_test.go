@@ -363,6 +363,34 @@ func TestRunPRReviewShardedRetainsEvidenceOnRevalidationFailure(t *testing.T) {
 	}
 }
 
+func TestRunPRReviewSharded_ContinuesAfterTruncation(t *testing.T) {
+	head := retentionTempGitHead(t)
+	withFakeGH(t, head)
+	prefix := "visible prefix from first shard " + strings.Repeat("retained text ", 350) + "end of truncated draft"
+	partialTrace := retentionTrace("first", 10, 4)
+	partialTrace.Content = ""
+	runner := &shardScopedRunner{retentionShardRunner: &retentionShardRunner{responses: map[string]retentionShardResponse{
+		"1": {review: prefix, trace: partialTrace, incomplete: true, err: errors.New("model response was truncated at its output limit")},
+		"2": {review: retentionReview("b.go", "B", false), trace: retentionTrace("second", 10, 4)},
+	}}}
+	framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+	opts := retentionOptions()
+	opts.concurrency = 1
+	opts.outputTokenLimit = 4000
+	result, _, err := runPRReviewSharded(t.Context(), framework, opts, retentionPRContext(head, "a.go", "b.go"), nil, retentionShards("a.go", "b.go"), silentReviewProgress{})
+	if err == nil || result == nil || !result.incomplete || result.parsed != nil {
+		t.Fatalf("result = %#v, err = %v, want an incomplete review", result, err)
+	}
+	for _, text := range []string{prefix, "Shard 2 draft"} {
+		if !strings.Contains(result.reviewText, text) {
+			t.Errorf("salvaged review omitted %.40q", text)
+		}
+	}
+	if len(runner.calls) != 2 || runner.calls["2"].opts.MaxOutputTokens != 4000 || !runner.calls["2"].opts.FixedOutputLimit {
+		t.Fatalf("shard requests = %#v, want both shards under the 4,000-token limit", runner.calls)
+	}
+}
+
 func TestAggregatePRShardTracesFlattensNestedPrimaryAndCriticAttempts(t *testing.T) {
 	primary1 := retentionTrace("s1-primary-1", 10, 2)
 	primary1.ModelExecutions = []transparency.ExecutionIdentityTrace{retentionExecutionIdentity("req-1", "sel-1", "provider-1", "resp-model-1", "resp-1", false)}

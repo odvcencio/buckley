@@ -122,3 +122,39 @@ func TestCompactModelMessages_ProtectsPendingReasoningWithOnlyRecentResults(t *t
 		})
 	}
 }
+
+func TestCloneProjectionMessages_SharedBacking_clipAndIndependence(t *testing.T) {
+	sig := "sig"
+	toolBacking := []model.ToolCall{{ID: "a"}, {ID: "b"}, {ID: "c"}}
+	reasonBacking := []model.ReasoningDetail{{Type: "reasoning.text", Text: "one", Signature: &sig}, {Type: "reasoning.text", Text: "two"}, {Type: "reasoning.text", Text: "three"}}
+	messages := []model.Message{
+		{Role: "assistant", ToolCalls: toolBacking[:2:3], ReasoningDetails: reasonBacking[:2:3]},
+		{Role: "assistant", ToolCalls: toolBacking[2:3:3], ReasoningDetails: reasonBacking[2:3:3]},
+		{Role: "user", ToolCalls: []model.ToolCall{}, ReasoningDetails: []model.ReasoningDetail{}},
+	}
+	cloned := cloneProjectionMessages(messages)
+	if cap(cloned[0].ToolCalls) != 2 || cap(cloned[0].ReasoningDetails) != 2 || cap(cloned[1].ToolCalls) != 1 || cap(cloned[1].ReasoningDetails) != 1 {
+		t.Fatalf("capacities not clipped: %d %d %d %d", cap(cloned[0].ToolCalls), cap(cloned[0].ReasoningDetails), cap(cloned[1].ToolCalls), cap(cloned[1].ReasoningDetails))
+	}
+	if cloned[2].ToolCalls != nil || cloned[2].ReasoningDetails != nil {
+		t.Fatal("empty sub-slices not normalized to nil")
+	}
+	if !reflect.DeepEqual(cloned[0].ReasoningDetails[0].Signature, &sig) || *cloned[0].ReasoningDetails[0].Signature != "sig" {
+		t.Fatal("signature changed")
+	}
+	cloned[0].ToolCalls[0].ID = "edited"
+	cloned[0].ToolCalls[1].ID = "edited2"
+	cloned[0].ReasoningDetails[0].Text = "edited"
+	cloned[0].ReasoningDetails[1].Text = "edited"
+	if messages[0].ToolCalls[0].ID != "a" || messages[0].ToolCalls[1].ID != "b" || messages[1].ToolCalls[0].ID != "c" || messages[0].ReasoningDetails[0].Text != "one" || messages[0].ReasoningDetails[1].Text != "two" || messages[1].ReasoningDetails[0].Text != "three" {
+		t.Fatal("clone edits aliased original")
+	}
+	if cloned[1].ToolCalls[0].ID != "c" || cloned[1].ReasoningDetails[0].Text != "three" {
+		t.Fatal("clone edits aliased neighboring slice")
+	}
+	cloned[0].ToolCalls = append(cloned[0].ToolCalls, model.ToolCall{ID: "appended"})
+	cloned[0].ReasoningDetails = append(cloned[0].ReasoningDetails, model.ReasoningDetail{Text: "appended"})
+	if cloned[1].ToolCalls[0].ID != "c" || cloned[1].ReasoningDetails[0].Text != "three" || messages[1].ToolCalls[0].ID != "c" || messages[1].ReasoningDetails[0].Text != "three" {
+		t.Fatal("append aliased neighboring or original slice despite capacity clipping")
+	}
+}

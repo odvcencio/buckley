@@ -656,7 +656,7 @@ func driveTaskTurns(ctx *workflow.WorkflowContext, start taskStart, turnActivity
 			outcome.Decision = turn.Decision
 		}
 		drive = turn.Drive
-		modelRequests += turn.Rounds
+		modelRequests += turn.ModelRequestCount()
 		toolExecutions += turn.ToolCalls
 		generation, turnIndex = nextTurnIdentity(goalloop.StepKind(turn.Kind), generation, turnIndex)
 		if turnDone(goalloop.StepKind(turn.Kind)) {
@@ -714,7 +714,7 @@ func driveTaskTurnsV4(ctx *workflow.WorkflowContext, start taskStart, turnActivi
 			outcome.Decision = turn.Decision
 		}
 		drive = turn.Drive
-		modelRequests += turn.Rounds
+		modelRequests += turn.ModelRequestCount()
 		toolExecutions += turn.ToolCalls
 
 		kind := goalloop.StepKind(turn.Kind)

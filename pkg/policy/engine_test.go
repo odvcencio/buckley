@@ -1,6 +1,9 @@
 package policy
 
 import (
+	"encoding/json"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -190,11 +193,72 @@ func TestMatchesCondition(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := matchesCondition(tt.call, tt.condition)
+			inputJSON, _ := json.Marshal(tt.call.Input)
+			got := matchesCondition(tt.call, inputJSON, tt.condition)
 			if got != tt.expected {
 				t.Errorf("matchesCondition() = %v, want %v", got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestRiskWritesConfig_PathExtensions(t *testing.T) {
+	tests := []struct {
+		name     string
+		call     ToolCall
+		expected bool
+	}{
+		{name: "yaml path", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/app.yaml", "content": "x"}}, expected: true},
+		{name: "yml path", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"file_path": "/tmp/app.yml"}}, expected: true},
+		{name: "json uppercase path", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/App.JSON"}}, expected: true},
+		{name: "toml path", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/app.toml"}}, expected: true},
+		{name: "shell redirect yaml", call: ToolCall{Name: "run_shell", Category: CategoryShell, Input: map[string]any{"command": "echo hi > /tmp/app.yaml"}}, expected: true},
+		{name: "json bak false positive", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/foo.json.bak"}}, expected: false},
+		{name: "json in body", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/foo.txt", "content": "see data.json"}}, expected: false},
+		{name: "json path read category", call: ToolCall{Name: "read_file", Category: CategoryFileRead, Input: map[string]any{"path": "/tmp/app.json"}}, expected: false},
+		{name: "explicit config pattern", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/myconfig.txt"}}, expected: true},
+		{name: "explicit settings pattern", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/settings.local"}}, expected: true},
+		{name: "plain text path", call: ToolCall{Name: "write_file", Category: CategoryFileWrite, Input: map[string]any{"path": "/tmp/notes.txt", "content": "hello"}}, expected: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inputJSON, _ := json.Marshal(tt.call.Input)
+			if got := matchesCondition(tt.call, inputJSON, string(RiskWritesConfig)); got != tt.expected {
+				t.Errorf("matchesCondition(writes_config) = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestMatchGlob_DifferentialAgainstDotallRegex(t *testing.T) {
+	oldMatchGlob := func(pattern, s string) bool {
+		regexPattern := "(?s)^" + regexp.QuoteMeta(pattern) + "$"
+		regexPattern = strings.ReplaceAll(regexPattern, "\\*", ".*")
+		regexPattern = strings.ReplaceAll(regexPattern, "\\?", ".")
+		matched, _ := regexp.MatchString(regexPattern, s)
+		return matched
+	}
+	patterns := []string{"", " ", "git status", "go test *", "cat *", "*", "**", "a?b", "?", "*rm *", "a*b*c", "a**", "héllo *", "héllo", "\\?", "\\*", "a\\b", "[a]", "x\ty", "git * push"}
+	values := []string{"", " ", "git status", "git statusx", "go test x\ny", "cat ", "cat", "anything\r\n\x00", "a\nb", "ab", "a\x00b", "rm -rf /", "aXbYc", "héllo world", "héllo", "é", string([]byte{0xff}), string([]byte{'a', 0xff, 'b'}), "?", "*", "a\\b", "[a]", "x\ty", "git push", "git x push", "\x00\xff\n"}
+	for _, pattern := range patterns {
+		for _, value := range values {
+			if got, want := matchGlob(pattern, value), oldMatchGlob(pattern, value); got != want {
+				t.Errorf("matchGlob(%q, %q) = %v, want %v", pattern, value, got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkEngineEvaluateRiskRules(b *testing.B) {
+	engine := NewEngine(nil)
+	if err := engine.LoadPolicy(); err != nil {
+		b.Fatal(err)
+	}
+	call := ToolCall{Name: "run_shell", Category: CategoryShell, Input: map[string]any{"command": "curl https://example.com && npm install lodash && git push origin main && echo x > config.yaml"}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = engine.Evaluate(call)
 	}
 }
 

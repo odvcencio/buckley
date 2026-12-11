@@ -157,10 +157,11 @@ func TestAggregateTraceAttemptsPreservesAttributionAndTotals(t *testing.T) {
 	reportedReasoning := 2
 	reportedCached := 3
 	first := &Trace{
-		ID:        "primary-1",
-		Timestamp: time.Unix(100, 0),
-		Model:     "model",
-		Provider:  "provider",
+		ID:            "primary-1",
+		Timestamp:     time.Unix(100, 0),
+		Model:         "model",
+		Provider:      "provider",
+		ModelRequests: 2,
 		ModelExecutions: []ExecutionIdentityTrace{{
 			RequestedModel: "alias/primary",
 			SelectedModel:  "provider/primary",
@@ -181,10 +182,11 @@ func TestAggregateTraceAttemptsPreservesAttributionAndTotals(t *testing.T) {
 		Content: "invalid primary",
 	}
 	last := &Trace{
-		ID:        "critic-1",
-		Timestamp: time.Unix(200, 0),
-		Model:     "model",
-		Provider:  "provider",
+		ID:            "critic-1",
+		Timestamp:     time.Unix(200, 0),
+		Model:         "model",
+		Provider:      "provider",
+		ModelRequests: 3,
 		ModelExecutions: []ExecutionIdentityTrace{{
 			RequestedModel: "alias/critic",
 			SelectedModel:  "provider/critic",
@@ -212,6 +214,12 @@ func TestAggregateTraceAttemptsPreservesAttributionAndTotals(t *testing.T) {
 	}
 	if aggregate.Timestamp != first.Timestamp || aggregate.Duration != 5*time.Second {
 		t.Fatalf("aggregate timing = %v/%v", aggregate.Timestamp, aggregate.Duration)
+	}
+	if aggregate.ModelRequests != 5 {
+		t.Fatalf("aggregate.ModelRequests = %d, want 5", aggregate.ModelRequests)
+	}
+	if first.ModelRequests != 2 || last.ModelRequests != 3 {
+		t.Fatalf("child ModelRequests changed: first=%d last=%d", first.ModelRequests, last.ModelRequests)
 	}
 	if aggregate.Tokens.Input != 170 ||
 		aggregate.Tokens.Output != 50 ||

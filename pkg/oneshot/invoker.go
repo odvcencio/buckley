@@ -710,6 +710,10 @@ func (inv *DefaultInvoker) InvokeStream(ctx context.Context, systemPrompt, userP
 	acc := model.NewStreamAccumulator()
 	finishReason := ""
 	observedStreamFrame := false
+	completePartial := func(err error) (*Result, *transparency.Trace, error) {
+		drainReadyStreamChunks(acc, callback, chunkChan, &finishReason, &observedStreamFrame)
+		return inv.completePartialStreamResult(builder, acc, finishReason, traceID, err, observedStreamFrame)
+	}
 
 	// Process chunks
 	for chunkChan != nil || errChan != nil {
@@ -724,6 +728,13 @@ func (inv *DefaultInvoker) InvokeStream(ctx context.Context, systemPrompt, userP
 			if reason := processStreamChunk(acc, callback, chunk); reason != "" {
 				finishReason = reason
 			}
+			if chunk.Error != nil {
+				msg := strings.TrimSpace(chunk.Error.Message)
+				if msg == "" {
+					msg = "stream error"
+				}
+				return completePartial(errors.New(msg))
+			}
 
 		case err, ok := <-errChan:
 			if !ok {
@@ -731,12 +742,10 @@ func (inv *DefaultInvoker) InvokeStream(ctx context.Context, systemPrompt, userP
 				continue
 			}
 			if err != nil {
-				chunkChan = drainReadyStreamChunks(acc, callback, chunkChan, &finishReason, &observedStreamFrame)
-				return inv.completePartialStreamResult(builder, acc, finishReason, traceID, err, observedStreamFrame)
+				return completePartial(err)
 			}
 		case <-ctx.Done():
-			chunkChan = drainReadyStreamChunks(acc, callback, chunkChan, &finishReason, &observedStreamFrame)
-			return inv.completePartialStreamResult(builder, acc, finishReason, traceID, ctx.Err(), observedStreamFrame)
+			return completePartial(ctx.Err())
 		}
 	}
 

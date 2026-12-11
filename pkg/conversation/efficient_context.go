@@ -85,17 +85,35 @@ func CompactModelMessages(messages []model.Message, opts EfficientContextOptions
 	return compactToBudget(result, opts, protectedExchanges, rootTaskIndex)
 }
 
+// ProjectToolResultMessages bounds the model-facing text of completed tool
+// results. The source history, tool identities and assistant signatures stay
+// available for subsequent requests and for evidence retention.
+func ProjectToolResultMessages(messages []model.Message, maxBytes int) ([]model.Message, bool) {
+	var projected []model.Message
+	for i, msg := range messages {
+		text, ok := msg.Content.(string)
+		if msg.Role != "tool" || !ok || len(text) <= maxBytes {
+			continue
+		}
+		if projected == nil {
+			projected = append([]model.Message(nil), messages...)
+		}
+		projected[i].Content = compactHistoricalContent(text, maxBytes, "tool result")
+	}
+	if projected == nil {
+		return messages, false
+	}
+	return projected, true
+}
+
 func prepareModelMessages(messages []model.Message, opts EfficientContextOptions) ([]model.Message, map[int]bool, int) {
 	recentStart := len(messages) - opts.RecentMessages
 	if recentStart < 0 {
 		recentStart = 0
 	}
 	hasReasoning, hasOldToolResult, hasOldToolCall := false, false, false
-	result := make([]model.Message, len(messages))
-	copy(result, messages)
+	result := cloneProjectionMessages(messages)
 	for i := range result {
-		result[i].ToolCalls = append([]model.ToolCall(nil), messages[i].ToolCalls...)
-		result[i].ReasoningDetails = append([]model.ReasoningDetail(nil), messages[i].ReasoningDetails...)
 		msg := &result[i]
 		if msg.Role == "assistant" && (msg.Reasoning != "" || len(msg.ReasoningDetails) > 0) {
 			hasReasoning = true

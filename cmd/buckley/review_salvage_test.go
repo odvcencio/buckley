@@ -43,6 +43,36 @@ func TestSalvageIncompleteReviewWritesTheArtifact(t *testing.T) {
 	}
 }
 
+// When the explicit --output destination cannot be written, the salvaged
+// draft must not be lost: it falls back to standard output unchanged, and
+// the returned error keeps both the review failure and the write failure.
+func TestSalvageIncompleteReviewFallsBackToStdoutWhenOutputUnwritable(t *testing.T) {
+	dir := t.TempDir()
+	sentinel := errors.New("primary review validation failed")
+	draft := "> [!WARNING]\n> **Incomplete review — salvaged from completed work.**\n\n## Grade: B\n"
+
+	var err error
+	stdout := captureStdout(t, func() {
+		err = salvageIncompleteReview(dir, sentinel, &reviewCommandResult{
+			incomplete: true,
+			reviewText: draft,
+		})
+	})
+
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("salvage must still report the review failure, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "failed to write salvaged review") {
+		t.Fatalf("error should keep the write failure cause, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), "salvaged to standard output") {
+		t.Fatalf("error should report the fallback destination, got %q", err.Error())
+	}
+	if !strings.Contains(stdout, draft) {
+		t.Fatalf("stdout lost the complete salvaged draft: %q", stdout)
+	}
+}
+
 // A complete review that failed for some other reason is not salvage material,
 // and neither is an empty one. Both fall through to the plain failure.
 func TestSalvageIncompleteReviewSkipsWhenThereIsNothingToSave(t *testing.T) {

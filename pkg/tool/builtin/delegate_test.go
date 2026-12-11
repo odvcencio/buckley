@@ -212,6 +212,53 @@ func TestBuckleySubagentRunner_CapturesAnswerAndFullReport(t *testing.T) {
 	}
 }
 
+func TestBuckleySubagentRunner_CapturesLargeAnswerSeparateFromStderr(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "child.sh")
+	body := "#!/bin/sh\nprintf 'diagnostic-only\\n' >&2\nhead -c 5000 /dev/zero | tr '\\0' 'a'\nprintf '\\nlarge-answer-end\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &buckleySubagentRunner{command: script, workDir: root}
+	capture, err := runner.RunCaptured(context.Background(), subagent.Request{Task: "answer"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(capture.SpoolPath) })
+	if capture.Answer == nil || len(*capture.Answer) <= 4096 || !strings.HasSuffix(*capture.Answer, "large-answer-end\n") || strings.Contains(*capture.Answer, "diagnostic-only") {
+		t.Fatalf("large separate answer suffix missing or stderr leaked")
+	}
+	report, err := os.ReadFile(capture.SpoolPath)
+	if err != nil || !strings.Contains(string(report), "diagnostic-only") || !strings.Contains(string(report), "large-answer-end") {
+		t.Fatalf("spooled report missing parts, err=%v", err)
+	}
+}
+
+func TestBuckleySubagentRunner_OversizedStdoutFailsWithRawSpool(t *testing.T) {
+	root := t.TempDir()
+	script := filepath.Join(root, "child.sh")
+	body := "#!/bin/sh\nprintf 'diagnostic-only\\n' >&2\nhead -c 300000 /dev/zero | tr '\\0' 'b'\nprintf '\\noversized-end\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &buckleySubagentRunner{command: script, workDir: root}
+	capture, err := runner.RunCaptured(context.Background(), subagent.Request{Task: "answer"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "incomplete") {
+		t.Fatalf("oversized stdout err=%v, want incomplete", err)
+	}
+	if capture.SpoolPath == "" {
+		t.Fatal("oversized stdout lost raw spool path")
+	}
+	t.Cleanup(func() { _ = os.Remove(capture.SpoolPath) })
+	if capture.Answer == nil || strings.Contains(*capture.Answer, "diagnostic-only") {
+		t.Fatalf("oversized answer leaked stderr or missing: %v", capture.Answer)
+	}
+	report, err := os.ReadFile(capture.SpoolPath)
+	if err != nil || len(report) <= subagentOutputPreviewLimit || !strings.Contains(string(report), "oversized-end") || !strings.Contains(string(report), "diagnostic-only") {
+		t.Fatalf("raw spool len=%d err=%v must retain stderr and full stdout", len(report), err)
+	}
+}
+
 func TestSubagentTool_SetDurabilityBuildsReplayableCoordinator(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "subagents.db")
 	evidenceStore, err := evidence.New(dbPath)

@@ -96,6 +96,8 @@ type SubAgent struct {
 	maxToolCalls         int
 	maxVerificationCalls int
 	maxCostUSD           float64
+	requestBudget        *agentloop.RequestBudget
+	tokenBudget          *agentloop.TokenBudget
 	omitRawResult        bool
 	adaptive             bool
 	explorationTimeout   time.Duration
@@ -151,6 +153,8 @@ type SubAgentConfig struct {
 	MaxToolCalls         int
 	MaxVerificationCalls int
 	MaxCostUSD           float64
+	RequestBudget        *agentloop.RequestBudget
+	TokenBudget          *agentloop.TokenBudget
 	Adaptive             bool
 	ExplorationTimeout   time.Duration
 	SynthesisLead        time.Duration
@@ -193,6 +197,7 @@ type SubAgentResult struct {
 	ToolCalls             []SubAgentToolCall
 	ExecutionEvidence     []model.CommandExecutionEvidence
 	ModelExecutions       []model.ExecutionIdentity
+	ModelRequests         int
 }
 
 // SubAgentToolCall records a tool invocation.
@@ -265,6 +270,8 @@ func NewSubAgent(cfg SubAgentConfig, deps SubAgentDeps) (*SubAgent, error) {
 		maxToolCalls:         cfg.MaxToolCalls,
 		maxVerificationCalls: cfg.MaxVerificationCalls,
 		maxCostUSD:           cfg.MaxCostUSD,
+		requestBudget:        cfg.RequestBudget,
+		tokenBudget:          cfg.TokenBudget,
 		omitRawResult:        cfg.OmitRawResult && deps.Scratchpad == nil,
 		adaptive:             cfg.Adaptive,
 		explorationTimeout:   cfg.ExplorationTimeout,
@@ -453,7 +460,7 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 		}
 		requestMessages := messages
 		synthesizing := false
-		if a.shouldSynthesize(ctx, iteration, maxIterations, start) || a.shouldSynthesizeForLatency(ctx, start, lastInspectionDuration) || a.toolBudgetExhausted(result) {
+		if a.shouldSynthesize(ctx, iteration, maxIterations, start) || a.shouldSynthesizeForLatency(ctx, start, lastInspectionDuration) || a.toolBudgetExhausted(result) || (a.requestBudget != nil && a.requestBudget.Remaining() == 1) || (len(req.Tools) > 0 && a.tokenBudget.ShouldSynthesize(req.MaxTokens)) {
 			req.Tools = nil
 			req.ToolChoice = "none"
 			requestMessages = finalSynthesisMessages(messages)
@@ -505,7 +512,7 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 			recordSubAgentModelResponse(result, resp)
 		}
 		if err != nil {
-			if providerID != "codex" && resp == nil {
+			if providerID != "codex" && resp == nil && (a.tokenBudget == nil || !model.IsRateLimitRejection(err)) {
 				result.Usage.UsageEvidenceMissing = true
 			}
 			return resp, err
@@ -583,6 +590,21 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 		CallModel:               callModel,
 		DispatchTools:           dispatchTools,
 		History:                 history,
+		RequestBudget:           a.requestBudget,
+		TokenBudget:             a.tokenBudget,
+	}
+	if a.tokenBudget != nil {
+		normalizer, ok := a.client.(interface {
+			NormalizeCostBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
+			NormalizeTokenBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
+		})
+		if !ok {
+			return result, fmt.Errorf("review token budget requires a model client that can enforce output limits")
+		}
+		ctrlCfg.NormalizeCostBoundedRequest = normalizer.NormalizeTokenBoundedRequest
+		if a.maxCostUSD > 0 {
+			ctrlCfg.NormalizeCostBoundedRequest = normalizer.NormalizeCostBoundedRequest
+		}
 	}
 	if a.maxCostUSD > 0 {
 		ctrlCfg.MaxCostUSD = a.maxCostUSD
@@ -611,6 +633,7 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 		}
 		if runResult != nil {
 			result.ModelExecutions = cloneSubAgentModelExecutions(runResult.ModelExecutions)
+			result.ModelRequests = runResult.ModelRequests
 		}
 		if err != nil {
 			if errors.Is(err, errSubAgentFinalToolRejectionTerminal) {

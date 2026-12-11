@@ -570,6 +570,11 @@ type ControllerConfig struct {
 	// ChatRequest field selected by applyRequestOutputAllowance; callers that
 	// route to an adapter with different semantics should supply this hook.
 	NormalizeCostBoundedRequest func(model.ChatRequest) (model.ChatRequest, error)
+	// TokenBudget can be shared by several transient controllers in one run.
+	TokenBudget *TokenBudget
+	// RequestBudget optionally shares one all-in model-request allowance
+	// across several transient controllers in one run. Nil is unlimited.
+	RequestBudget *RequestBudget
 	// MaxModelRequests is an explicit all-in request ceiling. Unlike the
 	// Governor's action-round fuse, it includes the reserved final synthesis.
 	// Zero leaves request count unbounded.
@@ -817,18 +822,14 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 		if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
-			reason := fmt.Sprintf("model requests reached the explicit %d-request child limit", c.cfg.MaxModelRequests)
-			result.FinishReason = FinishReasonLoopGuard
-			result.GuardDecision = Decision{Stop: true, Kind: "model_request_limit", Reason: reason}
-			result.Termination = Termination{Kind: "model_request_limit", Reason: reason}
-			c.recordDecision(ctx, "model_request_limit", reason)
-			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
+			return c.stopModelRequestLimit(ctx, result)
 		}
 
 		roundResult, contextWindow, roundErr := c.executeModelRound(ctx, result, result.Rounds)
 		var accountingErr error
 		if roundResult != nil && roundResult.response != nil {
 			accountingErr = c.addUsageCost(result, roundResult.response.Usage, roundResult.chargedCostUSD, roundResult.costRecorded, roundResult.pricingError)
+			accountingErr = errors.Join(accountingErr, roundResult.tokenBudgetErr)
 		}
 		providerPartial := roundResult != nil && roundResult.partial
 		providerError := ""
@@ -862,10 +863,10 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			return result, errors.Join(roundErr, accountingErr)
 		}
 		if providerPartial {
-			if roundResult.partialRetryable && ctx.Err() == nil && transportTerminalRetries < maxTransportRetries && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+			if roundResult.partialRetryable && !c.shouldKeepMeteredPartial(roundResult.response) && ctx.Err() == nil && transportTerminalRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 				transportTerminalRetries++
 				c.recordPartialResponseRetry(ctx, roundResult, transportTerminalRetries)
-				if waitErr := transportRetrySleep(ctx, transportTerminalRetries); waitErr == nil {
+				if waitErr := transportRetrySleep(ctx, transportTerminalRetries, nil); waitErr == nil {
 					continue
 				} else {
 					roundErr = errors.Join(roundErr, waitErr)
@@ -899,10 +900,10 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			// A transient failure (5xx, network, stream stall) that outlived
 			// the client's own retries gets the same backoff: no response was
 			// accepted, so asking again is safe.
-			if transientRoundError(roundErr) && !errors.Is(roundErr, context.DeadlineExceeded) && ctx.Err() == nil && transportTerminalRetries < maxTransportRetries && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+			if transientRoundError(roundErr) && !errors.Is(roundErr, context.DeadlineExceeded) && ctx.Err() == nil && transportTerminalRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 				transportTerminalRetries++
 				c.recordDecision(ctx, "transport_retry", roundErr.Error())
-				if waitErr := transportRetrySleep(ctx, transportTerminalRetries); waitErr != nil {
+				if waitErr := transportRetrySleep(ctx, transportTerminalRetries, roundErr); waitErr != nil {
 					return result, errors.Join(roundErr, waitErr)
 				}
 				continue
@@ -928,7 +929,10 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			// visible text, is retried at lower effort and asked to be
 			// concise before Buckley surrenders the reasoning it produced.
 			visible, _ := model.ExtractTextContent(choice.Message.Content)
-			if strings.TrimSpace(visible) == "" && len(choice.Message.ToolCalls) == 0 && responseThought(resp) && emptyTerminalRetries < maxEmptyTerminalRetries && ctx.Err() == nil && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+			if strings.TrimSpace(visible) == "" && len(choice.Message.ToolCalls) == 0 && responseThought(resp) && emptyTerminalRetries < maxEmptyTerminalRetries && ctx.Err() == nil {
+				if !c.hasModelRequestCapacity(result) {
+					return c.stopModelRequestLimit(ctx, result)
+				}
 				emptyTerminalRetries++
 				c.reasoningRelief = true
 				c.recordDecision(ctx, "truncated_terminal_retry", "model response was truncated at its output limit")
@@ -965,10 +969,10 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				// never fall through to that nudge: a model that never ran
 				// gets nothing to nudge.
 				if isTransportFailureCandidate(choice, resp) {
-					if transportTerminalRetries < maxTransportRetries {
+					if transportTerminalRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 						transportTerminalRetries++
 						c.recordDecision(ctx, "transport_retry", candidateErr.Error())
-						if waitErr := transportRetrySleep(ctx, transportTerminalRetries); waitErr != nil {
+						if waitErr := transportRetrySleep(ctx, transportTerminalRetries, nil); waitErr != nil {
 							result.FinishReason = FinishReasonInvalidCompletion
 							result.Termination = Termination{Kind: FinishReasonInvalidCompletion, Reason: candidateErr.Error()}
 							return result, waitErr
@@ -999,6 +1003,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 				// with empty content; without this, such a turn dies on its
 				// first round with no work done.
 				if emptyTerminalRetries < maxEmptyTerminalRetries {
+					if !c.hasModelRequestCapacity(result) {
+						return c.stopModelRequestLimit(ctx, result)
+					}
 					emptyTerminalRetries++
 					if responseThought(resp) {
 						c.reasoningRelief = true
@@ -1300,7 +1307,7 @@ func (c *Controller) completionRepairBudgetAvailable(result *Result) bool {
 	if c == nil {
 		return false
 	}
-	if c.cfg.MaxModelRequests > 0 && result != nil && result.ModelRequests >= c.cfg.MaxModelRequests {
+	if !c.hasModelRequestCapacity(result) {
 		return false
 	}
 	if c.cfg.MaxCostUSD > 0 && result != nil && result.CostUSD >= c.cfg.MaxCostUSD {
@@ -1397,6 +1404,9 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 	finalizationOrdinal := 0
 	transportRetries := 0
 	for attempt := 1; attempt <= maxFinalizationAttempts; attempt++ {
+		if c.cfg.RequestBudget != nil && c.cfg.RequestBudget.Remaining() <= 0 && attempt > 1 {
+			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (shared request budget exhausted before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
+		}
 		if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
 			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (request limit reached before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
 		}
@@ -1416,6 +1426,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 		var accountingErr error
 		if roundResult != nil && response != nil {
 			accountingErr = c.addUsageCost(result, response.Usage, roundResult.chargedCostUSD, roundResult.costRecorded, roundResult.pricingError)
+			accountingErr = errors.Join(accountingErr, roundResult.tokenBudgetErr)
 		}
 		providerPartial := roundResult != nil && roundResult.partial
 		providerError := ""
@@ -1423,7 +1434,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			providerError = strings.TrimSpace(roundResult.providerError)
 		}
 		if accountingErr != nil {
-			if providerPartial {
+			if providerPartial || (roundResult.tokenBudgetErr != nil && responseHasMaterial(response)) {
 				c.capturePartialResponse(result, response)
 				result.Termination.ProviderError = providerError
 			}
@@ -1435,10 +1446,10 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			return failed, incompleteErr
 		}
 		if providerPartial {
-			if roundResult.partialRetryable && ctx.Err() == nil && transportRetries < maxTransportRetries && (c.cfg.MaxModelRequests <= 0 || result.ModelRequests < c.cfg.MaxModelRequests) {
+			if roundResult.partialRetryable && !c.shouldKeepMeteredPartial(response) && ctx.Err() == nil && transportRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 				transportRetries++
 				c.recordPartialResponseRetry(ctx, roundResult, transportRetries)
-				if waitErr := transportRetrySleep(ctx, transportRetries); waitErr == nil {
+				if waitErr := transportRetrySleep(ctx, transportRetries, nil); waitErr == nil {
 					finalizationOrdinal++
 					attempt--
 					continue
@@ -1463,11 +1474,15 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			// quota, not an OpenRouter-side limit) must never abort
 			// finalization on its first occurrence: back off and retry
 			// instead of failing the turn.
-			if isSharedPoolRateLimitErr(roundErr) && transportRetries < maxTransportRetries {
+			if isSharedPoolRateLimitErr(roundErr) && !c.hasModelRequestCapacity(result) {
+				failed, incompleteErr := c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (request limit reached before a retry)", roundErr))
+				return failed, errors.Join(incompleteErr, roundErr)
+			}
+			if isSharedPoolRateLimitErr(roundErr) && transportRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 				lastFailureCause = roundErr
 				transportRetries++
 				c.recordDecision(ctx, "transport_retry", roundErr.Error())
-				if waitErr := transportRetrySleep(ctx, transportRetries); waitErr != nil {
+				if waitErr := transportRetrySleep(ctx, transportRetries, roundErr); waitErr != nil {
 					failed, incompleteErr := c.failFinalization(ctx, result, errors.Join(roundErr, waitErr))
 					return failed, errors.Join(incompleteErr, roundErr, waitErr)
 				}
@@ -1503,10 +1518,10 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 				// nudge.
 				if isTransportFailureCandidate(choice, response) {
 					lastFailureCause = malformedCause
-					if transportRetries < maxTransportRetries {
+					if transportRetries < maxTransportRetries && c.hasModelRequestCapacity(result) {
 						transportRetries++
 						c.recordDecision(ctx, "transport_retry", malformedCause.Error())
-						if waitErr := transportRetrySleep(ctx, transportRetries); waitErr != nil {
+						if waitErr := transportRetrySleep(ctx, transportRetries, nil); waitErr != nil {
 							failed, incompleteErr := c.failFinalization(ctx, result, errors.Join(malformedCause, waitErr))
 							return failed, errors.Join(incompleteErr, malformedCause, waitErr)
 						}
@@ -1515,6 +1530,9 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 						continue
 					}
 					c.recordDecision(ctx, "transport_retry_exhausted", malformedCause.Error())
+					if !c.hasModelRequestCapacity(result) {
+						return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (request limit reached before a retry)", malformedCause))
+					}
 					return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w", malformedCause))
 				}
 			} else {
@@ -1540,7 +1558,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 		}
 		correctionCause = malformedCause
 		lastFailureCause = malformedCause
-		if attempt < maxFinalizationAttempts {
+		if attempt < maxFinalizationAttempts && c.hasModelRequestCapacity(result) {
 			c.recordDecision(ctx, "finalization_retry", malformedCause.Error())
 			finalizationOrdinal++
 			continue
@@ -1612,8 +1630,23 @@ const (
 // elapses, or ctx is canceled first. It is a package variable so tests can
 // replace it and avoid sleeping in real time; production leaves it as the
 // exponential-backoff-with-jitter implementation below.
-var transportRetrySleep = func(ctx context.Context, attempt int) error {
+func transportRetryDelay(attempt int, err error) time.Duration {
 	delay := transportRetryBackoff(attempt)
+	var apiErr *model.APIError
+	if errors.As(err, &apiErr) && apiErr.RetryAfter > 0 {
+		hint := apiErr.RetryAfter
+		if hint > delay {
+			delay = hint
+		}
+	}
+	return delay
+}
+
+var transportRetrySleep = func(ctx context.Context, attempt int, err error) error {
+	delay := transportRetryDelay(attempt, err)
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < delay {
+		return context.DeadlineExceeded
+	}
 	if delay <= 0 {
 		return ctx.Err()
 	}
@@ -1907,6 +1940,28 @@ func preserveReasoningTrace(result *Result, msg model.Message) bool {
 
 const reasoningTraceNotice = "The model stopped before giving a final answer. Its reasoning so far:\n\n"
 
+func (c *Controller) stopModelRequestLimit(ctx context.Context, result *Result) (*Result, error) {
+	reason := "shared model request budget exhausted"
+	if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
+		reason = fmt.Sprintf("model requests reached the explicit %d-request child limit", c.cfg.MaxModelRequests)
+	}
+	result.FinishReason = FinishReasonLoopGuard
+	result.GuardDecision = Decision{Stop: true, Kind: "model_request_limit", Reason: reason}
+	result.Termination = Termination{Kind: "model_request_limit", Reason: reason}
+	c.recordDecision(ctx, "model_request_limit", reason)
+	return c.finalizeStoppedTurn(ctx, result, result.Rounds)
+}
+
+func (c *Controller) hasModelRequestCapacity(result *Result) bool {
+	if c.cfg.MaxModelRequests > 0 && result != nil && result.ModelRequests >= c.cfg.MaxModelRequests {
+		return false
+	}
+	if c.cfg.RequestBudget != nil && c.cfg.RequestBudget.Remaining() <= 0 {
+		return false
+	}
+	return true
+}
+
 // responseHasMaterial reports whether a response carries text or reasoning
 // worth showing; unexecuted tool calls are not an answer.
 func responseHasMaterial(response *model.ChatResponse) bool {
@@ -2036,6 +2091,7 @@ type modelRoundResult struct {
 	chargedCostUSD    float64
 	costRecorded      bool
 	pricingError      string
+	tokenBudgetErr    error
 	partial           bool
 	partialRetryable  bool
 	providerError     string
@@ -2706,8 +2762,26 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 		c.failStep(ctx, step, err)
 		return nil, err
 	}
+	req, tokenReservation, err := c.reserveRequestTokens(req)
+	if err != nil {
+		c.failStep(ctx, step, err)
+		return nil, err
+	}
+	if c.cfg.RequestBudget != nil && req.RetryMode == model.RequestRetryDefault {
+		req.RetryMode = model.RequestRetryAccounted
+	}
+	if c.cfg.RequestBudget != nil && !c.cfg.RequestBudget.acquire() {
+		c.cfg.TokenBudget.release(tokenReservation)
+		err := &costCeilingError{reason: "review model request budget exhausted"}
+		c.failStep(ctx, step, err)
+		return nil, err
+	}
 	requestEvidenceID, _, err := c.recordJSONEvidence(ctx, evidence.KindModelRequest, req, stepID, map[string]any{"round": round})
 	if err != nil {
+		if c.cfg.RequestBudget != nil {
+			c.cfg.RequestBudget.release()
+		}
+		c.cfg.TokenBudget.release(tokenReservation)
 		c.failStep(ctx, step, err)
 		return nil, err
 	}
@@ -2723,10 +2797,24 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 			planned["synthesis_reserve_usd"] = synthesisReserve
 		}
 	}
+	c.recordEvent(ctx, runledger.EventModelRequestPlanned, planned)
+	if err := c.markStepDispatched(ctx, step); err != nil {
+		c.cfg.RequestBudget.release()
+		c.cfg.TokenBudget.release(tokenReservation)
+		return nil, err
+	}
 	if result != nil {
 		result.ModelRequests++
 	}
 	roundResult, err := c.callAndRecordModelStep(ctx, req, reservation, step, inputDigest, planned, round, stepKind, useContinuation)
+	if c.cfg.TokenBudget != nil {
+		switch {
+		case roundResult != nil && roundResult.response != nil:
+			roundResult.tokenBudgetErr = c.cfg.TokenBudget.settle(tokenReservation, roundResult.response.Usage)
+		case model.IsRateLimitRejection(err):
+			c.cfg.TokenBudget.release(tokenReservation)
+		}
+	}
 	appendModelExecutionIdentity(result, roundResult)
 	return roundResult, err
 }
@@ -2961,11 +3049,7 @@ func (c *Controller) replayModelStep(ctx context.Context, stepID string, step ru
 }
 
 func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatRequest, reservation modelCostReservation, step runledger.ExecutionStep, inputDigest string, planned map[string]any, round int, stepKind string, useContinuation bool) (*modelRoundResult, error) {
-	c.recordEvent(ctx, runledger.EventModelRequestPlanned, planned)
 	c.recordEvent(ctx, runledger.EventModelRequestStarted, planned)
-	if err := c.markStepDispatched(ctx, step); err != nil {
-		return nil, err
-	}
 	var response *model.ChatResponse
 	var callErr error
 	responseToolsOffered := requestOffersTools(req)

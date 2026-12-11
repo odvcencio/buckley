@@ -249,7 +249,7 @@ func formatStatus(status string) string {
 func filterIssuesBySeverity(issues []Issue, severity string) []Issue {
 	var filtered []Issue
 	for _, issue := range issues {
-		if strings.ToLower(issue.Severity) == strings.ToLower(severity) {
+		if strings.EqualFold(issue.Severity, severity) {
 			filtered = append(filtered, issue)
 		}
 	}

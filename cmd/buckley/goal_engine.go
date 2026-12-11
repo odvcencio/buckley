@@ -336,6 +336,7 @@ func (e *goalTurnEngine) RunTurn(ctx context.Context, task goalloop.TaskContext)
 
 	outcome := goalloop.TurnOutcome{
 		Rounds:              result.Rounds,
+		ModelRequests:       &result.ModelRequests,
 		ToolCalls:           result.ToolCalls,
 		PromptTokens:        result.Usage.PromptTokens,
 		CompletionTokens:    result.Usage.CompletionTokens,

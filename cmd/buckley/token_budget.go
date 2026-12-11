@@ -3,9 +3,11 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/model"
 )
@@ -88,16 +90,38 @@ func applyOneShotTokenBudget(limits acpLoopLimits, cfg *config.Config, caps oneS
 	return limits, nil
 }
 
-// withReviewTokenBudgets converts the review token allowances for modelID and
-// returns the policy to apply overrides to, plus the explicit dollar cap those
-// overrides carry. A config allowance becomes the base cap (the smaller of it
-// and per_review_budget_usd) that size scaling may raise; a flag allowance is
-// an explicit choice, combined with --budget by taking the smaller amount.
+// withReviewTokenBudgets meters free OpenRouter reviews directly and converts
+// paid models' allowances to a dollar cap. A priced config allowance becomes
+// the base cap that size scaling may raise. A priced flag allowance and
+// --budget combine by taking the smaller amount.
 // Allowances that --budget, --budget-tokens or --no-budget replace are not
 // priced. The model is the one chosen at start-up: an adaptive codex route may
 // change models later, and the cap does not follow it.
 func withReviewTokenBudgets(policy automatedReviewOptions, pricer modelPricer, modelID string, configTokens config.TokenBudget, flagTokens config.TokenBudget, flagUSD float64, noBudget bool, w io.Writer) (automatedReviewOptions, float64, error) {
 	const hint = "use --budget <usd> for a dollar cap or --no-budget to run uncapped"
+	activeTokens := flagTokens
+	if activeTokens.IsZero() && flagUSD == 0 && !noBudget {
+		activeTokens = configTokens
+	}
+	// Only the native OpenRouter route can enforce a token allowance without
+	// sending the request through the existing dollar-priced admission path.
+	isFreeRoute := strings.HasSuffix(modelID, ":free")
+	if manager, ok := pricer.(*model.Manager); ok {
+		isFreeRoute = isFreeRoute && manager.ProviderIDForModel(modelID) == "openrouter"
+	}
+	if !activeTokens.IsZero() && isFreeRoute && pricer != nil {
+		prices, err := pricer.GetPricing(modelID)
+		if err == nil && prices != nil && prices.Prompt == 0 && prices.Completion == 0 {
+			if activeTokens.Input < 1 || activeTokens.Output < 1 ||
+				activeTokens.Input >= float64(math.MaxInt) || activeTokens.Output >= float64(math.MaxInt) {
+				return policy, 0, fmt.Errorf("review token budget must allow at least one token per dimension and fit in an integer")
+			}
+			input, output := int(activeTokens.Input), int(activeTokens.Output)
+			policy.tokenBudget = agentloop.NewTokenBudget(input, output)
+			fmt.Fprintf(w, "budget: %s input + %s output tokens (%s)\n", groupDigits(float64(input)), groupDigits(float64(output)), modelID)
+			return policy, flagUSD, nil
+		}
+	}
 	explicitUSD := flagUSD
 	if !flagTokens.IsZero() {
 		usd, pricing, err := tokenBudgetUSD(pricer, modelID, flagTokens, hint)

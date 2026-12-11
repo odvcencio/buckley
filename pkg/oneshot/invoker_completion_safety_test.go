@@ -179,6 +179,29 @@ func TestInvokeStreamRejectsTruncatedFinishAndQueuedError(t *testing.T) {
 	}
 }
 
+func TestInvokeStreamInBandErrorReturnsPartialWithoutTool(t *testing.T) {
+	chunks := make(chan model.StreamChunk, 3)
+	chunks <- model.StreamChunk{ID: "resp-stream", Model: "test-model", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: "partial text"}}}}
+	chunks <- model.StreamChunk{ID: "resp-stream", Model: "test-model", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: " more"}}}, Error: &model.ErrorDetail{Message: "  in-band boom  ", Metadata: []byte(`{"secret":"leak"}`)}}
+	chunks <- model.StreamChunk{ID: "resp-stream", Model: "test-model", Usage: &model.Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}}
+	close(chunks)
+	var streamed strings.Builder
+	invoker := NewInvoker(InvokerConfig{Client: completionSafetyStreamClient{chunks: chunks}, Model: "test-model"})
+	result, trace, err := invoker.InvokeStream(context.Background(), "system", "user", completionSafetyTool(), nil, func(_, content string) { streamed.WriteString(content) })
+	if err == nil || !strings.Contains(err.Error(), "in-band boom") || strings.Contains(err.Error(), "leak") {
+		t.Fatalf("InvokeStream error = %v, want trimmed in-band error without metadata", err)
+	}
+	if streamed.String() != "partial text more" {
+		t.Fatalf("streamed = %q, want exact partial text", streamed.String())
+	}
+	if result == nil || result.TextContent != "partial text more" || result.ToolCall != nil {
+		t.Fatalf("result = %+v, want retained partial text and no actionable tool", result)
+	}
+	if trace == nil || trace.Tokens.Input != 3 || trace.Tokens.Output != 4 {
+		t.Fatalf("trace = %+v, want retained usage", trace)
+	}
+}
+
 func TestInvokeStreamRejectsTruncatedFinishWithoutTransportError(t *testing.T) {
 	for _, reason := range []string{"length", "max_tokens", "max_output_tokens"} {
 		t.Run(reason, func(t *testing.T) {

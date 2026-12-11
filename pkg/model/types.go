@@ -3,6 +3,7 @@ package model
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -754,7 +755,15 @@ func estimateRequestTokensByMarshal(req ChatRequest) RequestTokenEstimate {
 // runes '<', '>', and '&'.
 func jsonStringBytes(s string) int {
 	n := len(s) + 2 // opening and closing quotes
-	for i := 0; i < len(s); i++ {
+	// Eight table lookups per iteration break the serial dependency chain on
+	// n; the combined growth fits uint8 because each byte grows by at most 5.
+	for i := 0; i+8 <= len(s); i += 8 {
+		n += int(jsonEscapeGrowth[s[i]] + jsonEscapeGrowth[s[i+1]] +
+			jsonEscapeGrowth[s[i+2]] + jsonEscapeGrowth[s[i+3]] +
+			jsonEscapeGrowth[s[i+4]] + jsonEscapeGrowth[s[i+5]] +
+			jsonEscapeGrowth[s[i+6]] + jsonEscapeGrowth[s[i+7]])
+	}
+	for i := len(s) &^ 7; i < len(s); i++ {
 		n += int(jsonEscapeGrowth[s[i]])
 	}
 	return n
@@ -1804,4 +1813,11 @@ func openRouterPolicyBlocked(e *APIError) bool {
 // IsRateLimitError returns true if this is a rate limit error
 func (e *APIError) IsRateLimitError() bool {
 	return e.StatusCode == 429
+}
+
+// IsRateLimitRejection recognizes a provider's explicit 429 rejection even
+// when the transport wraps it with retry details.
+func IsRateLimitRejection(err error) bool {
+	var rejected *APIError
+	return errors.As(err, &rejected) && rejected.IsRateLimitError()
 }

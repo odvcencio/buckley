@@ -39,6 +39,53 @@ func newAgentRunnerTestManager(t *testing.T, server *httptest.Server) *model.Man
 	return mgr
 }
 
+func TestAgentRunnerRunWithAuditPreservesResultErrorAndAudit(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		finish  string
+		content string
+		wantErr bool
+	}{
+		{name: "incomplete length", finish: "length", content: "public partial draft", wantErr: true},
+		{name: "complete stop", finish: "stop", content: "agent answer", wantErr: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"id":"chatcmpl-audit","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":%q}],"usage":{"prompt_tokens":13,"completion_tokens":17,"total_tokens":30}}`, tt.content, tt.finish)
+			}))
+			defer server.Close()
+			runner := NewAgentRunner(AgentRunnerConfig{Models: newAgentRunnerTestManager(t, server), Registry: tool.NewEmptyRegistry(), ModelID: "gpt-4o"})
+			audit := &transparency.ContextAudit{}
+			result, err := runner.RunWithAudit(context.Background(), "system", "task", nil, audit)
+			if tt.wantErr && err == nil {
+				t.Fatal("RunWithAudit error = nil, want incomplete error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("RunWithAudit: %v", err)
+			}
+			if result == nil {
+				t.Fatal("RunWithAudit result = nil")
+			}
+			if result.Incomplete != tt.wantErr {
+				t.Fatalf("Incomplete = %v, want %v", result.Incomplete, tt.wantErr)
+			}
+			if result.FinishReason != tt.finish {
+				t.Fatalf("FinishReason = %q, want %q", result.FinishReason, tt.finish)
+			}
+			if !strings.Contains(result.Response, tt.content) {
+				t.Fatalf("Response = %q, want public content %q", result.Response, tt.content)
+			}
+			if result.TokensUsed != 30 || result.InputTokens != 13 || result.OutputTokens != 17 {
+				t.Fatalf("tokens = %d/%d/%d, want 30/13/17", result.TokensUsed, result.InputTokens, result.OutputTokens)
+			}
+			if result.Trace == nil || result.Trace.Context != audit {
+				t.Fatalf("Trace.Context = %v, want supplied audit identity %p", result.Trace, audit)
+			}
+		})
+	}
+}
+
 func TestNativeCodexReviewRunsWithoutCatalogPricing(t *testing.T) {
 	if got := effectiveAgentMaxCostUSD("codex", 0.15); got != 0 {
 		t.Fatalf("Codex cost budget = %v, want zero", got)

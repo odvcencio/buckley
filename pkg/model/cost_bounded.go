@@ -12,12 +12,23 @@ import (
 // allowance into the single wire field understood by the selected provider.
 // It fails closed when Buckley cannot prove how the provider enforces the cap.
 func (m *Manager) NormalizeCostBoundedRequest(req ChatRequest) (ChatRequest, error) {
+	return m.normalizeBoundedRequest(req, true)
+}
+
+// NormalizeTokenBoundedRequest enforces the same wire output cap while
+// leaving prompt caching enabled. Cached and uncached input count equally
+// against a token allowance.
+func (m *Manager) NormalizeTokenBoundedRequest(req ChatRequest) (ChatRequest, error) {
+	return m.normalizeBoundedRequest(req, false)
+}
+
+func (m *Manager) normalizeBoundedRequest(req ChatRequest, priceCache bool) (ChatRequest, error) {
 	selectedModel, providerID, err := m.costBoundedRoute(req.Model)
 	if err != nil {
 		return req, err
 	}
 	req.Model = selectedModel
-	if source, active := m.costBoundedPromptCacheSource(req, providerID); active {
+	if source, active := m.costBoundedPromptCacheSource(req, providerID); priceCache && active {
 		if err := m.costBoundedCachePricing(selectedModel, providerID); err != nil {
 			// Without cache prices a cache write cannot be bounded, so the
 			// capped request runs uncached rather than not at all.

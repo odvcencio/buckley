@@ -368,14 +368,30 @@ func salvageIncompleteReview(outputFile string, reviewErr error, result *reviewC
 	if result == nil || !result.incomplete || strings.TrimSpace(result.reviewText) == "" {
 		return reviewCommandFailure(reviewErr, result)
 	}
-	if err := writeReviewOutput(outputFile, result.reviewText); err != nil {
-		return fmt.Errorf("%w; also failed to write salvaged review: %v", reviewErr, err)
-	}
 	reason := strings.TrimSpace(result.incompleteWhy)
 	if reason == "" && reviewErr != nil {
 		reason = reviewErr.Error()
 	}
 	kind, code := classifyReviewStop(reason)
+	writeErr := writeReviewOutput(outputFile, result.reviewText)
+	if writeErr != nil {
+		if _, stdoutErr := fmt.Fprintln(os.Stdout, result.reviewText); stdoutErr != nil {
+			if outputFile != "" {
+				return withExitCode(
+					fmt.Errorf("%w; also failed to write salvaged review to %s: %w; also failed to write salvaged review to standard output: %w (stop reason: %s, exit %d)", reviewErr, outputFile, writeErr, stdoutErr, kind, code),
+					code,
+				)
+			}
+			return fmt.Errorf("%w; also failed to write salvaged review: %w; also failed to write salvaged review to standard output: %w", reviewErr, writeErr, stdoutErr)
+		}
+		if outputFile != "" {
+			return withExitCode(
+				fmt.Errorf("%w; also failed to write salvaged review to %s: %w; incomplete review salvaged to standard output (stop reason: %s, exit %d)", reviewErr, outputFile, writeErr, kind, code),
+				code,
+			)
+		}
+		return fmt.Errorf("%w; also failed to write salvaged review: %w; incomplete review salvaged to standard output (stop reason: %s, exit %d)", reviewErr, writeErr, kind, code)
+	}
 	return withExitCode(
 		fmt.Errorf("%w; incomplete review salvaged%s (stop reason: %s, exit %d)", reviewErr, reviewSalvageDestination(outputFile), kind, code),
 		code,
@@ -1105,6 +1121,9 @@ func appendReviewAttemptDiagnostics(review string, trace *transparency.Trace) st
 			attemptTrace.Tokens.Output,
 			attemptTrace.Duration.Round(time.Millisecond),
 		)
+		if attemptTrace.ModelRequests > 0 {
+			fmt.Fprintf(&b, "- Model requests: %d\n", attemptTrace.ModelRequests)
+		}
 		if request := attemptTrace.Request; request != nil {
 			fmt.Fprintf(&b, "- Request limits: %d completion tokens", request.MaxTokens)
 			if request.ReasoningMaxTokens > 0 {
@@ -1112,11 +1131,13 @@ func appendReviewAttemptDiagnostics(review string, trace *transparency.Trace) st
 			}
 			b.WriteString("\n")
 		}
-		if content := strings.TrimSpace(attemptTrace.Content); content != "" && strings.Contains(review, content) {
+		content := strings.TrimSpace(attemptTrace.Content)
+		quoted := "> " + strings.ReplaceAll(content, "\n", "\n> ")
+		if content != "" && (strings.Contains(review, content) || strings.Contains(review, quoted)) {
 			b.WriteString("\nResponse is preserved above.\n")
-		} else if excerpt := reviewAttemptExcerpt(attemptTrace.Content, 4000); excerpt != "" {
-			b.WriteString("\nResponse excerpt:\n\n> ")
-			b.WriteString(strings.ReplaceAll(excerpt, "\n", "\n> "))
+		} else if content != "" {
+			b.WriteString("\nPreserved response:\n\n")
+			b.WriteString(quoted)
 			b.WriteString("\n")
 		}
 	}
@@ -1190,6 +1211,9 @@ func printReviewAttemptCounts(result *reviewCommandResult) {
 		result.criticAttempts,
 		result.attempts,
 	)
+	if result.trace != nil && result.trace.ModelRequests > 0 {
+		termOut.Dim("Model requests: %d", result.trace.ModelRequests)
+	}
 	for _, line := range reviewValidationRepairLines(result.trace) {
 		termOut.Dim("Review repair: %s", line)
 	}

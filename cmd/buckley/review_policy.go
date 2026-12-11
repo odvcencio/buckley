@@ -251,6 +251,9 @@ func (opts automatedReviewOptions) withExecutionPlan(plan reviewExecutionPlan) a
 	if plan.maxOutputTokens > 0 {
 		opts.maxOutputTokens = plan.maxOutputTokens
 	}
+	if opts.outputTokenLimit > 0 && (opts.maxOutputTokens <= 0 || opts.maxOutputTokens > opts.outputTokenLimit) {
+		opts.maxOutputTokens = opts.outputTokenLimit
+	}
 	opts.maxVerificationCalls = plan.maxVerificationCalls
 	opts.reasoningMaxTokens = plan.reasoningMaxTokens
 	opts.verificationTimeout = plan.verificationTimeout

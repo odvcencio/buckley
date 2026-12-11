@@ -48,3 +48,31 @@ func TestJSONStringBytes_PreservesNonASCIIApproximation(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONStringBytes_MultiByteBlocksMatchBytewiseReference(t *testing.T) {
+	pattern := []byte{0, '"', '\\', '<', '>', '&', '\n', '\t', '\r', 0x1f, 'a', 0x80, 0xff, 0xc3, 0xa9}
+	referenceGrowth := func(b byte) int {
+		switch b {
+		case '"', '\\', '\b', '\t', '\n', '\f', '\r':
+			return 1
+		case '<', '>', '&':
+			return 5
+		default:
+			if b < 0x20 {
+				return 5
+			}
+			return 0
+		}
+	}
+	for length := 0; length <= 65; length++ {
+		input := make([]byte, length)
+		want := length + 2
+		for i := range input {
+			input[i] = pattern[i%len(pattern)]
+			want += referenceGrowth(input[i])
+		}
+		if got := jsonStringBytes(string(input)); got != want {
+			t.Fatalf("length %d: got %d want %d", length, got, want)
+		}
+	}
+}

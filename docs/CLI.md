@@ -1010,11 +1010,12 @@ project/worktree reviews. The map is a navigable table of contents:
 it includes repository metrics, complexity hotspots, major call sites, and
 direct caller/callee edges for important flows, along with call-graph and parse
 health. The model must expand that map into a coverage ledger for every
-tracked source, test, configuration, and documentation area. Long files are
-read in explicit pages, so a large file is not silently discarded. A report is
-emitted only when it declares `COMPLETE` coverage; a timed-out or incomplete
-pass is discarded rather than presented as a caveated review. Project reviews default to a 20-minute wall-clock window; use
-`--timeout 45m` (or another explicit duration) for a larger repository. The
+tracked source, test, configuration, and documentation area. The model reads long files
+in explicit pages. A report requires `COMPLETE` coverage. The CLI
+writes usable unfinished text to stdout or to `--output`. It adds an
+incomplete banner and exits nonzero. Partial text cannot authorize a
+merge. Project reviews default to a 20-minute wall-clock window. Use
+`--timeout 45m` for a larger repository. The
 snapshot boundary excludes ignored paths, agent instructions, secret-like
 paths/content, symlinks, binary/control content, and oversized files; excluded
 paths are listed in the review rather than silently treated as inspected.
@@ -1066,7 +1067,7 @@ failing, no tokens spent). See `docs/CONFIGURATION.md`, "Verification evidence".
 A review that ends early prints `Stop reason: <kind>` and `Cause: <detail>` in its
 "Incomplete review" banner and exits with a status for that kind: 10 budget
 (the cause shows spent and limit), 11 timeout, 12 turn limit, 13 tool-call
-limit, 14 provider error, 15 validation failure, 1 unclassified. The salvaged
+limit, 14 provider error, 15 validation failure, 18 output limit, 1 unclassified. The salvaged
 text is not a merge verdict. With `--run-verification`, `--evidence-timeout <duration>` caps the host
 verification that runs before the model (default: half of the time left; the
 model keeps at least a quarter). See `docs/CONFIGURATION.md` for
@@ -1080,9 +1081,18 @@ sets `per_review_budget_usd`, use `--no-budget` for a completion-first review.
 Reviews also have no default per-review tool-call cap. Use
 `--max-tool-calls <N>` when experimenting with an expensive model and you want
 an explicit inspection/verification ceiling. The monetary and tool-call caps
-are independent. Project reviews also have no hard model-turn or exploration
-ceiling by default; the ordinary outer timeout, synthesis reserve, verification,
-and governor safety controls still apply.
+are independent. `buckley buckbot pr --max-output-tokens <N>` caps completion
+tokens in each model request, including reasoning, across shards and repairs.
+`buckley buckbot pr --max-model-requests <N>` caps the total logical controller model
+dispatches across all shards and phases (including exploration, synthesis, and verification).
+On free OpenRouter routes, `buckley buckbot pr --budget-tokens 40k:8k` sets separate per-run input and
+completion allowances for the entire review, shared by shards, retries, and
+the approval critic. Buckbot reserves a conservative input bound before each
+call and settles it against provider usage when available. If a tool result
+would crowd out the next call, Buckbot sends a shorter view and retains the
+original execution evidence. Paid routes price
+the allowance into a dollar cap. The ordinary timeout, synthesis reserve,
+verification, and governor safety controls still apply.
 
 Child runs use an explicit execution contract. `step_cap`, `max_tool_calls`,
 `max_model_requests`, `max_elapsed_seconds`, `max_cost_usd`, and
@@ -1411,6 +1421,52 @@ buckley agent info [--project|path]
 buckley agent subagents [--project|path]
 buckley agent run [--project|--dry-run|--no-tools] [--effort <level>] <subagent>
 ```
+
+#### `agent swarm`
+
+Run a portable swarm request (one JSON object, max 256 KiB) without a parent model call. Per-worker fields supported by the swarm core (`spawn_subagent` with `"action":"swarm"`) are passed unchanged and validated by the core.
+
+```bash
+cat <<'JSON' | buckley agent swarm --file -
+{
+  "workers": [
+    {
+      "model": "openrouter/meta/muse-ember-1.1:free",
+      "initial_task": "A client waits for the first chunk from an HTTP stream and times out after 2 seconds near startup under load. Chunk reads then succeed once data starts arriving. Identify the likely cause and a production fix.",
+      "allowed_tools": [],
+      "effort": "minimal",
+      "max_model_requests": 1
+    },
+    {
+      "model": "openrouter/meta/muse-ember-1.1:free",
+      "initial_task": "A worker rearms a 10 second timer after handling a message and then fires immediately on an old deadline. Identify the likely cause and a production fix.",
+      "allowed_tools": [],
+      "effort": "minimal",
+      "max_model_requests": 1
+    }
+  ],
+  "timeout_seconds": 120
+}
+JSON
+```
+
+Some hosts expose `spawn_subagent`. The model can call it with
+action `swarm` and a timeout. The CLI accepts 1 to 4 workers. It
+returns workers in request order. It rejects duplicate keys. It
+rejects a null `allowed_tools` value. An omitted `allowed_tools`
+value leaves normal child permissions in place. An empty list
+disables tools.
+
+Use `--file PATH` to read a request from a file. Use `--file -` to
+read from stdin. The CLI reads from stdin by default.
+
+On partial group failure, read the JSON on stdout. Each entry under
+`data.workers[]` holds its answer in `answer`. The summary stays
+bounded. Worker records list `evidence_refs` for combined stdout
+and stderr. Capture defaults to a 32 MiB limit. The CLI exits
+nonzero and writes a diagnostic to stderr. A child with stdout over
+256 KiB counts as incomplete. External swarm runs stay durable in
+Buckley stores under a unique parent session.
 
 ### acp
 

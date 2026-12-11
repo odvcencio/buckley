@@ -10,7 +10,6 @@ DRIVER_BIN="${SCRIPT_DIR}/.bin/agent-test-driver"
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
@@ -74,7 +73,6 @@ if [[ -n "$LIST" ]]; then
     echo -e "${BLUE}Available scenarios:${NC}"
     for f in "${SCRIPT_DIR}"/scenarios/*.json; do
         if [[ -f "$f" ]]; then
-            name=$(basename "$f" .json)
             desc=$(jq -r '.description // "No description"' "$f" 2>/dev/null || echo "No description")
             echo "  ${GREEN}$(basename "$f")${NC}"
             echo "    $desc"
@@ -84,10 +82,21 @@ if [[ -n "$LIST" ]]; then
 fi
 
 # Build driver if needed
-if [[ ! -f "$DRIVER_BIN" ]] || [[ "${SCRIPT_DIR}"/*.go -nt "$DRIVER_BIN" ]]; then
+NEED_BUILD=0
+if [[ ! -f "$DRIVER_BIN" || ! -x "$DRIVER_BIN" ]]; then
+    NEED_BUILD=1
+else
+    for src in "${SCRIPT_DIR}"/*.go "${SCRIPT_DIR}/go.mod"; do
+        if [[ -f "$src" && "$src" -nt "$DRIVER_BIN" ]]; then
+            NEED_BUILD=1
+            break
+        fi
+    done
+fi
+if [[ "$NEED_BUILD" -eq 1 ]]; then
     echo -e "${BLUE}Building agent test driver...${NC}"
     mkdir -p "$(dirname "$DRIVER_BIN")"
-    go build -o "$DRIVER_BIN" "${SCRIPT_DIR}"/*.go
+    (cd "$SCRIPT_DIR" && go build -o "$DRIVER_BIN" .)
     echo -e "${GREEN}✓ Driver built${NC}"
 fi
 
@@ -112,10 +121,10 @@ if [[ -n "$SCENARIO" ]]; then
                 
                 if "$DRIVER_BIN" --socket "$SOCKET" --scenario "$f" $VERBOSE; then
                     echo -e "${GREEN}✓ PASSED${NC}"
-                    ((passed++))
+                    passed=$((passed + 1))
                 else
                     echo -e "${RED}✗ FAILED${NC}"
-                    ((failed++))
+                    failed=$((failed + 1))
                 fi
             fi
         done

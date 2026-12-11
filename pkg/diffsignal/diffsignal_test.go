@@ -816,6 +816,24 @@ func TestPrioritizeShards_FullCoverageInvariant(t *testing.T) {
 	}
 }
 
+func TestPrioritizeShardsByCount_UsesExactCountAndKeepsEveryFile(t *testing.T) {
+	paths := []string{"a/first.go", "b/second.go", "c/third.go"}
+	var diff strings.Builder
+	for _, path := range paths {
+		diff.WriteString(sourceFileDiff(path, "distinct-content"))
+	}
+	for _, count := range []int{1, 2, 5} {
+		result := PrioritizeShardsByCount(diff.String(), count)
+		if len(result.Shards) != min(count, len(paths)) {
+			t.Fatalf("requested %d shards, got %d", count, len(result.Shards))
+		}
+		got, dupes := shardFileSet(result)
+		if dupes != 0 || strings.Join(got, ",") != strings.Join(paths, ",") {
+			t.Fatalf("requested %d shards: got paths %v and %d duplicates", count, got, dupes)
+		}
+	}
+}
+
 func TestEffectiveShardBudget(t *testing.T) {
 	tests := []struct {
 		name            string

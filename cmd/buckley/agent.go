@@ -27,7 +27,7 @@ import (
 
 func runAgentCommand(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|run> [args...]")
+		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|swarm|run> [args...]")
 	}
 	switch args[0] {
 	case "init":
@@ -42,10 +42,12 @@ func runAgentCommand(args []string) error {
 		return runAgentInfo(args[1:])
 	case "subagent", "subagents":
 		return runAgentSubagentsCommand(args[1:])
+	case "swarm":
+		return runAgentSwarm(args[1:])
 	case "run", "invoke":
 		return runAgentRun(args[1:])
 	default:
-		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, or run)", args[0])
+		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, swarm, or run)", args[0])
 	}
 }
 

@@ -192,12 +192,26 @@ func (g *DelegationGuard) ConfigureCommand(cmd *exec.Cmd) {
 
 // CheckAndRecord performs the full delegation check and records it if allowed
 func (g *DelegationGuard) CheckAndRecord(toolName string) error {
-	return g.CheckAndRecordWithOptions(toolName, DelegationCheckOptions{})
+	return g.CheckAndRecordBatch(toolName, 1, DelegationCheckOptions{})
+}
+
+// CheckAndRecordBatch admits a batch under one lock, consuming count
+// rolling-window slots and applying the same-tool cooldown once to the batch.
+// Depth and rate limits are enforced exactly as for single delegations.
+func (g *DelegationGuard) CheckAndRecordBatch(toolName string, count int, opts DelegationCheckOptions) error {
+	if count <= 0 {
+		count = 1
+	}
+	return g.checkAndRecord(toolName, count, opts)
 }
 
 // CheckAndRecordWithOptions performs the delegation checks and records every
 // admitted use. A trusted human action may skip only the same-tool cooldown.
 func (g *DelegationGuard) CheckAndRecordWithOptions(toolName string, opts DelegationCheckOptions) error {
+	return g.CheckAndRecordBatch(toolName, 1, opts)
+}
+
+func (g *DelegationGuard) checkAndRecord(toolName string, count int, opts DelegationCheckOptions) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -219,7 +233,7 @@ func (g *DelegationGuard) CheckAndRecordWithOptions(toolName string, opts Delega
 	}
 	g.delegationTimes = validTimes
 
-	if len(g.delegationTimes) >= MaxDelegationsPerWindow {
+	if len(g.delegationTimes)+count > MaxDelegationsPerWindow {
 		return fmt.Errorf("delegation rate limit exceeded (%d delegations in %v). "+
 			"Wait before delegating again to prevent resource exhaustion",
 			MaxDelegationsPerWindow, DelegationRateWindow)
@@ -235,7 +249,9 @@ func (g *DelegationGuard) CheckAndRecordWithOptions(toolName string, opts Delega
 		}
 	}
 
-	g.delegationTimes = append(g.delegationTimes, now)
+	for i := 0; i < count; i++ {
+		g.delegationTimes = append(g.delegationTimes, now)
+	}
 	g.lastDelegation[toolName] = now
 	return nil
 }

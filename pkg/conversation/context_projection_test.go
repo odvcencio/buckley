@@ -149,6 +149,39 @@ func TestProjectModelMessagesForRequestPinned_RepresentedPrefixPassesThroughUnto
 	}
 }
 
+func TestProjectModelMessagesForRequestPinned_RepeatedOverBudgetIsDeterministicAndDoesNotMutateSource(t *testing.T) {
+	messages := make([]model.Message, 60)
+	for i := range messages {
+		messages[i] = model.Message{
+			Role:    "tool",
+			Name:    "read_file",
+			Content: strings.Repeat("large pinned tool evidence ", 500),
+		}
+	}
+	req := model.ChatRequest{MaxTokens: 2048}
+	first, firstStats := ProjectModelMessagesForRequestPinned(messages, req, 16_384, 1, 40)
+	second, secondStats := ProjectModelMessagesForRequestPinned(messages, req, 16_384, 1, 40)
+	if firstStats != secondStats {
+		t.Fatalf("repeated stats differ: %+v != %+v", firstStats, secondStats)
+	}
+	if len(first) != len(second) {
+		t.Fatalf("repeated lengths differ: %d != %d", len(first), len(second))
+	}
+	for i := range first {
+		if first[i].Role != second[i].Role || first[i].Name != second[i].Name || GetContentAsString(first[i].Content) != GetContentAsString(second[i].Content) || first[i].Reasoning != second[i].Reasoning {
+			t.Fatalf("repeated projection differs at %d", i)
+		}
+		if GetContentAsString(messages[i].Content) != strings.Repeat("large pinned tool evidence ", 500) {
+			t.Fatalf("source message %d was mutated", i)
+		}
+	}
+	for i := 0; i < 40; i++ {
+		if GetContentAsString(first[i].Content) != GetContentAsString(messages[i].Content) {
+			t.Fatalf("pinned message %d was modified", i)
+		}
+	}
+}
+
 func TestProjectModelMessagesForRequest_UnknownWindowKeepsStableFallback(t *testing.T) {
 	messages := make([]model.Message, 40)
 	for i := range messages {

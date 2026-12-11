@@ -518,7 +518,7 @@ func (t *SubagentTool) Name() string {
 }
 
 func (t *SubagentTool) Description() string {
-	return "Spawn and manage Buckley subagents with optional explicit limits. Address one run, comma-separated runs, an agent:<name> group, or all active children with send, steer, and cancel."
+	return "Spawn and manage Buckley subagents with optional explicit limits, including driving a bounded group of workers via action swarm. Address one run, comma-separated runs, an agent:<name> group, or all active children with send, steer, and cancel."
 }
 
 func (t *SubagentTool) Parameters() ParameterSchema {
@@ -527,8 +527,8 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 		Properties: map[string]PropertySchema{
 			"action": {
 				Type:        "string",
-				Description: "Management action: spawn, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, or release (default spawn)",
-				Enum:        []string{"spawn", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release"},
+				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, or release (default spawn)",
+				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release"},
 				Default:     "spawn",
 			},
 			"limit": {
@@ -634,6 +634,27 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 				Type:        "integer",
 				Description: "Optional maximum child runtime for spawn (unset is unbounded), or maximum wait duration for wait (default 300).",
 			},
+			"workers": {
+				Type:        "array",
+				Description: "Swarm workers (action swarm only): 1 to 4 workers, each with required initial_task and provider-qualified model.",
+
+				Items: &PropertySchema{
+					Type:                 "object",
+					AdditionalProperties: false,
+					Required:             []string{"initial_task", "model"},
+					Properties: map[string]PropertySchema{
+						"initial_task":       {Type: "string"},
+						"model":              {Type: "string"},
+						"effort":             {Type: "string"},
+						"allowed_tools":      {Type: "array", Items: &PropertySchema{Type: "string"}},
+						"max_model_requests": {Type: "integer"},
+						"max_tool_calls":     {Type: "integer"},
+						"max_cost_usd":       {Type: "number"},
+						"timeout_seconds":    {Type: "integer"},
+						"resources":          {Type: "array", Items: &PropertySchema{Type: "string"}},
+					},
+				},
+			},
 		},
 	}
 }
@@ -681,6 +702,8 @@ func (t *SubagentTool) executeWithContext(ctx context.Context, params map[string
 	switch action {
 	case "spawn":
 		return t.spawn(ctx, coordinator, params, userInitiated)
+	case "swarm":
+		return t.swarm(ctx, coordinator, params, userInitiated)
 	case "list":
 		return t.list(ctx, coordinator, params)
 	case "status":
@@ -902,6 +925,10 @@ func (t *SubagentTool) runInCurrentSession(ctx context.Context, coordinator agen
 }
 
 func (t *SubagentTool) spawn(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool) (*Result, error) {
+	return t.spawnAdmitted(ctx, coordinator, params, userInitiated, false)
+}
+
+func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool, admitted bool) (*Result, error) {
 	task := delegateStringParam(params, "initial_task")
 	if task == "" {
 		return &Result{Success: false, Error: "initial_task parameter must be a non-empty string"}, nil
@@ -924,10 +951,12 @@ func (t *SubagentTool) spawn(ctx context.Context, coordinator agentcoord.Coordin
 			return &Result{Success: false, Error: "source_scope: " + err.Error()}, nil
 		}
 	}
-	if err := delegationCheckWithOptions("spawn_subagent", DelegationCheckOptions{
-		SkipSameToolCooldown: userInitiated,
-	}); err != nil {
-		return &Result{Success: false, Error: err.Error()}, nil
+	if !admitted {
+		if err := delegationCheckWithOptions("spawn_subagent", DelegationCheckOptions{
+			SkipSameToolCooldown: userInitiated,
+		}); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
 	}
 	guard := GetDelegationGuard()
 	timeout := parseInt(params["timeout_seconds"], 0)
@@ -1147,7 +1176,7 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	if err != nil {
 		return subagent.CapturedOutput{}, err
 	}
-	answerCapture := commandoutput.NewCapture(4096)
+	answerCapture := commandoutput.NewCapture(subagentOutputPreviewLimit)
 	cmd.Stdout = io.MultiWriter(spool, answerCapture)
 	cmd.Stderr = spool
 	if err := cmd.Start(); err != nil {
@@ -1168,7 +1197,7 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	close(stopRelay)
 	<-relayStopped
 	capture, captureErr := spool.finish()
-	answer := answerCapture.String()
+	answer, answerTruncated := answerCapture.Finish()
 	capture.Answer = &answer
 	if captureErr != nil {
 		if runErr != nil {
@@ -1178,6 +1207,9 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	}
 	if runErr != nil {
 		return capture, fmt.Errorf("buckley subagent: %w", runErr)
+	}
+	if answerTruncated && !capture.Truncated {
+		return capture, fmt.Errorf("buckley subagent answer exceeded its %d-byte preview limit; result is incomplete", subagentOutputPreviewLimit)
 	}
 	return capture, nil
 }

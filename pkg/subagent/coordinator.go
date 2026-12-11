@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ const (
 	maxTaskContractBytes     = 1024 * 1024
 	maxCoordinatorIdentifier = runledger.AttachmentMaxID
 	minimumHeartbeatInterval = 10 * time.Millisecond
+	maxInlineAnswerBytes     = 4096
 	minimumAttachmentLease   = 3 * minimumHeartbeatInterval
 )
 
@@ -915,7 +917,41 @@ func (c *Coordinator) storedRun(ctx context.Context, id string) (agentcoord.Agen
 	if err != nil {
 		return agentcoord.AgentRun{}, err
 	}
-	return c.agentRunFromLedger(durable, spec, true), nil
+	run := c.agentRunFromLedger(durable, spec, true)
+	if run.Result.Answer != nil {
+		return run, nil
+	}
+	ref, ok := durable.Outcome["answer_ref"].(string)
+	if !ok || strings.TrimSpace(ref) == "" {
+		return run, nil
+	}
+	if !slices.Contains(run.Result.EvidenceRefs, ref) {
+		return run, fmt.Errorf("subagent answer_ref %s is not a terminal evidence ref for run %s", ref, id)
+	}
+	if c.evidence == nil || nilPort(c.evidence) {
+		return run, fmt.Errorf("recover subagent answer for run %s: evidence store is unavailable", id)
+	}
+	object, err := c.evidence.Get(ctx, ref)
+	if err != nil {
+		return run, fmt.Errorf("recover subagent answer for run %s from %s: %w", id, ref, err)
+	}
+	if object.Kind != evidence.KindSubagentReport {
+		return run, fmt.Errorf("recover subagent answer for run %s from %s: unexpected evidence kind %q", id, ref, object.Kind)
+	}
+	if object.MediaType != "application/json" {
+		return run, fmt.Errorf("recover subagent answer for run %s from %s: unexpected media type %q", id, ref, object.MediaType)
+	}
+	var raw struct {
+		Answer *string `json:"answer"`
+	}
+	if err := json.Unmarshal(object.InlineBody, &raw); err != nil {
+		return run, fmt.Errorf("recover subagent answer for run %s from %s: decode report: %w", id, ref, err)
+	}
+	if raw.Answer == nil {
+		return run, fmt.Errorf("recover subagent answer for run %s from %s: report has no answer", id, ref)
+	}
+	run.Result.Answer = raw.Answer
+	return run, nil
 }
 
 // Wait waits for an attached local worker. A run that survived a worker loss
@@ -1804,7 +1840,7 @@ func (c *Coordinator) storeTerminalReport(ctx context.Context, spec agentcoord.A
 		}
 		output = string(body)
 	}
-	rawBody, err := json.Marshal(map[string]any{
+	report := map[string]any{
 		"state":                 snapshot.State,
 		"output":                output,
 		"output_preview":        snapshot.Output,
@@ -1814,7 +1850,11 @@ func (c *Coordinator) storeTerminalReport(ctx context.Context, spec agentcoord.A
 		"error":                 firstNonEmpty(snapshot.rawError, snapshot.Error),
 		"started_at":            snapshot.StartedAt,
 		"finished_at":           snapshot.FinishedAt,
-	})
+	}
+	if snapshot.Answer != nil && len(*snapshot.Answer) > maxInlineAnswerBytes {
+		report["answer"] = *snapshot.Answer
+	}
+	rawBody, err := json.Marshal(report)
 	if err != nil {
 		return nil, fmt.Errorf("marshal subagent report: %w", err)
 	}
@@ -1953,8 +1993,11 @@ func (c *Coordinator) finishDurably(ctx context.Context, spec agentcoord.AgentTa
 		"lease_generation": spec.LeaseGeneration,
 		"pid":              snapshot.PID,
 	}
-	if snapshot.Answer != nil {
+	if snapshot.Answer != nil && len(*snapshot.Answer) <= maxInlineAnswerBytes {
 		outcome["answer"] = *snapshot.Answer
+	}
+	if snapshot.Answer != nil && len(*snapshot.Answer) > maxInlineAnswerBytes && len(refs) > 0 {
+		outcome["answer_ref"] = refs[0]
 	}
 	endedAt := snapshot.FinishedAt
 	if endedAt.IsZero() {

@@ -1105,6 +1105,64 @@ func TestController_ReclaimsPredispatchClaimWithNewFence(t *testing.T) {
 	}
 }
 
+type dispatchFailingJournal struct {
+	DurableStepJournal
+	failure error
+}
+
+func (j *dispatchFailingJournal) MarkStepDispatched(context.Context, runledger.ExecutionStep, time.Time) error {
+	return j.failure
+}
+
+func TestController_DispatchMarkFailureReleasesBudgetsWithoutCallingProvider(t *testing.T) {
+	ledger, ev, runID := newDurableControllerStores(t)
+	ctx := context.Background()
+	sentinel := errors.New("mark dispatched failed")
+	var providerCalls atomic.Int32
+	tokenBudget := NewTokenBudget(50000, 100)
+	requestBudget := NewRequestBudget(1)
+	config := ControllerConfig{
+		BuildRequest: func(context.Context, int) (model.ChatRequest, error) {
+			return model.ChatRequest{Model: "test-model", MaxTokens: 100}, nil
+		},
+		CallModel: ModelCallerFunc(func(context.Context, model.ChatRequest, bool) (*model.ChatResponse, error) {
+			providerCalls.Add(1)
+			return textResponse("unexpected", model.Usage{TotalTokens: 2}), nil
+		}),
+		RunLedger: ledger, Evidence: ev,
+		StepJournal:   &dispatchFailingJournal{DurableStepJournal: ledger, failure: sentinel},
+		RunID:         runID,
+		SessionID:     "durable-test",
+		TaskID:        "task-dispatch-fail",
+		TurnID:        "turn-dispatch-fail",
+		TokenBudget:   tokenBudget,
+		RequestBudget: requestBudget,
+	}
+	controller, err := NewController(config)
+	if err != nil {
+		t.Fatalf("NewController: %v", err)
+	}
+	result, err := controller.Run(ctx)
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("Run error = %v, want errors.Is sentinel", err)
+	}
+	if got := providerCalls.Load(); got != 0 {
+		t.Fatalf("provider calls = %d, want 0", got)
+	}
+	if result != nil && result.ModelRequests != 0 {
+		t.Fatalf("ModelRequests = %d, want 0", result.ModelRequests)
+	}
+	if got := requestBudget.Remaining(); got != 1 {
+		t.Fatalf("request budget remaining = %d, want 1", got)
+	}
+	tokenBudget.shared.mu.Lock()
+	input, output := tokenBudget.shared.input, tokenBudget.output
+	tokenBudget.shared.mu.Unlock()
+	if input != 50000 || output != 100 {
+		t.Fatalf("token budget = (%d, %d), want (50000, 100)", input, output)
+	}
+}
+
 func TestController_SuccessfulProviderPostDispatchFailuresBlockRestart(t *testing.T) {
 	for _, failurePoint := range []string{"response encoding", "evidence write", "step completion"} {
 		t.Run(failurePoint, func(t *testing.T) {

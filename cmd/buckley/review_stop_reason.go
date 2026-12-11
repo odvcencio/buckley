@@ -7,24 +7,26 @@ import "strings"
 type reviewStopKind string
 
 const (
-	reviewStopBudget     reviewStopKind = "budget"
-	reviewStopTimeout    reviewStopKind = "timeout"
-	reviewStopTurnLimit  reviewStopKind = "turn limit"
-	reviewStopToolLimit  reviewStopKind = "tool-call limit"
-	reviewStopProvider   reviewStopKind = "provider error"
-	reviewStopValidation reviewStopKind = "validation"
-	reviewStopOther      reviewStopKind = "unknown"
+	reviewStopBudget      reviewStopKind = "budget"
+	reviewStopTimeout     reviewStopKind = "timeout"
+	reviewStopTurnLimit   reviewStopKind = "turn limit"
+	reviewStopToolLimit   reviewStopKind = "tool-call limit"
+	reviewStopProvider    reviewStopKind = "provider error"
+	reviewStopValidation  reviewStopKind = "validation"
+	reviewStopOutputLimit reviewStopKind = "output limit"
+	reviewStopOther       reviewStopKind = "unknown"
 )
 
 // Exit statuses for a salvaged (incomplete) review. 0 stays reserved for a
 // completed review, 1 for an unclassified failure and 2 for usage errors.
 const (
-	exitReviewBudget     = 10
-	exitReviewTimeout    = 11
-	exitReviewTurnLimit  = 12
-	exitReviewToolLimit  = 13
-	exitReviewProvider   = 14
-	exitReviewValidation = 15
+	exitReviewBudget      = 10
+	exitReviewTimeout     = 11
+	exitReviewTurnLimit   = 12
+	exitReviewToolLimit   = 13
+	exitReviewProvider    = 14
+	exitReviewValidation  = 15
+	exitReviewOutputLimit = 18
 )
 
 // classifyReviewStop maps the text of the error that ended a review to a stop
@@ -41,8 +43,10 @@ func classifyReviewStop(reason string) (reviewStopKind, int) {
 		return false
 	}
 	switch {
-	case has("cost budget", "budget exhausted", "cost ceiling", "spend allowance", "spent,"):
+	case has("cost budget", "token budget", "budget exhausted", "cost ceiling", "child ceiling", "spend allowance", "spent,"):
 		return reviewStopBudget, exitReviewBudget
+	case has("truncated at its output limit"):
+		return reviewStopOutputLimit, exitReviewOutputLimit
 	case has("deadline exceeded", "timed out", "timeout"):
 		return reviewStopTimeout, exitReviewTimeout
 	case has("maximum of", "iteration limit", "turn limit", "max iterations") && has("iteration", "turn"):

@@ -1,0 +1,172 @@
+package agentloop
+
+import (
+	"fmt"
+	"sync"
+
+	"m31labs.dev/buckley/pkg/conversation"
+	"m31labs.dev/buckley/pkg/model"
+)
+
+// TokenBudget tracks input and completion allowances across model requests.
+// An ambiguous response consumes its full reservation.
+type TokenBudget struct {
+	shared *tokenBudgetShared
+	output int
+}
+
+// tokenBudgetShared holds the single input balance and mutex shared by a
+// parent budget and the children produced by SplitOutput. Each budget owns
+// only its output balance, so a child cannot borrow another child's output.
+type tokenBudgetShared struct {
+	mu    sync.Mutex
+	input int
+}
+
+type requestTokens struct {
+	input, output int
+}
+
+const (
+	tokenBudgetSynthesisReserve    = 2048
+	tokenBudgetMinInspectionOutput = 512
+)
+
+// synthesisReserve returns the output held back for final synthesis and the
+// minimum inspection output required in addition to that reserve.
+func synthesisReserve(maxRequestedOutput int) (reserve, minInspection int) {
+	if maxRequestedOutput <= 0 {
+		maxRequestedOutput = tokenBudgetSynthesisReserve
+	}
+	reserve = min(maxRequestedOutput, tokenBudgetSynthesisReserve)
+	return reserve, min(reserve, tokenBudgetMinInspectionOutput)
+}
+
+func NewTokenBudget(input, output int) *TokenBudget {
+	return &TokenBudget{
+		shared: &tokenBudgetShared{input: input},
+		output: output,
+	}
+}
+
+// SplitOutput partitions the current output capacity evenly among count
+// child budgets, including true zero-capacity children when count exceeds
+// the available output. The removed output is no longer available to the
+// parent. All children share the parent's single input balance and mutex.
+func (b *TokenBudget) SplitOutput(count int) []*TokenBudget {
+	if b == nil || count <= 0 {
+		return nil
+	}
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	perChild := b.output / count
+	extra := b.output % count
+	children := make([]*TokenBudget, count)
+	for i := range children {
+		output := perChild
+		if i < extra {
+			output++
+		}
+		children[i] = &TokenBudget{shared: b.shared, output: output}
+	}
+	b.output -= perChild*count + extra
+	return children
+}
+
+// ShouldSynthesize reports whether the remaining output no longer leaves
+// the synthesis reserve plus the minimum inspection output. It is nil-safe.
+func (b *TokenBudget) ShouldSynthesize(maxRequestedOutput int) bool {
+	if b == nil {
+		return false
+	}
+	reserve, minInspection := synthesisReserve(maxRequestedOutput)
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	return b.output < reserve+minInspection
+}
+
+func (c *Controller) reserveRequestTokens(req model.ChatRequest) (model.ChatRequest, requestTokens, error) {
+	b := c.cfg.TokenBudget
+	if b == nil {
+		return req, requestTokens{}, nil
+	}
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	if b.shared.input <= 0 || b.output <= 0 {
+		return req, requestTokens{}, &costCeilingError{reason: "review token budget exhausted before model dispatch"}
+	}
+	requestedOutput := requestOutputAllowance(req, 0, 0)
+	allowance := min(b.output, requestedOutput)
+	if requestOffersTools(req) {
+		// Hold back the synthesis reserve from inspection requests while
+		// conservatively clamping tiny first passes. Tools-disabled
+		// synthesis requests keep the full remaining shard allowance.
+		reserve, _ := synthesisReserve(requestedOutput)
+		allowance = min(allowance, max(b.output-reserve, 0))
+		if allowance <= 0 {
+			return req, requestTokens{}, &costCeilingError{reason: "review token budget exhausted: output reserved for synthesis"}
+		}
+	}
+	req.RetryMode = model.RequestRetryAccounted
+	normalized, err := c.normalizeCostBoundedOutput(req, allowance)
+	if err != nil {
+		return req, requestTokens{}, err
+	}
+	if requestContainsUnpricedImageContent(normalized) {
+		return req, requestTokens{}, &costCeilingError{reason: "review token budget cannot bound image input"}
+	}
+	reserved := requestTokens{output: explicitRequestOutputAllowance(normalized)}
+	reserved.input, err = conservativeRequestInputTokenBound(normalized)
+	if err != nil {
+		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound model input: %v", err)}
+	}
+	sourceMessages := normalized.Messages
+	for limit := 8 << 10; reserved.input > b.shared.input && limit >= 1<<10; limit /= 2 {
+		projected, changed := conversation.ProjectToolResultMessages(sourceMessages, limit)
+		if !changed {
+			continue
+		}
+		normalized.Messages = projected
+		reserved.input, err = conservativeRequestInputTokenBound(normalized)
+		if err != nil {
+			return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound projected model input: %v", err)}
+		}
+	}
+	if reserved.input > b.shared.input {
+		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget exhausted: request needs up to %d input tokens and %d remain", reserved.input, b.shared.input)}
+	}
+	if reserved.output <= 0 || reserved.output > allowance {
+		return req, requestTokens{}, &costCeilingError{reason: "review token budget cannot enforce the model output allowance"}
+	}
+	b.shared.input -= reserved.input
+	b.output -= reserved.output
+	// Use the caller's qualified model ID to preserve its bound route.
+	normalized.Model = req.Model
+	return normalized, reserved, nil
+}
+
+func (b *TokenBudget) release(reserved requestTokens) {
+	if b == nil {
+		return
+	}
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	b.shared.input += reserved.input
+	b.output += reserved.output
+}
+
+func (b *TokenBudget) settle(reserved requestTokens, usage model.Usage) error {
+	if b == nil || usage.Estimated || usage.PromptTokens <= 0 || usage.CompletionTokens < 0 ||
+		usage.TotalTokens != usage.PromptTokens+usage.CompletionTokens {
+		return nil
+	}
+	b.release(requestTokens{input: reserved.input - usage.PromptTokens, output: reserved.output - usage.CompletionTokens})
+	if usage.PromptTokens > reserved.input || usage.CompletionTokens > reserved.output {
+		return &costCeilingError{reason: "review token budget exceeded the model request reservation"}
+	}
+	return nil
+}
+
+func (c *Controller) shouldKeepMeteredPartial(response *model.ChatResponse) bool {
+	return c.cfg.TokenBudget != nil && responseHasMaterial(response)
+}

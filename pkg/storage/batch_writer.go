@@ -89,6 +89,7 @@ type BatchWriter struct {
 	flushing            bool
 	flushDone           *sync.Cond
 	closeOnce           sync.Once
+	closeErr            error
 }
 
 // NewBatchWriter creates a new batch writer with the specified batch size and
@@ -141,6 +142,13 @@ func (bw *BatchWriter) Add(msg *Message) error {
 		return ErrStoreClosed
 	}
 
+	for bw.flushing && len(bw.batch) >= bw.maxPending {
+		bw.flushDone.Wait()
+		if bw.isClosedLocked() {
+			return ErrStoreClosed
+		}
+	}
+
 	bw.batch = append(bw.batch, msg)
 
 	// Flush immediately if batch is full
@@ -148,8 +156,9 @@ func (bw *BatchWriter) Add(msg *Message) error {
 		return bw.flushLocked()
 	}
 
-	// Start timer on first message
-	if len(bw.batch) == 1 && bw.timer == nil {
+	// Start timer on first message, but never arm one during a flush;
+	// flush completion arms one for any pending batch.
+	if len(bw.batch) == 1 && bw.timer == nil && !bw.flushing {
 		bw.startTimer()
 	}
 
@@ -169,7 +178,6 @@ func (bw *BatchWriter) Flush() error {
 
 // Close stops the batch writer and flushes any remaining messages.
 func (bw *BatchWriter) Close() error {
-	var err error
 	bw.closeOnce.Do(func() {
 		bw.mu.Lock()
 		close(bw.done)
@@ -181,10 +189,10 @@ func (bw *BatchWriter) Close() error {
 		for bw.flushing {
 			bw.flushDone.Wait()
 		}
-		err = bw.flushLocked()
+		bw.closeErr = bw.flushLocked()
 		bw.mu.Unlock()
 	})
-	return err
+	return bw.closeErr
 }
 
 // Stats returns a snapshot of durability and error metrics for this writer.
@@ -253,16 +261,15 @@ func (bw *BatchWriter) flushLocked() error {
 		bw.consecutiveFailures++
 		if bw.consecutiveFailures <= bw.maxRetries {
 			bw.retries++
-			// Retain the failed batch ahead of any newly queued messages.
-			combined := make([]*Message, 0, len(batch)+len(bw.batch))
-			combined = append(combined, batch...)
-			combined = append(combined, bw.batch...)
-			if len(combined) > bw.maxPending {
-				dropped = len(combined) - bw.maxPending
-				combined = combined[dropped:]
-				bw.droppedMessages += int64(dropped)
+			total := len(batch) + len(bw.batch)
+			if total > bw.maxPending {
+				dropped = total - bw.maxPending
 			}
-			bw.batch = combined
+			bw.droppedMessages += int64(dropped)
+			retained := make([]*Message, 0, total-dropped)
+			retained = append(retained, batch[dropped:]...)
+			retained = append(retained, bw.batch...)
+			bw.batch = retained
 		} else {
 			dropped = len(batch)
 			bw.droppedMessages += int64(dropped)
@@ -300,14 +307,20 @@ func (bw *BatchWriter) startTimer() {
 		bw.timer.Stop()
 	}
 
-	bw.timer = time.AfterFunc(bw.maxWait, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(bw.maxWait, func() {
 		bw.mu.Lock()
+		defer bw.mu.Unlock()
+		if bw.timer != timer {
+			return
+		}
+		bw.timer = nil
 		if err := bw.flushLocked(); err != nil {
 			// Log but don't propagate -- timer callback has no caller to return to
 			slog.Warn("batch writer flush failed", "error", err)
 		}
-		bw.mu.Unlock()
 	})
+	bw.timer = timer
 }
 
 // BatchSize returns the current number of messages in the batch.

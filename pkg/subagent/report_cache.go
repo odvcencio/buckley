@@ -40,6 +40,9 @@ func (c *Coordinator) completedRunBytesLocked(snapshot Snapshot) int64 {
 		spec.Dependencies, spec.AllowedTools, spec.WorkspaceClaims, c.evidenceByRun[snapshot.ID]} {
 		bytes += retainedStringsBytes(values...)
 	}
+	if snapshot.Answer != nil {
+		bytes += int64(len(*snapshot.Answer))
+	}
 	bytes += retainedSourceScopeBytes(snapshot.SourceScope) + retainedSourceScopeBytes(spec.SourceScope)
 	for key, value := range spec.Metadata {
 		bytes += 128 + int64(len(key)+len(value))

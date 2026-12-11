@@ -87,7 +87,7 @@ func ConsumeModelStream(ctx context.Context, call ModelDispatchCall, chunks <-ch
 		hasMaterial   bool
 	)
 
-	handleChunk := func(chunk model.StreamChunk) bool {
+	handleChunk := func(chunk model.StreamChunk) {
 		if chunk.ID != "" {
 			responseID = chunk.ID
 		}
@@ -124,7 +124,23 @@ func ConsumeModelStream(ctx context.Context, call ModelDispatchCall, chunks <-ch
 				}
 			}
 		}
-		return streamErr == nil
+	}
+
+	drainBuffered := func() {
+		if chunks == nil {
+			return
+		}
+		for n := len(chunks); n > 0; n-- {
+			select {
+			case chunk, ok := <-chunks:
+				if !ok {
+					return
+				}
+				handleChunk(chunk)
+			default:
+				return
+			}
+		}
 	}
 
 	for chunks != nil || errs != nil {
@@ -133,6 +149,7 @@ func ConsumeModelStream(ctx context.Context, call ModelDispatchCall, chunks <-ch
 			if streamErr == nil {
 				streamErr = ctx.Err()
 			}
+			drainBuffered()
 			chunks = nil
 			errs = nil
 		case chunk, ok := <-chunks:
@@ -140,16 +157,24 @@ func ConsumeModelStream(ctx context.Context, call ModelDispatchCall, chunks <-ch
 				chunks = nil
 				continue
 			}
-			if !handleChunk(chunk) {
+			handleChunk(chunk)
+			if streamErr != nil {
+				drainBuffered()
 				chunks = nil
+				errs = nil
 			}
 		case err, ok := <-errs:
 			if !ok {
 				errs = nil
 				continue
 			}
-			if err != nil && streamErr == nil {
-				streamErr = err
+			if err != nil {
+				if streamErr == nil {
+					streamErr = err
+				}
+				drainBuffered()
+				chunks = nil
+				errs = nil
 			}
 		}
 	}

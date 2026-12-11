@@ -59,6 +59,54 @@ func (s *failOnceDurableTurnSink) WriteEvent(_ context.Context, event runledger.
 	return nil
 }
 
+func TestLoop_TurnStepModelRequestsAccounting(t *testing.T) {
+	t.Parallel()
+	measured := 5
+	zero := 0
+	cases := []struct {
+		name         string
+		rounds       int
+		modelReq     *int
+		wantCounters int
+	}{
+		{"measured differs from rounds", 2, &measured, 5},
+		{"explicit zero", 3, &zero, 0},
+		{"nil falls back to rounds", 4, nil, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := &scriptedEngine{outcomes: []TurnOutcome{{Rounds: tc.rounds, ModelRequests: tc.modelReq, ToolCalls: 1, StateChanged: true}}}
+			loop, _ := newTestLoop(t, Config{Engine: engine})
+			ctx := context.Background()
+			intake, err := loop.Start(ctx, Goal{Statement: "account"})
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			seed, err := loop.SeedTask(ctx, intake.Tasks[0].TaskID, intake.Tasks[0].Spec)
+			if err != nil {
+				t.Fatalf("SeedTask: %v", err)
+			}
+			step, err := loop.TurnStep(ctx, TurnStepRequest{RunID: intake.RunID, TaskID: intake.Tasks[0].TaskID, Goal: intake.Goal, Spec: intake.Tasks[0].Spec, Generation: seed.Generation, Drive: seed.Drive})
+			if err != nil {
+				t.Fatalf("TurnStep: %v", err)
+			}
+			if step.Rounds != tc.rounds {
+				t.Fatalf("Rounds = %d, want telemetry %d", step.Rounds, tc.rounds)
+			}
+			if step.Counters.ModelRequests != tc.wantCounters {
+				t.Fatalf("Counters.ModelRequests = %d, want %d", step.Counters.ModelRequests, tc.wantCounters)
+			}
+			if tc.modelReq == nil {
+				if step.ModelRequests != nil {
+					t.Fatalf("ModelRequests = %v, want nil", *step.ModelRequests)
+				}
+			} else if step.ModelRequests == nil || *step.ModelRequests != *tc.modelReq {
+				t.Fatalf("ModelRequests pointer = %v, want %d", step.ModelRequests, *tc.modelReq)
+			}
+		})
+	}
+}
+
 // TestLoop_TurnStepDrivesTaskStepwise drives a task turn by turn the way
 // a durable workflow does: seed once, then one TurnStep per activity
 // call, carrying only the snapshot and counters between calls.

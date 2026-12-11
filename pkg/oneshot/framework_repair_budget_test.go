@@ -42,6 +42,14 @@ func TestTextRepairPreservesAnExplicitCompletionBudget(t *testing.T) {
 	}
 }
 
+func TestCleanRepairDoesNotRaiseFixedOutputLimit(t *testing.T) {
+	base := AgentExecutionOpts{MaxOutputTokens: 4000, FixedOutputLimit: true}
+	repair, err := agentPhaseAttemptOptions(base, agentValidationRetryClean, 1, 0)
+	if err != nil || repair.MaxOutputTokens != base.MaxOutputTokens {
+		t.Fatalf("clean repair completion limit = %d, err = %v, want %d", repair.MaxOutputTokens, err, base.MaxOutputTokens)
+	}
+}
+
 // The first attempt is not a repair and must not be rewritten.
 func TestFirstAttemptKeepsBaseOptions(t *testing.T) {
 	base := AgentExecutionOpts{ReasoningMaxTokens: 8192}

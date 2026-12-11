@@ -590,6 +590,7 @@ func (r *Runner) runTurn(ctx context.Context, req durability.TurnRequest, receip
 		Drive:                     next,
 		TurnSpentUSD:              step.TurnSpentUSD,
 		Rounds:                    step.Rounds,
+		ModelRequests:             step.ModelRequests,
 		ToolCalls:                 step.ToolCalls,
 		BlockerCategory:           step.BlockerCategory,
 		BlockerReasonCode:         step.BlockerReasonCode,

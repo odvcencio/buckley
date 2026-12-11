@@ -284,6 +284,58 @@ func TestInlineCompletionStreamErrorRetainsBoundedUnacceptedPartial(t *testing.T
 	}
 }
 
+func TestInlineCompletionManyFramesUnicodeSuccess(t *testing.T) {
+	const chunk = "héllo🌍·"
+	const frames = 512
+	events := make([]*acppb.InlineCompletionEvent, 0, frames)
+	var want strings.Builder
+	for i := 0; i < frames; i++ {
+		events = append(events, &acppb.InlineCompletionEvent{Text: chunk})
+		want.WriteString(chunk)
+	}
+	events[frames-1].FinishReason = "stop"
+	stream := &fakeInlineStream{events: events}
+	srv := New(stubACPClient{stream: stream})
+	rec := serveInlineCompletion(t, srv)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d want %d body=%q", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	var body struct {
+		Text         string `json:"text"`
+		FinishReason string `json:"finish_reason"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v; body=%q", err, rec.Body.String())
+	}
+	if body.Text != want.String() || body.FinishReason != "stop" {
+		t.Fatalf("body text/finish mismatch: got finish %q len=%d want len=%d", body.FinishReason, len(body.Text), want.Len())
+	}
+}
+
+func BenchmarkHandleInlineManyFrames(b *testing.B) {
+	const frames = 2048
+	const chunk = "héllo🌍·"
+	events := make([]*acppb.InlineCompletionEvent, 0, frames)
+	for i := 0; i < frames; i++ {
+		events = append(events, &acppb.InlineCompletionEvent{Text: chunk})
+	}
+	events[frames-1].FinishReason = "stop"
+	stream := &fakeInlineStream{events: events}
+	srv := New(stubACPClient{stream: stream})
+	reqBody := []byte(`{"agent_id":"a1","session_id":"s1","prompt":"p","document":{"uri":"file:///tmp/main.go","language_id":"go","content":"package main\n"}}`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		stream.idx = 0
+		req := httptest.NewRequest(http.MethodPost, "/inline_complete", bytes.NewReader(reqBody))
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("status=%d want %d body=%q", rec.Code, http.StatusOK, rec.Body.String())
+		}
+	}
+}
+
 func TestInlineCompletionInitialStreamFailureIsSafeAndEmpty(t *testing.T) {
 	const secret = "provider-secret-initial"
 	srv := New(stubACPClient{err: errors.New("dial failed " + secret)})

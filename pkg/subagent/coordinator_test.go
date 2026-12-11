@@ -972,7 +972,8 @@ func TestCoordinator_DurableLifecycleStoresEvidenceAndSurvivesWorkerLoss(t *test
 	}
 }
 
-func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing.T) {
+func runDurableReportCase(t *testing.T, answer, payload string, expectAnswerInOutcome bool) {
+	t.Helper()
 	root := t.TempDir()
 	evidenceStore, err := evidence.New(filepath.Join(root, "large-report.db"))
 	if err != nil {
@@ -984,8 +985,6 @@ func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing
 		t.Fatal(err)
 	}
 	const sentinel = "MIDDLE-FINDING-MUST-SURVIVE"
-	answer := "The finding is in the full report."
-	payload := strings.Repeat("a", 200*1024) + sentinel + strings.Repeat("z", 200*1024)
 	spoolPath := filepath.Join(root, "subagent-report.log")
 	if err := os.WriteFile(spoolPath, []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
@@ -1031,19 +1030,48 @@ func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing
 	if err != nil || stored.Result.Answer == nil || *stored.Result.Answer != answer {
 		t.Fatalf("stored answer = %v, err = %v", stored.Result.Answer, err)
 	}
-	found := false
-	for _, evidenceID := range completed.Result.EvidenceRefs {
-		object, getErr := evidenceStore.Get(context.Background(), evidenceID)
-		if getErr == nil && object.MediaType == "application/json" && strings.Contains(string(object.InlineBody), sentinel) {
-			found = true
-			break
+	if strings.Contains(payload, sentinel) {
+		found := false
+		for _, evidenceID := range completed.Result.EvidenceRefs {
+			object, getErr := evidenceStore.Get(context.Background(), evidenceID)
+			if getErr == nil && object.MediaType == "application/json" && strings.Contains(string(object.InlineBody), sentinel) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("middle finding was absent from durable evidence refs %v", completed.Result.EvidenceRefs)
 		}
 	}
-	if !found {
-		t.Fatalf("middle finding was absent from durable evidence refs %v", completed.Result.EvidenceRefs)
+	durable, err := ledger.GetRun(context.Background(), run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, inOutcome := durable.Outcome["answer"]
+	if inOutcome != expectAnswerInOutcome {
+		t.Fatalf("durable outcome answer present = %v, want %v", inOutcome, expectAnswerInOutcome)
 	}
 	if _, err := os.Stat(spoolPath); !os.IsNotExist(err) {
 		t.Fatalf("manager did not clean the consumed spool: %v", err)
+	}
+}
+
+func TestCoordinator_DurableReportRecoversOutputBeyondSnapshotPreview(t *testing.T) {
+	const sentinel = "MIDDLE-FINDING-MUST-SURVIVE"
+	longAnswer := strings.Repeat("q\"<>&\\\\path ", 8000) + sentinel + strings.Repeat("z<>&\"", 20000)
+	longPayload := strings.Repeat("a", 200*1024) + sentinel + strings.Repeat("z", 200*1024)
+	twelveKiB := strings.Repeat("a", 12*1024)
+	for _, tc := range []struct {
+		name      string
+		answer    string
+		payload   string
+		inOutcome bool
+	}{
+		{name: "legacy short answer", answer: "short answer", payload: "short answer", inOutcome: true},
+		{name: "long escaped answer", answer: longAnswer, payload: longPayload, inOutcome: false},
+		{name: "12KiB answer equals payload", answer: twelveKiB, payload: twelveKiB, inOutcome: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) { runDurableReportCase(t, tc.answer, tc.payload, tc.inOutcome) })
 	}
 }
 

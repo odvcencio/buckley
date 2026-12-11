@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"m31labs.dev/buckley/pkg/model"
 )
@@ -161,6 +162,83 @@ func TestConsumeModelStream_PreservesPartialResponseOnMidStreamError(t *testing.
 	}
 	if seen.String() != "partial output" {
 		t.Fatalf("streamed text = %q, want partial output", seen.String())
+	}
+}
+
+func TestConsumeModelStream_ErrorBeforeQueuedFramesDrainsBuffered(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	chunks := make(chan model.StreamChunk, 4)
+	errs := make(chan error, 1)
+	finish := "stop"
+	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Role: "assistant", Content: "he"}}}}
+	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Reasoning: "think-", ToolCalls: []model.ToolCallDelta{{Index: 0, ID: "c1", Type: "function", Function: &model.FunctionCallDelta{Name: "fn", Arguments: "{}"}}}}}}}
+	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Content: "llo"}, FinishReason: &finish}}, Usage: &model.Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}}
+	sentinel := errors.New("boom")
+	errs <- sentinel
+	var deltas []StreamDelta
+	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 2, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { deltas = append(deltas, d) }))
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("err=%v want sentinel", err)
+	}
+	if resp == nil || len(resp.Choices) != 1 {
+		t.Fatalf("resp=%+v", resp)
+	}
+	msg := resp.Choices[0].Message
+	text, _ := model.ExtractTextContent(msg.Content)
+	if text != "hello" || msg.Reasoning != "think-" || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != "fn" {
+		t.Fatalf("msg=%+v text=%q", msg, text)
+	}
+	if !resp.UsagePresent || resp.Usage.TotalTokens != 7 || resp.Choices[0].FinishReason != "stop" {
+		t.Fatalf("usage/finish resp=%+v", resp)
+	}
+	if len(deltas) != 3 || deltas[0].Content != "he" || deltas[1].Reasoning != "think-" || len(deltas[1].ToolCalls) != 1 || deltas[2].Content != "llo" {
+		t.Fatalf("deltas=%+v", deltas)
+	}
+}
+
+func TestConsumeModelStream_CancellationDrainsBuffered(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	chunks := make(chan model.StreamChunk, 3)
+	errs := make(chan error)
+	chunks <- model.StreamChunk{ID: "r2", Model: "m", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Role: "assistant", Content: "a"}}}}
+	chunks <- model.StreamChunk{Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: "b"}}}}
+	chunks <- model.StreamChunk{Usage: &model.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}}
+	cancel()
+	var seen strings.Builder
+	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 1, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { seen.WriteString(d.Content) }))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err=%v want canceled", err)
+	}
+	if resp == nil || len(resp.Choices) != 1 {
+		t.Fatalf("resp=%+v", resp)
+	}
+	text, _ := model.ExtractTextContent(resp.Choices[0].Message.Content)
+	if text != "ab" || seen.String() != "ab" || !resp.UsagePresent || resp.Usage.TotalTokens != 3 {
+		t.Fatalf("text=%q seen=%q resp=%+v", text, seen.String(), resp)
+	}
+}
+
+func TestConsumeModelStream_EmbeddedErrorWithTerminalUsage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	chunks := make(chan model.StreamChunk, 3)
+	errs := make(chan error)
+	chunks <- model.StreamChunk{ID: "r3", Model: "m", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Role: "assistant", Content: "x"}}}}
+	chunks <- model.StreamChunk{Error: &model.ErrorDetail{Message: "embedded fail"}, Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: "y"}}}}
+	chunks <- model.StreamChunk{Usage: &model.Usage{PromptTokens: 5, CompletionTokens: 6, TotalTokens: 11}}
+	var seen strings.Builder
+	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 1, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { seen.WriteString(d.Content) }))
+	if err == nil || !strings.Contains(err.Error(), "embedded fail") {
+		t.Fatalf("err=%v", err)
+	}
+	if resp == nil || len(resp.Choices) != 1 {
+		t.Fatalf("resp=%+v", resp)
+	}
+	text, _ := model.ExtractTextContent(resp.Choices[0].Message.Content)
+	if text != "xy" || seen.String() != "xy" || !resp.UsagePresent || resp.Usage.TotalTokens != 11 {
+		t.Fatalf("text=%q seen=%q resp=%+v", text, seen.String(), resp)
 	}
 }
 

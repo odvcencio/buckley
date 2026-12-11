@@ -360,7 +360,7 @@ func TestBuildPRShardPrompt_SecondaryShardUsesTheRecommendationLine(t *testing.T
 	if strings.Contains(prompt, "Set **Approved**") {
 		t.Errorf("secondary shard prompt still asks for an Approved line:\n%s", prompt)
 	}
-	for _, want := range []string{"**Recommendation**", "NEEDS DISCUSSION", "never APPROVE", "no separate **Approved** line"} {
+	for _, want := range []string{"**Recommendation**: NEEDS DISCUSSION", "never APPROVE", "no separate **Approved** line"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("secondary shard prompt missing %q", want)
 		}
@@ -378,7 +378,7 @@ func TestBuildPRShardPrompt_PrimaryShardNeverApprovesFromIncompleteContext(t *te
 		t.Fatal("fixture context should be incomplete")
 	}
 	prompt := BuildPRShardPrompt(ctx, diffsignal.Shard{Files: []string{"a.go"}, Context: "diff"}, 0, 2, true)
-	for _, want := range []string{"incomplete or truncated", "never APPROVE", "NEEDS DISCUSSION"} {
+	for _, want := range []string{"incomplete or truncated", "never APPROVE", "**Recommendation**: NEEDS DISCUSSION"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("primary shard prompt missing %q", want)
 		}

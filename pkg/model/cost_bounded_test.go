@@ -256,6 +256,15 @@ func TestManagerNormalizeCostBoundedRequest_IgnoresCacheConfigForOtherProvider(t
 	}
 }
 
+func TestManagerNormalizeTokenBoundedRequest_KeepsUnpricedCacheControl(t *testing.T) {
+	mgr := newCostBoundedTestManager("openrouter", ModelInfo{ID: "vendor/model:free", PricingKnown: true})
+	req := ChatRequest{Model: "vendor/model:free", MaxTokens: 100, CacheControl: &CacheControl{Type: "ephemeral"}}
+	got, err := mgr.NormalizeTokenBoundedRequest(req)
+	if err != nil || got.CacheControl == nil || got.MaxTokens != 100 {
+		t.Fatalf("request = %+v, error = %v, want unchanged cache control and output cap", got, err)
+	}
+}
+
 func TestManagerNormalizeCostBoundedRequest_FailsClosed(t *testing.T) {
 	tests := []struct {
 		name    string

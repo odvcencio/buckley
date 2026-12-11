@@ -296,6 +296,90 @@ func TestController_PartialRequestLimitKeepsDraftWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestController_PartialSharedBudgetKeepsDraftWithoutRetryOrSleep(t *testing.T) {
+	orig := transportRetrySleep
+	sleeps := 0
+	transportRetrySleep = func(ctx context.Context, attempt int, err error) error { sleeps++; return nil }
+	t.Cleanup(func() { transportRetrySleep = orig })
+	for _, finalization := range []bool{false, true} {
+		t.Run(fmt.Sprintf("finalization=%v", finalization), func(t *testing.T) {
+			calls := 0
+			config := ControllerConfig{
+				RequestBudget: NewRequestBudget(1),
+				BuildRequest: func(context.Context, int) (model.ChatRequest, error) {
+					return model.ChatRequest{Model: "test-model"}, nil
+				},
+				CallModel: ModelCallerFunc(func(context.Context, model.ChatRequest, bool) (*model.ChatResponse, error) {
+					calls++
+					return textResponse("shared partial draft", model.Usage{TotalTokens: 1}), io.ErrUnexpectedEOF
+				}),
+				OnModelRetry: func(string) { t.Error("retry announced after shared budget exhausted") },
+			}
+			controller, err := NewController(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result *Result
+			if finalization {
+				controller.cfg.FinalizeOnStop = true
+				result, err = controller.finalizeStoppedTurn(t.Context(), &Result{CompletionStatus: CompletionIncomplete, Termination: Termination{Kind: "round_limit"}}, 1)
+			} else {
+				result, err = controller.Run(t.Context())
+			}
+			if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) || !result.Partial || result.Content != "shared partial draft" || calls != 1 || sleeps != 0 {
+				t.Fatalf("shared budget partial lost evidence: result=%+v error=%v calls=%d sleeps=%d", result, err, calls, sleeps)
+			}
+		})
+	}
+}
+
+func TestController_SingleSharedPool429DoesNotRetryOrSleep(t *testing.T) {
+	orig := transportRetrySleep
+	t.Cleanup(func() { transportRetrySleep = orig })
+	for _, scenario := range []struct {
+		name         string
+		finalization bool
+	}{
+		{"normal", false},
+		{"final", true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			sleeps := 0
+			transportRetrySleep = func(ctx context.Context, attempt int, err error) error { sleeps++; return nil }
+			wantErr := &model.APIError{StatusCode: 429, LimitSource: model.SharedPoolLimitSource}
+			calls := 0
+			config := ControllerConfig{
+				RequestBudget: NewRequestBudget(1),
+				BuildRequest: func(context.Context, int) (model.ChatRequest, error) {
+					return model.ChatRequest{Model: "test-model"}, nil
+				},
+				CallModel: ModelCallerFunc(func(context.Context, model.ChatRequest, bool) (*model.ChatResponse, error) {
+					calls++
+					return nil, wantErr
+				}),
+				OnModelRetry: func(string) { t.Error("retry announced for single shared-pool 429") },
+			}
+			controller, err := NewController(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var result *Result
+			if scenario.finalization {
+				controller.cfg.FinalizeOnStop = true
+				result, err = controller.finalizeStoppedTurn(t.Context(), &Result{CompletionStatus: CompletionIncomplete, Termination: Termination{Kind: "round_limit"}}, 1)
+			} else {
+				result, err = controller.Run(t.Context())
+			}
+			if err == nil || !errors.Is(err, wantErr) {
+				t.Fatalf("shared-pool 429 cause lost: result=%+v error=%v want cause %v", result, err, wantErr)
+			}
+			if calls != 1 || sleeps != 0 {
+				t.Fatalf("single shared-pool 429 retried or slept: result=%+v error=%v calls=%d sleeps=%d", result, err, calls, sleeps)
+			}
+		})
+	}
+}
+
 func TestTransientPartialResponseError_Classification(t *testing.T) {
 	for _, scenario := range []struct {
 		name  string

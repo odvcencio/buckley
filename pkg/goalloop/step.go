@@ -166,12 +166,13 @@ type TurnStepResponse struct {
 	// empty when the engine itself completed, blocked, or verified.
 	Decision agentloop.ProgressDecision `json:"decision,omitempty"`
 	// Status is the task's status after this turn.
-	Status       string                 `json:"status"`
-	Drive        DriveSnapshot          `json:"drive,omitempty"`
-	Counters     agentloop.FuseCounters `json:"counters,omitempty"`
-	TurnSpentUSD float64                `json:"turn_spent_usd,omitempty"`
-	Rounds       int                    `json:"rounds,omitempty"`
-	ToolCalls    int                    `json:"tool_calls,omitempty"`
+	Status        string                 `json:"status"`
+	Drive         DriveSnapshot          `json:"drive,omitempty"`
+	Counters      agentloop.FuseCounters `json:"counters,omitempty"`
+	TurnSpentUSD  float64                `json:"turn_spent_usd,omitempty"`
+	Rounds        int                    `json:"rounds,omitempty"`
+	ModelRequests *int                   `json:"model_requests,omitempty"`
+	ToolCalls     int                    `json:"tool_calls,omitempty"`
 	// These are compact retry metadata projected from a taskstate.Blocker;
 	// the raw blocker text remains in the checkpoint, never in a durable
 	// workflow payload.
@@ -222,10 +223,11 @@ func (l *Loop) turnStep(ctx context.Context, req TurnStepRequest, legacyAudit bo
 	}
 
 	resp := TurnStepResponse{
-		Status:       taskstate.StatusInProgress,
-		TurnSpentUSD: outcome.SpentUSD,
-		Rounds:       outcome.Rounds,
-		ToolCalls:    outcome.ToolCalls,
+		Status:        taskstate.StatusInProgress,
+		TurnSpentUSD:  outcome.SpentUSD,
+		Rounds:        outcome.Rounds,
+		ModelRequests: outcome.ModelRequests,
+		ToolCalls:     outcome.ToolCalls,
 	}
 	metricKey := fmt.Sprintf("turn:%s:%s:%d:%d", req.RunID, req.TaskID, req.Generation, req.TurnIndex)
 	goalSpent, err := l.recordTurnSpend(ctx, req.RunID, req.TaskID, req.Goal, outcome, metricKey)
@@ -233,7 +235,11 @@ func (l *Loop) turnStep(ctx context.Context, req TurnStepRequest, legacyAudit bo
 		return TurnStepResponse{}, err
 	}
 	counters := req.Counters
-	counters.ModelRequests += outcome.Rounds
+	modelRequests := outcome.Rounds
+	if outcome.ModelRequests != nil {
+		modelRequests = *outcome.ModelRequests
+	}
+	counters.ModelRequests += modelRequests
 	counters.ToolExecutions += outcome.ToolCalls
 	if !req.DriveStarted.IsZero() {
 		counters.Elapsed = time.Since(req.DriveStarted)

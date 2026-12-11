@@ -27,6 +27,9 @@ type Trace struct {
 	// mean the provider did not supply them; Buckley does not infer them here.
 	ModelExecutions []ExecutionIdentityTrace `json:"model_executions,omitempty"`
 
+	// ModelRequests counts dispatched logical model requests.
+	ModelRequests int `json:"model_requests,omitempty"`
+
 	// Duration of the request
 	Duration time.Duration `json:"duration"`
 
@@ -241,6 +244,12 @@ func (tb *TraceBuilder) WithModelExecutions(executions []ExecutionIdentityTrace)
 	return tb
 }
 
+// WithModelRequests sets the dispatched logical model request count.
+func (tb *TraceBuilder) WithModelRequests(count int) *TraceBuilder {
+	tb.trace.ModelRequests = count
+	return tb
+}
+
 // WithError marks the trace as failed.
 func (tb *TraceBuilder) WithError(err error) *TraceBuilder {
 	if err != nil {
@@ -290,9 +299,11 @@ func AggregateTraceAttempts(attempts []TraceAttempt) *Trace {
 	aggregate.CostEstimated = false
 	aggregate.Attempts = valid
 	aggregate.ModelExecutions = nil
+	aggregate.ModelRequests = 0
 	for _, attempt := range valid {
 		trace := attempt.Trace
 		aggregate.Duration += trace.Duration
+		aggregate.ModelRequests += trace.ModelRequests
 		aggregate.Tokens = AddTokenUsage(aggregate.Tokens, trace.Tokens)
 		aggregate.Cost += trace.Cost
 		aggregate.CostUnknown = aggregate.CostUnknown || trace.CostUnknown

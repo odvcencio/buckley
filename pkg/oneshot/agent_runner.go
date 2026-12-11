@@ -147,19 +147,25 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 	providerID := r.models.ProviderIDForModel(modelToUse)
 	agentRegistry := r.registry
 	snapshotWorkDir := ""
-	cleanupSnapshot := func() {}
 	closeAgentRegistry := false
 	reviewCodeModeRunID := ""
 	reviewCodeModeStatus := "failed"
+	requestedOutputTokens := opts.MaxOutputTokens
+	if requestedOutputTokens <= 0 {
+		requestedOutputTokens = reviewAgentOutputTokenLimit(opts.ReasoningMaxTokens)
+	}
+	maxOutputTokens := effectiveAgentOutputTokenLimit(r.models, modelToUse, requestedOutputTokens)
+	lastRequestOnly := opts.MaxIterations == 1 || (opts.RequestBudget != nil && opts.RequestBudget.Remaining() <= 1) || opts.TokenBudget.ShouldSynthesize(maxOutputTokens)
 	if opts.ReviewSnapshot != nil {
 		if providerID == "codex" || strings.HasPrefix(modelToUse, "codex/") {
 			// Codex uses its native shell in a separately materialized workspace;
 			// never expose the live API-tool registry alongside it.
 			agentRegistry = tool.NewEmptyRegistry()
-		} else if opts.MaxIterations == 1 {
+		} else if lastRequestOnly {
 			// A single turn is final synthesis: no API tools can run.
 			agentRegistry = tool.NewEmptyRegistry()
 		} else {
+			var cleanupSnapshot func()
 			var err error
 			snapshotWorkDir, cleanupSnapshot, err = model.PrepareReviewWorkspace(ctx, opts.ReviewSnapshot)
 			if err != nil {
@@ -215,11 +221,11 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 		reasoningEffort = override
 	}
 	maxCostUSD := effectiveAgentMaxCostUSD(providerID, opts.MaxCostUSD)
-	requestedOutputTokens := opts.MaxOutputTokens
-	if requestedOutputTokens <= 0 {
-		requestedOutputTokens = reviewAgentOutputTokenLimit(opts.ReasoningMaxTokens)
+	if opts.TokenBudget != nil && providerID == "openrouter" && (reasoningEffort == "minimal" || reasoningEffort == "low") {
+		// OpenRouter accepts effort or a reasoning-token hint. Honor the
+		// selected effort while the budget caps total completion tokens.
+		opts.ReasoningMaxTokens = 0
 	}
-	maxOutputTokens := effectiveAgentOutputTokenLimit(r.models, modelToUse, requestedOutputTokens)
 	agentCfg := rlm.SubAgentConfig{
 		ID:                   fmt.Sprintf("oneshot-%d", time.Now().UnixNano()),
 		SessionID:            traceID,
@@ -232,6 +238,8 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 		MaxToolCalls:         opts.MaxToolCalls,
 		MaxVerificationCalls: opts.MaxVerificationCalls,
 		MaxCostUSD:           maxCostUSD,
+		RequestBudget:        opts.RequestBudget,
+		TokenBudget:          opts.TokenBudget,
 		Adaptive:             opts.MaxIterations <= 0 || opts.SynthesisLead > 0,
 		ExplorationTimeout:   opts.ExplorationTimeout,
 		SynthesisLead:        opts.SynthesisLead,
@@ -315,6 +323,7 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 		FinishReason: agentResult.FinishReason,
 	})
 	builder.WithModelExecutions(agentModelExecutionsForTrace(result.ModelExecutions))
+	builder.WithModelRequests(agentResult.ModelRequests)
 	if resultErr != nil {
 		builder.WithError(resultErr)
 	}
@@ -887,15 +896,8 @@ func normalizeAgentReasoningEffort(effort string) string {
 // RunWithAudit executes a task and includes context audit in the trace.
 func (r *AgentRunner) RunWithAudit(ctx context.Context, systemPrompt, task string, allowedTools []string, audit *transparency.ContextAudit) (*AgentResult, error) {
 	result, err := r.Run(ctx, systemPrompt, task, allowedTools, AgentExecutionOpts{})
-	if err != nil {
-		return nil, err
+	if result != nil && result.Trace != nil && audit != nil {
+		result.Trace.Context = audit
 	}
-
-	// Attach audit to trace if available
-	if result.Trace != nil && audit != nil {
-		// Note: Would need to extend TraceBuilder to support this
-		// For now, audit is tracked separately
-	}
-
-	return result, nil
+	return result, err
 }

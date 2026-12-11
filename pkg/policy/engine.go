@@ -110,9 +110,10 @@ func (e *Engine) Evaluate(call ToolCall) EvaluationResult {
 	}
 
 	// Step 2: Calculate risk score (ALWAYS, even if category matched)
+	inputJSON, _ := json.Marshal(call.Input)
 	riskScore := 0
 	for _, rule := range policy.Config.RiskRules {
-		if matchesCondition(call, rule.Condition) {
+		if matchesCondition(call, inputJSON, rule.Condition) {
 			riskScore += rule.Score
 			result.RiskReasons = append(result.RiskReasons, rule.Condition)
 
@@ -251,34 +252,29 @@ func matchPathPattern(pattern, path string) bool {
 	return false
 }
 
-// matchesCondition checks if a tool call matches a risk condition
-func matchesCondition(call ToolCall, condition string) bool {
-	inputJSON, _ := json.Marshal(call.Input)
-	inputStr := string(inputJSON)
+func compileRiskRegex(patterns ...string) *regexp.Regexp {
+	return regexp.MustCompile("(?i)(?:" + strings.Join(patterns, "|") + ")")
+}
 
+var (
+	secretRiskRe         = compileRiskRegex(`\.env`, `secret`, `credential`, `password`, `api.?key`, `token`, `private.?key`, `auth`, `\.pem`, `\.key`)
+	destructiveRiskRe    = compileRiskRegex(`rm\s+-rf`, `rm\s+-r`, `rmdir`, `unlink`, `DROP\s+TABLE`, `DROP\s+DATABASE`, `DELETE\s+FROM`, `truncate`, `reset\s+--hard`, `force`, `--force`, `-f\s+`, `\s+-f$`)
+	gitMutatingRiskRe    = compileRiskRegex(`git\s+commit`, `git\s+push`, `git\s+rebase`, `git\s+reset`, `git\s+merge`, `git\s+checkout\s+-b`, `git\s+branch\s+-[dD]`, `git\s+tag`)
+	installRiskRe        = compileRiskRegex(`npm\s+install`, `npm\s+i\s`, `yarn\s+add`, `go\s+get`, `go\s+install`, `pip\s+install`, `apt\s+install`, `apt-get\s+install`, `brew\s+install`)
+	configExplicitRiskRe = compileRiskRegex(`config\.`, `\.config`, `settings\.`)
+)
+
+// matchesCondition checks if a tool call matches a risk condition
+func matchesCondition(call ToolCall, inputJSON []byte, condition string) bool {
 	switch RiskCondition(condition) {
 	case RiskTouchesSecrets:
-		secretPatterns := []string{
-			"\\.env", "secret", "credential", "password", "api.?key",
-			"token", "private.?key", "auth", "\\.pem", "\\.key",
-		}
-		for _, pattern := range secretPatterns {
-			if matched, _ := regexp.MatchString("(?i)"+pattern, inputStr); matched {
-				return true
-			}
+		if secretRiskRe.Match(inputJSON) {
+			return true
 		}
 
 	case RiskDestructive:
-		destructivePatterns := []string{
-			"rm\\s+-rf", "rm\\s+-r", "rmdir", "unlink",
-			"DROP\\s+TABLE", "DROP\\s+DATABASE", "DELETE\\s+FROM",
-			"truncate", "reset\\s+--hard", "force",
-			"--force", "-f\\s+", "\\s+-f$",
-		}
-		for _, pattern := range destructivePatterns {
-			if matched, _ := regexp.MatchString("(?i)"+pattern, inputStr); matched {
-				return true
-			}
+		if destructiveRiskRe.Match(inputJSON) {
+			return true
 		}
 
 	case RiskExternalNetwork:
@@ -299,49 +295,98 @@ func matchesCondition(call ToolCall, condition string) bool {
 		}
 
 	case RiskModifiesGit:
-		gitMutatingCmds := []string{
-			"git\\s+commit", "git\\s+push", "git\\s+rebase",
-			"git\\s+reset", "git\\s+merge", "git\\s+checkout\\s+-b",
-			"git\\s+branch\\s+-[dD]", "git\\s+tag",
-		}
-		for _, pattern := range gitMutatingCmds {
-			if matched, _ := regexp.MatchString("(?i)"+pattern, inputStr); matched {
-				return true
-			}
+		if gitMutatingRiskRe.Match(inputJSON) {
+			return true
 		}
 
 	case RiskWritesConfig:
-		configPatterns := []string{
-			"\\.yaml$", "\\.yml$", "\\.json$", "\\.toml$",
-			"config\\.", "\\.config", "settings\\.",
+		if call.Category != CategoryFileWrite && call.Category != CategoryShell {
+			return false
 		}
-		for _, pattern := range configPatterns {
-			if matched, _ := regexp.MatchString("(?i)"+pattern, inputStr); matched {
-				// Only if it's a write operation
-				if call.Category == CategoryFileWrite || call.Category == CategoryShell {
-					return true
-				}
-			}
+		if configExplicitRiskRe.Match(inputJSON) {
+			return true
 		}
+		return writesConfigPath(call)
 
 	case RiskInstallsPackage:
-		installPatterns := []string{
-			"npm\\s+install", "npm\\s+i\\s", "yarn\\s+add",
-			"go\\s+get", "go\\s+install", "pip\\s+install",
-			"apt\\s+install", "apt-get\\s+install", "brew\\s+install",
-		}
-		for _, pattern := range installPatterns {
-			if matched, _ := regexp.MatchString("(?i)"+pattern, inputStr); matched {
-				return true
-			}
+		if installRiskRe.Match(inputJSON) {
+			return true
 		}
 	}
 
 	return false
 }
 
+func hasConfigExtension(path string) bool {
+	path = strings.TrimSpace(strings.Trim(path, "\"'`"))
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml", ".json", ".toml":
+		return true
+	default:
+		return false
+	}
+}
+
+func writesConfigPath(call ToolCall) bool {
+	for key, value := range call.Input {
+		s, ok := value.(string)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "path", "file_path", "filePath", "filename", "file_name", "destination":
+			if hasConfigExtension(s) {
+				return true
+			}
+		case "command":
+			if call.Category != CategoryShell {
+				continue
+			}
+			tokens := strings.FieldsFunc(s, func(r rune) bool {
+				switch r {
+				case ' ', '\t', '\n', '\r', ';', '&', '|', '>', '<', '"', '\'', '`':
+					return true
+				default:
+					return false
+				}
+			})
+			for _, tok := range tokens {
+				if hasConfigExtension(strings.TrimSuffix(tok, ",")) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // matchGlob matches a glob pattern against a string
 func matchGlob(pattern, s string) bool {
+	star := -1
+	fast := true
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if c >= 0x80 || c == '?' {
+			fast = false
+			break
+		}
+		if c == '*' {
+			if star >= 0 {
+				fast = false
+				break
+			}
+			star = i
+		}
+	}
+	if fast && star >= 0 && star != len(pattern)-1 {
+		fast = false
+	}
+	if fast {
+		if star < 0 {
+			return s == pattern
+		}
+		return strings.HasPrefix(s, pattern[:star])
+	}
 	// Convert glob to a dotall regex so wildcards retain glob semantics across
 	// internal command separators such as CR/LF and other control text.
 	regexPattern := "(?s)^" + regexp.QuoteMeta(pattern) + "$"

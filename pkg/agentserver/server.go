@@ -188,7 +188,8 @@ func (s *Server) handleInline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var text, finish string
+	var textBuilder strings.Builder
+	var finish string
 	var recvErr error
 	for {
 		ev, err := stream.Recv()
@@ -197,13 +198,14 @@ func (s *Server) handleInline(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if ev.GetText() != "" {
-			text += ev.GetText()
+			textBuilder.WriteString(ev.GetText())
 		}
 		if ev.GetFinishReason() != "" {
 			finish = ev.GetFinishReason()
 		}
 	}
 
+	text := textBuilder.String()
 	if recvErr != nil && recvErr != io.EOF {
 		writeInlineError(w, http.StatusInternalServerError, text, finish)
 		return

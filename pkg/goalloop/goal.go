@@ -312,7 +312,11 @@ type TaskContext struct {
 // loop can act on. SpentUSD and the counters feed the fuse counters;
 // the rest feeds checkpoints and the progress controller.
 type TurnOutcome struct {
-	Rounds           int
+	Rounds int
+	// ModelRequests is the measured model-request count (retry,
+	// finalization, replay) when the engine provides it. Nil means
+	// legacy engines account by Rounds; an explicit zero is valid.
+	ModelRequests    *int
 	ToolCalls        int
 	SpentUSD         float64
 	PromptTokens     int

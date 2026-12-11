@@ -27,6 +27,7 @@ func TestParseReviewPRCommandOptions(t *testing.T) {
 		"-budget", "0.25",
 		"-max-turns", "3",
 		"-max-tool-calls", "17",
+		"-max-output-tokens", "4000",
 		"-max-diff-bytes", "80000",
 		"-max-context-tokens", "9000",
 		"-max-validation-attempts", "2",
@@ -64,6 +65,9 @@ func TestParseReviewPRCommandOptions(t *testing.T) {
 	}
 	if opts.depth != reviewDepthBalanced {
 		t.Fatalf("depth = %q, want balanced", opts.depth)
+	}
+	if opts.outputTokenLimit != 4000 {
+		t.Fatalf("max-output-tokens = %d, want 4000", opts.outputTokenLimit)
 	}
 	if opts.prRef != "https://github.com/owner/repo/pull/123" {
 		t.Fatalf("prRef = %q, want PR URL", opts.prRef)

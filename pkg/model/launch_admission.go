@@ -37,6 +37,9 @@ type RequestRetryMode string
 const (
 	RequestRetryDefault       RequestRetryMode = ""
 	RequestRetrySingleAttempt RequestRetryMode = "single_attempt"
+	// RequestRetryAccounted leaves retries to the caller so each dispatch
+	// requires a fresh token reservation.
+	RequestRetryAccounted RequestRetryMode = "accounted"
 )
 
 type OpenRouterFreeLaunchContract struct {

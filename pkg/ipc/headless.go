@@ -139,92 +139,90 @@ func (s *Server) SetDurableStores(ledger runledger.Store, store evidence.Store) 
 	if (ledger == nil) != (store == nil) {
 		return fmt.Errorf("ipc durability requires both run ledger and evidence stores")
 	}
-	for {
-		s.headlessMu.Lock()
-		if s.headlessConfiguring {
-			s.headlessMu.Unlock()
-			return fmt.Errorf("headless registry durability configuration in progress")
-		}
-		sameCanonicalPair := sameDurableStores(s.durableLedger, s.durableEvidence, ledger, store)
-		registry := s.headlessRegistry
-		if registry == nil {
-			if sameCanonicalPair {
-				s.headlessMu.Unlock()
-				return nil
-			}
-			s.durableLedger = ledger
-			s.durableEvidence = store
-			s.headlessVersion++
-			s.headlessMu.Unlock()
-			return nil
-		}
-		if native, ok := registry.(*headless.Registry); ok {
-			// The native setter only takes the registry lock and cannot re-enter
-			// Server. Keeping the publication lock here makes the server pair and
-			// registry configuration change as one visible state transition.
-			if err := native.SetDurableStores(ledger, store); err != nil {
-				s.headlessMu.Unlock()
-				return fmt.Errorf("configure headless registry durability: %w", err)
-			}
-			s.durableLedger = ledger
-			s.durableEvidence = store
-			s.headlessVersion++
-			s.headlessMu.Unlock()
-			return nil
-		}
-		durable, ok := registry.(durableHeadlessRegistry)
-		if !ok {
-			s.headlessMu.Unlock()
-			if sameCanonicalPair && ledger == nil && store == nil {
-				return nil
-			}
-			return fmt.Errorf("cannot change durability after a non-capable headless registry is attached")
-		}
-
-		// Temporarily unpublish a custom registry while invoking its callback
-		// outside the server lock. This avoids both callback re-entry deadlocks
-		// and a visible registry/canonical-store mismatch.
-		oldLedger, oldEvidence := s.durableLedger, s.durableEvidence
-		s.headlessRegistry = nil
-		s.headlessConfiguring = true
-		s.headlessVersion++
-		transitionVersion := s.headlessVersion
+	s.headlessMu.Lock()
+	if s.headlessConfiguring {
 		s.headlessMu.Unlock()
-
-		if err := durable.SetDurableStores(ledger, store); err != nil {
-			rollbackErr := durable.SetDurableStores(oldLedger, oldEvidence)
-			s.headlessMu.Lock()
-			if s.headlessConfiguring && s.headlessVersion == transitionVersion && s.headlessRegistry == nil {
-				s.headlessConfiguring = false
-				if rollbackErr == nil {
-					s.headlessRegistry = registry
-				}
-				s.headlessVersion++
-			}
+		return fmt.Errorf("headless registry durability configuration in progress")
+	}
+	sameCanonicalPair := sameDurableStores(s.durableLedger, s.durableEvidence, ledger, store)
+	registry := s.headlessRegistry
+	if registry == nil {
+		if sameCanonicalPair {
 			s.headlessMu.Unlock()
-			if rollbackErr != nil {
-				return fmt.Errorf("configure headless registry durability: %w (rollback: %v)", err, rollbackErr)
-			}
-			return fmt.Errorf("configure headless registry durability: %w", err)
-		}
-
-		s.headlessMu.Lock()
-		if !s.headlessConfiguring || s.headlessVersion != transitionVersion || s.headlessRegistry != nil {
-			if s.headlessConfiguring {
-				s.headlessConfiguring = false
-				s.headlessVersion++
-			}
-			s.headlessMu.Unlock()
-			return fmt.Errorf("headless registry durability configuration changed concurrently")
+			return nil
 		}
 		s.durableLedger = ledger
 		s.durableEvidence = store
-		s.headlessRegistry = registry
-		s.headlessConfiguring = false
 		s.headlessVersion++
 		s.headlessMu.Unlock()
 		return nil
 	}
+	if native, ok := registry.(*headless.Registry); ok {
+		// The native setter only takes the registry lock and cannot re-enter
+		// Server. Keeping the publication lock here makes the server pair and
+		// registry configuration change as one visible state transition.
+		if err := native.SetDurableStores(ledger, store); err != nil {
+			s.headlessMu.Unlock()
+			return fmt.Errorf("configure headless registry durability: %w", err)
+		}
+		s.durableLedger = ledger
+		s.durableEvidence = store
+		s.headlessVersion++
+		s.headlessMu.Unlock()
+		return nil
+	}
+	durable, ok := registry.(durableHeadlessRegistry)
+	if !ok {
+		s.headlessMu.Unlock()
+		if sameCanonicalPair && ledger == nil && store == nil {
+			return nil
+		}
+		return fmt.Errorf("cannot change durability after a non-capable headless registry is attached")
+	}
+
+	// Temporarily unpublish a custom registry while invoking its callback
+	// outside the server lock. This avoids both callback re-entry deadlocks
+	// and a visible registry/canonical-store mismatch.
+	oldLedger, oldEvidence := s.durableLedger, s.durableEvidence
+	s.headlessRegistry = nil
+	s.headlessConfiguring = true
+	s.headlessVersion++
+	transitionVersion := s.headlessVersion
+	s.headlessMu.Unlock()
+
+	if err := durable.SetDurableStores(ledger, store); err != nil {
+		rollbackErr := durable.SetDurableStores(oldLedger, oldEvidence)
+		s.headlessMu.Lock()
+		if s.headlessConfiguring && s.headlessVersion == transitionVersion && s.headlessRegistry == nil {
+			s.headlessConfiguring = false
+			if rollbackErr == nil {
+				s.headlessRegistry = registry
+			}
+			s.headlessVersion++
+		}
+		s.headlessMu.Unlock()
+		if rollbackErr != nil {
+			return fmt.Errorf("configure headless registry durability: %w (rollback: %v)", err, rollbackErr)
+		}
+		return fmt.Errorf("configure headless registry durability: %w", err)
+	}
+
+	s.headlessMu.Lock()
+	if !s.headlessConfiguring || s.headlessVersion != transitionVersion || s.headlessRegistry != nil {
+		if s.headlessConfiguring {
+			s.headlessConfiguring = false
+			s.headlessVersion++
+		}
+		s.headlessMu.Unlock()
+		return fmt.Errorf("headless registry durability configuration changed concurrently")
+	}
+	s.durableLedger = ledger
+	s.durableEvidence = store
+	s.headlessRegistry = registry
+	s.headlessConfiguring = false
+	s.headlessVersion++
+	s.headlessMu.Unlock()
+	return nil
 }
 
 func (s *Server) getHeadlessRegistry() HeadlessRegistry {

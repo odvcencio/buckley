@@ -257,6 +257,197 @@ func TestBatchWriter_BoundsPendingQueueOnRepeatedFailures(t *testing.T) {
 	}
 }
 
+func TestBatchWriter_TimerNotArmedDuringFlushAndPendingAutoFlushes(t *testing.T) {
+	writer := (&Store{}).NewBatchWriter(10, time.Hour)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	batches := make(chan []string, 4)
+	var releaseOnce sync.Once
+	var enteredOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		_ = writer.Close()
+	})
+	writer.saveBatch = func(msgs []*Message) error {
+		contents := make([]string, len(msgs))
+		for i, m := range msgs {
+			contents[i] = m.Content
+		}
+		blocked := false
+		enteredOnce.Do(func() { close(entered); blocked = true })
+		if blocked {
+			<-release
+		}
+		batches <- contents
+		return nil
+	}
+	// Add first message BEFORE starting Flush: no race with an empty flush.
+	if err := writer.Add(&Message{SessionID: "s", Role: "user", Content: "first"}); err != nil {
+		t.Fatalf("add first: %v", err)
+	}
+	flushDone := make(chan error, 1)
+	go func() { flushDone <- writer.Flush() }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first save did not start")
+	}
+	writer.mu.Lock()
+	writer.maxWait = 10 * time.Millisecond
+	writer.mu.Unlock()
+	if err := writer.Add(&Message{SessionID: "s", Role: "user", Content: "second"}); err != nil {
+		t.Fatalf("add second during flush: %v", err)
+	}
+	writer.mu.Lock()
+	armed := writer.timer != nil
+	writer.mu.Unlock()
+	if armed {
+		t.Fatal("timer armed while flush in flight")
+	}
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-flushDone:
+		if err != nil {
+			t.Fatalf("flush: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("initial flush did not return")
+	}
+	want := [][]string{{"first"}, {"second"}}
+	for i, w := range want {
+		select {
+		case got := <-batches:
+			if len(got) != len(w) {
+				t.Fatalf("batch %d = %v, want %v", i, got, w)
+			}
+			for j := range w {
+				if got[j] != w[j] {
+					t.Fatalf("batch %d = %v, want %v", i, got, w)
+				}
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for batch %d", i)
+		}
+	}
+}
+
+func TestBatchWriter_BackpressureDuringFlushNoLoss(t *testing.T) {
+	writer := (&Store{}).NewBatchWriter(2, time.Hour, WithMaxPending(2))
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	batches := make(chan []string, 8)
+	var releaseOnce sync.Once
+	var enteredOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		_ = writer.Close()
+	})
+	writer.saveBatch = func(msgs []*Message) error {
+		contents := make([]string, len(msgs))
+		for i, m := range msgs {
+			contents[i] = m.Content
+		}
+		blocked := false
+		enteredOnce.Do(func() { close(entered); blocked = true })
+		if blocked {
+			<-release
+		}
+		batches <- contents
+		return nil
+	}
+	mk := func(c string) *Message {
+		return &Message{SessionID: "s", Role: "user", Content: c}
+	}
+	addErr := make(chan error, 1)
+	go func() {
+		if err := writer.Add(mk("m1")); err != nil {
+			addErr <- err
+			return
+		}
+		addErr <- writer.Add(mk("m2")) // triggers blocking flush
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first save did not start")
+	}
+	if err := writer.Add(mk("m3")); err != nil {
+		t.Fatalf("add m3: %v", err)
+	}
+	if err := writer.Add(mk("m4")); err != nil {
+		t.Fatalf("add m4: %v", err)
+	}
+	// m5 exceeds maxPending=2 while a flush is in flight, so it may block
+	// in Add or be accepted as soon as the flush wakes it; either way it
+	// must not be lost. No sleep/probe: release and collect its result.
+	blocked := make(chan error, 1)
+	go func() { blocked <- writer.Add(mk("m5")) }()
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case err := <-addErr:
+		if err != nil {
+			t.Fatalf("blocking flush add: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocking flush add did not return")
+	}
+	select {
+	case err := <-blocked:
+		if err != nil {
+			t.Fatalf("add m5 after wake: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("add m5 did not wake after flush")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	// Drain recorded batches on exit: exact order, no accepted loss.
+	want := []string{"m1", "m2", "m3", "m4", "m5"}
+	got := []string{}
+	for len(got) < len(want) {
+		select {
+		case b := <-batches:
+			got = append(got, b...)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out draining batches, got %v want %v", got, want)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("saved %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("saved %v, want %v", got, want)
+		}
+	}
+	select {
+	case extra := <-batches:
+		t.Fatalf("unexpected extra batch %v after %v", extra, got)
+	default:
+	}
+}
+
+func TestBatchWriter_RepeatedCloseReturnsSameError(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "batch-close-err.db"))
+	if err != nil {
+		t.Fatalf("create store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	writer := store.NewBatchWriter(10, time.Hour)
+	want := errors.New("final flush failed")
+	writer.saveBatch = func(_ []*Message) error { return want }
+	if err := writer.Add(&Message{SessionID: "s", Role: "user", Content: "x", Timestamp: time.Now()}); err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	if err := writer.Close(); !errors.Is(err, want) {
+		t.Fatalf("first close err = %v, want %v", err, want)
+	}
+	if err := writer.Close(); !errors.Is(err, want) {
+		t.Fatalf("second close err = %v, want %v", err, want)
+	}
+}
+
 func TestStoreNotify_PreservesOrderAndBoundsGoroutines(t *testing.T) {
 	store, err := New(filepath.Join(t.TempDir(), "notify-order.db"))
 	if err != nil {

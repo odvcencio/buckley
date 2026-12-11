@@ -41,7 +41,7 @@ func textResponse(content string, usage model.Usage) *model.ChatResponse {
 func withoutTransportBackoff(t *testing.T) {
 	t.Helper()
 	orig := transportRetrySleep
-	transportRetrySleep = func(ctx context.Context, attempt int) error {
+	transportRetrySleep = func(ctx context.Context, attempt int, err error) error {
 		return ctx.Err()
 	}
 	t.Cleanup(func() { transportRetrySleep = orig })
@@ -2839,6 +2839,63 @@ func TestController_ReasoningOnlyCorrectionRespectsModelRequestLimit(t *testing.
 	assertNoPrivateReasoningLeak(t, result, history, "PRIVATE_CAP_REASONING")
 }
 
+func TestController_CorrectiveRetryRespectsSharedRequestLimit(t *testing.T) {
+	tests := []struct {
+		name         string
+		finishReason string
+	}{
+		{name: "reasoning only stop"},
+		{name: "length with no content", finishReason: "length"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			history := &recordingHistory{}
+			modelCalls := 0
+			dispatchCalls := 0
+			ctrl, err := NewController(ControllerConfig{
+				Governor:      New(Config{ExactRepeatLimit: 100, OutcomeRepeatLimit: 100, MaxRounds: 10, MaxToolCalls: 10}),
+				RequestBudget: NewRequestBudget(1),
+				BuildRequest: func(context.Context, int) (model.ChatRequest, error) {
+					return testToolRequest(model.ChatRequest{Model: "test-model", Messages: append([]model.Message(nil), history.messages...)}), nil
+				},
+				CallModel: ModelCallerFunc(func(_ context.Context, _ model.ChatRequest, _ bool) (*model.ChatResponse, error) {
+					modelCalls++
+					return &model.ChatResponse{Choices: []model.Choice{{
+						FinishReason: tt.finishReason,
+						Message: model.Message{
+							Role:      "assistant",
+							Content:   "",
+							Reasoning: "PRIVATE_SHARED_CAP_REASONING",
+						},
+					}}}, nil
+				}),
+				DispatchTools: ToolDispatcherFunc(func(context.Context, []model.ToolCall) ([]ToolOutcome, error) {
+					dispatchCalls++
+					return []ToolOutcome{{Content: "must not run", Success: true}}, nil
+				}),
+				History: history,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, runErr := ctrl.Run(t.Context())
+			if runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+			if result.CompletionStatus != CompletionIncomplete || result.Termination.Kind != "model_request_limit" || result.GuardDecision.Kind != "model_request_limit" || !result.GuardDecision.Stop || result.RequireConclusive() == nil {
+				t.Fatalf("result=%+v, want incomplete model_request_limit guard", result)
+			}
+			if modelCalls != 1 || dispatchCalls != 0 {
+				t.Fatalf("model_calls=%d dispatch_calls=%d, want 1/0", modelCalls, dispatchCalls)
+			}
+			if len(history.messages) != 0 {
+				t.Fatalf("history=%+v, want no corrective messages", history.messages)
+			}
+			assertNoPrivateReasoningLeak(t, result, history, "PRIVATE_SHARED_CAP_REASONING")
+		})
+	}
+}
+
 func TestController_FinalizationReasoningOnlyExhaustsIncompleteWithoutLeak(t *testing.T) {
 	history := &recordingHistory{}
 	modelCalls := 0
@@ -3659,6 +3716,30 @@ func TestTransportRetryBackoff_StartsNearThirtySecondsAndGrows(t *testing.T) {
 	zero := transportRetryBackoff(0)
 	if zero < 15*time.Second || zero > 40*time.Second {
 		t.Fatalf("transportRetryBackoff(0) = %s, want it to normalize to attempt 1's range", zero)
+	}
+}
+
+func TestTransportRetrySleep_LongRetryAfterExceedsDeadline(t *testing.T) {
+	hintErr := fmt.Errorf("provider: %w", &model.APIError{RetryAfter: time.Hour})
+	if got := transportRetryDelay(1, hintErr); got < time.Hour {
+		t.Fatalf("transportRetryDelay with 1h hint = %s, want at least 1h", got)
+	}
+	if got := transportRetryDelay(1, nil); got <= 0 {
+		t.Fatalf("transportRetryDelay fallback = %s, want positive backoff", got)
+	}
+	zeroErr := &model.APIError{RetryAfter: 0}
+	if got := transportRetryDelay(1, zeroErr); got <= 0 {
+		t.Fatalf("transportRetryDelay with zero hint = %s, want positive fallback backoff", got)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	start := time.Now()
+	err := transportRetrySleep(ctx, 1, hintErr)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("transportRetrySleep error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("transportRetrySleep waited %s, want immediate deadline return", elapsed)
 	}
 }
 

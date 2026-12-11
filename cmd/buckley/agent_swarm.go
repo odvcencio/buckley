@@ -1,0 +1,159 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/oklog/ulid/v2"
+	"m31labs.dev/buckley/pkg/tool"
+	"m31labs.dev/buckley/pkg/tool/builtin"
+	"m31labs.dev/buckley/pkg/toolargs"
+)
+
+const maxSwarmRequestSize = 256 << 10
+
+// parseSwarmParams validates the envelope only; the swarm core validates workers.
+func parseSwarmParams(data []byte) (map[string]any, error) {
+	if len(data) == 0 {
+		return nil, fmt.Errorf("swarm request is empty")
+	}
+	if len(data) > maxSwarmRequestSize {
+		return nil, fmt.Errorf("swarm request exceeds %d bytes", maxSwarmRequestSize)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("swarm request must be a single JSON object")
+	}
+	normalized, err := toolargs.NormalizeObject(string(data))
+	if err != nil {
+		return nil, fmt.Errorf("parse swarm request: %w", err)
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(normalized, &envelope); err != nil {
+		return nil, fmt.Errorf("parse swarm request: %w", err)
+	}
+	for k := range envelope {
+		switch k {
+		case "action", "workers", "timeout_seconds":
+		default:
+			return nil, fmt.Errorf("swarm request: unknown field %q", k)
+		}
+	}
+	if v, present := envelope["action"]; present {
+		action, ok := v.(string)
+		if !ok || action != "swarm" {
+			return nil, fmt.Errorf("swarm request action must be \"swarm\"")
+		}
+	}
+	rawWorkersVal, present := envelope["workers"]
+	if !present || rawWorkersVal == nil {
+		return nil, fmt.Errorf("swarm request requires workers")
+	}
+	rawWorkers, ok := rawWorkersVal.([]any)
+	if !ok {
+		return nil, fmt.Errorf("parse swarm request workers: workers must be an array")
+	}
+	for i, w := range rawWorkers {
+		if _, ok := w.(map[string]any); !ok {
+			return nil, fmt.Errorf("parse swarm request workers: workers[%d] must be an object", i)
+		}
+	}
+	params := map[string]any{
+		"action":  "swarm",
+		"workers": rawWorkers,
+	}
+	if v, present := envelope["timeout_seconds"]; present {
+		timeout, ok := v.(float64)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a number")
+		}
+		params["timeout_seconds"] = timeout
+	}
+	return params, nil
+}
+
+func runAgentSwarm(args []string) error {
+	file := "-"
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--file":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --file PATH")
+			}
+			i++
+			file = args[i]
+		case strings.HasPrefix(args[i], "--file="):
+			file = strings.TrimPrefix(args[i], "--file=")
+		case args[i] == "-h" || args[i] == "--help":
+			fmt.Println("usage: buckley agent swarm --file PATH")
+			fmt.Println("Reads one JSON swarm request from PATH, or stdin when PATH is - or omitted.")
+			return nil
+		default:
+			return fmt.Errorf("usage: buckley agent swarm --file PATH")
+		}
+	}
+	var data []byte
+	var err error
+	if file == "-" {
+		data, err = io.ReadAll(io.LimitReader(os.Stdin, maxSwarmRequestSize+1))
+	} else {
+		var f *os.File
+		f, err = os.Open(file)
+		if err == nil {
+			defer f.Close()
+			data, err = io.ReadAll(io.LimitReader(f, maxSwarmRequestSize+1))
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("read swarm request: %w", err)
+	}
+	params, err := parseSwarmParams(data)
+	if err != nil {
+		return err
+	}
+	stores, closeStores, err := openGoalStores()
+	if err != nil {
+		return fmt.Errorf("swarm storage failure: %w", err)
+	}
+	defer closeStores()
+	registry := tool.NewEmptyRegistry()
+	defer registry.Close()
+	subagentTool := &builtin.SubagentTool{}
+	sessionID := ulid.Make().String()
+	subagentTool.SetTelemetry(nil, sessionID)
+	subagentTool.SetDurability(stores.ledger, stores.evidence)
+	registry.Register(subagentTool)
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	registry.SetWorkDir(workDir)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
+	if result != nil {
+		if encErr := json.NewEncoder(os.Stdout).Encode(result); encErr != nil {
+			return fmt.Errorf("encode swarm result: %w", encErr)
+		}
+	}
+	if execErr != nil {
+		return fmt.Errorf("run swarm: %w", execErr)
+	}
+	if result == nil {
+		return fmt.Errorf("run swarm: empty result")
+	}
+	if !result.Success {
+		if result.Error != "" {
+			return fmt.Errorf("run swarm: %s", result.Error)
+		}
+		return fmt.Errorf("run swarm failed")
+	}
+	return nil
+}

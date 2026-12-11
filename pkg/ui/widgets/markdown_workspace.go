@@ -76,26 +76,21 @@ func isTablePaddingRune(r rune) bool {
 }
 
 func isMarkdownTableRow(spans []markdown.StyledSpan) bool {
-	text := markdownSpanText(spans)
-	runes := []rune(text)
-	if len(runes) == 0 {
-		return false
-	}
-	if !isTableMarkerRune(runes[0]) || !isTableMarkerRune(runes[len(runes)-1]) {
-		return false
-	}
-	markers := 0
-	for _, r := range runes {
-		if isTableMarkerRune(r) {
-			markers++
+	var first, last rune
+	count := 0
+	for _, span := range spans {
+		for _, r := range span.Text {
+			if count == 0 {
+				first = r
+				if !isTableMarkerRune(first) {
+					return false
+				}
+			}
+			last = r
+			count++
 		}
 	}
-	return markers >= 2
-}
-
-type compactMarkdownRune struct {
-	value rune
-	style compositor.Style
+	return count >= 2 && isTableMarkerRune(last)
 }
 
 // compactMarkdownTableSpans strips the padding-fill rune immediately
@@ -106,33 +101,58 @@ type compactMarkdownRune struct {
 // border-row width equal after compaction, so the ┬/┼/┴ junctions still
 // line up under the │ separators.
 func compactMarkdownTableSpans(spans []markdown.StyledSpan) []markdown.StyledSpan {
-	var cells []compactMarkdownRune
-	for _, span := range spans {
-		for _, value := range span.Text {
-			cells = append(cells, compactMarkdownRune{value: value, style: span.Style})
+	out := make([]markdown.StyledSpan, 0, len(spans))
+	var builder strings.Builder
+	var curStyle compositor.Style
+	hasCur := false
+	flushBuilder := func() {
+		if hasCur {
+			out = append(out, markdown.StyledSpan{Text: builder.String(), Style: curStyle})
+			builder.Reset()
+			hasCur = false
 		}
 	}
-	if len(cells) == 0 {
+	emit := func(r rune, style compositor.Style) {
+		if hasCur && curStyle.Equal(style) {
+			builder.WriteRune(r)
+			return
+		}
+		flushBuilder()
+		curStyle = style
+		hasCur = true
+		builder.WriteRune(r)
+	}
+	var pending rune
+	var pendingStyle compositor.Style
+	pendingLeftMarker := false
+	hasPending := false
+	seen := false
+	prevIsMarker := false
+	flushPending := func(nextIsMarker bool) {
+		if !hasPending {
+			return
+		}
+		if !(isTablePaddingRune(pending) && (pendingLeftMarker || nextIsMarker)) {
+			emit(pending, pendingStyle)
+		}
+		hasPending = false
+	}
+	for _, span := range spans {
+		for _, r := range span.Text {
+			seen = true
+			flushPending(isTableMarkerRune(r))
+			pending = r
+			pendingStyle = span.Style
+			pendingLeftMarker = prevIsMarker
+			hasPending = true
+			prevIsMarker = isTableMarkerRune(r)
+		}
+	}
+	if !seen {
 		return spans
 	}
-
-	filtered := make([]compactMarkdownRune, 0, len(cells))
-	for i, cell := range cells {
-		if isTablePaddingRune(cell.value) &&
-			((i > 0 && isTableMarkerRune(cells[i-1].value)) || (i+1 < len(cells) && isTableMarkerRune(cells[i+1].value))) {
-			continue
-		}
-		filtered = append(filtered, cell)
-	}
-
-	out := make([]markdown.StyledSpan, 0, len(spans))
-	for _, cell := range filtered {
-		if len(out) > 0 && out[len(out)-1].Style.Equal(cell.style) {
-			out[len(out)-1].Text += string(cell.value)
-			continue
-		}
-		out = append(out, markdown.StyledSpan{Text: string(cell.value), Style: cell.style})
-	}
+	flushPending(false)
+	flushBuilder()
 	return out
 }
 

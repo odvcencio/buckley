@@ -1,10 +1,10 @@
 package toolargs
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -36,26 +36,64 @@ func NormalizeObject(raw string) ([]byte, error) {
 		trimmed = strings.TrimSpace(unquoted)
 	}
 
-	var params map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &params); err != nil {
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
 		return nil, err
 	}
-	if params == nil {
+	if tok == nil {
+		if err := requireEOF(dec); err != nil {
+			return nil, err
+		}
 		return []byte("{}"), nil
 	}
-	if err := rejectDuplicateKeys([]byte(trimmed)); err != nil {
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil, fmt.Errorf("tool arguments must be a JSON object")
+	}
+	if err := checkObjectBody(dec); err != nil {
+		return nil, err
+	}
+	if err := requireEOF(dec); err != nil {
 		return nil, err
 	}
 	return []byte(trimmed), nil
 }
 
-func rejectDuplicateKeys(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	return checkDuplicateKeys(dec)
+func requireEOF(dec *json.Decoder) error {
+	if _, err := dec.Token(); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("trailing data after tool arguments")
+		}
+		return err
+	}
+	return nil
 }
 
-func checkDuplicateKeys(dec *json.Decoder) error {
+func checkObjectBody(dec *json.Decoder) error {
+	seen := make(map[string]struct{})
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return fmt.Errorf("unexpected object key token %v", keyTok)
+		}
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("%w %q", ErrDuplicateObjectKey, key)
+		}
+		seen[key] = struct{}{}
+		if err := checkValue(dec); err != nil {
+			return err
+		}
+	}
+	_, err := dec.Token()
+	return err
+}
+
+func checkValue(dec *json.Decoder) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -66,38 +104,18 @@ func checkDuplicateKeys(dec *json.Decoder) error {
 	}
 	switch delim {
 	case '{':
-		seen := make(map[string]struct{})
-		for dec.More() {
-			keyTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := keyTok.(string)
-			if !ok {
-				return fmt.Errorf("unexpected object key token %v", keyTok)
-			}
-			if _, dup := seen[key]; dup {
-				return fmt.Errorf("%w %q", ErrDuplicateObjectKey, key)
-			}
-			seen[key] = struct{}{}
-			if err := checkDuplicateKeys(dec); err != nil {
-				return err
-			}
-		}
-		if _, err := dec.Token(); err != nil {
-			return err
-		}
+		return checkObjectBody(dec)
 	case '[':
 		for dec.More() {
-			if err := checkDuplicateKeys(dec); err != nil {
+			if err := checkValue(dec); err != nil {
 				return err
 			}
 		}
-		if _, err := dec.Token(); err != nil {
-			return err
-		}
+		_, err := dec.Token()
+		return err
+	default:
+		return fmt.Errorf("unexpected delimiter %v", delim)
 	}
-	return nil
 }
 
 func unwrapFence(raw string) (string, error) {

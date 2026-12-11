@@ -14,6 +14,8 @@ func TestClassifyReviewStop(t *testing.T) {
 	}{
 		{"review cost budget exhausted before model call: $0.7501 spent, $0.7500 limit", reviewStopBudget, 10},
 		{"review cost budget exhausted before approval critic", reviewStopBudget, 10},
+		{"explicit $0.035200 child ceiling cannot fund the normalized conservative input bound plus even one completion token", reviewStopBudget, 10},
+		{"agentloop: incomplete turn: model response was truncated at its output limit", reviewStopOutputLimit, 18},
 		{"execute task: context deadline exceeded", reviewStopTimeout, 11},
 		{"batched verification timed out after 15m0s", reviewStopTimeout, 11},
 		{"agent reached the maximum of 25 iterations", reviewStopTurnLimit, 12},
