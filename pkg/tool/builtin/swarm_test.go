@@ -111,12 +111,12 @@ func TestSwarmWorkerParams_AllowedToolsPresence(t *testing.T) {
 func TestParseSwarmWorker_NullListsRejectedAndEmptyPropagated(t *testing.T) {
 	for _, field := range []string{"allowed_tools", "resources"} {
 		raw := map[string]any{"initial_task": "t", "model": "m", field: nil}
-		if _, err := parseSwarmWorker(raw, 0, 120); err == nil {
+		if _, err := parseSwarmWorker(raw, 0, 120, swarmDefaults{}); err == nil {
 			t.Fatalf("%s explicit null must be rejected", field)
 		}
 	}
 	raw := map[string]any{"initial_task": "t", "model": "m", "allowed_tools": []any{}, "resources": []any{}}
-	w, err := parseSwarmWorker(raw, 0, 120)
+	w, err := parseSwarmWorker(raw, 0, 120, swarmDefaults{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestParseSwarmWorker_NullListsRejectedAndEmptyPropagated(t *testing.T) {
 	if v, ok := p["resources"].([]string); !ok || v == nil || len(v) != 0 {
 		t.Fatalf("params resources = %#v, want non-nil empty", p["resources"])
 	}
-	absent, err := parseSwarmWorker(map[string]any{"initial_task": "t", "model": "m"}, 0, 120)
+	absent, err := parseSwarmWorker(map[string]any{"initial_task": "t", "model": "m"}, 0, 120, swarmDefaults{})
 	if err != nil {
 		t.Fatal(err)
 	}

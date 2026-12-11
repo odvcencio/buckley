@@ -103,11 +103,7 @@ type swarmDefaults struct {
 	effort string
 }
 
-func parseSwarmWorker(raw any, index, groupTimeout int) (swarmWorker, error) {
-	return parseSwarmWorkerWithDefaults(raw, index, groupTimeout, swarmDefaults{})
-}
-
-func parseSwarmWorkerWithDefaults(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
+func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return swarmWorker{}, fmt.Errorf("workers[%d] must be an object", index)
@@ -322,7 +318,7 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 	}
 	workers := make([]swarmWorker, len(rawWorkers))
 	for i, raw := range rawWorkers {
-		w, err := parseSwarmWorkerWithDefaults(raw, i, groupTimeout, defaults)
+		w, err := parseSwarmWorker(raw, i, groupTimeout, defaults)
 		if err != nil {
 			return swarmResult(nil, err.Error()), nil
 		}

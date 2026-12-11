@@ -155,11 +155,3 @@ func compactMarkdownTableSpans(spans []markdown.StyledSpan) []markdown.StyledSpa
 	flushBuilder()
 	return out
 }
-
-func markdownSpanText(spans []markdown.StyledSpan) string {
-	var out strings.Builder
-	for _, span := range spans {
-		out.WriteString(span.Text)
-	}
-	return out.String()
-}

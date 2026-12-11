@@ -8,13 +8,17 @@ import (
 	"m31labs.dev/fluffyui/markdown"
 )
 
+func markdownSpanText(spans []markdown.StyledSpan) string {
+	var out strings.Builder
+	for _, span := range spans {
+		out.WriteString(span.Text)
+	}
+	return out.String()
+}
+
 func compactTexts(spans []markdown.StyledSpan) (string, []markdown.StyledSpan) {
 	out := compactMarkdownTableSpans(spans)
-	var b strings.Builder
-	for _, s := range out {
-		b.WriteString(s.Text)
-	}
-	return b.String(), out
+	return markdownSpanText(out), out
 }
 
 func TestCompactMarkdownTableSpans_MixedStyleAndUnicode(t *testing.T) {
