@@ -594,16 +594,21 @@ func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, e
 		TokenBudget:             a.tokenBudget,
 	}
 	if a.tokenBudget != nil {
-		normalizer, ok := a.client.(interface {
-			NormalizeCostBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
-			NormalizeTokenBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
-		})
-		if !ok {
-			return result, fmt.Errorf("review token budget requires a model client that can enforce output limits")
-		}
-		ctrlCfg.NormalizeCostBoundedRequest = normalizer.NormalizeTokenBoundedRequest
 		if a.maxCostUSD > 0 {
+			normalizer, ok := a.client.(interface {
+				NormalizeCostBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
+				NormalizeTokenBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
+			})
+			if !ok {
+				return result, fmt.Errorf("review token budget requires a model client that can enforce output limits")
+			}
 			ctrlCfg.NormalizeCostBoundedRequest = normalizer.NormalizeCostBoundedRequest
+		} else if normalizer, ok := a.client.(interface {
+			NormalizeTokenBoundedRequest(model.ChatRequest) (model.ChatRequest, error)
+		}); ok {
+			ctrlCfg.NormalizeCostBoundedRequest = normalizer.NormalizeTokenBoundedRequest
+		} else {
+			return result, fmt.Errorf("review token budget requires a model client that can enforce output limits")
 		}
 	}
 	if a.maxCostUSD > 0 {

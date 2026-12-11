@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -76,14 +77,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	outputFile := fs.String("output", "", "write review to file instead of stdout")
 	budgetUSD := fs.Float64("budget", 0, "maximum model spend in USD (0 = configured policy; defaults to uncapped)")
 	var budgetTokens config.TokenBudget
-	fs.Func("budget-tokens", "review allowance <input>:<output>, such as 2M:200k; counted directly on free OpenRouter routes", func(value string) error {
-		parsed, err := config.ParseTokenBudget(value)
-		if err != nil {
-			return err
-		}
-		budgetTokens = parsed
-		return nil
-	})
+	registerReviewTokenBudgetFlag(fs, &budgetTokens)
 	noBudget := fs.Bool("no-budget", false, "ignore a configured review cost cap for this run")
 	maxTurns := fs.Int("max-turns", 0, "hard model turn limit per review pass (0 = adaptive)")
 	maxToolCalls := fs.Int("max-tool-calls", 0, "maximum inspection/verification tool calls per review pass (0 = unlimited)")
@@ -117,7 +111,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	if err != nil {
 		return reviewPRCommandOptions{}, err
 	}
-	if *budgetUSD < 0 {
+	if *budgetUSD < 0 || math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) {
 		return reviewPRCommandOptions{}, fmt.Errorf("--budget must be zero or greater")
 	}
 	if *maxToolCalls < 0 {
@@ -1073,6 +1067,10 @@ func runPRReviewSharded(
 	run := func(shardCtx context.Context, shard diffsignal.Shard, index int) (*commands.ParsedReview, error) {
 		if err := shardCtx.Err(); err != nil {
 			return nil, err
+		}
+		if opts.requestBudget != nil && opts.requestBudget.Remaining() <= 0 {
+			shardIncompleteErrors[index] = fmt.Errorf("shard %d: review model request budget exhausted before shard preparation", index+1)
+			return nil, nil
 		}
 		primary := index == 0
 		shardPlan := resolveReviewExecutionPlan(opts.engine, rules.ReviewPlanFacts{

@@ -1081,17 +1081,20 @@ sets `per_review_budget_usd`, use `--no-budget` for a completion-first review.
 Reviews also have no default per-review tool-call cap. Use
 `--max-tool-calls <N>` when experimenting with an expensive model and you want
 an explicit inspection/verification ceiling. The monetary and tool-call caps
-are independent. `buckley buckbot pr --max-output-tokens <N>` caps completion
-tokens in each model request, including reasoning, across shards and repairs.
-`buckley buckbot pr --max-model-requests <N>` caps the total logical controller model
-dispatches across all shards and phases (including exploration, synthesis, and verification).
-On free OpenRouter routes, `buckley buckbot pr --budget-tokens 40k:8k` sets separate per-run input and
-completion allowances for the entire review, shared by shards, retries, and
-the approval critic. Buckbot reserves a conservative input bound before each
-call and settles it against provider usage when available. If a tool result
-would crowd out the next call, Buckbot sends a shorter view and retains the
-original execution evidence. Paid routes price
-the allowance into a dollar cap. The ordinary timeout, synthesis reserve,
+are independent. These caps work for local, repo and PR reviews.
+`--max-output-tokens <N>` caps output tokens for each model request.
+Reasoning tokens use that same per-request cap. `--max-model-requests <N>`
+caps model requests for the whole review. Shards, repair work, and critic
+calls all count toward that cap. `--budget-tokens 40k:8k` sets separate
+shared input and output pools for the whole review. Buckbot creates those
+pools directly only when the provider reports zero prices and supports
+output limits. Ollama, OpenAI-compatible routes, LiteLLM, and free
+OpenRouter routes can qualify. Paid routes convert the allowance to a
+dollar cap. Unknown pricing rejects the requested allowance before
+dispatch. Buckbot reserves a conservative input bound before each call
+and settles it against provider usage when available. If a tool result
+would crowd out the next call, Buckbot sends a shorter view and retains
+the original execution evidence. The ordinary timeout, synthesis reserve,
 verification, and governor safety controls still apply.
 
 Child runs use an explicit execution contract. `step_cap`, `max_tool_calls`,
@@ -1424,49 +1427,70 @@ buckley agent run [--project|--dry-run|--no-tools] [--effort <level>] <subagent>
 
 #### `agent swarm`
 
-Run a portable swarm request (one JSON object, max 256 KiB) without a parent model call. Per-worker fields supported by the swarm core (`spawn_subagent` with `"action":"swarm"`) are passed unchanged and validated by the core.
+Run a swarm from one JSON object. The input limit is 1 MiB.
+No parent model call is needed. The CLI reads stdin by default.
+Use `--file PATH` to read a file instead. Use `--file -` to
+read stdin.
+
+A root group has 1 to 64 workers. Workers appear in request
+order in the result. The default active limit is 4 workers.
+`max_concurrency` can set the active limit from 1 to 8. A
+smaller host limit still applies. Queued workers start as
+active workers finish so slots refill without waiting for the
+full group. At depth zero the rolling limit is 64 workers per
+minute. A nested swarm allows 10 workers per minute per
+parent process. The total deadline includes queueing time
+through `timeout_seconds`.
+
+A top level `model` applies to workers without their own
+model. A top level `effort` applies to workers without their
+own effort. A worker value overrides the top level value.
+Each worker needs an effective model from one of the two
+levels. Per worker fields pass to the swarm core unchanged
+and the core validates them.
+
+Some hosts also expose this core through the native
+`spawn_subagent` tool with the swarm action.
+
+In normal mode an omitted `allowed_tools` keeps normal child
+permissions. An empty `allowed_tools` list disables tools.
+A null `allowed_tools` value is rejected. Economy mode allows
+one model request per worker with no tools. It uses minimal
+effort by default when no effective effort is supplied.
+Economy mode rejects a nonempty tool list and a worker
+`max_model_requests` above 1.
 
 ```bash
 cat <<'JSON' | buckley agent swarm --file -
 {
+  "model": "openrouter/meta/muse-ember-1.1:free",
   "workers": [
     {
-      "model": "openrouter/meta/muse-ember-1.1:free",
-      "initial_task": "A client waits for the first chunk from an HTTP stream and times out after 2 seconds near startup under load. Chunk reads then succeed once data starts arriving. Identify the likely cause and a production fix.",
-      "allowed_tools": [],
-      "effort": "minimal",
-      "max_model_requests": 1
+      "initial_task": "A client waits for the first chunk from an HTTP stream and times out after 2 seconds near startup under load. Chunk reads then succeed once data starts arriving. Identify the likely cause and a production fix."
     },
     {
-      "model": "openrouter/meta/muse-ember-1.1:free",
-      "initial_task": "A worker rearms a 10 second timer after handling a message and then fires immediately on an old deadline. Identify the likely cause and a production fix.",
-      "allowed_tools": [],
-      "effort": "minimal",
-      "max_model_requests": 1
+      "initial_task": "A worker rearms a 10 second timer after handling a message and then fires immediately on an old deadline. Identify the likely cause and a production fix."
     }
   ],
+  "economy": true,
+  "max_concurrency": 2,
   "timeout_seconds": 120
 }
 JSON
 ```
 
-Some hosts expose `spawn_subagent`. The model can call it with
-action `swarm` and a timeout. The CLI accepts 1 to 4 workers. It
-returns workers in request order. It rejects duplicate keys. It
-rejects a null `allowed_tools` value. An omitted `allowed_tools`
-value leaves normal child permissions in place. An empty list
-disables tools.
+Duplicate keys anywhere in the request are rejected.
 
-Use `--file PATH` to read a request from a file. Use `--file -` to
-read from stdin. The CLI reads from stdin by default.
-
-On partial group failure, read the JSON on stdout. Each entry under
-`data.workers[]` holds its answer in `answer`. The summary stays
-bounded. Worker records list `evidence_refs` for combined stdout
-and stderr. Capture defaults to a 32 MiB limit. The CLI exits
-nonzero and writes a diagnostic to stderr. A child with stdout over
-256 KiB counts as incomplete. External swarm runs stay durable in
-Buckley stores under a unique parent session.
+Results print as JSON on stdout including partial failures.
+Each entry in `data.workers[]` holds a completed answer in
+`answer` when the worker finishes in time. A late answer
+after the deadline does not replace a timeout result in the
+group summary. Worker records list `evidence_refs` for
+combined stdout and stderr. Capture spools up to 32 MiB.
+Stdout over 256 KiB in the preview counts the worker as
+incomplete. Failure exits nonzero with a diagnostic on
+stderr. Runs stay durable in Buckley stores under a unique
+parent session.
 
 ### acp
 

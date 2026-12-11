@@ -132,7 +132,7 @@ func (m *Manager) CalculateBoundedCost(modelID string, usage Usage) (float64, er
 		return 0, fmt.Errorf("cost-bounded requests are unavailable for provider %q: pricing semantics are unknown", providerID)
 	}
 
-	info, err := m.GetModelInfo(selectedModel)
+	info, err := m.GetModelInfoForRoute(ModelRoute{ProviderID: providerID, SelectedModel: selectedModel})
 	if err != nil {
 		return 0, fmt.Errorf("cost-bounded pricing unavailable for %s: %w", modelID, err)
 	}
@@ -230,7 +230,7 @@ func reportedOpenRouterCost(providerID string, usage Usage) (float64, bool) {
 // costBoundedCachePricing returns an error naming the missing price when a
 // capped request cannot use prompt caching on this model.
 func (m *Manager) costBoundedCachePricing(selectedModel, providerID string) error {
-	info, err := m.GetModelInfo(selectedModel)
+	info, err := m.GetModelInfoForRoute(ModelRoute{ProviderID: providerID, SelectedModel: selectedModel})
 	if err != nil {
 		return fmt.Errorf("model pricing unavailable: %w", err)
 	}

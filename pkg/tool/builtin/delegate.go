@@ -554,11 +554,11 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			},
 			"model": {
 				Type:        "string",
-				Description: "Optional pinned model for the child execution contract.",
+				Description: "Child model. Swarm workers inherit it unless they specify their own.",
 			},
 			"effort": {
 				Type:        "string",
-				Description: "Optional reasoning effort for the child execution contract.",
+				Description: "Reasoning effort. Swarm workers can override it.",
 			},
 			"allowed_tools": {
 				Type:        "array",
@@ -632,16 +632,24 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			},
 			"timeout_seconds": {
 				Type:        "integer",
-				Description: "Optional maximum child runtime for spawn (unset is unbounded), or maximum wait duration for wait (default 300).",
+				Description: "Spawn runtime (unlimited by default), wait limit (default 300), or total swarm deadline including queue time.",
+			},
+			"max_concurrency": {
+				Type:        "integer",
+				Description: "Run 1 to 8 swarm workers at once, subject to host limits. Defaults to 4.",
+			},
+			"economy": {
+				Type:        "boolean",
+				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
 			"workers": {
 				Type:        "array",
-				Description: "Swarm workers (action swarm only): 1 to 4 workers, each with required initial_task and provider-qualified model.",
+				Description: "Supply 1 to 64 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 64 workers per minute at root and 10 when nested.",
 
 				Items: &PropertySchema{
 					Type:                 "object",
 					AdditionalProperties: false,
-					Required:             []string{"initial_task", "model"},
+					Required:             []string{"initial_task"},
 					Properties: map[string]PropertySchema{
 						"initial_task":       {Type: "string"},
 						"model":              {Type: "string"},

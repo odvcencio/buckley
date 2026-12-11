@@ -10,12 +10,15 @@ import (
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	"m31labs.dev/buckley/pkg/config"
 )
 
 const (
 	defaultSwarmTimeoutSeconds = 120
 	maxSwarmTimeoutSeconds     = 600
-	maxSwarmWorkers            = 4
+	maxSwarmWorkers            = 64
+	defaultSwarmConcurrency    = 4
+	maxSwarmConcurrency        = 8
 )
 
 type swarmWorker struct {
@@ -95,7 +98,16 @@ func swarmStringSlice(value any, name string) ([]string, error) {
 	return out, nil
 }
 
+type swarmDefaults struct {
+	model  string
+	effort string
+}
+
 func parseSwarmWorker(raw any, index, groupTimeout int) (swarmWorker, error) {
+	return parseSwarmWorkerWithDefaults(raw, index, groupTimeout, swarmDefaults{})
+}
+
+func parseSwarmWorkerWithDefaults(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
 		return swarmWorker{}, fmt.Errorf("workers[%d] must be an object", index)
@@ -116,17 +128,29 @@ func parseSwarmWorker(raw any, index, groupTimeout int) (swarmWorker, error) {
 		return swarmWorker{}, fmt.Errorf("workers[%d].initial_task must be a non-empty string", index)
 	}
 	w.task = task
-	model, _ := m["model"].(string)
-	if strings.TrimSpace(model) == "" {
+	if v, present := m["model"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].model must be a non-empty string", index)
+		}
+		w.model = strings.TrimSpace(s)
+	} else if defaults.model != "" {
+		w.model = defaults.model
+	} else {
 		return swarmWorker{}, fmt.Errorf("workers[%d].model must be a non-empty string", index)
 	}
-	w.model = model
-	if v, present := m["effort"]; present && v != nil {
+	if v, present := m["effort"]; present {
 		s, ok := v.(string)
-		if !ok {
-			return swarmWorker{}, fmt.Errorf("workers[%d].effort must be a string", index)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].effort must be a non-empty string", index)
 		}
-		w.effort = s
+		parsed, err := config.ParseReasoningEffort(s)
+		if err != nil {
+			return swarmWorker{}, fmt.Errorf("workers[%d].effort: %w", index, err)
+		}
+		w.effort = parsed
+	} else if defaults.effort != "" {
+		w.effort = defaults.effort
 	}
 	var err error
 	if v, present := m["allowed_tools"]; present && v == nil {
@@ -251,19 +275,82 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 		}
 		groupTimeout = n
 	}
+	concurrency := defaultSwarmConcurrency
+	if v, present := params["max_concurrency"]; present {
+		if v == nil {
+			return swarmResult(nil, "max_concurrency must be an integer"), nil
+		}
+		n, _, err := swarmIntValue(v, "max_concurrency")
+		if err != nil {
+			return swarmResult(nil, err.Error()), nil
+		}
+		if n < 1 || n > maxSwarmConcurrency {
+			return swarmResult(nil, fmt.Sprintf("max_concurrency must be between 1 and %d", maxSwarmConcurrency)), nil
+		}
+		concurrency = n
+	}
+	var defaults swarmDefaults
+	if v, present := params["model"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "model must be a non-empty string"), nil
+		}
+		defaults.model = strings.TrimSpace(s)
+	}
+	if v, present := params["effort"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "effort must be a non-empty string"), nil
+		}
+		parsed, err := config.ParseReasoningEffort(s)
+		if err != nil {
+			return swarmResult(nil, fmt.Sprintf("effort: %v", err)), nil
+		}
+		defaults.effort = parsed
+	}
+	economy := false
+	if v, present := params["economy"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "economy must be a bool"), nil
+		}
+		economy = b
+	}
 	rawWorkers, ok := params["workers"].([]any)
 	if !ok || len(rawWorkers) == 0 || len(rawWorkers) > maxSwarmWorkers {
 		return swarmResult(nil, fmt.Sprintf("workers must be an array of 1 to %d workers", maxSwarmWorkers)), nil
 	}
 	workers := make([]swarmWorker, len(rawWorkers))
 	for i, raw := range rawWorkers {
-		w, err := parseSwarmWorker(raw, i, groupTimeout)
+		w, err := parseSwarmWorkerWithDefaults(raw, i, groupTimeout, defaults)
 		if err != nil {
 			return swarmResult(nil, err.Error()), nil
 		}
+		if economy {
+			if len(w.allowedTools) > 0 {
+				return swarmResult(nil, fmt.Sprintf("workers[%d].allowed_tools must be empty when economy is true", i)), nil
+			}
+			if w.maxModelRequests > 1 {
+				return swarmResult(nil, fmt.Sprintf("workers[%d].max_model_requests must be at most 1 when economy is true", i)), nil
+			}
+			w.allowedTools = []string{}
+			w.maxModelRequests = 1
+			if w.effort == "" {
+				w.effort = "minimal"
+			}
+		}
 		workers[i] = w
 	}
-	if err := GetDelegationGuard().CheckAndRecordBatch("spawn_subagent", len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
+	t.mu.Lock()
+	mgr := t.manager
+	t.mu.Unlock()
+	if mgr != nil {
+		if capVal := mgr.MaxConcurrent(); capVal > 0 {
+			concurrency = min(concurrency, capVal)
+		}
+	}
+	concurrency = min(concurrency, len(workers))
+	if err := GetDelegationGuard().CheckAndRecordSwarm(len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(groupTimeout)*time.Second)
@@ -273,14 +360,24 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 	done := make([]bool, len(workers))
 	for i, w := range workers {
 		records[i] = swarmRecord{Index: w.index, Model: w.model}
-		if waitCtx.Err() != nil {
-			records[i].Error = fmt.Sprintf("worker not started: %s", waitCtx.Err())
-			continue
-		}
+	}
+	type swarmCompletion struct {
+		index int
+		run   agentcoord.Run
+		err   error
+	}
+	completions := make(chan swarmCompletion, concurrency)
+	next := 0
+	running := 0
+	var waitErr error
+	launchOne := func() {
+		i := next
+		next++
+		w := workers[i]
 		res, err := t.spawnAdmitted(waitCtx, coordinator, w.params(), userInitiated, true)
 		if err != nil {
 			records[i].Error = err.Error()
-			continue
+			return
 		}
 		if res != nil {
 			if run, ok := res.Data["run"].(agentcoord.Run); ok && run.ID != "" {
@@ -295,35 +392,61 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 			if records[i].Error == "" && !launched[i] {
 				records[i].Error = "spawn failed"
 			}
-			continue
+			return
 		}
 		if !launched[i] {
 			records[i].Error = "spawn did not return a run"
-			continue
+			return
+		}
+		running++
+		go func(idx int, runID string) {
+			run, werr := coordinator.Wait(waitCtx, runID)
+			completions <- swarmCompletion{index: idx, run: run, err: werr}
+		}(i, records[i].RunID)
+	}
+	for running > 0 || (next < len(workers) && waitCtx.Err() == nil) {
+		for running < concurrency && next < len(workers) && waitCtx.Err() == nil {
+			launchOne()
+		}
+		if running == 0 {
+			break
+		}
+		c := <-completions
+		running--
+		records[c.index].applyRun(c.run)
+		if c.run.State.Terminal() {
+			done[c.index] = true
+		}
+		werr := c.err
+		if werr == nil && !c.run.State.Terminal() {
+			werr = fmt.Errorf("worker %d wait ended in non-terminal state %q", c.index, c.run.State)
+		}
+		if werr != nil && records[c.index].Error == "" {
+			records[c.index].Error = werr.Error()
+		}
+		if werr != nil && !c.run.State.Terminal() {
+			if waitErr == nil {
+				waitErr = werr
+			}
+			cancel()
 		}
 	}
-	var wg sync.WaitGroup
-	for i := range workers {
-		if !launched[i] {
-			continue
+	for i := next; i < len(workers); i++ {
+		reason := "not started"
+		if waitErr != nil {
+			reason = waitErr.Error()
+		} else if waitCtx.Err() != nil {
+			reason = waitCtx.Err().Error()
 		}
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			run, err := coordinator.Wait(waitCtx, records[i].RunID)
-			records[i].applyRun(run)
-			if run.State.Terminal() {
-				done[i] = true
-			}
-			if err != nil && records[i].Error == "" {
-				records[i].Error = err.Error()
-			}
-		}(i)
+		records[i].Error = fmt.Sprintf("worker not started: %s", reason)
 	}
-	wg.Wait()
 	groupErr := ""
-	if waitCtx.Err() != nil {
-		groupErr = waitCtx.Err().Error()
+	if waitCtx.Err() != nil || waitErr != nil {
+		if waitErr != nil {
+			groupErr = waitErr.Error()
+		} else {
+			groupErr = waitCtx.Err().Error()
+		}
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		cleanupErrs := make([]error, len(workers))
 		var cleanupWG sync.WaitGroup

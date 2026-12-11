@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-11
+
+### Added
+- Add `buckley agent swarm` JSON CLI with no parent model call. It returns ordered results and evidence for up to 64 root workers.
+- Add shared `--max-model-requests`, `--max-output-tokens`, and `--budget-tokens` controls to `buckbot` and `review`. `--max-output-tokens` applies per response.
+
+### Changed
+- Share one model and effort across swarm workers unless individually overridden. Default `max_concurrency` to 4, with a maximum of 8, while respecting host capacity.
+- Make `economy` give each child one model request, no tools, and no plugin or container setup. It uses minimal effort by default.
+
+### Fixed
+- Keep incomplete drafts on truncation or budget exhaustion. Skip repair and critic when the request budget is spent.
+- Enforce review token limits on free models when the provider supports them.
+- Match pricing, capabilities, and model identity to the routed provider.
+- Respect retry hints and deadlines on transient provider failures.
+
 ## [0.11.2] - 2026-12-10
 
 ### Added
@@ -785,7 +801,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.2...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.3...HEAD
+[0.11.3]: https://github.com/odvcencio/buckley/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/odvcencio/buckley/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/odvcencio/buckley/compare/v0.11.0...v0.11.1
 [0.11.0]: https://github.com/odvcencio/buckley/compare/v0.10.0...v0.11.0

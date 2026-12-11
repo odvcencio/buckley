@@ -161,6 +161,7 @@ func printBuckbotUsage() {
 	fmt.Println("  buckley buckbot repo --depth balanced")
 	fmt.Println("  buckley buckbot repo --depth in-depth --timeout 45m")
 	fmt.Println("  buckley buckbot --max-tool-calls 12")
+	fmt.Println("  buckley buckbot --max-model-requests 12 --max-output-tokens 8000 --budget-tokens 40k:8k")
 	fmt.Println("  buckley buckbot pr 123")
 	fmt.Println("  buckley buckbot pr 123 --post")
 	fmt.Println()

@@ -175,6 +175,75 @@ func TestDelegationGuard_CheckAndRecord(t *testing.T) {
 	assert.Contains(t, err.Error(), "cooldown")
 }
 
+func TestDelegationGuard_CheckAndRecordSwarm(t *testing.T) {
+	newGuard := func() *DelegationGuard {
+		return &DelegationGuard{delegationTimes: make([]time.Time, 0), lastDelegation: make(map[string]time.Time)}
+	}
+
+	// Top-level accepts the full bounded group; rate limit is checked before cooldown.
+	t.Setenv(DelegationDepthEnvVar, "")
+	guard := newGuard()
+	require.NoError(t, guard.CheckAndRecordSwarm(maxSwarmWorkers, DelegationCheckOptions{}))
+	assert.Len(t, guard.delegationTimes, maxSwarmWorkers)
+	err := guard.CheckAndRecordSwarm(1, DelegationCheckOptions{})
+	assert.ErrorContains(t, err, "rate limit exceeded")
+
+	// Swarm shares the spawn_subagent cooldown with single spawns.
+	guard = newGuard()
+	require.NoError(t, guard.CheckAndRecordSwarm(1, DelegationCheckOptions{}))
+	err = guard.CheckAndRecordSwarm(1, DelegationCheckOptions{})
+	assert.ErrorContains(t, err, "cooldown")
+	err = guard.CheckAndRecord("spawn_subagent")
+	assert.ErrorContains(t, err, "cooldown")
+	assert.Len(t, guard.delegationTimes, 1)
+
+	// Overshoot rejects without partial accounting; exact fill then succeeds.
+	guard = newGuard()
+	require.NoError(t, guard.CheckAndRecordSwarm(60, DelegationCheckOptions{}))
+	err = guard.CheckAndRecordSwarm(5, DelegationCheckOptions{SkipSameToolCooldown: true})
+	assert.ErrorContains(t, err, "rate limit exceeded")
+	assert.Len(t, guard.delegationTimes, 60)
+	require.NoError(t, guard.CheckAndRecordSwarm(4, DelegationCheckOptions{SkipSameToolCooldown: true}))
+	assert.Len(t, guard.delegationTimes, maxSwarmWorkers)
+
+	// Invalid counts are rejected without accounting.
+	guard = newGuard()
+	assert.Error(t, guard.CheckAndRecordSwarm(0, DelegationCheckOptions{}))
+	assert.Error(t, guard.CheckAndRecordSwarm(maxSwarmWorkers+1, DelegationCheckOptions{}))
+	assert.Empty(t, guard.delegationTimes)
+
+	// Swarm and ordinary calls share the same rolling window.
+	guard = newGuard()
+	require.NoError(t, guard.CheckAndRecord("invoke_codex"))
+	require.NoError(t, guard.CheckAndRecordSwarm(maxSwarmWorkers-1, DelegationCheckOptions{}))
+	assert.Len(t, guard.delegationTimes, maxSwarmWorkers)
+	err = guard.CheckAndRecordBatch("invoke_other", 1, DelegationCheckOptions{SkipSameToolCooldown: true})
+	assert.ErrorContains(t, err, "rate limit exceeded")
+	assert.Len(t, guard.delegationTimes, maxSwarmWorkers)
+
+	// Ordinary batch retains the smaller window.
+	guard = newGuard()
+	err = guard.CheckAndRecordBatch("invoke_codex", MaxDelegationsPerWindow+1, DelegationCheckOptions{})
+	assert.ErrorContains(t, err, "rate limit exceeded")
+	assert.Empty(t, guard.delegationTimes)
+	require.NoError(t, guard.CheckAndRecordBatch("invoke_codex", MaxDelegationsPerWindow, DelegationCheckOptions{}))
+	assert.Len(t, guard.delegationTimes, MaxDelegationsPerWindow)
+
+	// Nested swarm retains the smaller window and depth limit still applies.
+	t.Setenv(DelegationDepthEnvVar, "1")
+	guard = newGuard()
+	err = guard.CheckAndRecordSwarm(MaxDelegationsPerWindow+1, DelegationCheckOptions{})
+	assert.ErrorContains(t, err, "rate limit exceeded")
+	assert.Empty(t, guard.delegationTimes)
+	require.NoError(t, guard.CheckAndRecordSwarm(MaxDelegationsPerWindow, DelegationCheckOptions{}))
+	assert.Len(t, guard.delegationTimes, MaxDelegationsPerWindow)
+	t.Setenv(DelegationDepthEnvVar, "3")
+	guard = newGuard()
+	err = guard.CheckAndRecordSwarm(1, DelegationCheckOptions{})
+	assert.ErrorContains(t, err, "depth limit exceeded")
+	assert.Empty(t, guard.delegationTimes)
+}
+
 func TestDelegationGuard_Stats(t *testing.T) {
 	origDepth := os.Getenv(DelegationDepthEnvVar)
 	defer os.Setenv(DelegationDepthEnvVar, origDepth)

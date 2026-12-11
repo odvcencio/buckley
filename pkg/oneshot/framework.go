@@ -648,9 +648,15 @@ func (f *Framework) RunAgent(ctx context.Context, def AgentDefinition, opts Agen
 		audit.AddRemainder("prompt framing", contextEstimateTokens(opts.UserPrompt))
 	}
 
+	result := &RunResult{ContextAudit: audit}
+	if opts.RequestBudget != nil && opts.RequestBudget.Remaining() <= 0 {
+		result.Incomplete = true
+		result.IncompleteReason = "review model request budget exhausted"
+		return result, fmt.Errorf("%s for %q", result.IncompleteReason, def.Name())
+	}
+
 	basePrompt := opts.UserPrompt
 	maxRetries := f.resolveMaxRetries(def.Name(), opts.MaxRetries)
-	result := &RunResult{ContextAudit: audit}
 	snapshot := opts.ReviewSnapshot
 	if snapshot == nil && opts.SnapshotPolicy.Mode != model.ReviewSnapshotNone {
 		var err error
@@ -745,6 +751,11 @@ func (f *Framework) RunAgent(ctx context.Context, def AgentDefinition, opts Agen
 		return result, nil
 	}
 
+	if opts.RequestBudget != nil && opts.RequestBudget.Remaining() <= 0 {
+		result.Incomplete = true
+		result.IncompleteReason = "review model request budget exhausted before approval critic"
+		return result, fmt.Errorf("%s for %q", result.IncompleteReason, def.Name())
+	}
 	criticPrompt, err := criticDef.BuildApprovalCriticPrompt(basePrompt, primary.value)
 	if err != nil {
 		result.Incomplete = true
@@ -910,6 +921,14 @@ func (f *Framework) runValidatedAgentPhase(
 	cleanRepairUsed := false
 
 	for attempt := 0; attempt < attemptLimit; attempt++ {
+		if executionOpts.RequestBudget != nil && executionOpts.RequestBudget.Remaining() <= 0 {
+			if lastErr != nil {
+				result.err = fmt.Errorf("agent %s validation failed for %q after %d attempts: model request budget exhausted before validation retry: %w", phase, def.Name(), result.attempts, lastErr)
+			} else {
+				result.err = fmt.Errorf("agent %s cannot start for %q after %d attempts: model request budget exhausted", phase, def.Name(), result.attempts)
+			}
+			return result
+		}
 		if executionOpts.MaxCostUSD > 0 && result.costUnknown {
 			result.err = fmt.Errorf("agent %s cannot determine remaining cost budget for %q after %d attempts: prior agent attempt cost is unknown", phase, def.Name(), result.attempts)
 			return result
@@ -959,6 +978,12 @@ func (f *Framework) runValidatedAgentPhase(
 			result.traces[traceIndex].ValidationError = strings.TrimSpace(lastErr.Error())
 		}
 
+		if attempt+1 >= attemptLimit {
+			continue
+		}
+		if executionOpts.RequestBudget != nil && executionOpts.RequestBudget.Remaining() <= 0 {
+			continue
+		}
 		userPrompt = buildAgentValidationRetryPrompt(
 			basePrompt,
 			agentResult,

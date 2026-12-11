@@ -202,7 +202,17 @@ func (g *DelegationGuard) CheckAndRecordBatch(toolName string, count int, opts D
 	if count <= 0 {
 		count = 1
 	}
-	return g.checkAndRecord(toolName, count, opts)
+	return g.checkAndRecord(toolName, count, opts, false)
+}
+
+// CheckAndRecordSwarm admits a whole bounded swarm atomically. Only at
+// root depth may it use maxSwarmWorkers as the window capacity; nested
+// workers retain MaxDelegationsPerWindow.
+func (g *DelegationGuard) CheckAndRecordSwarm(count int, opts DelegationCheckOptions) error {
+	if count < 1 || count > maxSwarmWorkers {
+		return fmt.Errorf("invalid swarm worker count %d: must be between 1 and %d", count, maxSwarmWorkers)
+	}
+	return g.checkAndRecord("spawn_subagent", count, opts, true)
 }
 
 // CheckAndRecordWithOptions performs the delegation checks and records every
@@ -211,7 +221,7 @@ func (g *DelegationGuard) CheckAndRecordWithOptions(toolName string, opts Delega
 	return g.CheckAndRecordBatch(toolName, 1, opts)
 }
 
-func (g *DelegationGuard) checkAndRecord(toolName string, count int, opts DelegationCheckOptions) error {
+func (g *DelegationGuard) checkAndRecord(toolName string, count int, opts DelegationCheckOptions, rootSwarm bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -233,10 +243,14 @@ func (g *DelegationGuard) checkAndRecord(toolName string, count int, opts Delega
 	}
 	g.delegationTimes = validTimes
 
-	if len(g.delegationTimes)+count > MaxDelegationsPerWindow {
+	capacity := MaxDelegationsPerWindow
+	if rootSwarm && currentDepth == 0 {
+		capacity = maxSwarmWorkers
+	}
+	if count > capacity-len(g.delegationTimes) {
 		return fmt.Errorf("delegation rate limit exceeded (%d delegations in %v). "+
 			"Wait before delegating again to prevent resource exhaustion",
-			MaxDelegationsPerWindow, DelegationRateWindow)
+			capacity, DelegationRateWindow)
 	}
 
 	if lastTime, ok := g.lastDelegation[toolName]; ok && !opts.SkipSameToolCooldown {

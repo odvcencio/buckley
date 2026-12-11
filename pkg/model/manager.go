@@ -315,12 +315,16 @@ func (m *Manager) lookupModelInfoCandidates(providerID string, provider Provider
 }
 
 func (m *Manager) lookupModelInfo(modelID string) (*ModelInfo, string, string, error) {
-	provider := m.providerForModel(modelID)
+	selected, provider := m.resolveModel(modelID)
+	return m.lookupModelInfoResolved(selected, provider, modelID)
+}
+
+func (m *Manager) lookupModelInfoResolved(selected string, provider Provider, modelID string) (*ModelInfo, string, string, error) {
 	providerID := ""
 	if provider != nil {
 		providerID = provider.ID()
 	}
-	candidates := m.modelInfoCandidates(modelID)
+	candidates := m.modelInfoCandidatesForProvider(providerID, selected)
 	info, source := m.lookupModelInfoCandidates(providerID, provider, candidates)
 	if info != nil {
 		return info, providerID, source, nil
@@ -347,27 +351,11 @@ func (m *Manager) GetCatalog() *ModelCatalog {
 
 // ProviderIDForModel returns the provider ID Buckley will use for a model.
 func (m *Manager) ProviderIDForModel(modelID string) string {
-	if m == nil {
+	if m == nil || strings.TrimSpace(modelID) == "" {
 		return ""
-	}
-	modelID = strings.TrimSpace(modelID)
-	if modelID == "" {
-		return ""
-	}
-	m.catalogMu.RLock()
-	providerID, ok := m.modelProviders[modelID]
-	m.catalogMu.RUnlock()
-	if ok {
-		return providerID
 	}
 	if provider := m.providerForModel(modelID); provider != nil {
 		return provider.ID()
-	}
-	if strings.Contains(modelID, "/") {
-		prefix := strings.SplitN(modelID, "/", 2)[0]
-		if _, ok := m.providers[prefix]; ok {
-			return prefix
-		}
 	}
 	return ""
 }
@@ -1076,12 +1064,15 @@ func (m *Manager) providerIDFromRouting(modelID string) (string, bool) {
 	if m.config == nil {
 		return "", false
 	}
+	bestPrefix := ""
+	bestProviderID := ""
+	found := false
 	for prefix, providerID := range m.config.Providers.ModelRouting {
-		if strings.HasPrefix(modelID, prefix) {
-			return providerID, true
+		if strings.HasPrefix(modelID, prefix) && (!found || len(prefix) > len(bestPrefix)) {
+			bestPrefix, bestProviderID, found = prefix, providerID, true
 		}
 	}
-	return "", false
+	return bestProviderID, found
 }
 
 // catalogOwnerForModel returns the provider ID the aggregated catalog
@@ -1138,9 +1129,11 @@ func (m *Manager) providerFromIDOrFallback(providerID, modelID string) Provider 
 		}
 	}
 
-	if providerID := m.config.Models.DefaultProvider; providerID != "" {
-		if provider, ok := m.providers[providerID]; ok {
-			return provider
+	if m.config != nil {
+		if providerID := m.config.Models.DefaultProvider; providerID != "" {
+			if provider, ok := m.providers[providerID]; ok {
+				return provider
+			}
 		}
 	}
 
@@ -1180,19 +1173,38 @@ func (m *Manager) GetReviewModel() string {
 
 // GetPricing returns pricing information for a model
 func (m *Manager) GetPricing(modelID string) (*ModelPricing, error) {
-	info, err := m.GetModelInfo(modelID)
+	pricing, _, err := m.GetPricingWithProvider(modelID)
+	return pricing, err
+}
+
+// GetPricingWithProvider returns pricing information for a model along with
+// the ID of the provider that serves it, resolved in a single lookup.
+func (m *Manager) GetPricingWithProvider(modelID string) (*ModelPricing, string, error) {
+	pricing, providerID, _, err := m.pricingLookup(modelID)
+	return pricing, providerID, err
+}
+
+// pricingLookup resolves modelID once (including routing hooks) and returns
+// validated pricing, the serving provider ID, and the actual selected model ID.
+func (m *Manager) pricingLookup(modelID string) (*ModelPricing, string, string, error) {
+	selected, provider := m.resolveModel(modelID)
+	info, providerID, _, err := m.lookupModelInfoResolved(selected, provider, modelID)
 	if err != nil {
-		return nil, err
+		return nil, providerID, "", err
 	}
 	if info == nil {
-		return nil, fmt.Errorf("model pricing unavailable for %s", modelID)
+		return nil, providerID, "", fmt.Errorf("model pricing unavailable for %s", modelID)
 	}
 	pricing := info.Pricing
 	if !finiteNonNegative(pricing.Prompt) || !finiteNonNegative(pricing.Completion) ||
 		(!info.PricingKnown && (pricing.Prompt == 0 || pricing.Completion == 0)) {
-		return nil, fmt.Errorf("model pricing unavailable for %s: prices must be finite, non-negative, and explicitly known when zero", modelID)
+		return nil, providerID, "", fmt.Errorf("model pricing unavailable for %s: prices must be finite, non-negative, and explicitly known when zero", modelID)
 	}
-	return &info.Pricing, nil
+	actual := info.ID
+	if actual == "" {
+		actual = selected
+	}
+	return &info.Pricing, providerID, actual, nil
 }
 
 func (m *Manager) ensureConfiguredModels() error {
@@ -1379,14 +1391,29 @@ func (m *Manager) modelAvailable(modelID string) bool {
 	return m.modelKnownToCatalog(selected)
 }
 
-// modelKnownToCatalog reports whether modelID (or one of its normalized
-// candidates, see modelInfoCandidates) appears in the aggregated catalog.
+// modelKnownToCatalog reports whether modelID appears in the aggregated
+// catalog. It is a direct, read-only literal membership check: it must
+// never resolve routing (ProviderIDForModel/resolveModel) or invoke
+// routing hooks, which could reroute the model being checked.
 func (m *Manager) modelKnownToCatalog(modelID string) bool {
-	for _, candidate := range m.modelInfoCandidates(modelID) {
-		m.catalogMu.RLock()
-		_, found := m.catalog[candidate]
-		m.catalogMu.RUnlock()
-		if found {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return false
+	}
+	m.catalogMu.RLock()
+	defer m.catalogMu.RUnlock()
+	if _, found := m.catalog[modelID]; found {
+		return true
+	}
+	if _, upstreamModelID, ok := m.explicitProviderQualifiedModel(modelID); ok {
+		_, found := m.catalog[upstreamModelID]
+		return found
+	}
+	if strings.Contains(modelID, "/") {
+		return false
+	}
+	for knownModelID := range m.catalog {
+		if strings.HasSuffix(knownModelID, "/"+modelID) {
 			return true
 		}
 	}
@@ -1424,15 +1451,14 @@ func (m *Manager) GetContextLengthForRoute(route ModelRoute) (int, error) {
 // charged at the model's cache prices when it has them; otherwise every input
 // token is charged at the input price.
 func (m *Manager) CalculateCost(modelID string, usage Usage) (float64, error) {
-	catalog, err := m.GetPricing(modelID)
+	catalog, providerID, actualModelID, err := m.pricingLookup(modelID)
 	if err != nil {
 		return 0, err
 	}
-	providerID := m.ProviderIDForModel(modelID)
 	if reported, ok := reportedOpenRouterCost(providerID, usage); ok {
 		return reported, nil
 	}
-	pricing := tieredPricing(modelID, providerID, *catalog, usage.PromptTokens)
+	pricing := tieredPricing(actualModelID, providerID, *catalog, usage.PromptTokens)
 	reads := 0
 	if usage.PromptTokensDetails != nil {
 		reads = usage.PromptTokensDetails.CachedTokens
@@ -1558,7 +1584,7 @@ func (m *Manager) GetVisionFallbackModel() string {
 	return fallbacks[0]
 }
 
-func (m *Manager) modelInfoCandidates(modelID string) []string {
+func (m *Manager) modelInfoCandidatesForProvider(providerID, modelID string) []string {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return nil
@@ -1587,7 +1613,7 @@ func (m *Manager) modelInfoCandidates(modelID string) []string {
 		return candidates
 	}
 
-	if providerID := m.ProviderIDForModel(modelID); providerID != "" {
+	if providerID != "" {
 		add(providerID + "/" + modelID)
 	}
 

@@ -88,6 +88,27 @@ func applyOneShotCaps(limits acpLoopLimits, cfg *config.Config, caps oneShotCaps
 	return limits
 }
 
+// strictNoToolsChild reports whether a child run explicitly opted out of
+// tools and has no other requirement that needs the full tool registry.
+func strictNoToolsChild(limits acpLoopLimits, opts oneShotOptions, outputSchema string) bool {
+	if !limits.ChildContract || opts.AgentProfile == nil || opts.AgentProfile.Spec == nil {
+		return false
+	}
+	if strings.TrimSpace(opts.AgentProfile.Spec.Tools.Tier) != "none" {
+		return false
+	}
+	if len(cleanToolNames(opts.AllowedTools)) > 0 || len(cleanToolNames(opts.AgentProfile.Spec.Tools.Allow)) > 0 {
+		return false
+	}
+	if opts.CodeMode || opts.AllowShell || strings.TrimSpace(outputSchema) != "" {
+		return false
+	}
+	if limits.SourceScope != nil || len(opts.ContextFiles) > 0 || len(limits.RequiredSourceText) > 0 {
+		return false
+	}
+	return true
+}
+
 func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store *storage.Store, projectContext *projectcontext.ProjectContext, opts oneShotOptions) int {
 	limits := applyOneShotCaps(opts.Limits, cfg, opts.Caps)
 	runCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -113,6 +134,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		return 1
 	}
 	limits.allowHostTools = oneShotHostToolsAllowed(cfg) && !limits.ChildContract && limits.SourceScope == nil
+	noToolsChild := strictNoToolsChild(limits, opts, outputSchema)
 	if limits.TaskIntent == agentloop.MutationIntent && briefForbidsChanges(prompt) {
 		limits.noChangeExpected = true
 	}
@@ -171,16 +193,23 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	}
 
 	skills := skill.NewRegistry()
-	if err := skills.LoadAll(); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to load skills: %v\n", err)
+	if !noToolsChild {
+		if err := skills.LoadAll(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to load skills: %v\n", err)
+		}
 	}
 	conv := projectconversation.New("oneshot")
 	skillState := skill.NewRuntimeState(conv.AddSystemMessage)
 
 	var codeRuntime *codeModeRuntime
 	var codeModeFailure error
-	registry := tool.NewRegistry()
-	tool.ApplyToolMiddlewareConfig(registry, cfg)
+	var registry *tool.Registry
+	if noToolsChild {
+		registry = tool.NewEmptyRegistry()
+	} else {
+		registry = tool.NewRegistry()
+		tool.ApplyToolMiddlewareConfig(registry, cfg)
+	}
 	defer func() {
 		// Workers must finish publishing evidence before its backing store closes.
 		if err := registry.Close(); err != nil {
@@ -198,16 +227,18 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			}
 		}
 	}()
-	if err := registry.LoadDefaultPlugins(); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
+	if !noToolsChild {
+		if err := registry.LoadDefaultPlugins(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
+		}
+		removeImplicitExternalCLIModelTools(registry, opts.AgentProfile, opts.AllowedTools)
+		if hookCloser, hookErr := registry.EnableConfiguredHooks(cfg.Hooks.Enabled, time.Duration(cfg.Hooks.DefaultTimeoutMs)*time.Millisecond); hookErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to start plugin hooks: %v\n", hookErr)
+		} else if hookCloser != nil {
+			defer hookCloser.Close()
+		}
+		registry.ConfigureContainers(cfg, cwd)
 	}
-	removeImplicitExternalCLIModelTools(registry, opts.AgentProfile, opts.AllowedTools)
-	if hookCloser, hookErr := registry.EnableConfiguredHooks(cfg.Hooks.Enabled, time.Duration(cfg.Hooks.DefaultTimeoutMs)*time.Millisecond); hookErr != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to start plugin hooks: %v\n", hookErr)
-	} else if hookCloser != nil {
-		defer hookCloser.Close()
-	}
-	registry.ConfigureContainers(cfg, cwd)
 	registry.SetWorkDir(cwd)
 	registry.SetDeniedReadPaths(append(append([]string(nil), cfg.Approval.DeniedPaths...), cfg.Sandbox.DeniedPaths...))
 	registry.SetReadRoots(readRoots)
@@ -272,7 +303,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			registry.SetArtifactSourceCapture(artifactSubmission)
 		}
 	}
-	autoCodeMode := limits.SourceScope == nil && protocolAvailable && adaptiveProtocol.Mode == protocol.ModeDynamic && adaptiveProtocolExecutionStage(*adaptiveProtocol).CodeMode == "auto_read_only"
+	autoCodeMode := !noToolsChild && limits.SourceScope == nil && protocolAvailable && adaptiveProtocol.Mode == protocol.ModeDynamic && adaptiveProtocolExecutionStage(*adaptiveProtocol).CodeMode == "auto_read_only"
 	enableCodeMode := opts.CodeMode || autoCodeMode
 	if enableCodeMode {
 		codeRuntime, err = openCodeModeRuntime(cwd, cfg)
@@ -296,13 +327,15 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			registry.SetToolKind(codeTool.Name(), "execute")
 		}
 	}
-	registry.Register(&builtin.SkillActivationTool{
-		Registry:     skills,
-		Conversation: skillState,
-	})
-	createTool := &builtin.CreateSkillTool{Registry: skills}
-	createTool.SetWorkDir(cwd)
-	registry.Register(createTool)
+	if !noToolsChild {
+		registry.Register(&builtin.SkillActivationTool{
+			Registry:     skills,
+			Conversation: skillState,
+		})
+		createTool := &builtin.CreateSkillTool{Registry: skills}
+		createTool.SetWorkDir(cwd)
+		registry.Register(createTool)
+	}
 	if err := validateOneShotTools(registry, opts.AllowedTools); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 2

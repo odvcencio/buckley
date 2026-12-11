@@ -147,19 +147,20 @@ func (m *Manager) ResolveParameterCapability(modelID, parameter string) Capabili
 	parameter = strings.TrimSpace(parameter)
 	result := CapabilityResolution{
 		Model:      modelID,
-		ProviderID: m.ProviderIDForModel(modelID),
 		Capability: parameter,
 		State:      CapabilityUnknown,
 		Source:     "metadata_unavailable",
 	}
-	if m == nil || modelID == "" || parameter == "" {
+	if m == nil || modelID == "" {
+		return result
+	}
+	if parameter == "" {
+		result.ProviderID = m.ProviderIDForModel(modelID)
 		return result
 	}
 	info, providerID, source, err := m.modelCapabilityInfo(modelID)
 	if err != nil {
-		if providerID != "" {
-			result.ProviderID = providerID
-		}
+		result.ProviderID = providerID
 		return result
 	}
 	result.Model = info.ID
@@ -195,7 +196,6 @@ func (m *Manager) ResolveParameterCapabilityForRoute(route ModelRoute, parameter
 func (m *Manager) ResolveReasoningCapability(modelID string) CapabilityResolution {
 	result := CapabilityResolution{
 		Model:      strings.TrimSpace(modelID),
-		ProviderID: m.ProviderIDForModel(modelID),
 		Capability: "reasoning",
 		State:      CapabilityUnknown,
 		Source:     "metadata_unavailable",
@@ -205,9 +205,7 @@ func (m *Manager) ResolveReasoningCapability(modelID string) CapabilityResolutio
 	}
 	info, providerID, source, err := m.modelCapabilityInfo(modelID)
 	if err != nil {
-		if providerID != "" {
-			result.ProviderID = providerID
-		}
+		result.ProviderID = providerID
 		return result
 	}
 	result.Model = info.ID

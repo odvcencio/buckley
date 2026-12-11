@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"golang.org/x/term"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/execmode"
 	"m31labs.dev/buckley/pkg/model"
@@ -40,8 +42,11 @@ type reviewCommandOptions struct {
 	outputFile          string
 	interactive         bool
 	budgetUSD           float64
+	budgetTokens        config.TokenBudget
 	noBudget            bool
 	maxTurns            int
+	maxModelRequests    int
+	outputTokenLimit    int
 	maxToolCalls        int
 	maxDiff             int
 	evidenceTimeout     time.Duration
@@ -109,6 +114,17 @@ func newReviewProgress(message string) reviewProgress {
 	return terminal.NewSpinner(message)
 }
 
+func registerReviewTokenBudgetFlag(fs *flag.FlagSet, target *config.TokenBudget) {
+	fs.Func("budget-tokens", "review allowance <input>:<output> such as 2M:200k, counted in tokens on known zero-price routes and converted to a dollar cap on paid routes", func(value string) error {
+		parsed, err := config.ParseTokenBudget(value)
+		if err != nil {
+			return err
+		}
+		*target = parsed
+		return nil
+	})
+}
+
 func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	projectMode := fs.Bool("project", false, "review the entire project instead of branch diff")
@@ -127,9 +143,13 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	interactive := fs.Bool("interactive", true, "show a menu to fix findings; only when standard input and output are terminals")
 	noInteractive := fs.Bool("no-interactive", false, "disable interactive mode")
 	budgetUSD := fs.Float64("budget", 0, "maximum model spend in USD (0 = configured policy; defaults to uncapped)")
+	var budgetTokens config.TokenBudget
+	registerReviewTokenBudgetFlag(fs, &budgetTokens)
 	noBudget := fs.Bool("no-budget", false, "ignore a configured review cost cap for this run")
 	maxTurns := fs.Int("max-turns", 0, "hard model turn limit per review pass (0 = adaptive)")
 	maxToolCalls := fs.Int("max-tool-calls", 0, "maximum inspection/verification tool calls per review pass (0 = unlimited)")
+	outputTokenLimit := fs.Int("max-output-tokens", 0, "maximum completion tokens per model request, including reasoning (0 = adaptive)")
+	maxModelRequests := fs.Int("max-model-requests", 0, "maximum model requests across the whole review, including shards, retries, synthesis, and critic (0 = unlimited)")
 	maxDiff := fs.Int("max-diff-bytes", 0, "maximum prioritized diff bytes (0 = Buckbot default)")
 	requireVerification := fs.String("require-verification", "", "evidence required before the review starts: none, receipt, or receipt-or-ci (overrides config)")
 	runVerification := fs.Bool("run-verification", false, "let the review run build and test commands in its sandbox (off by default, not recommended: record receipts with `buckley verify record` instead)")
@@ -154,14 +174,23 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	if *projectMode && !timeoutWasSet {
 		*timeout = defaultProjectReviewTimeout
 	}
-	if *budgetUSD < 0 {
+	if *budgetUSD < 0 || math.IsNaN(*budgetUSD) || math.IsInf(*budgetUSD, 0) {
 		return reviewCommandOptions{}, fmt.Errorf("--budget must be zero or greater")
 	}
 	if *maxToolCalls < 0 {
 		return reviewCommandOptions{}, fmt.Errorf("--max-tool-calls must be zero or greater")
 	}
+	if *outputTokenLimit < 0 {
+		return reviewCommandOptions{}, fmt.Errorf("--max-output-tokens must be zero or greater")
+	}
+	if *maxModelRequests < 0 {
+		return reviewCommandOptions{}, fmt.Errorf("--max-model-requests must be zero or greater")
+	}
 	if *noBudget && *budgetUSD > 0 {
 		return reviewCommandOptions{}, fmt.Errorf("--no-budget cannot be combined with --budget")
+	}
+	if *noBudget && !budgetTokens.IsZero() {
+		return reviewCommandOptions{}, fmt.Errorf("--no-budget cannot be combined with --budget-tokens")
 	}
 	depthWasSet := false
 	fs.Visit(func(flag *flag.Flag) {
@@ -198,8 +227,11 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 		outputFile:          *outputFile,
 		interactive:         *interactive,
 		budgetUSD:           *budgetUSD,
+		budgetTokens:        budgetTokens,
 		noBudget:            *noBudget,
 		maxTurns:            *maxTurns,
+		maxModelRequests:    *maxModelRequests,
+		outputTokenLimit:    *outputTokenLimit,
 		maxToolCalls:        *maxToolCalls,
 		maxDiff:             *maxDiff,
 		evidenceTimeout:     *evidenceTimeout,
@@ -278,17 +310,27 @@ func runReviewCommand(args []string) (returnErr error) {
 		termOut.Dim("Review depth: %s", reviewDepthLabel(opts.depth))
 	}
 
-	policy := runtime.policy.withOverrides(automatedReviewOptions{
+	basePolicy, explicitBudgetUSD, err := withReviewTokenBudgets(runtime.policy, runtime.mgr, runtime.modelID, cfg.Buckbot.PerReviewBudgetTokens, opts.budgetTokens, opts.budgetUSD, opts.noBudget, os.Stderr)
+	if err != nil {
+		return err
+	}
+	var requestBudget *agentloop.RequestBudget
+	if opts.maxModelRequests > 0 {
+		requestBudget = agentloop.NewRequestBudget(opts.maxModelRequests)
+	}
+	policy := basePolicy.withOverrides(automatedReviewOptions{
 		maxIterations:         opts.maxTurns,
 		maxIterationsExplicit: opts.maxTurns > 0,
 		maxToolCalls:          opts.maxToolCalls,
 		maxToolCallsExplicit:  opts.maxToolCalls > 0,
+		outputTokenLimit:      opts.outputTokenLimit,
+		requestBudget:         requestBudget,
 		maxRetries:            opts.maxRetries,
 		maxDiffBytes:          opts.maxDiff,
 		hostEvidenceTimeout:   opts.evidenceTimeout,
 		requireVerification:   opts.requireVerification,
 		executeVerification:   opts.runVerification,
-		maxCostUSD:            opts.budgetUSD,
+		maxCostUSD:            explicitBudgetUSD,
 		clearCostBudget:       opts.noBudget,
 		depth:                 opts.depth,
 	})
@@ -795,6 +837,9 @@ func runProjectReviewWithPolicy(ctx context.Context, framework *oneshot.Framewor
 		ReasoningEffort:          reviewPolicy.reasoningEffort,
 		ReasoningMaxTokens:       reviewPolicy.reasoningMaxTokens,
 		MaxOutputTokens:          reviewPolicy.maxOutputTokens,
+		RequestBudget:            reviewPolicy.requestBudget,
+		TokenBudget:              reviewPolicy.tokenBudget,
+		FixedOutputLimit:         reviewPolicy.outputTokenLimit > 0,
 		SnapshotPolicy:           policy,
 		ReviewSnapshot:           snapshot,
 	})
@@ -924,6 +969,9 @@ func runBranchReviewWithPolicy(ctx context.Context, opts reviewCommandOptions, f
 		ReasoningEffort:          reviewPolicy.reasoningEffort,
 		ReasoningMaxTokens:       reviewPolicy.reasoningMaxTokens,
 		MaxOutputTokens:          reviewPolicy.maxOutputTokens,
+		RequestBudget:            reviewPolicy.requestBudget,
+		TokenBudget:              reviewPolicy.tokenBudget,
+		FixedOutputLimit:         reviewPolicy.outputTokenLimit > 0,
 		SnapshotPolicy:           policy,
 		ReviewSnapshot:           snapshot,
 	})

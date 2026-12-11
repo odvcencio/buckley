@@ -784,8 +784,11 @@ func TestResolveModelRoute_ConfigRoutingOutranksCatalogAndRouteHandoffFailsClose
 		routingHooks:   NewRoutingHooks(),
 	}
 
-	if legacy := mgr.ProviderIDForModel("stealth/ox-alpha"); legacy != "openrouter" {
-		t.Fatalf("legacy catalog projection = %q, want disagreement fixture", legacy)
+	if owner := mgr.catalogOwnerForModel("stealth/ox-alpha"); owner != "openrouter" {
+		t.Fatalf("catalog owner = %q, want openrouter", owner)
+	}
+	if providerID := mgr.ProviderIDForModel("stealth/ox-alpha"); providerID != "openai" {
+		t.Fatalf("ProviderIDForModel = %q, want openai matching configured route", providerID)
 	}
 	route, err := mgr.ResolveModelRoute("stealth/ox-alpha")
 	if err != nil {

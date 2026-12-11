@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/diffsignal"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/oneshot"
@@ -388,6 +389,37 @@ func TestRunPRReviewSharded_ContinuesAfterTruncation(t *testing.T) {
 	}
 	if len(runner.calls) != 2 || runner.calls["2"].opts.MaxOutputTokens != 4000 || !runner.calls["2"].opts.FixedOutputLimit {
 		t.Fatalf("shard requests = %#v, want both shards under the 4,000-token limit", runner.calls)
+	}
+}
+
+func TestRunPRReviewSharded_DepletedRequestBudget(t *testing.T) {
+	head := retentionTempGitHead(t)
+	withFakeGH(t, head)
+	runner := &retentionShardRunner{responses: map[string]retentionShardResponse{
+		"1": {review: retentionReview("a.go", "A", false), trace: retentionTrace("first", 10, 4)},
+		"2": {review: retentionReview("b.go", "B", false), trace: retentionTrace("second", 10, 4)},
+	}}
+	framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+	opts := retentionOptions()
+	opts.concurrency = 1
+	opts.requestBudget = &agentloop.RequestBudget{}
+	result, _, err := runPRReviewSharded(t.Context(), framework, opts, retentionPRContext(head, "a.go", "b.go"), nil, retentionShards("a.go", "b.go"), silentReviewProgress{})
+	if runner.calls.Load() != 0 {
+		t.Fatalf("runner calls = %d, want 0", runner.calls.Load())
+	}
+	if err == nil || result == nil || !result.incomplete || result.parsed != nil {
+		t.Fatalf("result = %#v, err = %v, want an incomplete review with nil parsed", result, err)
+	}
+	if result.attempts != 0 {
+		t.Fatalf("attempts = %d, want 0", result.attempts)
+	}
+	for _, text := range []string{"shard 1: review model request budget exhausted before shard preparation", "shard 2: review model request budget exhausted before shard preparation"} {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("error %q does not name %q", err.Error(), text)
+		}
+	}
+	if strings.Contains(strings.ToLower(result.reviewText), "approve") {
+		t.Errorf("reviewText contains an approval: %q", result.reviewText)
 	}
 }
 

@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	DefaultMaxConcurrent = 4
+	DefaultMaxConcurrent = 8
 	maxCapturedOutput    = 256 * 1024
 	// DefaultOutputSpoolLimit bounds child output retained on disk. Process
 	// runners should stream into a spool instead of accumulating output in RAM.
@@ -286,6 +286,11 @@ func NewManager(runner Runner, maxConcurrent int) *Manager {
 		maxConcurrent:     maxConcurrent,
 		heartbeatInterval: DefaultAttachmentHeartbeatInterval,
 	}
+}
+
+// MaxConcurrent returns the manager's immutable concurrency capacity.
+func (m *Manager) MaxConcurrent() int {
+	return m.maxConcurrent
 }
 
 // SetHeartbeatObserver installs bounded periodic ownership renewal. The

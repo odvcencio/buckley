@@ -17,7 +17,7 @@ import (
 	"m31labs.dev/buckley/pkg/toolargs"
 )
 
-const maxSwarmRequestSize = 256 << 10
+const maxSwarmRequestSize = 1 << 20
 
 // parseSwarmParams validates the envelope only; the swarm core validates workers.
 func parseSwarmParams(data []byte) (map[string]any, error) {
@@ -41,7 +41,7 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds":
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -75,6 +75,34 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a number")
 		}
 		params["timeout_seconds"] = timeout
+	}
+	if v, present := envelope["max_concurrency"]; present {
+		maxConcurrency, ok := v.(float64)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request max_concurrency: max_concurrency must be a number")
+		}
+		params["max_concurrency"] = maxConcurrency
+	}
+	if v, present := envelope["economy"]; present {
+		economy, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request economy: economy must be a boolean")
+		}
+		params["economy"] = economy
+	}
+	if v, present := envelope["model"]; present {
+		model, ok := v.(string)
+		if !ok || strings.TrimSpace(model) == "" {
+			return nil, fmt.Errorf("parse swarm request model: model must be a nonempty string")
+		}
+		params["model"] = model
+	}
+	if v, present := envelope["effort"]; present {
+		effort, ok := v.(string)
+		if !ok || strings.TrimSpace(effort) == "" {
+			return nil, fmt.Errorf("parse swarm request effort: effort must be a nonempty string")
+		}
+		params["effort"] = effort
 	}
 	return params, nil
 }

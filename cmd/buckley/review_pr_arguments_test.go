@@ -76,6 +76,10 @@ func TestParseReviewPRCommandOptions_InvalidValueFlags(t *testing.T) {
 		{"123", "--evidence-timeout", "invalid"},
 		{"123", "--evidence-timeout"},
 		{"123", "--unregistered", "value"},
+		{"123", "--budget", "NaN"},
+		{"123", "--budget", "+Inf"},
+		{"123", "--budget", "-Inf"},
+		{"123", "--budget", "-1"},
 		{"123", "456", "--require-verification", "receipt"},
 	} {
 		if _, err := parseReviewPRCommandOptions(args); err == nil {

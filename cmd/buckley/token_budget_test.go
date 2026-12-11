@@ -234,6 +234,78 @@ func TestWithReviewTokenBudgets_Policies(t *testing.T) {
 	})
 }
 
+type fakeProviderPricer struct {
+	pricing  map[string]model.ModelPricing
+	provider string
+	calls    int
+}
+
+func (f *fakeProviderPricer) GetPricing(modelID string) (*model.ModelPricing, error) {
+	p, _, err := f.GetPricingWithProvider(modelID)
+	return p, err
+}
+
+func (f *fakeProviderPricer) GetPricingWithProvider(modelID string) (*model.ModelPricing, string, error) {
+	f.calls++
+	p, ok := f.pricing[modelID]
+	if !ok {
+		return nil, f.provider, errors.New("model pricing unavailable for " + modelID)
+	}
+	return &p, f.provider, nil
+}
+
+func TestWithReviewTokenBudgets_ProviderRoutes(t *testing.T) {
+	tokens := config.TokenBudget{Input: 40_000, Output: 8_000}
+	paid := config.TokenBudget{Input: 2_000_000, Output: 200_000}
+	tests := []struct {
+		name       string
+		provider   string
+		model      string
+		pricing    map[string]model.ModelPricing
+		budget     config.TokenBudget
+		flagUSD    float64
+		wantDirect bool
+		wantUSD    float64
+		wantErr    bool
+	}{
+		{name: "local zero-priced route is metered directly", provider: "ollama", model: "llama3.1", pricing: map[string]model.ModelPricing{"llama3.1": {}}, budget: tokens, wantDirect: true},
+		{name: "compatible zero-priced route is metered directly", provider: "openai_compatible", model: "local/model", pricing: map[string]model.ModelPricing{"local/model": {}}, budget: tokens, wantDirect: true},
+		{name: "aliased zero-priced route is metered directly", provider: "litellm", model: "vendor/model:free", pricing: map[string]model.ModelPricing{"vendor/model:free": {}}, budget: tokens, flagUSD: 3, wantDirect: true, wantUSD: 3},
+		{name: "paid route converts to dollars", provider: "openrouter", model: "google/gemini-4-carbon", pricing: map[string]model.ModelPricing{"google/gemini-4-carbon": {Prompt: 4, Completion: 20}}, budget: paid, wantUSD: 12},
+		{name: "unsupported zero-priced provider fails closed", provider: "codex", model: "vendor/model:free", pricing: map[string]model.ModelPricing{"vendor/model:free": {}}, budget: tokens, wantErr: true},
+		{name: "unknown price fails closed", provider: "ollama", model: "vendor/unpriced", pricing: map[string]model.ModelPricing{}, budget: tokens, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pricer := &fakeProviderPricer{pricing: tt.pricing, provider: tt.provider}
+			var out bytes.Buffer
+			policy, usd, err := withReviewTokenBudgets(automatedReviewOptions{}, pricer, tt.model, config.TokenBudget{}, tt.budget, tt.flagUSD, false, &out)
+			if pricer.calls != 1 {
+				t.Fatalf("pricing lookups = %d, want exactly 1", pricer.calls)
+			}
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), tt.model) || !strings.Contains(err.Error(), "--budget") {
+					t.Fatalf("error = %v, want it to name %q and suggest --budget", err, tt.model)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantDirect {
+				if policy.tokenBudget == nil || !strings.Contains(out.String(), "40,000 input + 8,000 output tokens") {
+					t.Fatalf("tokenBudget = %v, output = %q; want direct 40,000/8,000 cap", policy.tokenBudget, out.String())
+				}
+			} else if policy.tokenBudget != nil {
+				t.Fatalf("tokenBudget = %v, want nil for paid conversion", policy.tokenBudget)
+			}
+			if !near(usd, tt.wantUSD) {
+				t.Fatalf("explicit USD = %v, want %v", usd, tt.wantUSD)
+			}
+		})
+	}
+}
+
 func TestWithReviewTokenBudgets_FreeOpenRouterRoute(t *testing.T) {
 	const modelID = "openrouter/meta/muse-ember-1.1:free"
 	tokens := config.TokenBudget{Input: 40_000, Output: 8_000}
