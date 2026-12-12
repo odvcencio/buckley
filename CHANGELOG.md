@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-12
+
+### Added
+- Add GoSX documentation with local search and URL compatibility.
+- Add a context lab for inspecting agent context.
+- Use `buckley agent context` to select relevant source lines under a byte limit.
+- Add distributed swarm support over a tailnet via `--tailnet`, plus opt-in `--tailnet-write` for scoped tracked edits and peer patches.
+
+### Changed
+- Preserve the original request and recent corrections in fallback summaries.
+- Prioritize important review evidence under tight prompt budgets.
+- Account for concurrent usage against budgets.
+
+### Fixed
+- Retry SQLite write contention within the caller’s deadline.
+- Preserve plain PR note bodies when parsing Markdown sections.
+
 ## [0.11.6] - 2026-12-11
 
 ### Added
@@ -848,7 +865,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.6...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.7...HEAD
+[0.11.7]: https://github.com/odvcencio/buckley/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/odvcencio/buckley/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/odvcencio/buckley/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/odvcencio/buckley/compare/v0.11.3...v0.11.4
