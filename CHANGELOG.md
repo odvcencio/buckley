@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-12-11
+
+### Added
+- Detect the project Hyphae space from subdirectories of a Git checkout.
+- Let authorized subagents read project activity and initiative summaries with `hyphae_read`.
+- Add signed `hyphae_report` inbox delivery via `BUCKLEY_HYPHAE_IDENTITY`.
+- Add `buckley trust status --worktrees` for per-checkout trust status.
+
+### Changed
+- Stop mutation runs before the first model call if explicitly requested shell access is unavailable. Review and trust the specific checkout or omit the request.
+- Retain `run_shell` alongside `run_verification` when granted.
+- Recognize `GOOS=js` or `wasip1` paired with `GOARCH=wasm` in `run_verification`.
+
+### Fixed
+- Stabilize lease-expiry and semantic highlighting tests.
+
 ## [0.11.5] - 2026-12-11
 
 ### Added
@@ -832,7 +848,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.5...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.6...HEAD
+[0.11.6]: https://github.com/odvcencio/buckley/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/odvcencio/buckley/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/odvcencio/buckley/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/odvcencio/buckley/compare/v0.11.2...v0.11.3
