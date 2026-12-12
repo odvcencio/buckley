@@ -32,13 +32,14 @@ type ChatView struct {
 	searchStyle    backend.Style
 
 	// Markdown rendering
-	mdRenderer   *markdown.Renderer
-	codeBlockBG  backend.Style
-	syntax       codeSyntaxStyles
-	highlighters []cachedHighlighter
-	lastSource   string
-	lastContent  string
-	memoryBytes  int
+	mdRenderer             *markdown.Renderer
+	codeBlockBG            backend.Style
+	syntax                 codeSyntaxStyles
+	highlighters           []cachedHighlighter
+	highlightTimeoutMicros uint64
+	lastSource             string
+	lastContent            string
+	memoryBytes            int
 
 	// Callbacks
 	onScrollChange    func(top, total, viewHeight int)

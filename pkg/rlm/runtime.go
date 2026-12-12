@@ -825,20 +825,6 @@ func extractText(msg model.Message) string {
 	return content
 }
 
-func (r *Runtime) publishGraftDebug(format string, args ...any) {
-	if r.telemetry == nil {
-		return
-	}
-	r.telemetry.Publish(telemetry.Event{
-		Type:      telemetry.EventDebug,
-		SessionID: r.sessionID,
-		Data: map[string]any{
-			"source":  "rlm.graft",
-			"message": fmt.Sprintf(format, args...),
-		},
-	})
-}
-
 func formatScratchpadSummaries(summaries []EntrySummary) []map[string]any {
 	out := make([]map[string]any, 0, len(summaries))
 	for _, summary := range summaries {

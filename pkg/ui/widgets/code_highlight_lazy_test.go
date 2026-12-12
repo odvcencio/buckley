@@ -40,6 +40,8 @@ func TestChatView_CachedParserSurvivesGrammarEviction(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			decodedGrammarLimit(t, tc.limit)
 			view := NewChatView()
+			// Isolate syntax correctness from the interactive 50ms timeout under race instrumentation.
+			view.highlightTimeoutMicros = 5_000_000
 			const code = "package main\nfunc greet() { println(\"café 日本語\") }"
 			before := grammarHitLines(code)
 			view.highlightCodeBlock(before, "go")

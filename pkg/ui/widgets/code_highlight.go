@@ -11,8 +11,9 @@ import (
 	"m31labs.dev/fluffyui/backend"
 )
 
-// Keep highlighting bounded for interactive rendering while allowing small
-// grammar queries to finish on loaded hosts and under race instrumentation.
+// codeHighlightTimeoutMicros is the interactive highlighting budget.
+// A per-view highlightTimeoutMicros overrides it when nonzero; zero-value
+// views retain this production default.
 const codeHighlightTimeoutMicros = 50_000
 const maxCachedHighlighters = 8
 
@@ -131,8 +132,12 @@ func (c *ChatView) highlighterFor(entry *grammars.LangEntry) (*gotreesitter.High
 		return nil, false
 	}
 
+	timeout := c.highlightTimeoutMicros
+	if timeout == 0 {
+		timeout = codeHighlightTimeoutMicros
+	}
 	opts := []gotreesitter.HighlighterOption{
-		gotreesitter.WithHighlighterTimeoutMicros(codeHighlightTimeoutMicros),
+		gotreesitter.WithHighlighterTimeoutMicros(timeout),
 	}
 	if factory := entry.TokenSourceFactory; factory != nil {
 		opts = append(opts, gotreesitter.WithTokenSourceFactory(func(source []byte) gotreesitter.TokenSource {

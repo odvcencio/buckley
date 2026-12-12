@@ -2196,7 +2196,7 @@ func TestCoordinator_SendAuthorizesExactCurrentRecordedParent(t *testing.T) {
 		}
 	}
 	parentFirst, err := ledger.Attach(ctx, agentcoord.AttachmentRequest{
-		SessionID: "session-send", RunID: "run-send-parent", AttemptID: "attempt-send-parent-1", LeaseDuration: 100 * time.Millisecond,
+		SessionID: "session-send", RunID: "run-send-parent", AttemptID: "attempt-send-parent-1", LeaseDuration: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2239,9 +2239,25 @@ func TestCoordinator_SendAuthorizesExactCurrentRecordedParent(t *testing.T) {
 			}
 		})
 	}
-	waitForDurableAttachmentExpiry(t, ledger, "session-send", "run-send-parent")
+	updated, err := ledger.DB().ExecContext(ctx, `UPDATE agent_run_attempts
+		SET lease_expires_at = strftime('%Y-%m-%dT%H:%M:%f000000Z', 'now', '-1 minute')
+		WHERE session_id = ? AND run_id = ? AND attempt_id = ? AND lease_generation = ?`,
+		"session-send", "run-send-parent", parentFirst.AttemptID, parentFirst.LeaseGeneration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := updated.RowsAffected()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if affected != 1 {
+		t.Fatalf("expired parent lease rows = %d, want 1", affected)
+	}
+	if _, err := ledger.Current(ctx, "session-send", "run-send-parent"); !errors.Is(err, runledger.ErrAttachmentExpired) {
+		t.Fatalf("expired parent Current = %v, want ErrAttachmentExpired", err)
+	}
 	parentSecond, err := ledger.Attach(ctx, agentcoord.AttachmentRequest{
-		SessionID: "session-send", RunID: "run-send-parent", AttemptID: "attempt-send-parent-2", LeaseDuration: 5 * time.Second,
+		SessionID: "session-send", RunID: "run-send-parent", AttemptID: "attempt-send-parent-2", LeaseDuration: time.Minute,
 	})
 	if err != nil {
 		t.Fatal(err)

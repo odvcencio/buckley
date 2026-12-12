@@ -13,6 +13,8 @@ import (
 
 func TestChatView_TreeSitterHighlightsGoCodeBlock(t *testing.T) {
 	cv := NewChatView()
+	// Isolate syntax correctness from the interactive 50ms timeout under race instrumentation.
+	cv.highlightTimeoutMicros = 5_000_000
 	cv.SetMarkdownRenderer(markdown.NewRenderer(theme.DefaultTheme()), backend.DefaultStyle().Background(backend.ColorBlack))
 	cv.SetCodeSyntaxStyles(
 		backend.DefaultStyle().Foreground(backend.ColorWhite),

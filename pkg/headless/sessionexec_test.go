@@ -862,12 +862,11 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 	t.Parallel()
 	cases := []struct {
 		name        string
-		lease       time.Duration
 		wantState   sessionexec.State
 		wantErrCode string
 	}{
-		{name: "live", lease: time.Minute, wantState: sessionexec.StateRunning},
-		{name: "expired", lease: 500 * time.Millisecond, wantState: sessionexec.StateBlocked, wantErrCode: "ambiguous_effect"},
+		{name: "live", wantState: sessionexec.StateRunning},
+		{name: "expired", wantState: sessionexec.StateBlocked, wantErrCode: "ambiguous_effect"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -919,7 +918,7 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 				CommandJournal: journal, RunLedger: ledger, EvidenceStore: evidenceStore,
 				StepJournal: ledger.(agentloop.DurableStepJournal), LeaseOwner: "durable-stale-owner",
 				DurableTiming: &DurableTiming{
-					LeaseDuration: tc.lease, HeartbeatInterval: 20 * time.Millisecond,
+					LeaseDuration: time.Minute, HeartbeatInterval: 20 * time.Millisecond,
 					ScanInterval: 20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
 					OperationTimeout: 5 * time.Second,
 				},
@@ -966,8 +965,42 @@ func TestDurableRunner_StaleHeartbeatDiscardsOutputAcrossEffectExpiry(t *testing
 				if staleReceipt.StartedAt == nil {
 					t.Fatalf("stale command StartedAt is nil: %+v", staleReceipt)
 				}
-				// Wait until the actual DB lease (which may have been renewed once by a
-				// pre-stall heartbeat) expires and ClaimNext marks the command blocked.
+				// Expire both leases deterministically, then ClaimNext marks the command blocked.
+				expiredAt := time.Now().Add(-time.Millisecond).UnixMilli()
+				tx, err := store.DB().Begin()
+				if err != nil {
+					t.Fatalf("begin expiry tx: %v", err)
+				}
+				defer func() { _ = tx.Rollback() }()
+				result, err := tx.Exec(`UPDATE session_commands
+					SET lease_expires_at_ms = ?
+					WHERE session_id = ? AND command_id = ? AND state = 'running'`, expiredAt, sessionID, commandID)
+				if err != nil {
+					t.Fatalf("expire command lease: %v", err)
+				}
+				rows, err := result.RowsAffected()
+				if err != nil {
+					t.Fatalf("expire command lease rows: %v", err)
+				}
+				if rows != 1 {
+					t.Fatalf("expire command lease rows = %d, want 1", rows)
+				}
+				result, err = tx.Exec(`UPDATE session_effect_permits
+					SET expires_at_ms = ?
+					WHERE session_id = ? AND command_id = ? AND state = 'active'`, expiredAt, sessionID, commandID)
+				if err != nil {
+					t.Fatalf("expire effect permit: %v", err)
+				}
+				rows, err = result.RowsAffected()
+				if err != nil {
+					t.Fatalf("expire effect permit rows: %v", err)
+				}
+				if rows != 1 {
+					t.Fatalf("expire effect permit rows = %d, want 1", rows)
+				}
+				if err := tx.Commit(); err != nil {
+					t.Fatalf("commit expiry tx: %v", err)
+				}
 				expiryDeadline := time.Now().Add(5 * time.Second)
 				var expiredReceipt sessionexec.Receipt
 				for {
@@ -1385,10 +1418,10 @@ func newDurableHTTPRunnerConfigured(t *testing.T, sessionID, baseURL string, con
 		Session: sess, ModelManager: mgr, Tools: tool.NewEmptyRegistry(), Store: store, Config: cfg,
 		CommandJournal: store, RunLedger: ledger, EvidenceStore: evidenceStore, StepJournal: stepJournal,
 		LeaseOwner: "owner-" + sessionID,
+		// Inherit default LeaseDuration (30s) and OperationTimeout (5s) so fast tests do not consume the lease or hit a tight acceptance deadline under CI load.
 		DurableTiming: &DurableTiming{
-			LeaseDuration: 5 * time.Second, HeartbeatInterval: 100 * time.Millisecond,
-			ScanInterval: 20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
-			OperationTimeout: time.Second,
+			HeartbeatInterval: 100 * time.Millisecond,
+			ScanInterval:      20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
 		},
 	}
 	if configure != nil {
