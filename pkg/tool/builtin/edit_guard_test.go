@@ -19,6 +19,7 @@ type fakeEditGuard struct {
 	unlocks       int
 	readsAtLock   string
 	path          string
+	onFirstLock   func()
 }
 
 func (g *fakeEditGuard) LockEdit(absPath string) (func() error, error) {
@@ -29,6 +30,11 @@ func (g *fakeEditGuard) LockEdit(absPath string) (func() error, error) {
 	}
 	if g.lockErr != nil {
 		return nil, g.lockErr
+	}
+	if g.onFirstLock != nil {
+		fn := g.onFirstLock
+		g.onFirstLock = nil
+		fn()
 	}
 	return func() error { g.unlocks++; return g.unlockErr }, nil
 }
@@ -132,5 +138,35 @@ func TestEditFileTool_GuardLockErrorSkipsEditAndUnlockErrorPreservesResult(t *te
 	b, _ = os.ReadFile(path)
 	if string(b) != "goodbye\n" {
 		t.Fatalf("content=%q", b)
+	}
+}
+
+func TestEditFileTool_GuardHumanSaveOnFirstLockPreservesOtherEdits(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.txt")
+	if err := os.WriteFile(path, []byte("hello\nworld\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := &fakeEditGuard{path: path, onFirstLock: func() {
+		_ = os.WriteFile(path, []byte("hello\nworld\nhuman\n"), 0o644)
+	}}
+	tool := &EditFileTool{Guard: g}
+	tool.workDir = dir
+	res, err := tool.Execute(map[string]any{"path": path, "old_string": "hello", "new_string": "goodbye"})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	b, _ := os.ReadFile(path)
+	if string(b) != "goodbye\nworld\nhuman\n" {
+		t.Fatalf("content=%q want human edit preserved", b)
+	}
+	if g.before != "hello\nworld\nhuman\n" || g.after != "goodbye\nworld\nhuman\n" {
+		t.Fatalf("validate before=%q after=%q", g.before, g.after)
+	}
+	if g.unlocks != 1 {
+		t.Fatalf("unlocks=%d want 1 (recompute under lock)", g.unlocks)
 	}
 }

@@ -138,6 +138,12 @@ func runAgentSwarm(args []string) error {
 	entitiesSet := false
 	var tailnetPeers []string
 	tailnetWrite := false
+	tailnetBalance := false
+	tailnetReceipts := false
+	recordSwarm := ""
+	recordSet := false
+	recoverSwarm := ""
+	recoverSet := false
 
 	receiveHead := ""
 	receiveSet := false
@@ -191,6 +197,34 @@ func runAgentSwarm(args []string) error {
 				return fmt.Errorf("duplicate --tailnet-write flag")
 			}
 			tailnetWrite = true
+		case args[i] == "--tailnet-balance":
+			if tailnetBalance {
+				return fmt.Errorf("duplicate --tailnet-balance flag")
+			}
+			tailnetBalance = true
+		case args[i] == "--tailnet-receipts":
+			if tailnetReceipts {
+				return fmt.Errorf("duplicate --tailnet-receipts flag")
+			}
+			tailnetReceipts = true
+		case strings.HasPrefix(args[i], "--record-swarm="):
+			if recordSet {
+				return fmt.Errorf("duplicate --record-swarm flag")
+			}
+			recordSet = true
+			recordSwarm = strings.TrimPrefix(args[i], "--record-swarm=")
+			if recordSwarm == "" {
+				return fmt.Errorf("usage: buckley agent swarm --record-swarm=ID")
+			}
+		case strings.HasPrefix(args[i], "--recover-swarm="):
+			if recoverSet {
+				return fmt.Errorf("duplicate --recover-swarm flag")
+			}
+			recoverSet = true
+			recoverSwarm = strings.TrimPrefix(args[i], "--recover-swarm=")
+			if recoverSwarm == "" {
+				return fmt.Errorf("usage: buckley agent swarm --recover-swarm=ID")
+			}
 		case strings.HasPrefix(args[i], "--receive-writes="):
 			if receiveSet {
 				return fmt.Errorf("duplicate --receive-writes flag")
@@ -213,13 +247,43 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--tailnet cannot be combined with --entities.")
 			fmt.Println("--tailnet-write allows edit_file on declared, tracked resources. Review data.patches before applying.")
 			fmt.Println("--receive-writes=HEAD is an internal receiver flag and cannot be combined with --tailnet, --tailnet-write, or --entities.")
+			fmt.Println("--tailnet-balance requires --tailnet and balances work across peers.")
+			fmt.Println("--tailnet-receipts requires --tailnet and streams worker receipts.")
+			fmt.Println("--record-swarm=ID is an internal flag requiring stdin, no --tailnet peers, and no --compact.")
+			fmt.Println("--recover-swarm=ID is a standalone internal flag; it does not execute a swarm.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")
 		}
 	}
+	if recoverSet {
+		if compact || entitiesSet || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet {
+			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
+		}
+		return recoverSwarmJournal(recoverSwarm)
+	}
 	if tailnetWrite && len(tailnetPeers) == 0 {
 		return fmt.Errorf("--tailnet-write requires --tailnet")
+	}
+	if tailnetBalance && len(tailnetPeers) == 0 {
+		return fmt.Errorf("--tailnet-balance requires --tailnet")
+	}
+	if tailnetReceipts && len(tailnetPeers) == 0 {
+		return fmt.Errorf("--tailnet-receipts requires --tailnet")
+	}
+	if recordSet {
+		if len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts {
+			return fmt.Errorf("--record-swarm cannot be combined with --tailnet flags")
+		}
+		if entitiesSet {
+			return fmt.Errorf("--record-swarm cannot be combined with --entities")
+		}
+		if compact {
+			return fmt.Errorf("--record-swarm cannot be combined with --compact")
+		}
+		if file != "-" {
+			return fmt.Errorf("--record-swarm requires stdin (--file -)")
+		}
 	}
 	if receiveSet {
 		if !validTailnetHead(receiveHead) {
@@ -269,6 +333,24 @@ func runAgentSwarm(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if tailnetBalance {
+		ctx = builtin.WithSwarmBalancing(ctx)
+	}
+	var journal *swarmJournal
+	var journalErr error
+	if recordSet {
+		var err error
+		journal, err = openSwarmJournal(recordSwarm)
+		if err != nil {
+			return fmt.Errorf("open swarm journal: %w", err)
+		}
+		defer journal.Close()
+		ctx = builtin.WithSwarmReceipt(ctx, func(data json.RawMessage) {
+			if err := journal.emit("worker", data); err != nil && journalErr == nil {
+				journalErr = err
+			}
+		})
+	}
 	var paths []string
 	if receiveSet {
 		var err error
@@ -307,11 +389,12 @@ func runAgentSwarm(args []string) error {
 		if head == "" {
 			return fmt.Errorf("tailnet swarm requires HEAD")
 		}
+		sender := tailnetStreamSender(head, tailnetWrite, tailnetReceipts)
 		if tailnetWrite {
-			result, execErr := builtin.DispatchWritableSwarm(ctx, params, tailnetPeers, tailnetSender(head, true))
+			result, execErr := builtin.DispatchWritableSwarm(ctx, params, tailnetPeers, sender)
 			return emitSwarmResult(result, compact, execErr)
 		}
-		result, execErr := builtin.DispatchSwarm(ctx, params, tailnetPeers, tailnetSender(head, false))
+		result, execErr := builtin.DispatchSwarm(ctx, params, tailnetPeers, sender)
 		return emitSwarmResult(result, compact, execErr)
 	}
 	stores, closeStores, err := openGoalStores()
@@ -332,8 +415,34 @@ func runAgentSwarm(args []string) error {
 	}
 	registry.SetWorkDir(workDir)
 	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
+
 	if receiveSet && result != nil {
 		attachPeerPatch(result, receiveHead, paths)
+	}
+	if recordSet {
+		if result == nil {
+			if execErr != nil {
+				return fmt.Errorf("run swarm: %w", execErr)
+			}
+			return fmt.Errorf("run swarm: empty result")
+		}
+		// Worker records have already been flushed. Keep the manifest bounded.
+		if result.Data == nil {
+			result.Data = make(map[string]any)
+		}
+		delete(result.Data, "workers")
+		result.Data["receipt_count"] = len(params["workers"].([]any))
+		finalData, err := json.Marshal(result)
+		if err != nil {
+			return fmt.Errorf("marshal swarm result: %w", err)
+		}
+		if err := journal.emit("final", finalData); err != nil {
+			return fmt.Errorf("record swarm final: %w", err)
+		}
+		if journalErr != nil {
+			return fmt.Errorf("record swarm receipt: %w", journalErr)
+		}
+		return execErr
 	}
 	return emitSwarmResult(result, compact, execErr)
 }

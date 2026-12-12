@@ -199,7 +199,7 @@ func (s *Store) GetAgentStatus(agentID string) (*AgentStatus, error) {
 		SELECT session_id, agent_type, action, status, timestamp
 		FROM agent_activity
 		WHERE agent_id = ?
-		ORDER BY timestamp DESC
+		ORDER BY timestamp DESC, id DESC
 		LIMIT 1
 	`
 
@@ -241,10 +241,23 @@ func (s *Store) ListActiveAgents(since time.Duration) ([]*AgentStatus, error) {
 	cutoff := time.Now().Add(-since)
 
 	query := `
-		SELECT DISTINCT agent_id
-		FROM agent_activity
-		WHERE timestamp > ?
-		ORDER BY timestamp DESC
+		WITH active AS (
+			SELECT agent_id
+			FROM agent_activity
+			WHERE timestamp > ?
+			GROUP BY agent_id
+		)
+		SELECT a.agent_id, la.session_id, la.agent_type, la.action, la.status, la.timestamp,
+			(SELECT COUNT(*) FROM agent_activity WHERE agent_id = a.agent_id),
+			(SELECT COUNT(*) FROM pending_changes WHERE agent_id = a.agent_id AND status = 'pending')
+		FROM active a
+		JOIN agent_activity la ON la.id = (
+			SELECT id FROM agent_activity
+			WHERE agent_id = a.agent_id
+			ORDER BY timestamp DESC, id DESC
+			LIMIT 1
+		)
+		ORDER BY la.timestamp DESC, la.id DESC, a.agent_id ASC
 	`
 
 	rows, err := s.db.Query(query, cutoff)
@@ -255,20 +268,23 @@ func (s *Store) ListActiveAgents(since time.Duration) ([]*AgentStatus, error) {
 
 	var statuses []*AgentStatus
 	for rows.Next() {
-		var agentID string
-		if err := rows.Scan(&agentID); err != nil {
+		status := &AgentStatus{}
+		var sessionID, agentType, action, statusValue sql.NullString
+		var lastActivity sql.NullTime
+		if err := rows.Scan(&status.AgentID, &sessionID, &agentType, &action, &statusValue, &lastActivity, &status.ActivityCount, &status.PendingChanges); err != nil {
 			return nil, err
 		}
-
-		status, err := s.GetAgentStatus(agentID)
-		if err != nil {
-			continue // Skip agents with errors
-		}
-
+		status.SessionID = sessionID.String
+		status.AgentType = agentType.String
+		status.CurrentAction = action.String
+		status.Status = statusValue.String
+		status.LastActivity = lastActivity.Time
 		statuses = append(statuses, status)
 	}
-
-	return statuses, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return statuses, nil
 }
 
 // GetAgentActivity retrieves recent activity for an agent

@@ -490,7 +490,7 @@ func (s *Server) handleGetHeadlessSession(w http.ResponseWriter, r *http.Request
 	// Get additional details from storage
 	var messages []storage.Message
 	var todos []storage.Todo
-	messages, _ = s.store.GetMessages(sessionID, 50, 0)
+	messages, _ = s.store.GetLatestMessages(sessionID, 50)
 	todos, _ = s.store.GetTodos(sessionID)
 
 	respondJSON(w, map[string]any{

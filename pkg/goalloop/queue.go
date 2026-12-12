@@ -51,7 +51,7 @@ func (l *Loop) BuildQueue(ctx context.Context, runID string) ([]QueueItem, error
 		item QueueItem
 		seq  int64
 	}
-	var items []ordered
+	items := make([]ordered, 0, len(createdByTask))
 	for taskID, created := range createdByTask {
 		if payloadString(created.Payload, "kind") != "task" {
 			continue
@@ -63,10 +63,10 @@ func (l *Loop) BuildQueue(ctx context.Context, runID string) ([]QueueItem, error
 			Priority: payloadInt(created.Payload, "priority"),
 			Status:   taskstate.StatusPending,
 		}
-		if resumed, err := l.checkpoints.Resume(ctx, taskID); err == nil {
-			item.Status = resumed.State.Status
-			item.NextActions = resumed.State.NextActions
-			item.blocker = resumed.State.Blocker
+		if state, err := l.checkpoints.ResumeState(ctx, taskID); err == nil {
+			item.Status = state.Status
+			item.NextActions = state.NextActions
+			item.blocker = state.Blocker
 		} else if !errors.Is(err, taskstate.ErrNoCheckpoint) {
 			return nil, fmt.Errorf("goalloop: resume %s: %w", taskID, err)
 		}

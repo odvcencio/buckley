@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"m31labs.dev/gosx"
@@ -22,7 +25,36 @@ const (
 	defaultMaxRecentDecisions = 20
 	maxDecisionsLogReadBytes  = int64(4 << 20)
 	maxDecisionsLineBytes     = 1 << 20
+	decisionsCalibrationTTL   = 30 * time.Second
 )
+
+type decisionsCalibrationCacheKey struct {
+	path      string
+	maxRecent int
+}
+
+type decisionsCalibrationCacheEntry struct {
+	view     DecisionCalibrationView
+	info     os.FileInfo
+	size     int64
+	modTime  time.Time
+	cachedAt time.Time
+}
+
+var decisionsCalibrationCache = struct {
+	sync.Mutex
+	entries map[decisionsCalibrationCacheKey]decisionsCalibrationCacheEntry
+}{entries: make(map[decisionsCalibrationCacheKey]decisionsCalibrationCacheEntry)}
+
+func cloneDecisionCalibrationView(v DecisionCalibrationView) DecisionCalibrationView {
+	out := v
+	out.ProbabilityAverages = maps.Clone(v.ProbabilityAverages)
+	out.Recent = slices.Clone(v.Recent)
+	for i := range out.Recent {
+		out.Recent[i].Probabilities = maps.Clone(v.Recent[i].Probabilities)
+	}
+	return out
+}
 
 func isReviewsView(data PageData) bool {
 	return strings.EqualFold(strings.TrimSpace(data.ActiveView), ViewReviews)
@@ -386,6 +418,9 @@ func LoadDecisionsCalibration(path string, maxRecent int) (DecisionCalibrationVi
 	if path == "" {
 		return DecisionCalibrationView{}, nil
 	}
+	if maxRecent <= 0 {
+		maxRecent = defaultMaxRecentDecisions
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -394,19 +429,46 @@ func LoadDecisionsCalibration(path string, maxRecent int) (DecisionCalibrationVi
 		return DecisionCalibrationView{}, fmt.Errorf("open decisions log %s: %w", path, err)
 	}
 	defer f.Close()
-
-	var reader io.Reader = f
-	if info, statErr := f.Stat(); statErr == nil && info.Size() > maxDecisionsLogReadBytes {
-		if _, seekErr := f.Seek(info.Size()-maxDecisionsLogReadBytes, io.SeekStart); seekErr == nil {
-			br := bufio.NewReader(f)
-			_, _ = br.ReadBytes('\n') // drop leading truncated line
-			reader = br
+	preInfo, err := f.Stat()
+	if err != nil {
+		return DecisionCalibrationView{}, fmt.Errorf("stat decisions log %s: %w", path, err)
+	}
+	key := decisionsCalibrationCacheKey{path: path, maxRecent: maxRecent}
+	decisionsCalibrationCache.Lock()
+	if e, ok := decisionsCalibrationCache.entries[key]; ok {
+		if time.Since(e.cachedAt) >= decisionsCalibrationTTL || !os.SameFile(e.info, preInfo) || e.size != preInfo.Size() || !e.modTime.Equal(preInfo.ModTime()) {
+			delete(decisionsCalibrationCache.entries, key)
+		} else {
+			v := cloneDecisionCalibrationView(e.view)
+			decisionsCalibrationCache.Unlock()
+			return v, nil
 		}
-	} else {
-		reader = io.LimitReader(f, maxDecisionsLogReadBytes)
+	}
+	decisionsCalibrationCache.Unlock()
+
+	reader := io.LimitReader(f, maxDecisionsLogReadBytes)
+	if preInfo.Size() > maxDecisionsLogReadBytes {
+		if _, err := f.Seek(preInfo.Size()-maxDecisionsLogReadBytes, io.SeekStart); err != nil {
+			return DecisionCalibrationView{}, fmt.Errorf("seek decisions log: %w", err)
+		}
+		br := bufio.NewReader(reader)
+		_, _ = br.ReadBytes('\n') // drop leading truncated line
+		reader = br
 	}
 
-	return ParseDecisionsLog(reader, maxRecent)
+	view, err := ParseDecisionsLog(reader, maxRecent)
+	if err != nil {
+		return view, err
+	}
+	postInfo, statErr := f.Stat()
+	if statErr == nil && os.SameFile(preInfo, postInfo) && preInfo.Size() == postInfo.Size() && preInfo.ModTime().Equal(postInfo.ModTime()) {
+		decisionsCalibrationCache.Lock()
+		clear(decisionsCalibrationCache.entries)
+		decisionsCalibrationCache.entries[key] = decisionsCalibrationCacheEntry{view: cloneDecisionCalibrationView(view), info: postInfo, size: postInfo.Size(), modTime: postInfo.ModTime(), cachedAt: time.Now()}
+		decisionsCalibrationCache.Unlock()
+		return view, nil
+	}
+	return view, nil
 }
 
 // ParseDecisionsLog parses newline-delimited JSON calibration records from r.

@@ -107,6 +107,36 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 	if len(data) > 0 {
 		payload["data"] = data
 	}
+	// Fast path for a simple result dominated by one oversized text field:
+	// bound a UTF-8-safe preview before marshaling instead of encoding the
+	// whole payload first. Other fields must be small scalars (evidence ids
+	// and useful counts/statuses are kept verbatim); anything structured
+	// falls through to the swarm/generic compact loop below unchanged.
+	if limit > 0 && !isSwarm {
+		if field, raw, ok := oversizedSimpleTextField(data, limit); ok {
+			budget := limit / 2
+			head := modelOutputPrefix(raw, budget/2)
+			tail := modelOutputSuffix(raw, budget-len(head))
+			preview := maps.Clone(data)
+			preview[field] = head + "\n...[truncated]\n" + tail
+			previewPayload := map[string]any{
+				"success":        r.Success,
+				"truncated":      true,
+				"original_bytes": len(raw),
+				"original_field": field,
+				"data":           preview,
+			}
+			if r.Error != "" {
+				previewPayload["error"] = modelOutputPrefix(r.Error, 512)
+			}
+			copyStreamEvidence(previewPayload, data)
+			if previewEncoded, perr := codec.MarshalString(previewPayload); perr == nil && len(previewEncoded) <= limit {
+				return previewEncoded, nil
+			}
+			// Still too large (e.g. many small scalars): fall through and
+			// reuse the existing compact loop over a fresh marshal below.
+		}
+	}
 	encoded, err := codec.MarshalString(payload)
 	if err != nil {
 		return "", err
@@ -158,14 +188,7 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 		if r.Error != "" {
 			compact["error"] = modelOutputPrefix(r.Error, 512)
 		}
-		for _, stream := range []string{"stdout", "stderr"} {
-			if id, ok := data[stream+"_evidence_id"].(string); ok && len(id) <= 128 {
-				compact[stream+"_evidence_id"] = id
-			}
-			if omitted, ok := data[stream+"_omitted_bytes"].(int64); ok {
-				compact[stream+"_omitted_bytes"] = omitted
-			}
-		}
+		copyStreamEvidence(compact, data)
 		encoded, err = codec.MarshalString(compact)
 		if err != nil {
 			return "", err
@@ -182,6 +205,44 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 			partBytes = 0
 		}
 	}
+}
+
+// oversizedSimpleTextField reports a text field longer than 2*limit when
+// every other field is a small scalar, so a bounded preview cannot silently
+// drop nested/structured payload. It never mutates data.
+func oversizedSimpleTextField(data map[string]any, limit int) (string, string, bool) {
+	field, raw, found := "", "", false
+	for _, name := range []string{"output", "stdout", "content"} {
+		value, ok := data[name].(string)
+		if !ok || len(value) <= limit || len(value)-limit <= limit {
+			continue
+		}
+		if found {
+			return "", "", false
+		}
+		field, raw, found = name, value, true
+	}
+	if !found {
+		return "", "", false
+	}
+	for name, value := range data {
+		if name == field {
+			continue
+		}
+		switch v := value.(type) {
+		case nil, bool,
+			int, int8, int16, int32, int64,
+			uint, uint8, uint16, uint32, uint64,
+			float32, float64:
+		case string:
+			if len(v) > 1024 {
+				return "", "", false
+			}
+		default:
+			return "", "", false
+		}
+	}
+	return field, raw, true
 }
 
 func modelOutputPrefix(value string, bytes int) string {
@@ -212,4 +273,15 @@ func FromJSON(jsonStr string) (*builtin.Result, error) {
 		return nil, err
 	}
 	return &result, nil
+}
+
+func copyStreamEvidence(compact, data map[string]any) {
+	for _, stream := range []string{"stdout", "stderr"} {
+		if id, ok := data[stream+"_evidence_id"].(string); ok && len(id) <= 128 {
+			compact[stream+"_evidence_id"] = id
+		}
+		if omitted, ok := data[stream+"_omitted_bytes"].(int64); ok {
+			compact[stream+"_omitted_bytes"] = omitted
+		}
+	}
 }

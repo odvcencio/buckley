@@ -9,7 +9,10 @@ package gosxui
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -37,6 +40,35 @@ const (
 	ViewSessions = "sessions"
 	ViewReviews  = "reviews"
 )
+
+type pageDataKey struct{}
+
+type loadedPageData struct {
+	data PageData
+	err  error
+}
+
+func partialETag(data PageData, uri string) (string, error) {
+	b, err := json.Marshal(struct {
+		Data PageData `json:"data"`
+		URI  string   `json:"uri"`
+	}{Data: data, URI: uri})
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+}
+
+func etagMatches(header, etag string) bool {
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(part), "W/"))
+		if p == "*" || p == etag {
+			return true
+		}
+	}
+	return false
+}
 
 // Backend is the narrow port between GoSX and Buckley's IPC/domain layers.
 // Implementations own authorization and persistence; this package only maps
@@ -235,7 +267,13 @@ func NewHandler(backend Backend) http.Handler {
 	app.EnableNavigation()
 	app.EnableSecurityPolicy(server.SecurityPolicy{ContentSecurityPolicy: "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; img-src 'self' data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'nonce-{nonce}'; connect-src 'self' ws: wss:; manifest-src 'self'; worker-src 'self'"})
 	app.Page("GET /", func(ctx *server.Context) gosx.Node {
-		data, err := backend.Load(ctx.Request.Context(), ctx.Request)
+		var data PageData
+		var err error
+		if loaded, ok := ctx.Request.Context().Value(pageDataKey{}).(loadedPageData); ok {
+			data, err = loaded.data, loaded.err
+		} else {
+			data, err = backend.Load(ctx.Request.Context(), ctx.Request)
+		}
 		if err != nil || data.Error != "" {
 			data.Error = safeLoadFailure
 		}
@@ -299,6 +337,26 @@ func NewHandler(backend Backend) http.Handler {
 	handler := app.Build()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		isPartial := r.Method == http.MethodGet && r.URL != nil && r.URL.Path == "/" && r.Header.Get("X-Buckley-Partial") == "1"
+		if isPartial {
+			data, err := backend.Load(r.Context(), r)
+			if err == nil && data.Error == "" {
+				uri := r.RequestURI
+				if uri == "" {
+					uri = r.URL.RequestURI()
+				}
+				if etag, herr := partialETag(data, uri); herr == nil {
+					w.Header().Set("Cache-Control", "private, no-store")
+					w.Header().Set("ETag", etag)
+					w.Header().Add("Vary", "X-Buckley-Partial")
+					if etagMatches(r.Header.Get("If-None-Match"), etag) {
+						w.WriteHeader(http.StatusNotModified)
+						return
+					}
+				}
+			}
+			r = r.WithContext(context.WithValue(r.Context(), pageDataKey{}, loadedPageData{data: data, err: err}))
+		}
 		handler.ServeHTTP(w, r)
 	})
 }

@@ -16,9 +16,12 @@ import (
 
 func TestSite_LinksAndSearch(t *testing.T) {
 	t.Chdir(os.Getenv("BUCKLEY_DOCS_ROOT"))
-	outDir := t.TempDir()
-	if err := run(outDir); err != nil {
-		t.Fatalf("run: %v", err)
+	outDir := os.Getenv("BUCKLEY_DOCS_OUTPUT")
+	if outDir == "" {
+		outDir = t.TempDir()
+		if err := run(outDir); err != nil {
+			t.Fatalf("run: %v", err)
+		}
 	}
 	load := func(rel string) *goquery.Document {
 		f, err := os.Open(filepath.Join(outDir, filepath.FromSlash(rel)))
@@ -79,6 +82,10 @@ func TestSite_LinksAndSearch(t *testing.T) {
 	for _, p := range pages {
 		doc := load(p.out)
 		seen := map[string]bool{}
+		doc.Find(`script[src$="search-index.js"]`).Each(func(_ int, s *goquery.Selection) {
+			src, _ := s.Attr("src")
+			t.Errorf("%s: eager search-index script %q", p.out, src)
+		})
 		doc.Find("h1,h2,h3,h4,h5,h6").Each(func(_ int, s *goquery.Selection) {
 			id, ok := s.Attr("id")
 			if !ok || id == "" {
@@ -108,6 +115,15 @@ func TestSite_LinksAndSearch(t *testing.T) {
 		dest, _, ok := resolve(alias, href)
 		if ok && dest != p.out {
 			t.Errorf("alias %s: redirect %q resolves to %s, want %s", alias, href, dest, p.out)
+		}
+	}
+	searchJS, err := os.ReadFile(filepath.Join(outDir, "search.js"))
+	if err != nil {
+		t.Fatalf("search.js: %v", err)
+	}
+	for _, want := range []string{`createElement("script")`, `"search-index.js"`} {
+		if !strings.Contains(string(searchJS), want) {
+			t.Errorf("search.js: missing dynamic load %q", want)
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(outDir, "search-index.js"))

@@ -69,37 +69,7 @@ func (t *EditFileTool) Parameters() ParameterSchema {
 	}
 }
 
-func (t *EditFileTool) Execute(params map[string]any) (result *Result, err error) {
-	if t.Guard == nil {
-		return t.executeEdit(params)
-	}
-	path, ok := params["path"].(string)
-	if !ok {
-		return &Result{Success: false, Error: "path parameter must be a string"}, nil
-	}
-	absPath, resolveErr := resolvePath(t.workDir, path)
-	if resolveErr != nil {
-		return &Result{Success: false, Error: resolveErr.Error()}, nil
-	}
-	unlock, lockErr := t.Guard.LockEdit(absPath)
-	if lockErr != nil {
-		return &Result{Success: false, Error: fmt.Sprintf("failed to lock file for edit: %v", lockErr)}, nil
-	}
-	if unlock == nil {
-		unlock = func() error { return nil }
-	}
-	defer func() {
-		if unlockErr := unlock(); unlockErr != nil && err == nil {
-			err = fmt.Errorf("failed to unlock file after edit: %w", unlockErr)
-			if result == nil {
-				result = &Result{Success: false, Error: err.Error()}
-			}
-		}
-	}()
-	return t.executeEdit(params)
-}
-
-func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
+func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
 	path, ok := params["path"].(string)
 	if !ok {
 		return &Result{
@@ -127,27 +97,43 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 		return &Result{Success: false, Error: fmt.Sprintf("failed to read file: %v", err)}, nil
 	}
 
+	newContent, replacements, failed := t.applyFileEdits(oldContent, edits)
+	if failed != nil && t.Guard == nil {
+		return failed, nil
+	}
+	var diffPreview *DiffInfo
+	if failed == nil && !t.previewMutation {
+		diffPreview = generateDiff(absPath, oldContent, newContent)
+	}
+	result, err := t.commitEdit(path, absPath, edits, failed, oldContent, newContent, replacements, diffPreview)
+	if result != nil && result.Success && !t.previewMutation && !t.ShowDiffPreview {
+		attachPostEditDiagnostics(result, absPath)
+	}
+	return result, err
+}
+
+func (t *EditFileTool) applyFileEdits(oldContent string, edits []any) (string, int, *Result) {
 	newContent, replacements := oldContent, 0
 	for i, raw := range edits {
 		edit, ok := raw.(map[string]any)
 		if !ok {
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d must be a replacement object", i+1)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d must be a replacement object", i+1)}
 		}
 		oldString, ok := edit["old_string"].(string)
 		if !ok {
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string parameter must be a string", i+1)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string parameter must be a string", i+1)}
 		}
 		newString, ok := edit["new_string"].(string)
 		if !ok {
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d: new_string parameter must be a string", i+1)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: new_string parameter must be a string", i+1)}
 		}
 		replaceAll, _ := edit["replace_all"].(bool)
 		count := strings.Count(newContent, oldString)
 		if count == 0 {
 			if i == 0 {
-				return &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in file. Reread the relevant range using read_file with line_numbers:false and copy its decoded content exactly, including whitespace; do not guess indentation or copy line-number prefixes.", i+1)}, nil
+				return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in file. Reread the relevant range using read_file with line_numbers:false and copy its decoded content exactly, including whitespace; do not guess indentation or copy line-number prefixes.", i+1)}
 			}
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in the staged text after preceding batch edits. The file remains unchanged; reread the original text using read_file with line_numbers:false and account for preceding replacements before retrying.", i+1)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in the staged text after preceding batch edits. The file remains unchanged; reread the original text using read_file with line_numbers:false and account for preceding replacements before retrying.", i+1)}
 		}
 		if !replaceAll && count > 1 {
 			locHint := ""
@@ -178,10 +164,10 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 				where = "in the staged text after preceding batch edits"
 				unchanged = ". The file remains unchanged."
 			}
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string appears %d times %s%s. Either provide a more specific string or use replace_all=true%s", i+1, count, where, locHint, unchanged)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string appears %d times %s%s. Either provide a more specific string or use replace_all=true%s", i+1, count, where, locHint, unchanged)}
 		}
 		if err := t.checkReplacementGrowth(len(newContent), len(oldString), len(newString), count); err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("edit %d: %v", i+1, err)}, nil
+			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: %v", i+1, err)}
 		}
 		if replaceAll {
 			newContent = strings.ReplaceAll(newContent, oldString, newString)
@@ -192,7 +178,48 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 		replacements += count
 	}
 
+	return newContent, replacements, nil
+}
+
+func (t *EditFileTool) commitEdit(path, absPath string, edits []any, failed *Result, oldContent, newContent string, replacements int, diffPreview *DiffInfo) (result *Result, err error) {
 	if t.Guard != nil {
+		unlock, lockErr := t.Guard.LockEdit(absPath)
+		if lockErr != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("failed to lock file for edit: %v", lockErr)}, nil
+		}
+		if unlock == nil {
+			unlock = func() error { return nil }
+		}
+		defer func() {
+			if unlockErr := unlock(); unlockErr != nil && err == nil {
+				err = fmt.Errorf("failed to unlock file after edit: %w", unlockErr)
+				if result == nil {
+					result = &Result{Success: false, Error: err.Error()}
+				}
+			}
+		}()
+
+		resolved, resolveErr := resolvePath(t.workDir, path)
+		if resolveErr != nil {
+			return &Result{Error: resolveErr.Error()}, nil
+		}
+		if resolved != absPath {
+			return &Result{Error: "file target changed during edit"}, nil
+		}
+		current, readErr := t.readMutationFile(resolved)
+		if readErr != nil {
+			return &Result{Error: fmt.Sprintf("failed to read file: %v", readErr)}, nil
+		}
+		if current != oldContent {
+			oldContent = current
+			newContent, replacements, failed = t.applyFileEdits(current, edits)
+			if failed == nil && !t.previewMutation {
+				diffPreview = generateDiff(absPath, current, newContent)
+			}
+		}
+		if failed != nil {
+			return failed, nil
+		}
 		if err := t.Guard.ValidateEdit(absPath, oldContent, newContent); err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("edit rejected by guard: %v", err)}, nil
 		}
@@ -201,9 +228,6 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 	if t.previewMutation {
 		return t.mutationPreview(absPath, oldContent, newContent, true)
 	}
-
-	// Generate diff preview
-	diffPreview := generateDiff(absPath, oldContent, newContent)
 
 	// If showing diff preview, return without writing
 	if t.ShowDiffPreview {
@@ -244,7 +268,7 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 		replacements,
 		pluralize(replacements))
 
-	result := &Result{
+	result = &Result{
 		Success:       true,
 		ShouldAbridge: true,
 		DiffPreview:   diffPreview,
@@ -265,7 +289,7 @@ func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 		result.DisplayData["diff_bytes"] = diffPreview.DiffBytes
 		result.DisplayData["diff_sha256"] = diffPreview.DiffSHA256
 	}
-	attachPostEditDiagnostics(result, absPath)
+
 	return result, nil
 }
 

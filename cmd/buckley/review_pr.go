@@ -952,7 +952,7 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		return nil, prCtx.PR, fmt.Errorf("review failed: %w", runErr)
 	}
 	spinner.SetMessage("Revalidating PR head...")
-	if err := commands.RevalidatePRContext(prCtx); err != nil {
+	if err := commands.RevalidatePRContextWithContext(ctx, prCtx); err != nil {
 		spinner.StopWithError(err.Error())
 		revalidationErr := fmt.Errorf("review target changed or could not be revalidated: %w", err)
 		partial := reviewResultFromAgent(fwResult, audit)
@@ -1206,7 +1206,7 @@ func runPRReviewSharded(
 	rendered = appendVerificationSection(rendered, opts.verification)
 	rendered = commands.AppendGeneratedSummary(rendered, prCtx.GeneratedGroups, opts.verification)
 
-	if err := commands.RevalidatePRContext(prCtx); err != nil {
+	if err := commands.RevalidatePRContextWithContext(ctx, prCtx); err != nil {
 		spinner.StopWithError(err.Error())
 		revalidationErr := fmt.Errorf("review target changed or could not be revalidated: %w", err)
 		return (&reviewCommandResult{

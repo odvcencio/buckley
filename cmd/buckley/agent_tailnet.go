@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -101,6 +105,10 @@ func resolveTailnetHost(ctx context.Context, host string) (netip.Addr, error) {
 }
 
 func tailnetSender(head string, writes bool) func(context.Context, string, []byte) ([]byte, error) {
+	return tailnetStreamSender(head, writes, false)
+}
+
+func tailnetStreamSender(head string, writes, stream bool) func(context.Context, string, []byte) ([]byte, error) {
 	return func(ctx context.Context, peer string, payload []byte) ([]byte, error) {
 		if !validTailnetHead(head) {
 			return nil, fmt.Errorf("invalid head %q: expected 40 or 64 lowercase hex characters", head)
@@ -121,6 +129,16 @@ func tailnetSender(head string, writes bool) func(context.Context, string, []byt
 		if writes {
 			remote += " --receive-writes=" + head
 		}
+		streamID := ""
+		if stream {
+			var idBytes [16]byte
+			if _, err := rand.Read(idBytes[:]); err != nil {
+				return nil, fmt.Errorf("tailnet ssh to %s: generate stream id: %w", dest, err)
+			}
+			streamID = hex.EncodeToString(idBytes[:])
+			fmt.Fprintf(os.Stderr, "tailnet swarm peer=%s id=%s\n", peer, streamID)
+			remote += " --record-swarm=" + streamID
+		}
 		cmd := exec.CommandContext(ctx, "ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10", "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", dest, remote)
 		cmd.Stdin = bytes.NewReader(payload)
 		cmd.Stderr = io.Discard
@@ -132,18 +150,36 @@ func tailnetSender(head string, writes bool) func(context.Context, string, []byt
 		if err := cmd.Start(); err != nil {
 			return nil, fmt.Errorf("tailnet ssh to %s: %w", dest, err)
 		}
-		out, readErr := io.ReadAll(io.LimitReader(stdout, maxTailnetStdout+1))
-		if len(out) > maxTailnetStdout {
-			_ = stdout.Close()
-			if cmd.Process != nil {
+		var out []byte
+		var readErr error
+		if stream {
+			out, readErr = readSwarmStream(stdout, streamID, func(raw json.RawMessage) {
+				idx, _ := swarmWorkerIndex(raw)
+				fmt.Fprintf(os.Stderr, "tailnet swarm peer=%s id=%s worker=%d received\n", peer, streamID, idx)
+			})
+			if readErr != nil {
+				_ = stdout.Close()
 				_ = cmd.Process.Kill()
+				_ = cmd.Wait()
+				if ctx.Err() != nil {
+					return out, fmt.Errorf("tailnet ssh to %s: %w", dest, ctx.Err())
+				}
+				return out, fmt.Errorf("tailnet ssh to %s: read stdout: %w", dest, readErr)
 			}
-			_ = cmd.Wait()
-			return nil, fmt.Errorf("tailnet ssh to %s: stdout exceeds %d bytes", dest, maxTailnetStdout)
+		} else {
+			out, readErr = io.ReadAll(io.LimitReader(stdout, maxTailnetStdout+1))
+			if len(out) > maxTailnetStdout {
+				_ = stdout.Close()
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+				_ = cmd.Wait()
+				return nil, fmt.Errorf("tailnet ssh to %s: stdout exceeds %d bytes", dest, maxTailnetStdout)
+			}
 		}
 		waitErr := cmd.Wait()
 		if readErr != nil {
-			return nil, fmt.Errorf("tailnet ssh to %s: read stdout: %w", dest, readErr)
+			return out, fmt.Errorf("tailnet ssh to %s: read stdout: %w", dest, readErr)
 		}
 		if ctx.Err() != nil {
 			return out, fmt.Errorf("tailnet ssh to %s: %w", dest, ctx.Err())

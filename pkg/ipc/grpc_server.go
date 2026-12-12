@@ -965,7 +965,7 @@ func (s *GRPCService) GetSession(
 		messageLimit = 50
 	}
 
-	messages, _ := s.server.store.GetMessages(sessionID, messageLimit, 0)
+	messages, _ := s.server.store.GetLatestMessages(sessionID, messageLimit)
 	todos, _ := s.server.store.GetTodos(sessionID)
 
 	detail := &ipcpb.SessionDetail{

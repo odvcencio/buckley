@@ -27,5 +27,5 @@ cp "docs/site/sections.go" "$tmpdir/sections.go"
 cp docs/site/links_test.go "$tmpdir/links_test.go"
 
 sources=("$tmpdir/main.go" "$tmpdir/shell.go" "$tmpdir/sections.go")
-BUCKLEY_DOCS_ROOT="$repo_root" go test "${sources[@]}" "$tmpdir/links_test.go"
 go run "${sources[@]}" "$output_dir"
+BUCKLEY_DOCS_ROOT="$repo_root" BUCKLEY_DOCS_OUTPUT="$output_dir" go test "${sources[@]}" "$tmpdir/links_test.go"

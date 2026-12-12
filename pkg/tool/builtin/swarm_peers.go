@@ -6,12 +6,25 @@ import (
 	"fmt"
 	"maps"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 )
+
+type swarmBalancingContextKey struct{}
+
+// WithSwarmBalancing enables optional cost-balanced peer assignment.
+func WithSwarmBalancing(ctx context.Context) context.Context {
+	return context.WithValue(ctx, swarmBalancingContextKey{}, true)
+}
+
+func swarmBalancingEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(swarmBalancingContextKey{}).(bool)
+	return enabled
+}
 
 type peerRecord struct {
 	swarmRecord
@@ -34,9 +47,54 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 	}
 	rawWorkers := params["workers"].([]any)
 	shards := make([][]int, len(peers))
-	for i := range workers {
-		p := i % len(peers)
-		shards[p] = append(shards[p], i)
+	assignment := make([]int, len(workers))
+	if swarmBalancingEnabled(ctx) && len(workers) > 0 {
+		type weightedWorker struct {
+			index int
+			cost  int
+		}
+		weighted := make([]weightedWorker, len(workers))
+		for i := range workers {
+			data, err := json.Marshal(rawWorkers[i])
+			if err != nil {
+				return swarmResult(nil, fmt.Sprintf("marshal worker %d: %v", i, err))
+			}
+			weighted[i] = weightedWorker{index: i, cost: len(data)}
+		}
+		sort.SliceStable(weighted, func(a, b int) bool { return weighted[a].cost > weighted[b].cost })
+		limits := make([]int, len(peers))
+		baseLimit := concurrency / len(peers)
+		remLimit := concurrency % len(peers)
+		for p := range peers {
+			limits[p] = baseLimit
+			if p < remLimit {
+				limits[p]++
+			}
+			if limits[p] == 0 {
+				limits[p] = 1
+			}
+		}
+		assigned := make([]int, len(peers))
+		for _, w := range weighted {
+			best := 0
+			bestScore := float64(assigned[0]) / float64(limits[0])
+			for p := 1; p < len(peers); p++ {
+				score := float64(assigned[p]) / float64(limits[p])
+				if score < bestScore {
+					best = p
+					bestScore = score
+				}
+			}
+			assignment[w.index] = best
+			assigned[best] += w.cost
+			shards[best] = append(shards[best], w.index)
+		}
+	} else {
+		for i := range workers {
+			p := i % len(peers)
+			assignment[i] = p
+			shards[p] = append(shards[p], i)
+		}
 	}
 	payloads := make([][]byte, len(peers))
 	base := concurrency / len(peers)
@@ -61,28 +119,12 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 	}
 	records := make([]swarmRecord, len(workers))
 	for i, w := range workers {
-		records[i] = swarmRecord{Index: w.index, Model: w.model, Peer: peers[i%len(peers)]}
+		records[i] = swarmRecord{Index: w.index, Model: w.model, Peer: peers[assignment[i]]}
 	}
 	type outcome struct {
+		p    int
 		data []byte
 		err  error
-	}
-	outcomes := make([]outcome, len(peers))
-	var wg sync.WaitGroup
-	for p := range shards {
-		wg.Add(1)
-		go func(p int) {
-			defer wg.Done()
-			data, err := send(ctx, peers[p], payloads[p])
-			outcomes[p] = outcome{data: data, err: err}
-		}(p)
-	}
-	wg.Wait()
-	groupErr := ""
-	setErr := func(msg string) {
-		if groupErr == "" {
-			groupErr = msg
-		}
 	}
 	type envelope struct {
 		Success bool   `json:"success"`
@@ -93,9 +135,16 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 		} `json:"data"`
 	}
 	patches := map[string]string{}
-	for p, shard := range shards {
+	peerErrs := make([]string, len(peers))
+	process := func(out outcome) {
+		p := out.p
+		shard := shards[p]
 		peer := peers[p]
-		out := outcomes[p]
+		setErr := func(msg string) {
+			if peerErrs[p] == "" {
+				peerErrs[p] = msg
+			}
+		}
 		seenLocal := make(map[int]bool, len(shard))
 		if out.err != nil {
 			setErr(fmt.Sprintf("peer %s: %v", peer, out.err))
@@ -159,6 +208,36 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 					records[orig].Error = msg
 				}
 			}
+		}
+	}
+	active := 0
+	for _, shard := range shards {
+		if len(shard) > 0 {
+			active++
+		}
+	}
+	outcomes := make(chan outcome)
+	var wg sync.WaitGroup
+	for p := range shards {
+		if len(shards[p]) == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(p int) {
+			defer wg.Done()
+			data, err := send(ctx, peers[p], payloads[p])
+			outcomes <- outcome{p: p, data: data, err: err}
+		}(p)
+	}
+	for i := 0; i < active; i++ {
+		process(<-outcomes)
+	}
+	wg.Wait()
+	groupErr := ""
+	for _, msg := range peerErrs {
+		if msg != "" {
+			groupErr = msg
+			break
 		}
 	}
 	res := swarmResult(records, groupErr)

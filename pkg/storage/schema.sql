@@ -536,6 +536,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_activity_agent ON agent_activity(agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_activity_session ON agent_activity(session_id);
 CREATE INDEX IF NOT EXISTS idx_agent_activity_timestamp ON agent_activity(timestamp);
 CREATE INDEX IF NOT EXISTS idx_agent_activity_status ON agent_activity(status);
+CREATE INDEX IF NOT EXISTS idx_agent_activity_agent_timestamp_id ON agent_activity(agent_id, timestamp DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_pending_changes_agent_status ON pending_changes(agent_id, status);
 
 -- Push notification subscriptions
 CREATE TABLE IF NOT EXISTS push_subscriptions (

@@ -123,9 +123,16 @@ func (s *Searcher) ensureIndexesInitialized() {
 	s.cacheMu.Unlock()
 }
 
-func (s *Searcher) ensureIndexesSynced(ctx context.Context) error {
+func (s *Searcher) syncVectors(ctx context.Context) error {
 	s.ensureIndexesInitialized()
 	if _, err := s.vectorIndex.SyncFromSQLite(ctx, s.db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Searcher) ensureIndexesSynced(ctx context.Context) error {
+	if err := s.syncVectors(ctx); err != nil {
 		return err
 	}
 
@@ -397,11 +404,11 @@ func (s *Searcher) Search(ctx context.Context, query string, limit int) (SearchR
 		return nil, fmt.Errorf("failed to generate query embedding: %w", err)
 	}
 
-	if err := s.ensureIndexesSynced(ctx); err != nil {
+	if err := s.syncVectors(ctx); err != nil {
 		return nil, fmt.Errorf("failed to query embeddings: %w", err)
 	}
 
-	results := s.vectorIndex.Search(queryEmbedding, 0)
+	results := s.vectorIndex.Search(queryEmbedding, limit)
 	if len(results) == 0 {
 		return results, nil
 	}

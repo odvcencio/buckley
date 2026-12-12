@@ -7,8 +7,29 @@
   var status = document.getElementById("search-status");
   var list = document.getElementById("matches");
   if (!openBtn || !dialog || !closeBtn || !input || !status || !list) return;
-  var entries = Array.isArray(window.buckleyIndex) ? window.buckleyIndex : [];
+  var entries = [];
+  var loadState = "idle";
   var prefix = openBtn.dataset.prefix || "";
+  function loadIndex() {
+    if (loadState === "ready" || loadState === "loading") return;
+    loadState = "loading";
+    status.textContent = "Loading search index\u2026";
+    var script = document.createElement("script");
+    script.src = prefix + "search-index.js";
+    script.async = true;
+    script.onload = function () {
+      entries = Array.isArray(window.buckleyIndex) ? window.buckleyIndex : [];
+      loadState = "ready";
+      render();
+    };
+    script.onerror = function () {
+      loadState = "error";
+      status.textContent = "Search failed to load. Reopen search to retry.";
+      if (script.parentNode) script.parentNode.removeChild(script);
+    };
+    (document.head || document.documentElement).appendChild(script);
+  }
+  function ensureLoaded() { loadIndex(); }
 
   function isField(el) {
     if (!el) return false;
@@ -16,6 +37,7 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
   }
   function open() {
+    ensureLoaded();
     if (dialog.open) { input.focus(); return; }
     if (typeof dialog.showModal === "function") dialog.showModal();
     else dialog.setAttribute("open", "");
@@ -52,9 +74,13 @@
     var query = input.value.trim();
     var terms = query.toLowerCase().split(/\s+/).filter(Boolean);
     if (!terms.length) {
-      status.textContent = "Type to search the documentation.";
+      if (loadState === "loading") status.textContent = "Loading search index\u2026";
+      else if (loadState === "error") status.textContent = "Search failed to load. Reopen search to retry.";
+      else status.textContent = "Type to search the documentation.";
       return;
     }
+    if (loadState === "loading") { status.textContent = "Loading search index\u2026"; return; }
+    if (loadState !== "ready") { ensureLoaded(); status.textContent = loadState === "error" ? status.textContent : "Loading search index\u2026"; return; }
     var phrase = terms.join(" ");
     var scored = [];
     entries.forEach(function (entry) {
@@ -108,7 +134,8 @@
   }
   openBtn.addEventListener("click", open);
   closeBtn.addEventListener("click", close);
-  input.addEventListener("input", render);
+  input.addEventListener("focus", ensureLoaded);
+  input.addEventListener("input", function () { ensureLoaded(); render(); });
   list.addEventListener("click", function (e) {
     if (e.target && e.target.closest && e.target.closest("a")) close();
   });

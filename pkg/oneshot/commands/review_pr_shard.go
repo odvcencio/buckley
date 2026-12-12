@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/diffsignal"
 )
@@ -88,18 +89,40 @@ func BuildPRShardPrompt(ctx *PRContext, shard diffsignal.Shard, index, total int
 
 	if ctx.PR.Body != "" {
 		sb.WriteString("## PR Description\n\n")
-		sb.WriteString(ctx.PR.Body)
+		if primary {
+			sb.WriteString(ctx.PR.Body)
+		} else {
+			sb.WriteString(compactPRBodyForSecondaryShard(ctx.PR.Body))
+		}
 		sb.WriteString("\n\n")
 	}
 
 	if len(ctx.Checks) > 0 {
 		sb.WriteString("## CI Checks\n\n")
-		for _, c := range ctx.Checks {
-			status := c.Conclusion
-			if status == "" {
-				status = c.Status
+		if primary {
+			for _, c := range ctx.Checks {
+				status := c.Conclusion
+				if status == "" {
+					status = c.Status
+				}
+				fmt.Fprintf(&sb, "- %s: %s\n", c.Name, status)
 			}
-			fmt.Fprintf(&sb, "- %s: %s\n", c.Name, status)
+		} else {
+			passing, nonPassing := secondaryShardCheckPartition(ctx.Checks)
+			fmt.Fprintf(&sb, "- Summary: %d passing check(s) collapsed; %d non-passing or unknown check(s) listed below.\n", passing, nonPassing)
+			for _, c := range ctx.Checks {
+				if isPassingPRCheck(c) {
+					continue
+				}
+				status := c.Conclusion
+				if status == "" {
+					status = c.Status
+				}
+				if status == "" {
+					status = "unknown"
+				}
+				fmt.Fprintf(&sb, "- %s: %s\n", c.Name, status)
+			}
 		}
 		sb.WriteString("\n")
 	}
@@ -141,6 +164,42 @@ func BuildPRShardPrompt(ctx *PRContext, shard diffsignal.Shard, index, total int
 	sb.WriteString("\n```\n")
 
 	return sb.String()
+}
+
+const secondaryPRBodyMaxBytes = 512
+
+func compactPRBodyForSecondaryShard(body string) string {
+	if len(body) <= secondaryPRBodyMaxBytes {
+		return body
+	}
+	cut := secondaryPRBodyMaxBytes
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + "\n... [truncated for secondary shard context reduction; primary shard receives the full PR body]\n"
+}
+
+func isPassingPRCheck(c PRCheck) bool {
+	status := c.Conclusion
+	if status == "" {
+		status = c.Status
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "success", "pass", "passed":
+		return true
+	}
+	return false
+}
+
+func secondaryShardCheckPartition(checks []PRCheck) (passing, nonPassing int) {
+	for _, c := range checks {
+		if isPassingPRCheck(c) {
+			passing++
+		} else {
+			nonPassing++
+		}
+	}
+	return passing, nonPassing
 }
 
 // ShardCostProjection is the cost/size estimate a caller logs and checks

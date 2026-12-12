@@ -114,7 +114,7 @@ func (l *Loop) Report(ctx context.Context, runID string) (Report, error) {
 		state   *taskstate.CheckpointState
 		blocker *taskstate.Blocker
 	}
-	var tasks []taskRow
+	tasks := make([]taskRow, 0, len(createdByTask))
 
 	for taskID, created := range createdByTask {
 		switch payloadString(created.Payload, "kind") {
@@ -132,8 +132,7 @@ func (l *Loop) Report(ctx context.Context, runID string) (Report, error) {
 			status: taskstate.StatusPending,
 			seq:    created.Sequence,
 		}
-		if resumed, err := l.checkpoints.Resume(ctx, taskID); err == nil {
-			cpState := resumed.State
+		if cpState, err := l.checkpoints.ResumeState(ctx, taskID); err == nil {
 			row.state = &cpState
 			row.status = cpState.Status
 			row.blocker = cpState.Blocker

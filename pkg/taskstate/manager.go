@@ -191,25 +191,40 @@ type ResumeContext struct {
 // error, not a silent fresh start; callers decide whether to fall back to
 // an older version or replan.
 func (m *Manager) Resume(ctx context.Context, taskID string) (ResumeContext, error) {
-	cp, err := m.ledger.LatestTaskCheckpoint(ctx, taskID)
-	if errors.Is(err, runledger.ErrNotFound) {
-		return ResumeContext{}, fmt.Errorf("%w: %s", ErrNoCheckpoint, taskID)
-	}
+	cp, state, err := m.readLatestCheckpoint(ctx, taskID)
 	if err != nil {
-		return ResumeContext{}, fmt.Errorf("taskstate: read latest checkpoint: %w", err)
-	}
-	state, err := Unmarshal(cp.StateJSON)
-	if err != nil {
-		return ResumeContext{}, fmt.Errorf("taskstate: checkpoint %s: %w", cp.CheckpointID, err)
-	}
-	if state.Status != StatusCompleted {
-		state.CompletionEvidence = state.CompletionEvidence.NormalizeNonTerminal()
+		return ResumeContext{}, err
 	}
 	return ResumeContext{
 		Checkpoint: cp,
 		State:      state,
 		Prompt:     resumePrompt(state, cp),
 	}, nil
+}
+
+// ResumeState loads and validates the latest checkpoint state for taskID
+// without rendering the resume prompt.
+func (m *Manager) ResumeState(ctx context.Context, taskID string) (CheckpointState, error) {
+	_, state, err := m.readLatestCheckpoint(ctx, taskID)
+	return state, err
+}
+
+func (m *Manager) readLatestCheckpoint(ctx context.Context, taskID string) (runledger.TaskCheckpoint, CheckpointState, error) {
+	cp, err := m.ledger.LatestTaskCheckpoint(ctx, taskID)
+	if errors.Is(err, runledger.ErrNotFound) {
+		return runledger.TaskCheckpoint{}, CheckpointState{}, fmt.Errorf("%w: %s", ErrNoCheckpoint, taskID)
+	}
+	if err != nil {
+		return runledger.TaskCheckpoint{}, CheckpointState{}, fmt.Errorf("taskstate: read latest checkpoint: %w", err)
+	}
+	state, err := Unmarshal(cp.StateJSON)
+	if err != nil {
+		return runledger.TaskCheckpoint{}, CheckpointState{}, fmt.Errorf("taskstate: checkpoint %s: %w", cp.CheckpointID, err)
+	}
+	if state.Status != StatusCompleted {
+		state.CompletionEvidence = state.CompletionEvidence.NormalizeNonTerminal()
+	}
+	return cp, state, nil
 }
 
 // resumePrompt renders the compact model-facing resume block. Target per

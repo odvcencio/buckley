@@ -290,7 +290,18 @@ func protectedToolExchangeIndices(messages []model.Message) map[int]bool {
 	return protected
 }
 
+type toolArgumentCacheKey struct {
+	arguments string
+	limit     int
+}
+
+type toolArgumentCache map[toolArgumentCacheKey]string
+
 func compactToBudget(messages []model.Message, opts EfficientContextOptions, protectedExchanges map[int]bool, rootTaskIndex int) []model.Message {
+	return compactToBudgetCached(messages, opts, protectedExchanges, rootTaskIndex, nil)
+}
+
+func compactToBudgetCached(messages []model.Message, opts EfficientContextOptions, protectedExchanges map[int]bool, rootTaskIndex int, cache toolArgumentCache) []model.Message {
 	totalBytes := modelMessagesBytes(messages)
 	if opts.MaxBytes <= 0 || totalBytes <= opts.MaxBytes {
 		return messages
@@ -327,7 +338,7 @@ func compactToBudget(messages []model.Message, opts EfficientContextOptions, pro
 			msg.Reasoning = ""
 			msg.ReasoningDetails = nil
 			if len(msg.ToolCalls) > 0 {
-				compactToolCallArguments(msg.ToolCalls, opts.OldToolArgumentBytes)
+				compactToolCallArgumentsCached(msg.ToolCalls, opts.OldToolArgumentBytes, cache)
 			} else {
 				if content, ok := msg.Content.(string); ok {
 					msg.Content = compactHistoricalContent(content, opts.OldAssistantBytes, "assistant response")
@@ -359,7 +370,7 @@ func compactToBudget(messages []model.Message, opts EfficientContextOptions, pro
 			msg.Reasoning = ""
 			msg.ReasoningDetails = nil
 			if len(msg.ToolCalls) > 0 {
-				compactToolCallArguments(msg.ToolCalls, 192)
+				compactToolCallArgumentsCached(msg.ToolCalls, 192, cache)
 			} else if content, ok := msg.Content.(string); ok {
 				msg.Content = compactHistoricalContent(content, 240, "assistant response")
 			}
@@ -564,12 +575,29 @@ func compactRootTaskContent(content string, limit int) string {
 }
 
 func compactToolCallArguments(calls []model.ToolCall, limit int) {
+	compactToolCallArgumentsCached(calls, limit, nil)
+}
+
+func compactToolCallArgumentsCached(calls []model.ToolCall, limit int, cache toolArgumentCache) {
 	if limit <= 0 {
 		return
 	}
 	for i := range calls {
-		calls[i].Function.Arguments = compactToolArguments(calls[i].Function.Arguments, limit)
+		calls[i].Function.Arguments = compactToolArgumentsCached(calls[i].Function.Arguments, limit, cache)
 	}
+}
+
+func compactToolArgumentsCached(arguments string, limit int, cache toolArgumentCache) string {
+	if cache != nil && len(arguments) > 4096 {
+		key := toolArgumentCacheKey{arguments: arguments, limit: limit}
+		if cached, ok := cache[key]; ok {
+			return cached
+		}
+		result := compactToolArguments(arguments, limit)
+		cache[key] = result
+		return result
+	}
+	return compactToolArguments(arguments, limit)
 }
 
 func compactToolArguments(arguments string, limit int) string {

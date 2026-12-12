@@ -13,7 +13,13 @@ const DefaultCaptureBytes = 2 << 10
 type Capture struct {
 	max        int
 	head, tail []byte
-	total      int64
+	// tail is a circular buffer of capacity max/2 (when nonzero).
+	// tailPos is the next write index; tailLen is the number of valid
+	// bytes (<= len(tail)). When tailLen == len(tail) the oldest byte
+	// is at tailPos; otherwise the valid bytes are tail[:tailLen].
+	tailPos int
+	tailLen int
+	total   int64
 }
 
 // NewCapture creates a bounded diagnostic capture; nonpositive limits use the default.
@@ -34,21 +40,51 @@ func (b *Capture) Write(p []byte) (int, error) {
 		p = p[take:]
 	}
 	limit := b.max / 2
-	if len(p) >= limit {
-		b.tail = append(b.tail[:0], p[len(p)-limit:]...)
-	} else {
-		if extra := len(b.tail) + len(p) - limit; extra > 0 {
-			copy(b.tail, b.tail[extra:])
-			b.tail = b.tail[:len(b.tail)-extra]
+	if limit > 0 && len(p) > 0 {
+		if len(b.tail) < limit {
+			b.tail = make([]byte, limit)
 		}
-		b.tail = append(b.tail, p...)
+		// Write p into the ring in at most two contiguous spans
+		// (plus whole wraps when len(p) >= limit, where only the
+		// final limit bytes survive: start from those).
+		if len(p) > limit {
+			p = p[len(p)-limit:]
+		}
+		pos := b.tailPos
+		first := min(limit-pos, len(p))
+		copy(b.tail[pos:pos+first], p[:first])
+		if rest := len(p) - first; rest > 0 {
+			copy(b.tail[:rest], p[first:])
+		}
+		b.tailPos = (pos + len(p)) % limit
+		if b.tailLen < limit {
+			b.tailLen = min(limit, b.tailLen+len(p))
+		}
 	}
 	return n, nil
 }
 
+// tailBytes returns the retained suffix in stream order.
+func (b *Capture) tailBytes() []byte {
+	limit := b.max / 2
+	if limit <= 0 || b.tailLen == 0 {
+		return nil
+	}
+	out := make([]byte, b.tailLen)
+	if b.tailLen < limit {
+		copy(out, b.tail[:b.tailLen])
+		return out
+	}
+	start := b.tailPos
+	first := copy(out, b.tail[start:])
+	copy(out[first:], b.tail[:b.tailLen-first])
+	return out
+}
+
 // Finish returns a valid UTF-8 preview and whether any output was omitted.
 func (b *Capture) Finish() (string, bool) {
-	text := strings.ToValidUTF8(string(b.head)+string(b.tail), "�")
+	tailOrdered := b.tailBytes()
+	text := strings.ToValidUTF8(string(b.head)+string(tailOrdered), "�")
 	if b.total <= int64(b.max) && len(text) <= b.max {
 		return text, false
 	}
@@ -57,7 +93,7 @@ func (b *Capture) Finish() (string, bool) {
 		return captureSuffix(text, b.max), true
 	}
 	head := strings.ToValidUTF8(string(b.head), "�")
-	tail := strings.ToValidUTF8(string(b.tail), "�")
+	tail := strings.ToValidUTF8(string(tailOrdered), "�")
 	headBytes := (b.max - len(marker) + 1) / 2
 	return capturePrefix(head, headBytes) + marker + captureSuffix(tail, b.max-len(marker)-headBytes), true
 }

@@ -1,6 +1,7 @@
 package embeddings
 
 import (
+	"container/heap"
 	"context"
 	"database/sql"
 	"fmt"
@@ -203,6 +204,40 @@ func (v *VectorIndex) Search(query []float64, limit int) SearchResults {
 	return v.SearchFiltered(query, limit, nil)
 }
 
+type scoredEntry struct {
+	idx int
+	id  string
+	sim float64
+}
+
+// scoredHeap is a worst-first heap: the root is the weakest retained entry
+// (lowest similarity, breaking ties by largest ID).
+type scoredHeap []scoredEntry
+
+func (h scoredHeap) Len() int { return len(h) }
+func (h scoredHeap) Less(i, j int) bool {
+	if h[i].sim != h[j].sim {
+		return h[i].sim < h[j].sim
+	}
+	return h[i].id > h[j].id
+}
+func (h scoredHeap) Swap(i, j int)       { h[i], h[j] = h[j], h[i] }
+func (h *scoredHeap) Push(x interface{}) { *h = append(*h, x.(scoredEntry)) }
+func (h *scoredHeap) Pop() interface{} {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+func betterScored(sim float64, id string, worst scoredEntry) bool {
+	if sim != worst.sim {
+		return sim > worst.sim
+	}
+	return id < worst.id
+}
+
 // SearchFiltered scores cached vectors matching predicate against query using normalized float32 dot products.
 func (v *VectorIndex) SearchFiltered(query []float64, limit int, predicate func(VectorEntry) bool) SearchResults {
 	if v == nil || len(query) == 0 {
@@ -212,14 +247,16 @@ func (v *VectorIndex) SearchFiltered(query []float64, limit int, predicate func(
 	qVec, qZero := normalizeFloat32(query)
 	qLen := len(qVec)
 
-	type scoredEntry struct {
-		idx int
-		id  string
-		sim float64
-	}
-
 	v.mu.RLock()
-	scored := make([]scoredEntry, 0, len(v.entries))
+	bounded := limit > 0 && limit < len(v.entries)
+	var worstHeap scoredHeap
+	var scored []scoredEntry
+	if bounded {
+		worstHeap = make(scoredHeap, 0, limit)
+		scored = worstHeap
+	} else {
+		scored = make([]scoredEntry, 0, len(v.entries))
+	}
 	for i := range v.entries {
 		entry := &v.entries[i]
 		if predicate != nil && !predicate(*entry) {
@@ -240,11 +277,23 @@ func (v *VectorIndex) SearchFiltered(query []float64, limit int, predicate func(
 			sim = dot
 		}
 
-		scored = append(scored, scoredEntry{
-			idx: i,
-			id:  entry.ID,
-			sim: sim,
-		})
+		cand := scoredEntry{idx: i, id: entry.ID, sim: sim}
+		if bounded {
+			if len(worstHeap) < limit {
+				worstHeap = append(worstHeap, cand)
+				if len(worstHeap) == limit {
+					heap.Init(&worstHeap)
+				}
+			} else if betterScored(cand.sim, cand.id, worstHeap[0]) {
+				worstHeap[0] = cand
+				heap.Fix(&worstHeap, 0)
+			}
+		} else {
+			scored = append(scored, cand)
+		}
+	}
+	if bounded {
+		scored = worstHeap
 	}
 
 	if len(scored) == 0 {
@@ -259,7 +308,7 @@ func (v *VectorIndex) SearchFiltered(query []float64, limit int, predicate func(
 		return scored[i].id < scored[j].id
 	})
 
-	if limit > 0 && len(scored) > limit {
+	if !bounded && limit > 0 && len(scored) > limit {
 		scored = scored[:limit]
 	}
 

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/diffsignal"
 )
@@ -83,6 +84,38 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestBuildPRShardPrompt_SecondaryReducesRepeatedContext(t *testing.T) {
+	body := strings.Repeat("é", 400)
+	ctx := &PRContext{
+		PR:       &PRInfo{Number: 7, Title: "Big", Author: "alice", Body: body, CIStatus: "failing"},
+		AgentsMD: "GUIDELINES_VERBATIM",
+		Checks: []PRCheck{
+			{Name: "pass-check", Conclusion: "success"},
+			{Name: "fail-check", Conclusion: "failure"},
+			{Name: "unknown-check"},
+		},
+		Comments: []PRComment{{Author: "bob", Body: "SECRET_FEEDBACK"}},
+	}
+	shard := diffsignal.Shard{Files: []string{"a.go"}, Context: "diff"}
+
+	secondary := BuildPRShardPrompt(ctx, shard, 1, 2, false)
+	if !containsAll(secondary, "GUIDELINES_VERBATIM", "2 non-passing or unknown", "fail-check", "unknown-check", "truncated for secondary shard") {
+		t.Fatalf("secondary prompt missing reduced-context markers:\n%s", secondary)
+	}
+	if strings.Contains(secondary, "pass-check") || strings.Contains(secondary, "SECRET_FEEDBACK") || strings.Contains(secondary, body) {
+		t.Fatal("secondary prompt leaked passing check, feedback, or full body")
+	}
+	if !utf8.ValidString(secondary) {
+		t.Fatal("secondary prompt is not valid UTF-8")
+	}
+
+	ctx2 := *ctx
+	primary := BuildPRShardPrompt(&ctx2, shard, 0, 2, true)
+	if !containsAll(primary, body, "pass-check", "SECRET_FEEDBACK", "GUIDELINES_VERBATIM") {
+		t.Fatal("primary prompt lost full context")
+	}
 }
 
 // TestMergeShardedPRReview_DedupesIdenticalFinding proves synthesis

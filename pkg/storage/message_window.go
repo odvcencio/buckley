@@ -11,10 +11,13 @@ import (
 
 var ErrSessionMemoryBudget = errors.New("session working history exceeds memory budget")
 
-const workingSetReadCostSQL = `512 + 2 * (length(CAST(content AS BLOB)) +
-		length(CAST(COALESCE(content_json, '') AS BLOB)) + length(CAST(COALESCE(tool_calls, '') AS BLOB)) +
-		length(CAST(COALESCE(reasoning, '') AS BLOB)) + length(CAST(COALESCE(reasoning_details, '') AS BLOB)) +
-		length(CAST(COALESCE(tool_call_id, '') AS BLOB)) + length(CAST(COALESCE(name, '') AS BLOB)))`
+const workingSetReadCostSQL = `512 + 2 * (COALESCE(octet_length(content),0) +
+  COALESCE(octet_length(content_json),0) +
+  COALESCE(octet_length(tool_calls),0) +
+  COALESCE(octet_length(reasoning),0) +
+  COALESCE(octet_length(reasoning_details),0) +
+  COALESCE(octet_length(tool_call_id),0) +
+  COALESCE(octet_length(name),0))`
 
 // MessageWindow is a bounded view of canonical history. BeforeID identifies the
 // stored prefix that a working-view edit must preserve.
@@ -81,6 +84,7 @@ func (s *Store) GetMessageWindow(ctx context.Context, sessionID string, maxBytes
 	if err != nil {
 		return MessageWindow{}, err
 	}
+	anchorIDs := ids
 	var beforeID int64
 	var firstTailID int64
 	var latestID int64
@@ -94,12 +98,12 @@ func (s *Store) GetMessageWindow(ctx context.Context, sessionID string, maxBytes
 		if latestID == 0 {
 			latestID = id
 		}
-		if slices.Contains(ids, id) {
+		if slices.Contains(anchorIDs, id) {
 			continue
 		}
 		if len(ids) >= 256 || bytes > maxBytes-used {
 			if firstTailID == 0 {
-				if slices.Contains(ids, latestID) {
+				if slices.Contains(anchorIDs, latestID) {
 					beforeID = latestID
 					break
 				}

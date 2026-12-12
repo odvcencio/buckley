@@ -831,7 +831,7 @@ func (c *Coordinator) List(ctx context.Context, filter agentcoord.AgentRunFilter
 		if durable.Backend != c.adapter {
 			continue
 		}
-		spec, err := c.taskSpecForRun(ctx, durable.RunID)
+		spec, err := c.taskSpecForDurable(ctx, durable)
 		if err != nil {
 			return nil, err
 		}
@@ -913,7 +913,7 @@ func (c *Coordinator) storedRun(ctx context.Context, id string) (agentcoord.Agen
 	if durable.Backend != c.adapter {
 		return agentcoord.AgentRun{}, fmt.Errorf("subagent not found: %s", id)
 	}
-	spec, err := c.taskSpecForRun(ctx, id)
+	spec, err := c.taskSpecForDurable(ctx, durable)
 	if err != nil {
 		return agentcoord.AgentRun{}, err
 	}
@@ -2229,8 +2229,22 @@ func (c *Coordinator) taskSpecForRun(ctx context.Context, runID string) (agentco
 	if err != nil {
 		return agentcoord.AgentTaskSpec{}, fmt.Errorf("get durable subagent run %s: %w", runID, err)
 	}
-	if durable.Backend != c.adapter {
+	return c.taskSpecForDurable(ctx, durable)
+}
+
+func (c *Coordinator) taskSpecForDurable(ctx context.Context, durable runledger.AgentRun) (agentcoord.AgentTaskSpec, error) {
+	runID := strings.TrimSpace(durable.RunID)
+	if c == nil {
 		return agentcoord.AgentTaskSpec{}, fmt.Errorf("subagent not found: %s", runID)
+	}
+	if strings.TrimSpace(durable.RunID) == "" || durable.Backend != c.adapter {
+		return agentcoord.AgentTaskSpec{}, fmt.Errorf("subagent not found: %s", runID)
+	}
+	if spec, ok := c.taskSpec(runID); ok {
+		if (spec.RunID != "" && strings.TrimSpace(spec.RunID) != runID) || (spec.SessionID != "" && spec.SessionID != durable.SessionID) {
+			return agentcoord.AgentTaskSpec{}, fmt.Errorf("durable task contract for run %s failed identity validation", runID)
+		}
+		return spec, nil
 	}
 	if !nilPort(c.contracts) && !nilPort(c.evidence) {
 		contract, contractErr := c.contracts.GetRunContract(ctx, runID)

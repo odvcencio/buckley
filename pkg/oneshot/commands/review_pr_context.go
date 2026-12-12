@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -291,7 +292,9 @@ func AssemblePRContext(prRef string) (*PRContext, *transparency.ContextAudit, er
 // AssemblePRContextWithOptions gathers PR context with explicit size limits.
 func AssemblePRContextWithOptions(prRef string, opts PRContextOptions) (*PRContext, *transparency.ContextAudit, error) {
 	return assemblePRContextWithOptions(prRef, prContextDependencies{
-		run:           defaultPRCommandRunner,
+		run: func(name string, args ...string) ([]byte, error) {
+			return defaultPRCommandRunnerWithContext(opts.Context, name, args...)
+		},
 		collectCanopy: collectCanopyReviewEvidence,
 	}, opts)
 }
@@ -593,10 +596,176 @@ func BuildPRPrompt(ctx *PRContext) string {
 	return sb.String()
 }
 
+const prCommandStderrLimit = 8 * 1024
+
+const (
+	prCommandStdoutMemoryThreshold = 1 << 20
+	prCommandStdoutMaxBytes        = 128 << 20
+)
+
+var errPRCommandStdoutTooLarge = errors.New("stdout exceeds maximum intake")
+
+// prStdoutSpool keeps small stdout in memory and spools larger output to a
+// private temporary file, bounding total intake at maxBytes.
+type prStdoutSpool struct {
+	mem       bytes.Buffer
+	file      *os.File
+	path      string
+	size      int64
+	threshold int64
+	maxBytes  int64
+	overflow  bool
+}
+
+func newPRStdoutSpool() *prStdoutSpool {
+	return &prStdoutSpool{threshold: prCommandStdoutMemoryThreshold, maxBytes: prCommandStdoutMaxBytes}
+}
+
+func (s *prStdoutSpool) Write(p []byte) (int, error) {
+	if s.overflow {
+		return 0, s.overflowError()
+	}
+	if s.file == nil && s.size+int64(len(p)) <= s.threshold {
+		n, err := s.mem.Write(p)
+		s.size += int64(n)
+		return n, err
+	}
+	if s.file == nil {
+		f, err := os.CreateTemp("", "buckley-pr-stdout-*")
+		if err != nil {
+			return 0, err
+		}
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			return 0, err
+		}
+		s.file = f
+		s.path = f.Name()
+		if s.mem.Len() > 0 {
+			if _, err := f.Write(s.mem.Bytes()); err != nil {
+				return 0, err
+			}
+			s.mem.Reset()
+		}
+	}
+	allowed := s.maxBytes - s.size
+	if int64(len(p)) > allowed {
+		if allowed > 0 {
+			_, _ = s.file.Write(p[:allowed])
+			s.size += allowed
+		}
+		s.overflow = true
+		_ = s.file.Close()
+		return int(min(int64(len(p)), allowed)), s.overflowError()
+	}
+	n, err := s.file.Write(p)
+	s.size += int64(n)
+	return n, err
+}
+
+func (s *prStdoutSpool) overflowError() error {
+	if s.path != "" {
+		return fmt.Errorf("%w (%d bytes); overflow preview preserved at %s", errPRCommandStdoutTooLarge, s.maxBytes, s.path)
+	}
+	return fmt.Errorf("%w (%d bytes)", errPRCommandStdoutTooLarge, s.maxBytes)
+}
+
+// Bytes returns complete stdout. Small output aliases the in-memory buffer.
+func (s *prStdoutSpool) Bytes() ([]byte, error) {
+	if s.overflow {
+		return nil, s.overflowError()
+	}
+	if s.file == nil {
+		return s.mem.Bytes(), nil
+	}
+	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, s.size)
+	_, err := io.ReadFull(s.file, buf)
+	return buf, err
+}
+
+func (s *prStdoutSpool) Cleanup() {
+	if s.file != nil {
+		_ = s.file.Close()
+	}
+	if s.path != "" {
+		_ = os.Remove(s.path)
+	}
+}
+
+type cappedBuffer struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	remaining := c.limit - c.buf.Len()
+	if remaining > 0 {
+		if len(p) > remaining {
+			c.buf.Write(p[:remaining])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
 func defaultPRCommandRunner(name string, args ...string) ([]byte, error) {
-	cmd := exec.Command(name, args...)
-	output, err := cmd.CombinedOutput()
-	return normalizePRCommandResult(name, args, output, err)
+	return defaultPRCommandRunnerWithContext(context.Background(), name, args...)
+}
+
+func defaultPRCommandRunnerWithContext(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.WaitDelay = time.Second
+	stdout := newPRStdoutSpool()
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &cappedBuffer{buf: &stderr, limit: prCommandStderrLimit}
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		stdout.Cleanup()
+		return nil, ctx.Err()
+	}
+	if stdout.overflow {
+		// Preserve the bounded preview file as evidence; close the handle but
+		// do not delete it. Partial stdout is never returned as valid output.
+		if stdout.file != nil {
+			_ = stdout.file.Close()
+		}
+		return nil, fmt.Errorf("%s stdout: %w", name, stdout.overflowError())
+	}
+	defer stdout.Cleanup()
+	stdoutBytes, readErr := stdout.Bytes()
+	if readErr != nil {
+		return nil, fmt.Errorf("read %s stdout: %w", name, readErr)
+	}
+	return normalizePRCommandResultWithStreams(name, args, stdoutBytes, stderr.Bytes(), err)
+}
+
+func normalizePRCommandResultWithStreams(name string, args []string, stdout, stderr []byte, err error) ([]byte, error) {
+	if err == nil {
+		return stdout, nil
+	}
+	if isJSONPRChecksCommand(name, args) && isNoPRChecksReported(args, stderr) && len(bytes.TrimSpace(stdout)) == 0 {
+		return normalizePRCommandResult(name, args, stderr, err)
+	}
+	if isJSONPRChecksCommand(name, args) && (json.Valid(stdout) || isNoPRChecksReported(args, stdout)) {
+		return normalizePRCommandResult(name, args, stdout, err)
+	}
+	if len(bytes.TrimSpace(stderr)) > 0 {
+		// Stderr is diagnostics only; never treat it as state-bearing JSON.
+		return nil, fmt.Errorf("%s: %w", strings.TrimSpace(string(stderr)), err)
+	}
+	if len(stdout) > prCommandStderrLimit {
+		return nil, fmt.Errorf("%s: %w", stdout[:prCommandStderrLimit], err)
+	}
+	return normalizePRCommandResult(name, args, stdout, err)
 }
 
 func normalizePRCommandResult(name string, args []string, output []byte, err error) ([]byte, error) {
@@ -834,7 +1003,18 @@ type prEvidenceSnapshot struct {
 // Commands should call this after long-running model and critic passes so a
 // concurrent push or evidence change cannot make a stale verdict look current.
 func RevalidatePRContext(ctx *PRContext) error {
-	changed, err := revalidatePRContext(ctx, defaultPRCommandRunner)
+	return RevalidatePRContextWithContext(context.Background(), ctx)
+}
+
+// RevalidatePRContextWithContext verifies PR evidence propagating goCtx to commands.
+func RevalidatePRContextWithContext(goCtx context.Context, ctx *PRContext) error {
+	if goCtx == nil {
+		goCtx = context.Background()
+	}
+	run := func(name string, args ...string) ([]byte, error) {
+		return defaultPRCommandRunnerWithContext(goCtx, name, args...)
+	}
+	changed, err := revalidatePRContext(ctx, run)
 	if err != nil {
 		return err
 	}

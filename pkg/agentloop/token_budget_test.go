@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
 )
 
@@ -36,6 +37,53 @@ func TestTokenBudget_SharesAllowanceAndSettlesUsage(t *testing.T) {
 	}
 	if _, _, err := second.reserveRequestTokens(req); err == nil {
 		t.Fatal("exhausted output allowance admitted another call")
+	}
+}
+
+func TestTokenBudget_FinalizeOnStop_HoldsBackSynthesisInput(t *testing.T) {
+	toolReq := model.ChatRequest{
+		Model: "openrouter/example:free", MaxTokens: 512,
+		Messages: []model.Message{
+			{Role: "user", Content: strings.Repeat("evidence ", 300)},
+			{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "inspection"}}},
+			{Role: "tool", ToolCallID: "inspection", Content: strings.Repeat("result ", 400)},
+		},
+		Tools: []map[string]any{{"name": "inspect"}},
+	}
+	boundOf := func(r model.ChatRequest) int {
+		r.Messages, _ = conversation.ProjectToolResultMessages(r.Messages, 1024)
+		b, err := conservativeRequestInputTokenBound(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	synthFloor := boundOf(withLowReasoningEffort((&Controller{}).prepareFinalizationRequest(toolReq, "the review budget leaves one final synthesis request", nil)))
+	inspBound := boundOf(toolReq)
+	if inspBound <= 0 || synthFloor <= 0 {
+		t.Fatalf("bounds synthesis=%d inspection=%d", synthFloor, inspBound)
+	}
+	tightInput := synthFloor + inspBound/2
+	budget := NewTokenBudget(tightInput, 5000)
+	ctrl := &Controller{cfg: ControllerConfig{TokenBudget: budget, FinalizeOnStop: true}}
+	if _, _, err := ctrl.reserveRequestTokens(toolReq); err == nil || !strings.Contains(err.Error(), "reserved synthesis input") {
+		t.Fatalf("tight inspection err = %v, want reserved synthesis input rejection", err)
+	}
+	if budget.shared.input != tightInput {
+		t.Fatalf("rejected inspection debited input: got %d want %d", budget.shared.input, tightInput)
+	}
+	finReq := ctrl.prepareFinalizationRequest(toolReq, "the review budget leaves one final synthesis request", nil)
+	if _, reserved, err := ctrl.reserveRequestTokens(finReq); err != nil {
+		t.Fatalf("affordable finalization rejected: %v (reserved=%+v)", err, reserved)
+	}
+	ampleBudget := NewTokenBudget(synthFloor+inspBound+10000, 5000)
+	ample := &Controller{cfg: ControllerConfig{TokenBudget: ampleBudget, FinalizeOnStop: true}}
+	got, reserved, err := ample.reserveRequestTokens(toolReq)
+	if err != nil {
+		t.Fatalf("ample inspection rejected: %v", err)
+	}
+	if reserved.input <= 0 || reserved.input > synthFloor+inspBound+10000 || got.Tools == nil {
+		t.Fatalf("ample reservation=%+v got=%+v", reserved, got)
 	}
 }
 

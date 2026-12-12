@@ -151,7 +151,7 @@ func (c *Controller) reserveRequestTokens(req model.ChatRequest) (model.ChatRequ
 			b.shared.mu.Unlock()
 			return req, requestTokens{}, err
 		}
-		if b.output != outputAvail || reserved.input > b.shared.input {
+		if b.output != outputAvail || b.shared.input < inputAvail {
 			inputAvail, outputAvail = b.shared.input, b.output
 			b.shared.mu.Unlock()
 			continue
@@ -197,8 +197,23 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 	if err != nil {
 		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound model input: %v", err)}
 	}
+	inspectionAvail := inputAvail
+	synthesisFloor := 0
+	if c.cfg.FinalizeOnStop && requestOffersTools(req) {
+		synthesis := withLowReasoningEffort(c.prepareFinalizationRequest(req, "the review budget leaves one final synthesis request", nil))
+		synthesis.Messages, _ = conversation.ProjectToolResultMessages(synthesis.Messages, 1024)
+		floor, ferr := conservativeRequestInputTokenBound(synthesis)
+		if ferr != nil {
+			return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound reserved synthesis input: %v", ferr)}
+		}
+		synthesisFloor = floor
+		inspectionAvail = inputAvail - synthesisFloor
+		if inspectionAvail <= 0 {
+			return req, requestTokens{}, &costCeilingError{synthesis: true, reason: fmt.Sprintf("review token budget exhausted: %d input tokens remain but reserved synthesis input requires %d input tokens", inputAvail, synthesisFloor)}
+		}
+	}
 	sourceMessages := normalized.Messages
-	for limit := 8 << 10; reserved.input > inputAvail && limit >= 1<<10; limit /= 2 {
+	for limit := 8 << 10; reserved.input > inspectionAvail && limit >= 1<<10; limit /= 2 {
 		projected, changed := conversation.ProjectToolResultMessages(sourceMessages, limit)
 		if !changed {
 			continue
@@ -209,7 +224,10 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 			return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound projected model input: %v", err)}
 		}
 	}
-	if reserved.input > inputAvail {
+	if reserved.input > inspectionAvail {
+		if synthesisFloor > 0 {
+			return req, requestTokens{}, &costCeilingError{synthesis: true, reason: fmt.Sprintf("review token budget exhausted: request needs up to %d input tokens and %d remain after accounting for reserved synthesis input of %d tokens", reserved.input, inspectionAvail, synthesisFloor)}
+		}
 		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget exhausted: request needs up to %d input tokens and %d remain", reserved.input, inputAvail)}
 	}
 	if reserved.output <= 0 || reserved.output > allowance {

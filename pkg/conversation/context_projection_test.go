@@ -243,10 +243,10 @@ func TestProjectionFitsRequestBudget_MatchesFullEstimate(t *testing.T) {
 	overhead := estimate.Tools + estimate.Fixed
 	req.Messages = []model.Message{{Role: "user", Content: "Retained context <>&"}}
 	fullEstimate := model.EstimateRequestTokens(req).Total
-	if !projectionFitsRequestBudget(req.Messages, fullEstimate, overhead) {
+	if ok, tokens := projectionFitsRequestBudget(req.Messages, fullEstimate, overhead); !ok || tokens+overhead != fullEstimate {
 		t.Fatal("projection should fit at the full request estimate")
 	}
-	if projectionFitsRequestBudget(req.Messages, fullEstimate-1, overhead) {
+	if ok, _ := projectionFitsRequestBudget(req.Messages, fullEstimate-1, overhead); ok {
 		t.Fatal("projection should not fit below the full request estimate")
 	}
 }

@@ -851,8 +851,38 @@ func (s *Store) sessionExecDrainEffectPermits(ctx context.Context, sessionID str
 }
 
 func (s *Store) sessionExecActiveEffectPermitCount(ctx context.Context, sessionID string) (int, error) {
-	active := 0
-	err := s.withSessionExecWrite(ctx, func(db *sessionExecConn) error {
+	if s == nil || s.db == nil {
+		return 0, ErrStoreClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	// The common poll must not occupy the WAL writer. Recheck under
+	// BEGIN IMMEDIATE only when an active permit may have expired.
+	var active int
+	var earliest sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*), MIN(CASE WHEN state = ? THEN expires_at_ms END)
+		FROM session_effect_permits WHERE session_id = ? AND state IN (?, ?)`,
+		sessionexec.EffectStateActive, sessionID, sessionexec.EffectStateActive, sessionexec.EffectStateAmbiguous).Scan(&active, &earliest)
+	if err != nil {
+		return 0, fmt.Errorf("count blocking session effect permits: %w", err)
+	}
+	if active > sessionexec.MaxActiveEffectPermits {
+		return active, sessionexec.ErrEffectPermitConflict
+	}
+	if !earliest.Valid {
+		return active, nil
+	}
+	var now int64
+	if s.sessionExecClock != nil {
+		now = s.sessionExecClock()
+	} else if err := s.db.QueryRowContext(ctx, `SELECT `+sessionExecNowMillisSQL).Scan(&now); err != nil {
+		return 0, fmt.Errorf("read database time: %w", err)
+	}
+	if earliest.Int64 > now {
+		return active, nil
+	}
+	err = s.withSessionExecWrite(ctx, func(db *sessionExecConn) error {
 		now, err := sessionExecNowMillis(db)
 		if err != nil {
 			return err

@@ -22,6 +22,7 @@ type testBackend struct {
 	guardCalls  int
 	guardToken  string
 	guardErr    error
+	loadCalls   int
 	loadErr     error
 	startErr    error
 	dispatchErr error
@@ -29,6 +30,7 @@ type testBackend struct {
 }
 
 func (b *testBackend) Load(context.Context, *http.Request) (PageData, error) {
+	b.loadCalls++
 	return b.data, b.loadErr
 }
 func (b *testBackend) StartWork(_ context.Context, _ *http.Request, req StartWorkRequest) (string, error) {
@@ -66,6 +68,50 @@ func (b unguardedBackend) Dispatch(ctx context.Context, r *http.Request, req Com
 }
 func (b unguardedBackend) Logout(ctx context.Context, r *http.Request, w http.ResponseWriter) error {
 	return b.inner.Logout(ctx, r, w)
+}
+
+func TestNewHandlerPartialETagInvalidatesOnApprovalAndPrincipalChange(t *testing.T) {
+	backend := &testBackend{data: PageData{Authenticated: true, PrincipalName: "alice", Approvals: []ApprovalView{{ID: "a1"}}}}
+	handler := NewHandler(backend)
+	partial := func(ifNoneMatch string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/?session=s1", nil)
+		req.Header.Set("X-Buckley-Partial", "1")
+		if ifNoneMatch != "" {
+			req.Header.Set("If-None-Match", ifNoneMatch)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	first := partial("")
+	if first.Code != http.StatusOK || first.Header().Get("ETag") == "" || !strings.Contains(first.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("first = %d etag=%q cc=%q", first.Code, first.Header().Get("ETag"), first.Header().Get("Cache-Control"))
+	}
+	etag1 := first.Header().Get("ETag")
+	loads := backend.loadCalls
+	second := partial(etag1)
+	if second.Code != http.StatusNotModified || second.Body.Len() != 0 {
+		t.Fatalf("matching = %d body=%q", second.Code, second.Body.String())
+	}
+	if backend.loadCalls != loads+1 {
+		t.Fatalf("expected one Load per partial request, loads %d -> %d", loads, backend.loadCalls)
+	}
+	backend.data.Approvals = append(backend.data.Approvals, ApprovalView{ID: "a2"})
+	third := partial(etag1)
+	if third.Code != http.StatusOK || third.Header().Get("ETag") == etag1 || third.Header().Get("ETag") == "" {
+		t.Fatalf("approval change = %d etag=%q", third.Code, third.Header().Get("ETag"))
+	}
+	etag2 := third.Header().Get("ETag")
+	backend.data.PrincipalName = "bob"
+	fourth := partial(etag2)
+	if fourth.Code != http.StatusOK || fourth.Header().Get("ETag") == etag2 {
+		t.Fatalf("principal change = %d etag=%q", fourth.Code, fourth.Header().Get("ETag"))
+	}
+	backend.loadErr = errors.New("boom")
+	fifth := partial(fourth.Header().Get("ETag"))
+	if fifth.Code == http.StatusNotModified {
+		t.Fatalf("error must never 304")
+	}
 }
 
 func TestNewHandlerRendersGoSXDocumentAndAsset(t *testing.T) {

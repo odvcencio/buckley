@@ -114,22 +114,23 @@ type QueuedMessage struct {
 
 // SessionState holds the state for a single session.
 type SessionState struct {
-	ID               string
-	Conversation     *conversation.Conversation
-	ToolRegistry     *tool.Registry
-	HookCloser       io.Closer
-	SkillRegistry    *skill.Registry
-	SkillState       *skill.RuntimeState
-	Streaming        bool
-	Compacting       bool
-	Cancel           context.CancelFunc
-	MessageQueue     []QueuedMessage // Messages queued while streaming
-	historyReference *conversation.WorkingSetReference
-	historyUse       uint64
-	deferredHistory  bool
-	runtimeLoader    func(*storage.Store) (*SessionState, error)
-	persistenceErr   error
-	historyVersion   uint64
+	ID                     string
+	Conversation           *conversation.Conversation
+	ToolRegistry           *tool.Registry
+	HookCloser             io.Closer
+	SkillRegistry          *skill.Registry
+	SkillState             *skill.RuntimeState
+	Streaming              bool
+	Compacting             bool
+	Cancel                 context.CancelFunc
+	MessageQueue           []QueuedMessage // Messages queued while streaming
+	historyReference       *conversation.WorkingSetReference
+	historyUse             uint64
+	deferredHistory        bool
+	historyPreviewEligible bool
+	runtimeLoader          func(*storage.Store) (*SessionState, error)
+	persistenceErr         error
+	historyVersion         uint64
 
 	DisableToolsNextTurn bool
 	subagentListCursor   string
@@ -280,11 +281,6 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 		return nil, fmt.Errorf("get working directory: %w", err)
 	}
 
-	projectSessions, currentIdx, err := loadOrCreateControllerSessions(cfg, workDir)
-	if err != nil {
-		return nil, err
-	}
-
 	// Determine project root
 	projectRoot := workDir
 
@@ -313,6 +309,11 @@ func NewController(cfg ControllerConfig) (*Controller, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create TUI app: %w", err)
+	}
+	projectSessions, currentIdx, err := loadControllerSessions(cfg, workDir, app)
+	if err != nil {
+		app.Quit()
+		return nil, err
 	}
 	chatBudget := sessionWorkingMemoryBytes(cfg.Config) / 2
 	liveBudget := chatBudget / 32
@@ -428,6 +429,10 @@ func (c *Controller) handleApproval(requestID string, approved, alwaysAllow bool
 }
 
 func loadOrCreateControllerSessions(cfg ControllerConfig, workDir string) ([]*SessionState, int, error) {
+	return loadControllerSessions(cfg, workDir, nil)
+}
+
+func loadControllerSessions(cfg ControllerConfig, workDir string, preview *WidgetApp) ([]*SessionState, int, error) {
 	projectSessions, err := loadActiveProjectSessions(cfg, workDir)
 	if err != nil {
 		return nil, 0, err
@@ -436,7 +441,20 @@ func loadOrCreateControllerSessions(cfg ControllerConfig, workDir string) ([]*Se
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := sessions[current].loadRuntime(cfg.Store); err != nil {
+	selected := sessions[current]
+	if preview != nil && cfg.Store != nil && selected.deferredHistory && selected.historyPreviewEligible && sessionWorkingMemoryBytes(cfg.Config) > 512*1024 {
+		throwaway := conversation.New(selected.ID)
+		if err := throwaway.LoadWorkingSet(cfg.Store, 512*1024); err == nil && throwaway.HasPartialHistory() && len(throwaway.Messages) > 0 {
+			msgs := throwaway.Messages
+			if len(msgs) > 12 {
+				msgs = msgs[len(msgs)-12:]
+			}
+			renderConversationHistoryImmediately(preview, msgs)
+			preview.render()
+			preview.clearScrollback(false)
+		}
+	}
+	if err := selected.loadRuntime(cfg.Store); err != nil {
 		return nil, 0, fmt.Errorf("load selected session: %w", err)
 	}
 	return sessions, current, nil
@@ -453,7 +471,7 @@ func loadActiveProjectSessions(cfg ControllerConfig, workDir string) ([]*Session
 			continue
 		}
 		sessionID := saved.ID
-		sess := &SessionState{ID: sessionID, Conversation: conversation.New(sessionID), deferredHistory: saved.MessageCount > 0}
+		sess := &SessionState{ID: sessionID, Conversation: conversation.New(sessionID), deferredHistory: saved.MessageCount > 0, historyPreviewEligible: saved.MessageCount >= 64}
 		sess.runtimeLoader = func(store *storage.Store) (*SessionState, error) {
 			return newSessionState(cfg.Config, store, workDir, cfg.Telemetry, sessionID, true, cfg.CodeModeToolFactory, cfg.RunLedger, cfg.SubagentEvidence)
 		}

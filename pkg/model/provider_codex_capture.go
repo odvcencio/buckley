@@ -62,14 +62,13 @@ func (w *codexLineWriter) Write(data []byte) (int, error) {
 			break
 		}
 		if !w.discardLine {
-			w.onLine(bytes.Clone(w.pending))
+			// Transfer ownership: callback may retain the slice. pending is
+			// not reused after this point, so no second copy is needed; the
+			// append above is the single copy from the caller's buffer.
+			w.onLine(w.pending)
 		}
 		w.discardLine = false
-		if cap(w.pending) > 64*1024 {
-			w.pending = nil
-		} else {
-			w.pending = w.pending[:0]
-		}
+		w.pending = nil
 		data = data[index+1:]
 	}
 	return n, nil
@@ -77,7 +76,7 @@ func (w *codexLineWriter) Write(data []byte) (int, error) {
 
 func (w *codexLineWriter) Flush() {
 	if len(w.pending) > 0 && !w.discardLine && w.onLine != nil {
-		w.onLine(bytes.Clone(w.pending))
+		w.onLine(w.pending)
 	}
 	w.pending = nil
 }

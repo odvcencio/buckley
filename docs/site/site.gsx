@@ -56,7 +56,6 @@ func Shell(props ShellProps) gosx.Node {
 			<footer>
 				<a href="https://github.com/odvcencio/gosx">Built with GoSX</a>
 			</footer>
-			{gosx.El("script", gosx.Attrs(gosx.Attr("src", props.Prefix + "search-index.js")))}
 			{gosx.El("script", gosx.Attrs(gosx.Attr("src", props.Prefix + "search.js")))}
 		</body>
 		</html>

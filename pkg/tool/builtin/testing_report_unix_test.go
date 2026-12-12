@@ -3,9 +3,11 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -148,6 +150,51 @@ func TestTestReportCapture_InheritedWriterDeadline(t *testing.T) {
 		t.Fatal("collector leaked after deadline")
 	}
 }
+
+type transientReader struct{ calls int }
+
+func (r *transientReader) Read(p []byte) (int, error) {
+	r.calls++
+	switch r.calls {
+	case 1:
+		return 0, syscall.EAGAIN
+	case 2:
+		return 0, syscall.EINTR
+	case 3:
+		return copy(p, "report"), nil
+	default:
+		return 0, io.EOF
+	}
+}
+
+type alwaysEAGAINReader struct{}
+
+func (alwaysEAGAINReader) Read([]byte) (int, error) { return 0, syscall.EAGAIN }
+
+func TestRetryReader_TransientErrorsAndClose(t *testing.T) {
+	retry := newRetryReader(&transientReader{})
+	defer retry.Close()
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, retry); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "report" {
+		t.Fatalf("buf=%q", buf.String())
+	}
+	blocked := newRetryReader(alwaysEAGAINReader{})
+	done := make(chan error, 1)
+	go func() { _, err := io.Copy(io.Discard, blocked); done <- err }()
+	blocked.Close()
+	select {
+	case err := <-done:
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("err=%v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry reader did not unblock on close")
+	}
+}
+
 func TestTestReportCapture_ReplacedPath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "results")
 	capture, err := newTestReportCapture(path, 1024)

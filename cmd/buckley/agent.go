@@ -61,9 +61,10 @@ func runAgentContext(args []string, in io.Reader, out io.Writer) error {
 	fs.SetOutput(io.Discard)
 	query := fs.String("query", "", "query terms to prioritize content around (required, non-blank)")
 	budget := fs.Int("bytes", 1650, "byte budget for packed output (64..65536)")
+	spans := fs.Bool("spans", false, "fallback to query-centered span excerpt when whole-line packing misses an exact match on an overlong line")
 	if err := fs.Parse(args); err != nil {
 		if err == flag.ErrHelp {
-			fmt.Fprintln(out, "Usage: buckley agent context --query <terms> [--bytes <budget>]")
+			fmt.Fprintln(out, "Usage: buckley agent context --query <terms> [--bytes <budget>] [--spans]")
 			fmt.Fprintln(out, "Reads source from stdin and writes a context pack around the query to stdout.")
 			fmt.Fprintln(out, "Example: echo \"some source\" | buckley agent context --query needle --bytes 1650")
 			fs.SetOutput(out)
@@ -85,7 +86,12 @@ func runAgentContext(args []string, in io.Reader, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	output, err := projectcontext.PackSource(string(data), *query, *budget)
+	var output string
+	if *spans {
+		output, err = projectcontext.PackSourceWithSpans(string(data), *query, *budget)
+	} else {
+		output, err = projectcontext.PackSource(string(data), *query, *budget)
+	}
 	if err != nil {
 		return err
 	}

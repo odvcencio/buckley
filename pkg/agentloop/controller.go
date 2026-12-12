@@ -439,7 +439,8 @@ func (e *IncompleteTurnError) Error() string {
 // stable IncompleteTurnError contract, while Controller uses this type to
 // distinguish an intentional budget stop from provider and persistence errors.
 type costCeilingError struct {
-	reason string
+	synthesis bool
+	reason    string
 }
 
 func (e *costCeilingError) Error() string {
@@ -2657,7 +2658,9 @@ func (c *Controller) stopForCostLimit(ctx context.Context, result *Result, cause
 	result.CompletionStatus = CompletionIncomplete
 	result.Termination = Termination{Kind: "cost_limit", Reason: reason}
 	c.recordDecision(ctx, "cost_limit", reason)
-	if c != nil && c.cfg.FinalizeOnStop && c.cfg.Governor.ToolCalls() > 0 {
+	var ceiling *costCeilingError
+	reserveFinal := errors.As(cause, &ceiling) && ceiling.synthesis
+	if c != nil && c.cfg.FinalizeOnStop && (c.cfg.Governor.ToolCalls() > 0 || reserveFinal) {
 		return c.finalizeStoppedTurn(ctx, result, round)
 	}
 	return result, result.RequireConclusive()

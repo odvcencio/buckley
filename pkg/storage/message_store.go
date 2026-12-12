@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -343,6 +344,50 @@ func (s *Store) GetMessages(sessionID string, limit int, offset int) ([]Message,
 	}
 	defer rows.Close()
 	return scanMessages(rows)
+}
+
+func (s *Store) GetLatestMessages(sessionID string, limit int) ([]Message, error) {
+	return s.getMessagesDescending(sessionID, nil, limit)
+}
+
+// GetMessagesBeforeID returns the latest limit messages with ID strictly
+// less than beforeID, in chronological (ascending ID) order.
+func (s *Store) GetMessagesBeforeID(sessionID string, beforeID int64, limit int) ([]Message, error) {
+	if beforeID <= 0 {
+		return nil, fmt.Errorf("beforeID must be positive")
+	}
+	return s.getMessagesDescending(sessionID, &beforeID, limit)
+}
+
+func (s *Store) getMessagesDescending(sessionID string, beforeID *int64, limit int) ([]Message, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("limit must be positive")
+	}
+	where := "session_id = ?"
+	args := []any{sessionID}
+	if beforeID != nil {
+		where += " AND id < ?"
+		args = append(args, *beforeID)
+	}
+	query := `
+		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		FROM messages
+		WHERE ` + where + `
+		ORDER BY id DESC
+		LIMIT ?
+	`
+	args = append(args, limit)
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("querying latest messages: %w", err)
+	}
+	defer rows.Close()
+	messages, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(messages)
+	return messages, nil
 }
 
 func scanMessages(rows *sql.Rows) ([]Message, error) {

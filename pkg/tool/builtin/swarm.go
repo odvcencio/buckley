@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math"
@@ -46,6 +47,40 @@ type swarmRecord struct {
 	Error        string                  `json:"error,omitempty"`
 	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
 	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
+}
+
+type swarmReceiptContextKey struct{}
+
+// WithSwarmReceipt returns a context carrying a callback invoked synchronously
+// with one marshaled swarmRecord for each worker as it reaches a terminal
+// outcome. A nil callback leaves the context unchanged.
+func WithSwarmReceipt(ctx context.Context, callback func(json.RawMessage)) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if callback == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, swarmReceiptContextKey{}, callback)
+}
+
+func swarmReceiptCallback(ctx context.Context) func(json.RawMessage) {
+	if ctx == nil {
+		return nil
+	}
+	callback, _ := ctx.Value(swarmReceiptContextKey{}).(func(json.RawMessage))
+	return callback
+}
+
+func emitSwarmReceipt(callback func(json.RawMessage), record swarmRecord) {
+	if callback == nil {
+		return
+	}
+	raw, err := json.Marshal(record)
+	if err != nil {
+		return
+	}
+	callback(raw)
 }
 
 var swarmWorkerFields = map[string]bool{
@@ -541,6 +576,18 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	records := make([]swarmRecord, len(workers))
 	launched := make([]bool, len(workers))
 	done := make([]bool, len(workers))
+	receipt := swarmReceiptCallback(ctx)
+	var emitted []bool
+	if receipt != nil {
+		emitted = make([]bool, len(workers))
+	}
+	emitRecord := func(i int) {
+		if receipt == nil || emitted[i] {
+			return
+		}
+		emitted[i] = true
+		emitSwarmReceipt(receipt, records[i])
+	}
 	for i, w := range workers {
 		records[i] = swarmRecord{Index: w.index, Model: w.model}
 	}
@@ -560,6 +607,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		res, err := t.spawnAdmitted(waitCtx, coordinator, w.params(), userInitiated, true)
 		if err != nil {
 			records[i].Error = err.Error()
+			emitRecord(i)
 			return
 		}
 		if res != nil {
@@ -575,10 +623,12 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			if records[i].Error == "" && !launched[i] {
 				records[i].Error = "spawn failed"
 			}
+			emitRecord(i)
 			return
 		}
 		if !launched[i] {
 			records[i].Error = "spawn did not return a run"
+			emitRecord(i)
 			return
 		}
 		running++
@@ -606,6 +656,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		if werr != nil && records[c.index].Error == "" {
 			records[c.index].Error = werr.Error()
+		}
+		if done[c.index] {
+			emitRecord(c.index)
 		}
 		if werr != nil && !c.run.State.Terminal() {
 			if waitErr == nil {
@@ -678,6 +731,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				groupErr = fmt.Sprintf("worker %d ended in state %s", i, records[i].State)
 				break
 			}
+		}
+	}
+	if receipt != nil {
+		for i := range records {
+			emitRecord(i)
 		}
 	}
 	return swarmResult(records, groupErr), nil

@@ -188,6 +188,81 @@ func TestSearcherSearch_ConcurrentRefreshKeepsSnapshot(t *testing.T) {
 	}
 }
 
+func TestVectorIndexSearchFiltered_BoundedMatchesUnlimited(t *testing.T) {
+	idx := NewVectorIndex()
+	// Zero vectors (sim 0) and exact ties inserted out of ID order; bounded
+	// results must be an exact prefix of the unlimited ranking (ties by ID).
+	idx.Upsert("z-zero.go", "zero z", []float64{0, 0}, map[string]string{"file": "z-zero.go", "language": "go"})
+	idx.Upsert("b-tie.go", "tie b", []float64{4, 3}, map[string]string{"file": "b-tie.go", "language": "go"})
+	idx.Upsert("a-tie.go", "tie a", []float64{4, 3}, map[string]string{"file": "a-tie.go", "language": "go"})
+	idx.Upsert("best.go", "best", []float64{1, 0}, map[string]string{"file": "best.go", "language": "go"})
+	idx.Upsert("a-zero.go", "zero a", []float64{0, 0}, map[string]string{"file": "a-zero.go", "language": "go"})
+	idx.Upsert("best.py", "best py", []float64{1, 0}, map[string]string{"file": "best.py", "language": "python"})
+	idx.Upsert("wrong-dim.go", "wrong", []float64{1}, map[string]string{"file": "wrong-dim.go", "language": "go"})
+	idx.Upsert("low.go", "low", []float64{3, 4}, map[string]string{"file": "low.go", "language": "go"})
+
+	query := []float64{1, 0}
+	goOnly := func(e VectorEntry) bool { return e.Metadata["language"] == "go" }
+	for _, predicate := range []struct {
+		name string
+		pred func(VectorEntry) bool
+	}{
+		{"unfiltered", nil},
+		{"go-only", goOnly},
+		{"none", func(VectorEntry) bool { return false }},
+	} {
+		t.Run(predicate.name, func(t *testing.T) {
+			for _, unlimitedLimit := range []int{0, -1, -99} {
+				unlimited := idx.SearchFiltered(query, unlimitedLimit, predicate.pred)
+				for _, limit := range []int{1, 2, 3, 5, 100} {
+					bounded := idx.SearchFiltered(query, limit, predicate.pred)
+					want := unlimited
+					if len(want) > limit {
+						want = want[:limit]
+					}
+					if !reflect.DeepEqual(bounded, want) {
+						t.Fatalf("unlimitedLimit=%d limit=%d:\nbounded = %+v\nwant prefix = %+v\nunlimited = %+v", unlimitedLimit, limit, bounded, want, unlimited)
+					}
+					for _, r := range bounded {
+						if r.Metadata["file"] != r.ID || r.Content == "" {
+							t.Fatalf("metadata/content lost at limit=%d: %+v", limit, r)
+						}
+						if r.ID == "wrong-dim.go" {
+							t.Fatalf("wrong-dimension entry returned: %+v", r)
+						}
+					}
+				}
+			}
+		})
+	}
+
+	// Explicit expectations: tie-break by ID, zero vectors last (sim 0,
+	// among themselves by ID), filtered-out IDs absent.
+	got := idx.SearchFiltered(query, 0, goOnly)
+	var ids []string
+	for _, r := range got {
+		ids = append(ids, r.ID)
+	}
+	wantIDs := []string{"best.go", "a-tie.go", "b-tie.go", "low.go", "a-zero.go", "z-zero.go"}
+	if !reflect.DeepEqual(ids, wantIDs) {
+		t.Fatalf("go-only IDs = %v, want %v (got %+v)", ids, wantIDs, got)
+	}
+	if got[0].Similarity != 1 || got[1].Similarity != got[2].Similarity || math.Abs(got[1].Similarity-0.8) > 1e-6 {
+		t.Fatalf("tie similarities = %+v", got[:3])
+	}
+	if got[4].Similarity != 0 || got[5].Similarity != 0 || got[4].VectorScore != 0 {
+		t.Fatalf("zero-vector similarities = %+v", got[4:])
+	}
+	if got[1].Metadata["language"] != "go" || got[1].Content != "tie a" {
+		t.Fatalf("tie payload = %+v", got[1])
+	}
+	// Zero query: everything scores 0, order is purely by ID.
+	zeroQ := idx.SearchFiltered([]float64{0, 0}, 3, nil)
+	if len(zeroQ) != 3 || zeroQ[0].ID != "a-tie.go" || zeroQ[0].Similarity != 0 {
+		t.Fatalf("zero query = %+v", zeroQ)
+	}
+}
+
 func BenchmarkSearcherSearchLimited(b *testing.B) {
 	for _, count := range []int{1000, 10000} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
@@ -205,7 +280,8 @@ func BenchmarkSearcherSearchLimited(b *testing.B) {
 				values := make([]float64, 1536)
 				values[0] = 1
 				for j := 1; j < len(values); j++ {
-					values[j] = float64(count-i) / float64(count) / 2 / math.Sqrt(float64(len(values)-1))
+					// Keep adjacent scores distinct at float32 precision.
+					values[j] = math.Sqrt(1-float64(i)/float64(count)) / math.Sqrt(float64(len(values)-1))
 				}
 				vector, err := serializeEmbedding(values)
 				if err != nil {
@@ -220,14 +296,34 @@ func BenchmarkSearcherSearchLimited(b *testing.B) {
 			if err := tx.Commit(); err != nil {
 				b.Fatal(err)
 			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
+			check := func(b *testing.B) {
+				b.Helper()
 				got, err := s.Search(context.Background(), "query", 5)
 				if err != nil || len(got) != 5 || got[0].ID != fmt.Sprintf("file-%05d.go", count-1) {
 					b.Fatalf("Search returned %d results: %v", len(got), err)
 				}
+				for k := 1; k < len(got); k++ {
+					if !(got[k-1].Similarity > got[k].Similarity) {
+						b.Fatalf("top-%d similarities not strictly separated (float32 collision?): %+v", len(got), got)
+					}
+				}
 			}
+			b.Run("cold", func(b *testing.B) {
+				b.ReportAllocs()
+				for range b.N {
+					s.invalidateIndexes()
+					check(b)
+				}
+			})
+			check(b)
+			// Warm: steady-state repeated searches.
+			b.Run("warm", func(b *testing.B) {
+				b.ReportAllocs()
+				b.ResetTimer()
+				for range b.N {
+					check(b)
+				}
+			})
 		})
 	}
 }

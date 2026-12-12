@@ -47,6 +47,16 @@ func splitPackTokens(s string) []string {
 
 // PackSource deterministically selects lines from source relevant to query within budget bytes.
 func PackSource(source, query string, budget int) (string, error) {
+	return packSource(source, query, budget, false)
+}
+
+// PackSourceWithSpans allows query-centered excerpts on overlong lines.
+// Each excerpt identifies the line and the zero-based byte offset of the match.
+func PackSourceWithSpans(source, query string, budget int) (string, error) {
+	return packSource(source, query, budget, true)
+}
+
+func packSource(source, query string, budget int, spans bool) (string, error) {
 	if budget < 64 || budget > 65536 {
 		return "", fmt.Errorf("context: budget %d outside 64..65536", budget)
 	}
@@ -70,6 +80,11 @@ func PackSource(source, query string, budget int) (string, error) {
 	}
 	if len(source) <= budget {
 		return source, nil
+	}
+	if spans {
+		if excerpt := sourceSpan(source, strings.TrimSpace(query), budget); excerpt != "" {
+			return excerpt, nil
+		}
 	}
 	lines := strings.Split(source, "\n")
 	qterms := map[string]bool{}

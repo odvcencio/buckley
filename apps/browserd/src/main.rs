@@ -35,7 +35,8 @@ struct SessionEntry {
     engine: Box<dyn BrowserEngine>,
 }
 
-type SharedSessions = Arc<Mutex<HashMap<String, SessionEntry>>>;
+type SessionHandle = Arc<Mutex<Option<SessionEntry>>>;
+type SharedSessions = Arc<Mutex<HashMap<String, SessionHandle>>>;
 
 fn main() -> io::Result<()> {
     let args = match parse_args() {
@@ -468,23 +469,85 @@ fn resolve_session_id(requested: &str, default_session_id: &str) -> String {
     }
 }
 
-fn insert_session(sessions: &SharedSessions, entry: SessionEntry) {
+fn lookup_session(sessions: &SharedSessions, session_id: &str) -> Option<SessionHandle> {
+    let map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(session_id).cloned()
+}
+
+fn unlink_session(sessions: &SharedSessions, session_id: &str) -> Option<SessionHandle> {
     let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-    map.insert(entry.session_id.clone(), entry);
+    map.remove(session_id)
+}
+
+fn insert_session(sessions: &SharedSessions, entry: SessionEntry) {
+    let session_id = entry.session_id.clone();
+    let handle: SessionHandle = Arc::new(Mutex::new(Some(entry)));
+    let replaced = {
+        let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(session_id, handle)
+    };
+    if let Some(old) = replaced {
+        let taken = {
+            let mut slot = old.lock().unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        drop(taken);
+    }
 }
 
 fn with_session<T, F>(sessions: &SharedSessions, session_id: &str, op: F) -> Option<T>
 where
     F: FnOnce(&mut SessionEntry) -> T,
 {
-    let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.get_mut(session_id)?;
+    let handle = lookup_session(sessions, session_id)?;
+    let mut slot = handle.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = slot.as_mut()?;
     Some(op(entry))
 }
 
 fn remove_session(sessions: &SharedSessions, session_id: &str) -> bool {
-    let mut map = sessions.lock().unwrap_or_else(|e| e.into_inner());
-    map.remove(session_id).is_some()
+    let Some(handle) = unlink_session(sessions, session_id) else {
+        return false;
+    };
+    let removed = {
+        let mut slot = handle.lock().unwrap_or_else(|e| e.into_inner());
+        slot.take()
+    };
+    drop(removed);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn independent_sessions_proceed_under_contention() {
+        let sessions: SharedSessions = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = sessions.lock().unwrap();
+            map.insert("a".to_string(), Arc::new(Mutex::new(None)));
+            map.insert("b".to_string(), Arc::new(Mutex::new(None)));
+        }
+        let handle_a = lookup_session(&sessions, "a").unwrap();
+        let _held_a = handle_a.lock().unwrap();
+        let sessions_clone = Arc::clone(&sessions);
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let found_a = lookup_session(&sessions_clone, "a").is_some();
+            let removed_b = remove_session(&sessions_clone, "b");
+            let _ = tx.send((found_a, removed_b));
+        });
+        let (found_a, removed_b) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("independent session operation blocked behind session a lock");
+        assert!(found_a);
+        assert!(removed_b);
+        assert!(lookup_session(&sessions, "b").is_none());
+        drop(_held_a);
+        worker.join().unwrap();
+    }
 }
 
 fn normalize_stream_options(

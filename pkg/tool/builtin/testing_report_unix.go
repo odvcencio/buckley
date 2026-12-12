@@ -4,9 +4,12 @@ package builtin
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -15,9 +18,43 @@ import (
 type testReportCapture struct {
 	path           string
 	reader, keeper *os.File
+	retry          *retryReader
 	buffer         reportBuffer
 	done           chan struct{}
 	err            error
+}
+
+// retryReader absorbs transient EAGAIN/EINTR from O_NONBLOCK pipes (seen on Darwin)
+// instead of surfacing them through io.Copy. Close interrupts the backoff sleep.
+type retryReader struct {
+	r         io.Reader
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+func newRetryReader(r io.Reader) *retryReader {
+	return &retryReader{r: r, done: make(chan struct{})}
+}
+
+func (r *retryReader) Read(p []byte) (int, error) {
+	for {
+		n, err := r.r.Read(p)
+		if n > 0 || err == nil {
+			return n, err
+		}
+		if !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			return n, err
+		}
+		select {
+		case <-r.done:
+			return 0, io.ErrClosedPipe
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func (r *retryReader) Close() {
+	r.closeOnce.Do(func() { close(r.done) })
 }
 
 // Segments avoid geometric buffer growth without reserving the full budget for small reports.
@@ -79,8 +116,14 @@ func newTestReportCapture(path string, limit int64) (*testReportCapture, error) 
 		reader.Close()
 		return nil, err
 	}
-	c := &testReportCapture{path: path, reader: reader, keeper: keeper, buffer: reportBuffer{limit: int(limit)}, done: make(chan struct{})}
-	go func() { _, c.err = io.Copy(&c.buffer, reader); close(c.done) }()
+	var retry *retryReader
+	var stream io.Reader = reader
+	if runtime.GOOS == "darwin" {
+		retry = newRetryReader(reader)
+		stream = retry
+	}
+	c := &testReportCapture{path: path, reader: reader, keeper: keeper, retry: retry, buffer: reportBuffer{limit: int(limit)}, done: make(chan struct{})}
+	go func() { _, c.err = io.Copy(&c.buffer, stream); close(c.done) }()
 	return c, nil
 }
 func (c *testReportCapture) bytes(ctx context.Context) ([]byte, bool, error) {
@@ -114,6 +157,9 @@ func (c *testReportCapture) bytes(ctx context.Context) ([]byte, bool, error) {
 }
 func (c *testReportCapture) close() {
 	_ = c.keeper.Close()
+	if c.retry != nil {
+		c.retry.Close()
+	}
 	_ = c.reader.Close()
 	<-c.done
 }

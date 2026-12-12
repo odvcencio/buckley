@@ -35,21 +35,19 @@
     var current = document.getElementById(id);
     var incoming = nextDoc.getElementById(id);
     if (!current || !incoming) {
-      return;
+      return true;
     }
     if (hasFocusedControlInside(current)) {
-      return;
+      return false;
     }
     if (current.innerHTML === incoming.innerHTML) {
-      return;
+      return true;
     }
 
     var transcriptEl = id === "mc-transcript" ? current.querySelector(".transcript") : null;
-    var savedScrollTop = 0;
-    var wasAtBottom = true;
-    if (transcriptEl) {
-      savedScrollTop = transcriptEl.scrollTop;
-      wasAtBottom = transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight < 24;
+    if (transcriptEl && transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight >= 24) {
+      // Keep the reader's window stable until they scroll back to the latest message.
+      return false;
     }
 
     current.innerHTML = incoming.innerHTML;
@@ -57,9 +55,10 @@
     if (id === "mc-transcript") {
       var updatedTranscript = current.querySelector(".transcript");
       if (updatedTranscript) {
-        updatedTranscript.scrollTop = wasAtBottom ? updatedTranscript.scrollHeight : savedScrollTop;
+        updatedTranscript.scrollTop = updatedTranscript.scrollHeight;
       }
     }
+    return true;
   }
 
   function startLiveRefresh() {
@@ -73,8 +72,13 @@
       interval = 5000;
     }
 
+    var transcript = document.querySelector("#mc-transcript .transcript");
+    if (transcript) {
+      transcript.scrollTop = transcript.scrollHeight;
+    }
     var inFlight = false;
     var timer = null;
+    var currentETag = "";
 
     function schedule() {
       if (timer !== null) {
@@ -93,26 +97,48 @@
         return;
       }
       inFlight = true;
+      var headers = { "X-Buckley-Partial": "1" };
+      if (currentETag) {
+        headers["If-None-Match"] = currentETag;
+      }
+      var respETag = "";
       window.fetch(window.location.href, {
         method: "GET",
         credentials: "same-origin",
         cache: "no-store",
-        headers: { "X-Buckley-Partial": "1" },
+        headers: headers,
       }).then(function (resp) {
+        if (resp.status === 304) {
+          return null;
+        }
         if (!resp.ok) {
           return null;
         }
+        respETag = resp.headers.get("ETag") || "";
         return resp.text();
       }).then(function (html) {
         if (!html) {
           return;
         }
+        if (document.visibilityState === "hidden" || hasActiveSelection()) {
+          return;
+        }
         var doc = new window.DOMParser().parseFromString(html, "text/html");
+        var skipped = false;
         for (var i = 0; i < LIVE_REGIONS.length; i++) {
-          swapRegion(LIVE_REGIONS[i], doc);
+          if (document.visibilityState === "hidden" || hasActiveSelection()) {
+            skipped = true;
+            break;
+          }
+          if (!swapRegion(LIVE_REGIONS[i], doc)) {
+            skipped = true;
+          }
+        }
+        if (!skipped && document.visibilityState !== "hidden" && !hasActiveSelection()) {
+          currentETag = respETag;
         }
         var nextShell = doc.querySelector("main.app-shell");
-        if (nextShell && nextShell.getAttribute("data-live-refresh") !== "true") {
+        if (!skipped && nextShell && nextShell.getAttribute("data-live-refresh") !== "true") {
           shell.setAttribute("data-live-refresh", "false");
           return;
         }

@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"m31labs.dev/buckley/pkg/encoding/toon"
 )
@@ -23,8 +25,25 @@ const (
 	maxDirectoryCursorBytes     = DefaultDirectoryPageBytes
 )
 
+const (
+	directoryCacheTTL      = 2 * time.Second
+	directoryCacheMaxNames = 32 << 10
+	directoryCacheMaxBytes = 2 << 20
+)
+
+type directoryCacheEntry struct {
+	names   []string
+	expires time.Time
+	info    os.FileInfo
+	path    string
+}
+
 // ListDirectoryTool lists bounded, sorted pages of directory entries.
-type ListDirectoryTool struct{ workDirAware }
+type ListDirectoryTool struct {
+	workDirAware
+	cacheMu sync.Mutex
+	cache   directoryCacheEntry
+}
 
 func (t *ListDirectoryTool) Name() string { return "list_directory" }
 func (t *ListDirectoryTool) Description() string {
@@ -108,35 +127,75 @@ func (t *ListDirectoryTool) ExecuteWithContext(parent context.Context, params ma
 	defer dir.Close()
 	selected := make(directoryPage, 0, limit+1)
 	count, remaining := 0, 0
-	for {
-		if err := ctx.Err(); err != nil {
-			return &Result{Error: fmt.Sprintf("directory listing canceled: %v", err)}, nil
-		}
-		batch, err := dir.Readdirnames(directoryReadBatch)
-		for _, name := range batch {
-			if t.readRootEntryHidden(filepath.Join(absPath, name)) {
-				continue
+	unrestricted := len(t.readRoots) == 0 && len(t.deniedReadPaths) == 0
+	beforeInfo, beforeErr := dir.Stat()
+	cacheable := unrestricted && after != "" && beforeErr == nil
+	var allNames []string
+	allBytes := 0
+	cached := false
+	if cacheable {
+		t.cacheMu.Lock()
+		ent := t.cache
+		t.cacheMu.Unlock()
+		if ent.path == absPath && time.Now().Before(ent.expires) && sameDirectorySnapshot(ent.info, beforeInfo) {
+			idx, found := slices.BinarySearch(ent.names, after)
+			if found {
+				idx++
 			}
-			count++
-			if name <= after {
-				continue
-			}
-			remaining++
-			if len(selected) < limit || name < selected[0] {
-				heap.Push(&selected, name)
-				if len(selected) > limit {
-					heap.Pop(&selected)
-				}
-			}
-		}
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return &Result{Error: fmt.Sprintf("failed to read directory: %v", err)}, nil
+			count = len(ent.names)
+			remaining = count - idx
+			selected = append(selected, ent.names[idx:min(count, idx+limit)]...)
+			cached = true
 		}
 	}
-	slices.Sort(selected)
+	cacheOK := cacheable && !cached
+	if !cached {
+		for {
+			if err := ctx.Err(); err != nil {
+				return &Result{Error: fmt.Sprintf("directory listing canceled: %v", err)}, nil
+			}
+			batch, err := dir.Readdirnames(directoryReadBatch)
+			for _, name := range batch {
+				if !unrestricted && t.readRootEntryHidden(filepath.Join(absPath, name)) {
+					continue
+				}
+				count++
+				if cacheOK {
+					allNames = append(allNames, name)
+					allBytes += len(name)
+					if len(allNames) > directoryCacheMaxNames || allBytes > directoryCacheMaxBytes {
+						cacheOK = false
+						allNames = nil
+					}
+				}
+				if name <= after {
+					continue
+				}
+				remaining++
+				if len(selected) < limit {
+					heap.Push(&selected, name)
+				} else if limit > 0 && name < selected[0] {
+					selected[0] = name
+					heap.Fix(&selected, 0)
+				}
+			}
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return &Result{Error: fmt.Sprintf("failed to read directory: %v", err)}, nil
+			}
+		}
+		slices.Sort(selected)
+		if cacheOK {
+			if afterInfo, err := dir.Stat(); err == nil && sameDirectorySnapshot(beforeInfo, afterInfo) {
+				slices.Sort(allNames)
+				t.cacheMu.Lock()
+				t.cache = directoryCacheEntry{names: allNames, expires: time.Now().Add(directoryCacheTTL), info: beforeInfo, path: absPath}
+				t.cacheMu.Unlock()
+			}
+		}
+	}
 	files := make([]map[string]any, 0, len(selected))
 	for _, name := range selected {
 		if err := ctx.Err(); err != nil {
@@ -205,4 +264,8 @@ func (p *directoryPage) Pop() any {
 	(*p)[last] = ""
 	*p = (*p)[:last]
 	return entry
+}
+
+func sameDirectorySnapshot(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }

@@ -40,10 +40,20 @@ type ChatView struct {
 	lastSource             string
 	lastContent            string
 	memoryBytes            int
+	mdCache                []mdCacheEntry
+	mdCacheBytes           int
 
 	// Callbacks
 	onScrollChange    func(top, total, viewHeight int)
 	scrollbarDragging bool
+}
+
+type mdCacheEntry struct {
+	width   int
+	source  string
+	content string
+	lines   []scrollback.Line
+	bytes   int
 }
 
 // NewChatView creates a new chat view widget.
@@ -70,6 +80,67 @@ func (c *ChatView) SetMemoryBudget(bytes int) {
 	c.memoryBytes = bytes
 	c.buffer.SetMaxBytes(bytes - max(0, bytes/16))
 	c.lastContent = c.boundedDisplayText(c.lastContent)
+	c.clearMarkdownCache()
+}
+
+func (c *ChatView) markdownCacheLimit() int {
+	if c.memoryBytes <= 0 {
+		return 0
+	}
+	return min(256<<10, max(0, c.memoryBytes/16))
+}
+
+func (c *ChatView) clearMarkdownCache() {
+	clear(c.mdCache)
+	c.mdCache = c.mdCache[:0]
+	c.mdCacheBytes = 0
+}
+
+func estimateBodyLinesBytes(content, source string, lines []scrollback.Line) int {
+	n := len(content) + len(source) + 128
+	for _, line := range lines {
+		n += 256 + len(line.Content) + len(line.Source) + len(line.Language) + len(line.Style.Prefix)
+		for _, s := range line.Spans {
+			n += 64 + len(s.Text)
+		}
+		for _, s := range line.Prefix {
+			n += 64 + len(s.Text)
+		}
+		for _, w := range line.Wrapped {
+			n += 64 + len(w.Text)
+			for _, s := range w.Spans {
+				n += 64 + len(s.Text)
+			}
+		}
+	}
+	return n
+}
+
+func cloneBodyLines(lines []scrollback.Line) []scrollback.Line {
+	if lines == nil {
+		return nil
+	}
+	out := make([]scrollback.Line, len(lines))
+	for i, line := range lines {
+		out[i] = line
+		if line.Spans != nil {
+			out[i].Spans = append([]scrollback.Span(nil), line.Spans...)
+		}
+		if line.Prefix != nil {
+			out[i].Prefix = append([]scrollback.Span(nil), line.Prefix...)
+		}
+		if line.Wrapped != nil {
+			wrapped := make([]scrollback.WrappedLine, len(line.Wrapped))
+			for j, w := range line.Wrapped {
+				wrapped[j] = w
+				if w.Spans != nil {
+					wrapped[j].Spans = append([]scrollback.Span(nil), w.Spans...)
+				}
+			}
+			out[i].Wrapped = wrapped
+		}
+	}
+	return out
 }
 
 func (c *ChatView) boundedDisplayText(content string) string {
@@ -91,6 +162,7 @@ func (c *ChatView) SetStyles(user, assistant, system, tool, thinking backend.Sty
 	c.systemStyle = system
 	c.toolStyle = tool
 	c.thinkingStyle = thinking
+	c.clearMarkdownCache()
 }
 
 // SetUIStyles configures scrollbar and selection styles.
@@ -99,12 +171,14 @@ func (c *ChatView) SetUIStyles(scrollbar, thumb, selection, search backend.Style
 	c.scrollThumb = thumb
 	c.selectionStyle = selection
 	c.searchStyle = search
+	c.clearMarkdownCache()
 }
 
 // SetMarkdownRenderer configures markdown rendering for the chat view.
 func (c *ChatView) SetMarkdownRenderer(renderer *markdown.Renderer, codeBlockBG backend.Style) {
 	c.mdRenderer = renderer
 	c.codeBlockBG = codeBlockBG
+	c.clearMarkdownCache()
 }
 
 // SetCodeSyntaxStyles configures the theme-aware styles applied to Tree-sitter
@@ -120,6 +194,7 @@ func (c *ChatView) SetCodeSyntaxStyles(text, muted, accent, accentDim, success, 
 		Info:      info,
 		Error:     errorStyle,
 	}
+	c.clearMarkdownCache()
 }
 
 // OnScrollChange sets a callback for scroll position changes.
@@ -201,10 +276,44 @@ func (c *ChatView) buildMessageLines(content, source string) []scrollback.Line {
 }
 
 func (c *ChatView) messageBodyLines(content, source string) []scrollback.Line {
+	width := 0
 	if c.mdRenderer != nil {
-		return c.renderMarkdownLines(content, source)
+		width = c.markdownRenderWidth()
 	}
-	return c.renderPlainLines(content, source)
+	limit := c.markdownCacheLimit()
+	if limit > 0 && len(content) <= limit {
+		for _, e := range c.mdCache {
+			if e.width == width && e.source == source && e.content == content {
+				return cloneBodyLines(e.lines)
+			}
+		}
+	}
+	var lines []scrollback.Line
+	if c.mdRenderer != nil {
+		lines = c.renderMarkdownLines(content, source)
+	} else {
+		lines = c.renderPlainLines(content, source)
+	}
+	if limit > 0 {
+		entryBytes := estimateBodyLinesBytes(content, source, lines)
+		if entryBytes <= limit {
+			stored := cloneBodyLines(lines)
+			storedContent := strings.Clone(content)
+			for len(c.mdCache) >= 64 || c.mdCacheBytes+entryBytes > limit {
+				if len(c.mdCache) == 0 {
+					break
+				}
+				c.mdCacheBytes -= c.mdCache[0].bytes
+				c.mdCache[0] = mdCacheEntry{}
+				c.mdCache = c.mdCache[1:]
+			}
+			if len(c.mdCache) < 64 && c.mdCacheBytes+entryBytes <= limit {
+				c.mdCache = append(c.mdCache, mdCacheEntry{width: width, source: source, content: storedContent, lines: stored, bytes: entryBytes})
+				c.mdCacheBytes += entryBytes
+			}
+		}
+	}
+	return lines
 }
 
 func prependConversationSeparator(lines []scrollback.Line, source string) []scrollback.Line {
@@ -336,6 +445,7 @@ func (c *ChatView) RemoveThinkingIndicator() {
 
 // Clear clears all messages.
 func (c *ChatView) Clear() {
+	c.clearMarkdownCache()
 	clear(c.highlighters)
 	c.highlighters = c.highlighters[:0]
 	c.ClearContent()

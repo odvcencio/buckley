@@ -189,7 +189,7 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		}
 	}
 	if data.Current != nil {
-		messages, messageErr := s.store.GetMessages(data.Current.ID, 100, 0)
+		messages, messageErr := s.store.GetLatestMessages(data.Current.ID, 100)
 		if messageErr != nil {
 			data.Error = fmt.Sprintf("load transcript: %v", messageErr)
 		} else {

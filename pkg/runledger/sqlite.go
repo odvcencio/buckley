@@ -1621,6 +1621,7 @@ func createRunEventsTable(db storage.MigrationDB) error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_run_events_type ON run_events(event_type, timestamp);
 		CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, sequence);
+		CREATE INDEX IF NOT EXISTS idx_run_events_run_type_sequence ON run_events(run_id, event_type, sequence);
 		CREATE INDEX IF NOT EXISTS idx_run_events_task ON run_events(task_id, timestamp);
 	`)
 	if err != nil {
@@ -1746,6 +1747,7 @@ func createAgentMetricSamplesTable(db storage.MigrationDB) error {
 			FOREIGN KEY(run_id) REFERENCES agent_runs(run_id) ON DELETE CASCADE
 		);
 		CREATE INDEX IF NOT EXISTS idx_agent_metrics_name ON agent_metric_samples(metric_name, timestamp);
+		CREATE INDEX IF NOT EXISTS idx_agent_metrics_run_name_task ON agent_metric_samples(run_id, metric_name, task_id);
 	`)
 	if err != nil {
 		return fmt.Errorf("create agent_metric_samples: %w", err)

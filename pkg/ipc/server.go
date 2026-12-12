@@ -18,6 +18,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -678,7 +679,7 @@ func (s *Server) handleSessionDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recentMessages, err := s.store.GetMessages(sessionID, 50, 0)
+	recentMessages, err := s.store.GetLatestMessages(sessionID, 50)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
 		return
@@ -736,16 +737,43 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	messages, err := s.store.GetMessages(sessionID, limit, offset)
+	q := r.URL.Query()
+	var messages []storage.Message
+	if q.Has("before_id") || q.Has("after_id") {
+		if q.Has("offset") || len(q["before_id"])+len(q["after_id"]) != 1 {
+			respondError(w, http.StatusBadRequest, stdliberrors.New("pass either before_id or after_id without offset"))
+			return
+		}
+		id, parseErr := strconv.ParseInt(q.Get("before_id")+q.Get("after_id"), 10, 64)
+		if parseErr != nil || id <= 0 {
+			respondError(w, http.StatusBadRequest, stdliberrors.New("expected positive message ID"))
+			return
+		}
+		limit = max(1, min(limit, 1000))
+		if q.Has("before_id") {
+			messages, err = s.store.GetMessagesBeforeID(sessionID, id, limit)
+		} else {
+			messages, _, err = s.store.GetMessagesWithCursor(sessionID, &storage.Cursor{Version: storage.MessageCursorVersion, ID: id}, limit)
+		}
+	} else {
+		messages, err = s.store.GetMessages(sessionID, limit, offset)
+	}
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
 		return
 	}
-
-	respondJSON(w, map[string]any{
+	if messages == nil {
+		messages = []storage.Message{}
+	}
+	resp := map[string]any{
 		"sessionId": sessionID,
 		"messages":  messages,
-	})
+	}
+	if len(messages) > 0 {
+		resp["firstId"] = messages[0].ID
+		resp["lastId"] = messages[len(messages)-1].ID
+	}
+	respondJSON(w, resp)
 }
 
 func (s *Server) handleSessionTodos(w http.ResponseWriter, r *http.Request) {
