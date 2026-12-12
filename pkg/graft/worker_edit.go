@@ -21,6 +21,19 @@ func parseTargets(resources []string) (map[string]map[string]bool, error) {
 	targets := make(map[string]map[string]bool)
 	for _, r := range resources {
 		idx := strings.Index(r, "::decl:")
+		if idx < 0 {
+			if err := validateRel(r); err != nil {
+				return nil, fmt.Errorf("invalid target %q: %w", r, err)
+			}
+			if existing, ok := targets[r]; ok {
+				if len(existing) == 0 {
+					return nil, fmt.Errorf("duplicate target %q", r)
+				}
+				return nil, fmt.Errorf("mixed scopes for %s", r)
+			}
+			targets[r] = make(map[string]bool)
+			continue
+		}
 		if idx <= 0 {
 			return nil, fmt.Errorf("invalid target %q", r)
 		}
@@ -30,6 +43,9 @@ func parseTargets(resources []string) (map[string]map[string]bool, error) {
 		}
 		if !strings.HasPrefix(rest, "decl:") || len(rest) == len("decl:") {
 			return nil, fmt.Errorf("invalid target %q", r)
+		}
+		if existing, ok := targets[rel]; ok && len(existing) == 0 {
+			return nil, fmt.Errorf("mixed scopes for %s", rel)
 		}
 		if targets[rel] == nil {
 			targets[rel] = make(map[string]bool)
@@ -54,15 +70,11 @@ func validateRel(rel string) error {
 			return fmt.Errorf("forbidden path segment %q", seg)
 		}
 	}
-	base := path.Base(rel)
-	if !strings.Contains(base, ".") || strings.HasPrefix(base, ".") {
-		return fmt.Errorf("missing file extension")
-	}
 	return nil
 }
 
 func (w *Worker) safePath(rel string) (string, string, error) {
-	if w == nil || w.c == nil || w.root == "" {
+	if w == nil || w.root == "" {
 		return "", "", fmt.Errorf("worker not configured")
 	}
 	if err := validateRel(rel); err != nil {
@@ -97,11 +109,11 @@ func (w *Worker) safePath(rel string) (string, string, error) {
 
 // EntityResources returns the decl: entity keys declared in rel under root.
 func EntityResources(root, rel string) ([]string, error) {
-	c, absRoot, err := openWorkerCoordinator(root)
+	_, absRoot, err := coordinationRepo(root, false)
 	if err != nil {
 		return nil, err
 	}
-	w := &Worker{c: c, root: absRoot}
+	w := &Worker{root: absRoot}
 	keys, err := w.entityResources(rel)
 	if err != nil {
 		return nil, err
@@ -162,6 +174,9 @@ func (w *Worker) entityResources(rel string) ([]string, error) {
 
 func (w *Worker) checkTargets() error {
 	for _, rel := range slices.Sorted(maps.Keys(w.targets)) {
+		if len(w.targets[rel]) == 0 {
+			continue
+		}
 		available, err := w.entityResources(rel)
 		if err != nil {
 			return err
@@ -192,8 +207,50 @@ func (w *Worker) relFor(absPath string) (string, error) {
 		return "", err
 	}
 	rel := filepath.ToSlash(relOS)
-	if _, ok := w.targets[rel]; !ok {
-		return "", fmt.Errorf("unclaimed path %s", absPath)
+	if len(w.targets) > 0 {
+		if _, ok := w.targets[rel]; !ok {
+			return "", fmt.Errorf("%s is not a claimed target", rel)
+		}
+	}
+	if err := validateRel(rel); err != nil {
+		return "", err
+	}
+	rootEval, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("evaluating root: %w", err)
+	}
+	parts := strings.Split(rel, "/")
+	cur := root
+	for i, seg := range parts {
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				break
+			}
+			return "", err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%s contains symlink %s", rel, seg)
+		}
+		if i == len(parts)-1 {
+			if !fi.Mode().IsRegular() {
+				return "", fmt.Errorf("%s is not a regular file", rel)
+			}
+		} else if !fi.IsDir() {
+			return "", fmt.Errorf("%s is not a directory", seg)
+		}
+		eval, err := filepath.EvalSymlinks(cur)
+		if err != nil {
+			return "", err
+		}
+		r, err := filepath.Rel(rootEval, eval)
+		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("%s escapes workspace root", rel)
+		}
+		if filepath.ToSlash(r) != path.Join(parts[:i+1]...) {
+			return "", fmt.Errorf("%s contains symlink %s", rel, seg)
+		}
 	}
 	return rel, nil
 }
@@ -202,14 +259,9 @@ func (w *Worker) LockEdit(absPath string) (func() error, error) {
 	if w == nil || w.c == nil || w.c.Repo == nil {
 		return nil, fmt.Errorf("worker not configured")
 	}
-	rel, err := w.relFor(absPath)
+	_, err := w.relFor(absPath)
 	if err != nil {
 		return nil, err
-	}
-	if _, evalRel, err := w.safePath(rel); err != nil {
-		return nil, err
-	} else if evalRel != rel {
-		return nil, fmt.Errorf("%s resolves to %s", rel, evalRel)
 	}
 	lock, err := w.c.Repo.AcquireRepositoryLock("buckley edit")
 	if err != nil {
@@ -242,7 +294,13 @@ func (w *Worker) ValidateEdit(absPath, before, after string) error {
 	if err != nil {
 		return err
 	}
-	claimed := w.targets[rel]
+	claimed, explicit := w.targets[rel]
+	if !explicit {
+		return w.claimLocked(rel, changedDeclarations(rel, before, after))
+	}
+	if len(claimed) == 0 {
+		return w.claimLocked(rel, nil)
+	}
 	keys := make([]string, 0, len(claimed))
 	for k := range claimed {
 		keys = append(keys, k)

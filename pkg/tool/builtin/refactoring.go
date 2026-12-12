@@ -263,7 +263,7 @@ func (t *RenameSymbolTool) renameInFile(filepath, oldName, newName string, dryRu
 		return 0, err
 	}
 	if !dryRun && count > 0 {
-		if err := writeMutationFile(filepath, newContent, 0644); err != nil {
+		if err := t.guardedWrite(filepath, content, string(newContent), 0644); err != nil {
 			return 0, err
 		}
 	}
@@ -423,7 +423,7 @@ func (t *ExtractFunctionTool) Execute(params map[string]any) (*Result, error) {
 	newContent := output.String()
 
 	// Write the modified file
-	if err := writeMutationFile(filepath, newContent, 0644); err != nil {
+	if err := t.guardedWrite(filepath, content, newContent, 0644); err != nil {
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write file: %v", err),

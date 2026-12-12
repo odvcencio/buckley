@@ -525,6 +525,20 @@ func getACPSessionState(
 			registry.SetReadRoots(roots)
 		}
 	}
+	exposeCoord := true
+	for _, denied := range cfg.Approval.DeniedTools {
+		if denied == "graft_coord" {
+			exposeCoord = false
+			break
+		}
+	}
+	if err := registry.StartCoordination(workDir, session.ID, session.ID, "", nil, exposeCoord); err != nil {
+		if logf != nil {
+			logf("start coordination warning: %v", err)
+		}
+		registry.Close()
+		return nil
+	}
 	registry.Register(&builtin.SkillActivationTool{
 		Registry:     skills,
 		Conversation: skillState,
@@ -1187,6 +1201,7 @@ type acpLoopLimits struct {
 	SourceScope           *agentcoord.SourceScope
 	GraftAgentID          string
 	GraftResources        []string
+	AutoGraft             bool
 	// executionRoute is supplied only by a one-shot output contract that
 	// negotiated from this exact route. ACP otherwise resolves its own route.
 	executionRoute          model.ModelRoute

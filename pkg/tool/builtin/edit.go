@@ -423,7 +423,7 @@ func (t *InsertTextTool) Execute(params map[string]any) (*Result, error) {
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("failed to stat file: %v", err)}, nil
 	}
-	if err := writeMutationFile(absPath, newContent, info.Mode().Perm()); err != nil {
+	if err := t.guardedWrite(absPath, oldContent, newContent, info.Mode().Perm()); err != nil {
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write file: %v", err),
@@ -564,7 +564,7 @@ func (t *DeleteLinesTool) Execute(params map[string]any) (*Result, error) {
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("failed to stat file: %v", err)}, nil
 	}
-	if err := writeMutationFile(absPath, newContent, info.Mode().Perm()); err != nil {
+	if err := t.guardedWrite(absPath, oldContent, newContent, info.Mode().Perm()); err != nil {
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write file: %v", err),

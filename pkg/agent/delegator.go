@@ -100,6 +100,11 @@ func (d *Delegator) Delegate(ctx context.Context, agentName string, task string)
 		ToolChoice:  "auto",
 	}
 
+	ctx, closeCoord, coordErr := d.registry.WithRunCoordination(ctx, "", "", "")
+	if coordErr != nil {
+		return nil, coordErr
+	}
+	defer closeCoord()
 	chatResp, err := d.chatCompletion(ctx, req)
 	result := d.delegationResultFromResponse(modelID, chatResp)
 

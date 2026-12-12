@@ -25,14 +25,6 @@ const defaultBatchConcurrency = 4
 
 var errSubAgentTaskTimeout = errors.New("sub-agent task timeout")
 
-// treeSpecies provides agent names for graft coordination.
-var treeSpecies = []string{"birch", "cedar", "maple", "oak", "elm", "pine", "willow", "ash", "beech", "holly"}
-
-// agentName generates a graft agent name from a task index.
-func agentName(taskIndex int) string {
-	return fmt.Sprintf("%s-%d", treeSpecies[taskIndex%len(treeSpecies)], taskIndex)
-}
-
 // SubTask is a single delegated task.
 type SubTask struct {
 	ID            string
@@ -304,28 +296,19 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 			return res, err
 		}
 	}
-	taskCtx, cancelTask := d.taskExecutionContext(ctx)
-	defer cancelTask()
-
-	// Register subagent with graft coordination after queue/rate admission so
-	// the per-task timeout covers task-specific coordination and execution.
-	var agentGraft *graft.Client
-	if d.graftClient != nil && d.graftClient.Available() {
-		name := agentName(taskIndex)
-		agentGraft = graft.NewClient(d.graftClient.WorkDir(), name)
-		if err := agentGraft.Coordination.Join(taskCtx); err != nil {
-			d.publishGraftDebug(taskCtx, "graft subagent join failed for %s: %v", name, err)
-			agentGraft = nil // disable further coordination for this task
-		} else {
-			defer func() {
-				if err := agentGraft.Coordination.Leave(taskCtx); err != nil {
-					d.publishGraftDebug(taskCtx, "graft subagent leave failed for %s: %v", name, err)
-				}
-			}()
-		}
-	}
-
 	agentID := fmt.Sprintf("rlm-%s", res.TaskID)
+	var root string
+	if d.graftClient != nil {
+		root = d.graftClient.WorkDir()
+	}
+	coordCtx, closeCoord, err := d.registry.WithRunCoordination(ctx, root, agentID, "")
+	if err != nil {
+		res.Error = err.Error()
+		return res, err
+	}
+	defer closeCoord()
+	taskCtx, cancelTask := d.taskExecutionContext(coordCtx)
+	defer cancelTask()
 	if maxIterations <= 0 {
 		maxIterations = task.MaxIterations
 	}
@@ -359,15 +342,6 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 		return res, err
 	}
 
-	// Check graft coordination for conflicts before execution.
-	if agentGraft != nil {
-		if clear, err := agentGraft.Coordination.CheckConflicts(taskCtx); err != nil {
-			d.publishGraftDebug(taskCtx, "graft conflict check failed: %v", err)
-		} else if !clear {
-			d.publishGraftDebug(taskCtx, "graft conflict detected for task %s", res.TaskID)
-		}
-	}
-
 	const maxEscalationAttempts = 4
 	var retainedAttemptErr error
 	for attempt := 1; attempt <= maxEscalationAttempts; attempt++ {
@@ -385,7 +359,7 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 					"model":    modelID,
 				})
 			}
-			execResult, execErr := agent.Execute(taskCtx, task.Prompt)
+			execResult, execErr := agent.executeCoordinated(taskCtx, task.Prompt)
 			res.Duration += time.Since(start)
 			if execResult != nil {
 				res.AgentID = execResult.AgentID
@@ -837,15 +811,6 @@ func removeFromList(tools []string, remove ...string) []string {
 		}
 	}
 	return result
-}
-
-func (d *BatchDispatcher) publishGraftDebug(ctx context.Context, format string, args ...any) {
-	if d.bus == nil {
-		return
-	}
-	d.publishEvent(ctx, "buckley.rlm.graft.debug", map[string]any{
-		"message": fmt.Sprintf(format, args...),
-	})
 }
 
 func (d *BatchDispatcher) publishEvent(ctx context.Context, subject string, payload map[string]any) {

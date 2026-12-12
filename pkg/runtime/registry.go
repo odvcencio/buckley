@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,7 @@ type RegistryHandles struct {
 	ProjectTrusted bool
 	Warnings       []string
 	closed         bool
+	coordination   *tool.Registry
 }
 
 // Activate starts deferred plugin hooks, if any were prepared.
@@ -114,6 +116,7 @@ func (h *RegistryHandles) Close() error {
 	h.closed = true
 	hooks := h.Hooks
 	mcpMgr := h.MCPManager
+	coordination := h.coordination
 	h.mu.Unlock()
 
 	var errs []error
@@ -125,6 +128,11 @@ func (h *RegistryHandles) Close() error {
 	if mcpMgr != nil {
 		if err := mcpMgr.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close mcp manager: %w", err))
+		}
+	}
+	if coordination != nil {
+		if err := coordination.CloseCoordination(); err != nil {
+			errs = append(errs, fmt.Errorf("close coordination: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -279,6 +287,15 @@ func ConfigureToolRegistry(ctx context.Context, registry *tool.Registry, opts Re
 				_ = handles.Close()
 				return nil, fmt.Errorf("activate plugin hooks: %w", err)
 			}
+		}
+	}
+
+	if strings.TrimSpace(opts.SessionID) != "" {
+		expose := !(opts.Config != nil && slices.Contains(opts.Config.Approval.DeniedTools, "graft_coord"))
+		handles.coordination = registry
+		if err := registry.StartCoordination(workDir, opts.SessionID, opts.SessionID, "", nil, expose); err != nil {
+			_ = handles.Close()
+			return nil, fmt.Errorf("start coordination: %w", err)
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/mission"
 	"m31labs.dev/buckley/pkg/telemetry"
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -34,6 +35,10 @@ type Registry struct {
 	telemetrySession string
 	telemetryPublish func(telemetry.Event)
 
+	coordination           *graft.Worker
+	coordinationGroup      string
+	coordinationRoot       string
+	coordinationScoped     bool
 	missionStore           *mission.Store
 	missionSession         string
 	missionAgent           string
@@ -106,6 +111,9 @@ func (r *Registry) SetWorkDir(workDir string) {
 		workDir = abs
 	}
 	workDir = filepath.Clean(workDir)
+	r.mu.Lock()
+	r.coordinationRoot = workDir
+	r.mu.Unlock()
 	tools := r.snapshotTools()
 	for _, t := range tools {
 		if setter, ok := t.(interface{ SetWorkDir(string) }); ok {

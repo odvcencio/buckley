@@ -149,7 +149,7 @@ func (t *GenerateDocstringTool) Execute(params map[string]any) (*Result, error) 
 	}
 
 	// Write file
-	if err := writeMutationFile(file, newContent, 0644); err != nil {
+	if err := t.guardedWrite(file, content, newContent, 0644); err != nil {
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write file: %v", err),

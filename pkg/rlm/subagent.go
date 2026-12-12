@@ -380,11 +380,21 @@ func subAgentGovernorConfig(maxIterations, maxToolCalls int) agentloop.Config {
 // final no-tools synthesis, and its original stop metadata remains on the
 // SubAgentResult for auditability.
 func (a *SubAgent) Execute(ctx context.Context, task string) (*SubAgentResult, error) {
-	start := time.Now()
 	if strings.TrimSpace(task) == "" {
 		return nil, fmt.Errorf("task required")
 	}
 
+	ctx, closeCoord, coordErr := a.registry.WithRunCoordination(ctx, "", a.id, a.sessionID)
+	if coordErr != nil {
+		return nil, coordErr
+	}
+	defer closeCoord()
+
+	return a.executeCoordinated(ctx, task)
+}
+
+func (a *SubAgent) executeCoordinated(ctx context.Context, task string) (*SubAgentResult, error) {
+	start := time.Now()
 	route, routeBound, err := a.resolveExecutionRoute()
 	if err != nil {
 		return nil, err

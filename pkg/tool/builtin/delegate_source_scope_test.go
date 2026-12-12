@@ -83,7 +83,7 @@ func TestSubagentSourceScopeRealProcessEnvelope(t *testing.T) {
 		t.Fatalf("process transport: %+v, %v", finished, err)
 	}
 	contract, present, err := subagent.DecodeChildContract(finished.Output)
-	if err != nil || !present || contract.SchemaVersion != "buckley.subagent-contract/v2" || !reflect.DeepEqual(contract.SourceScope, scope) {
-		t.Fatalf("process silently discarded scope: %+v, %v", contract, err)
+	if err != nil || !present || contract.SchemaVersion != subagent.ChildContractAutoVersion || contract.GraftAgentID == "" || contract.RunID != spawned.ID || !reflect.DeepEqual(contract.SourceScope, scope) {
+		t.Fatalf("process envelope missing, not auto-coordination schema, empty GraftAgentID, mismatched RunID, or discarded scope: %+v, %v", contract, err)
 	}
 }

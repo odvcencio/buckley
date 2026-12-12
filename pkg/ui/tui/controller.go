@@ -1496,13 +1496,14 @@ func buildRegistry(cfg *config.Config, store *storage.Store, workDir string, hub
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to configure runtime tools: %v\n", err)
-		return registry, nil
+		if handles != nil {
+			_ = handles.Close()
+		}
+		_ = registry.Close()
+		return tool.NewEmptyRegistry(), nil
 	}
 	for _, warning := range handles.Warnings {
 		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
-	}
-	if handles.Hooks == nil && handles.MCPManager == nil {
-		return registry, nil
 	}
 	return registry, handles
 }

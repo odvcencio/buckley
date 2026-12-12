@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-11
+
+### Added
+- Add `buckley agent coord status --json` and the `graft_coord` status action.
+- Let external and internal observers inspect agents, heartbeats, and locks.
+- Register agents and subagents automatically with Graft.
+- Store coordination data for each Git-only workspace outside the checkout.
+
+### Changed
+- Automatically lock declarations during guarded edits and fall back to a file lock when needed.
+- Edit distinct functions in one file concurrently.
+- Reserve optional resources at launch.
+- Keep one RLM identity through retries and exclude registration from execution timeout.
+
 ## [0.11.4] - 2026-12-11
 
 ### Added
@@ -818,7 +832,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.4...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.5...HEAD
+[0.11.5]: https://github.com/odvcencio/buckley/compare/v0.11.4...v0.11.5
 [0.11.4]: https://github.com/odvcencio/buckley/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/odvcencio/buckley/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/odvcencio/buckley/compare/v0.11.1...v0.11.2

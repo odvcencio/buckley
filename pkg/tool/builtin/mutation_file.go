@@ -33,6 +33,27 @@ func mutationLineOffset(content string, line int) int {
 	return offset
 }
 
+func (w *workDirAware) guardedWrite(path, before, after string, perm os.FileMode) error {
+	if w != nil && w.editGuard != nil {
+		unlock, err := w.editGuard.LockEdit(path)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = unlock() }()
+		current, err := w.readMutationFile(path)
+		if err != nil {
+			return err
+		}
+		if current != before {
+			return fmt.Errorf("file changed since it was read (stale edit): %s", path)
+		}
+		if err := w.editGuard.ValidateEdit(path, before, after); err != nil {
+			return err
+		}
+	}
+	return writeMutationFile(path, after, perm)
+}
+
 func writeMutationFile(path, content string, perm os.FileMode) error {
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {

@@ -112,6 +112,11 @@ func NewRuntime(cfg Config, deps RuntimeDeps) (*Runtime, error) {
 	if registry == nil {
 		registry = tool.NewRegistry()
 	}
+	if deps.GraftClient != nil {
+		if workdir := deps.GraftClient.WorkDir(); workdir != "" {
+			registry.SetWorkDir(workdir)
+		}
+	}
 
 	router, err := NewModelRouterFromManager(deps.Models, cfg)
 	if err != nil {
@@ -211,18 +216,19 @@ func (r *Runtime) Execute(ctx context.Context, task string) (*Answer, error) {
 		return nil, fmt.Errorf("task required")
 	}
 
-	// Register coordinator agent with graft coordination.
-	if r.graftClient != nil && r.graftClient.Available() {
-		if err := r.graftClient.Coordination.Join(ctx); err != nil {
-			r.publishGraftDebug("graft coordinator join failed: %v", err)
-		} else {
-			defer func() {
-				if err := r.graftClient.Coordination.Leave(ctx); err != nil {
-					r.publishGraftDebug("graft coordinator leave failed: %v", err)
-				}
-			}()
-		}
+	root := ""
+	if r.graftClient != nil {
+		root = r.graftClient.WorkDir()
 	}
+	var coordRegistry *tool.Registry
+	if r.dispatcher != nil {
+		coordRegistry = r.dispatcher.registry
+	}
+	ctx, closeCoord, coordErr := coordRegistry.WithRunCoordination(ctx, root, "", r.sessionID)
+	if coordErr != nil {
+		return nil, fmt.Errorf("graft coordination: %w", coordErr)
+	}
+	defer closeCoord()
 
 	start := time.Now()
 	answer := NewAnswer(0)

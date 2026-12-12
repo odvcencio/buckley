@@ -82,13 +82,34 @@ func TestConfigureGraftWorker_MissingGraftCoordFails(t *testing.T) {
 	}
 }
 
-func TestConfigureGraftWorker_EditFileWithoutClaimFails(t *testing.T) {
+func TestConfigureGraftWorker_EditFileClaimsFile(t *testing.T) {
 	root, _, limits := graftWorkerFixture(t)
-	limits.GraftResources = nil
 	registry := tool.NewRegistry()
 	defer registry.Close()
-	if err := configureGraftWorker(registry, root, limits, []string{"graft_coord", "edit_file"}); err == nil {
-		t.Fatalf("expected edit_file without owned resources to fail")
+	registry.SetWorkDir(root)
+	if err := configureGraftWorker(registry, root, limits, []string{"graft_coord", "edit_file"}); err != nil {
+		t.Fatalf("configure graft worker: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "note.unknown"), []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	edit, ok := registry.Get("edit_file")
+	if !ok {
+		t.Fatal("missing edit_file")
+	}
+	result, err := edit.Execute(map[string]any{"path": "note.unknown", "old_string": "old", "new_string": "new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Success {
+		t.Fatalf("edit_file failed: %+v", result)
+	}
+	st, err := graft.WorkspaceStatus(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Claims) != 1 || st.Claims[0].Level != "file" {
+		t.Fatalf("claims = %+v, want one file claim", st.Claims)
 	}
 }
 

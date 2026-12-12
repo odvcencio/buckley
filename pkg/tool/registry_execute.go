@@ -42,6 +42,7 @@ func (r *Registry) ExecuteWithContext(ctx context.Context, name string, params m
 	if !ok {
 		return nil, fmt.Errorf("tool not found: %s", name)
 	}
+	t = r.coordinatedTool(ctx, t)
 	execCtx := &ExecutionContext{
 		Context:   ctx,
 		ToolName:  name,
@@ -201,6 +202,9 @@ func (r *Registry) Close() error {
 		if err := sb.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if err := r.CloseCoordination(); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }

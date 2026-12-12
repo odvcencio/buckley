@@ -947,6 +947,7 @@ func (s *Server) buildRLMRuntime(sessionID, agentID string) (*rlm.Runtime, func(
 	registry := tool.NewRegistry()
 	tool.ApplyToolMiddlewareConfig(registry, s.cfg)
 	registry.ConfigureContainers(s.cfg, s.projectRoot)
+	registry.SetWorkDir(s.projectRoot)
 
 	missionStore := mission.NewStore(s.store.DB())
 	requireApproval := strings.ToLower(s.cfg.Orchestrator.TrustLevel) != "autonomous"
@@ -967,10 +968,11 @@ func (s *Server) buildRLMRuntime(sessionID, agentID string) (*rlm.Runtime, func(
 		GraftClient:  graftClient,
 	})
 	if err != nil {
+		registry.Close()
 		return nil, nil, err
 	}
 
-	cleanup := func() {}
+	cleanup := func() { registry.Close() }
 	return runtime, cleanup, nil
 }
 
@@ -983,6 +985,11 @@ func (s *Server) buildOrchestratorContext(sessionID, agentID string) (*orchestra
 	registry := tool.NewRegistry()
 	tool.ApplyToolMiddlewareConfig(registry, s.cfg)
 	registry.ConfigureContainers(s.cfg, s.projectRoot)
+	registry.SetWorkDir(s.projectRoot)
+	if err := registry.StartCoordination(s.projectRoot, agentID, sessionID, "", nil, false); err != nil {
+		registry.Close()
+		return nil, nil, err
+	}
 
 	missionStore := mission.NewStore(s.store.DB())
 	requireApproval := strings.ToLower(s.cfg.Orchestrator.TrustLevel) != "autonomous"
@@ -1005,7 +1012,7 @@ func (s *Server) buildOrchestratorContext(sessionID, agentID string) (*orchestra
 
 	orch := orchestrator.NewOrchestrator(s.store, s.models, registry, s.cfg, workflow, planStore, nil, nil)
 
-	cleanup := func() {}
+	cleanup := func() { registry.Close() }
 	return orch, cleanup, nil
 }
 
@@ -1174,6 +1181,11 @@ func (s *Server) RequestToolExecution(req *acppb.ToolExecutionRequest, stream ac
 	registry := tool.NewRegistry()
 	tool.ApplyToolMiddlewareConfig(registry, s.cfg)
 	registry.ConfigureContainers(s.cfg, s.projectRoot)
+	registry.SetWorkDir(s.projectRoot)
+	defer registry.Close()
+	if err := registry.StartCoordination(s.projectRoot, agentID, sessionID, "", nil, false); err != nil {
+		return statusError(codes.Internal, acpSafeToolOutput("failed"))
+	}
 	missionStore := mission.NewStore(s.store.DB())
 	requireApproval := strings.ToLower(s.cfg.Orchestrator.TrustLevel) != "autonomous"
 	registry.EnableMissionControl(missionStore, req.AgentId, requireApproval, 15*time.Minute)
@@ -1207,6 +1219,13 @@ func (s *Server) RequestToolExecution(req *acppb.ToolExecutionRequest, stream ac
 	}
 	res, err := registry.ExecuteWithContext(stream.Context(), req.Tool, params)
 	if err != nil {
+		if sendErr := stream.Send(&acppb.ToolExecutionEvent{ExecutionId: req.Tool, Status: "failed", Output: acpSafeToolOutput("failed"), Timestamp: timestamppb.Now()}); sendErr != nil {
+			return sendErr
+		}
+		return statusError(codes.Internal, acpSafeToolOutput("failed"))
+	}
+
+	if res != nil && !res.Success {
 		if sendErr := stream.Send(&acppb.ToolExecutionEvent{ExecutionId: req.Tool, Status: "failed", Output: acpSafeToolOutput("failed"), Timestamp: timestamppb.Now()}); sendErr != nil {
 			return sendErr
 		}

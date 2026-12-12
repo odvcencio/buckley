@@ -479,6 +479,10 @@ func runPlanCommand(args []string) error {
 
 	// Create orchestrator
 	registry := tool.NewRegistry()
+	if err := registry.StartCoordination("", "", "", "", nil, false); err != nil {
+		return err
+	}
+	defer registry.Close()
 	registry.SetAllowAgentHarness(cfg.Permissions.AllowAgentHarness)
 	if cwd, err := os.Getwd(); err == nil {
 		registry.ConfigureContainers(cfg, cwd)
@@ -520,6 +524,10 @@ func runExecuteCommand(args []string) error {
 
 	// Create orchestrator
 	registry := tool.NewRegistry()
+	if err := registry.StartCoordination("", "", "", "", nil, false); err != nil {
+		return err
+	}
+	defer registry.Close()
 	registry.SetAllowAgentHarness(cfg.Permissions.AllowAgentHarness)
 	if err := registry.LoadDefaultPlugins(); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
@@ -598,6 +606,10 @@ func runExecuteTaskCommand(args []string) error {
 	defer store.Close()
 
 	registry := tool.NewRegistry()
+	if err := registry.StartCoordination("", "", "", "", nil, false); err != nil {
+		return err
+	}
+	defer registry.Close()
 	registry.SetAllowAgentHarness(cfg.Permissions.AllowAgentHarness)
 	if err := registry.LoadDefaultPlugins(); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load some plugins: %v\n", err)
@@ -893,6 +905,7 @@ func printHelp() {
 	fmt.Println("  agent subagents [--project|path] List runnable subagents and invocation examples")
 	fmt.Println("  agent run [--project|--dry-run|--no-tools] Invoke or preview a named subagent")
 	fmt.Println("  agent swarm --file PATH          Run a portable swarm request from a JSON file (or stdin)")
+	fmt.Println("  agent coord status [--json]      Show coordination status")
 	fmt.Println("  agent-server                     HTTP proxy for ACP editor workflows (inline propose/apply)")
 	fmt.Println("  lsp [--coordinator addr]         Start LSP server on stdio (editor integration)")
 	fmt.Println("  acp [--workdir dir] [--log file] Start ACP agent on stdio (Zed/JetBrains/Neovim)")

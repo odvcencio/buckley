@@ -519,6 +519,17 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		return t.mutationPreview(absPath, before, content, exists)
 	}
 
+	if t.editGuard != nil {
+		unlock, err := t.editGuard.LockEdit(absPath)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		defer func() { _ = unlock() }()
+		if err := t.editGuard.ValidateEdit(absPath, "", ""); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+	}
+
 	// Create parent directory if it doesn't exist
 	dir := filepath.Dir(absPath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
@@ -755,6 +766,41 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 
 	if err := t.checkPatchFileBudget(files, strip, env); err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
+	}
+
+	if t.editGuard != nil {
+		locker, ok := t.editGuard.(interface {
+			LockFiles([]string) (func() error, error)
+		})
+		if !ok {
+			return &Result{Success: false, Error: "edit guard does not support locking multiple files"}, nil
+		}
+		var lockPaths []string
+		seen := make(map[string]bool)
+		for _, file := range files {
+			for _, candidate := range []string{file.oldPath, file.newPath, file.indexPath} {
+				if candidate == "" || candidate == "/dev/null" {
+					continue
+				}
+				stripped, ok := patchPathAfterStrip(candidate, strip)
+				if !ok {
+					return &Result{Success: false, Error: "patch contains an unsafe file path"}, nil
+				}
+				resolved, err := resolvePath(t.workDir, filepath.FromSlash(stripped))
+				if err != nil {
+					return &Result{Success: false, Error: err.Error()}, nil
+				}
+				if !seen[resolved] {
+					seen[resolved] = true
+					lockPaths = append(lockPaths, resolved)
+				}
+			}
+		}
+		unlock, err := locker.LockFiles(lockPaths)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		defer func() { _ = unlock() }()
 	}
 
 	return runPatch(false), nil

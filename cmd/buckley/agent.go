@@ -20,6 +20,7 @@ import (
 	artifactv1 "m31labs.dev/buckley/pkg/artifact/v1"
 	"m31labs.dev/buckley/pkg/config"
 	projectcontext "m31labs.dev/buckley/pkg/context"
+	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/runtime"
 	"m31labs.dev/buckley/pkg/subagent"
 	"m31labs.dev/buckley/pkg/tool"
@@ -27,7 +28,7 @@ import (
 
 func runAgentCommand(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|swarm|run> [args...]")
+		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|swarm|coord|run> [args...]")
 	}
 	switch args[0] {
 	case "init":
@@ -46,9 +47,54 @@ func runAgentCommand(args []string) error {
 		return runAgentSwarm(args[1:])
 	case "run", "invoke":
 		return runAgentRun(args[1:])
+	case "coord":
+		return runAgentCoord(args[1:])
 	default:
-		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, swarm, or run)", args[0])
+		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, swarm, coord, or run)", args[0])
 	}
+}
+
+func runAgentCoord(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: buckley agent coord status [--path <dir>] [--json]")
+	}
+	switch args[0] {
+	case "status":
+		return runAgentCoordStatus(args[1:])
+	default:
+		return fmt.Errorf("unknown agent coord subcommand: %s (use status)", args[0])
+	}
+}
+
+func fetchAgentCoordStatus(path string) (*graft.Status, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		path = "."
+	}
+	return graft.WorkspaceStatus(path)
+}
+
+func runAgentCoordStatus(args []string) error {
+	fs := flag.NewFlagSet("agent coord status", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	pathFlag := fs.String("path", ".", "project root to inspect")
+	_ = fs.Bool("json", false, "print machine-readable JSON (default)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("usage: buckley agent coord status [--path <dir>] [--json]")
+	}
+	status, err := fetchAgentCoordStatus(*pathFlag)
+	if err != nil {
+		return err
+	}
+	out, err := json.MarshalIndent(status, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal coord status: %w", err)
+	}
+	fmt.Println(string(out))
+	return nil
 }
 
 type agentInitResult struct {
@@ -1237,6 +1283,7 @@ func acpLoopLimitsFromChildContract(contract subagent.ChildContract) (acpLoopLim
 		SourceScope:       agentcoord.CloneSourceScope(contract.SourceScope),
 		GraftAgentID:      strings.TrimSpace(contract.GraftAgentID),
 		GraftResources:    append([]string(nil), contract.GraftResources...),
+		AutoGraft:         contract.SchemaVersion == subagent.ChildContractAutoVersion,
 	}, nil
 }
 

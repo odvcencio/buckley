@@ -21,6 +21,7 @@ type Message struct {
 }
 
 // Peer is an opted-in Buckley worker in the same parent session group.
+// Resources are entity-qualified (file::entityKey) when the claim is entity-specific.
 type Peer struct {
 	ID        string   `json:"id"`
 	Name      string   `json:"name"`
@@ -98,6 +99,8 @@ func (w *Worker) Send(to, message string) error {
 }
 
 // Peers lists opted-in Buckley workers in the same group, excluding self.
+// Peer Resources preserve entity precision: entity claims report
+// file::entityKey, while whole-file claims report just the file.
 func (w *Worker) Peers() ([]Peer, error) {
 	if err := w.validate(); err != nil {
 		return nil, err
@@ -124,7 +127,11 @@ func (w *Worker) Peers() ([]Peer, error) {
 		resourceSet := map[string]bool{}
 		for _, cl := range claims {
 			if cl.Agent == a.ID && cl.File != "" && cl.EntityKey != "" {
-				resourceSet[cl.File+"::"+cl.EntityKey] = true
+				rel := cl.File
+				if cl.EntityKey != "file:"+cl.File {
+					rel += "::" + cl.EntityKey
+				}
+				resourceSet[rel] = true
 			}
 		}
 		resources := make([]string, 0, len(resourceSet))
@@ -136,6 +143,14 @@ func (w *Worker) Peers() ([]Peer, error) {
 	}
 	sort.Slice(peers, func(i, j int) bool { return peers[i].RunID < peers[j].RunID })
 	return peers, nil
+}
+
+// Status returns workspace-wide agents and claims, including other parent groups.
+func (w *Worker) Status() (*Status, error) {
+	if w == nil {
+		return nil, fmt.Errorf("graft worker: not configured")
+	}
+	return WorkspaceStatus(w.root)
 }
 
 // Inbox returns the latest messages addressed to this worker. It is non-destructive.

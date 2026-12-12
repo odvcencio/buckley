@@ -224,6 +224,13 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.Tools == nil {
+		runner.tools.SetWorkDir(cfg.Session.ProjectPath)
+		if err := runner.tools.StartCoordination(cfg.Session.ProjectPath, cfg.Session.ID, cfg.Session.ID, "", nil, false); err != nil {
+			runner.disposeBeforeStart()
+			return nil, err
+		}
+	}
 	if err := runner.activate(); err != nil {
 		runner.disposeBeforeStart()
 		return nil, err

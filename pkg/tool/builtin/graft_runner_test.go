@@ -69,11 +69,6 @@ func TestBuckleySubagentRunnerGraft_FailureReleasesWorkerAndValidatesBeforeProce
 
 	unguarded := base
 	unguarded.AllowedTools = []string{"edit_file"}
-	if _, err := runner.RunCaptured(context.Background(), unguarded, nil); err == nil {
-		t.Fatal("unguarded edit_file with workspace claim: expected error")
-	} else if !strings.Contains(err.Error(), "graft_coord") {
-		t.Fatalf("unguarded edit_file: unexpected error: %v", err)
-	}
 	if _, err := os.Stat(invokedPath); !os.IsNotExist(err) {
 		t.Fatalf("child process must not start for rejected requests, stat err=%v", err)
 	}
@@ -107,6 +102,37 @@ func TestBuckleySubagentRunnerGraft_FailureReleasesWorkerAndValidatesBeforeProce
 	}
 	if contract.GraftAgentID == "" {
 		t.Fatal("GraftAgentID is empty")
+	}
+
+	out, err = runner.RunCaptured(context.Background(), unguarded, nil)
+	if out.SpoolPath != "" {
+		t.Cleanup(func() { _ = os.Remove(out.SpoolPath) })
+	}
+	if err == nil {
+		t.Fatal("unguarded: expected child failure")
+	}
+	if out.Answer == nil || *out.Answer != "short answer\n" {
+		t.Fatalf("unguarded: expected captured answer, got %+v (err=%v)", out, err)
+	}
+	encoded, readErr = os.ReadFile(contractPath)
+	if readErr != nil {
+		t.Fatalf("unguarded: read captured contract: %v", readErr)
+	}
+	contract, ok, decodeErr = subagent.DecodeChildContract(string(encoded))
+	if decodeErr != nil {
+		t.Fatalf("unguarded: DecodeChildContract: %v", decodeErr)
+	}
+	if !ok {
+		t.Fatal("unguarded: DecodeChildContract: not a child contract")
+	}
+	if contract.SchemaVersion != subagent.ChildContractAutoVersion {
+		t.Fatalf("unguarded: schema = %q, want %q", contract.SchemaVersion, subagent.ChildContractAutoVersion)
+	}
+	if contract.GraftAgentID == "" {
+		t.Fatal("unguarded: GraftAgentID is empty")
+	}
+	if len(contract.AllowedTools) != 1 || contract.AllowedTools[0] != "edit_file" {
+		t.Fatalf("unguarded: AllowedTools = %v, want only [edit_file]", contract.AllowedTools)
 	}
 
 	worker, err := graft.BeginWorker(root, "r2", "sess", []string{resource})

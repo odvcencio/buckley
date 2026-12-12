@@ -152,7 +152,9 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("usage: buckley agent swarm --entities PATH")
 			fmt.Println("Example: buckley agent swarm --entities pkg/example/example.go")
 			fmt.Println("Reads one JSON swarm request from PATH, or stdin when PATH is - or omitted.")
-			fmt.Println("For graft-guarded writes, explicitly allow graft_coord (with read_file/edit_file) and claim graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0 in resources; a graft repository must exist in the workspace. Explicitly allow run_verification (with edit_file) for verification after edits; otherwise the run reports incomplete.")
+			fmt.Println("Edits lock the changed declarations automatically. Other changes lock the file.")
+			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks.")
+			fmt.Println("Inspect running workers and locks with buckley agent coord status --json.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")

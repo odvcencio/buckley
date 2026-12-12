@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/odvcencio/graft/pkg/coord"
-	"github.com/odvcencio/graft/pkg/repo"
 )
 
 // Worker is a Graft coordination participant for one Buckley run.
@@ -29,17 +28,9 @@ type Worker struct {
 }
 
 func openWorkerCoordinator(root string) (*coord.Coordinator, string, error) {
-	absRoot, err := filepath.Abs(root)
+	r, absRoot, err := coordinationRepo(root, true)
 	if err != nil {
-		return nil, "", fmt.Errorf("resolving graft workspace root: %w", err)
-	}
-	absRoot = filepath.Clean(absRoot)
-	r, err := repo.Open(absRoot)
-	if err != nil {
-		return nil, "", fmt.Errorf("opening graft workspace %q: %w", absRoot, err)
-	}
-	if absRoot != filepath.Clean(r.RootDir) {
-		return nil, "", fmt.Errorf("graft workspace root mismatch: got %q, want %q", absRoot, filepath.Clean(r.RootDir))
+		return nil, "", err
 	}
 	cfg := coord.DefaultConfig
 	cfg.ConflictMode = "hard_block"
@@ -70,6 +61,13 @@ func BeginWorker(root, runID, group string, resources []string) (*Worker, error)
 		return nil, fmt.Errorf("parsing graft targets: %w", err)
 	}
 	w := &Worker{c: c, root: absRoot, runID: runID, group: group, targets: targets, owns: true}
+	if len(targets) > 0 {
+		lock, err := c.Repo.AcquireRepositoryLock("buckley claims")
+		if err != nil {
+			return nil, fmt.Errorf("acquiring repository lock: %w", err)
+		}
+		defer lock.Release()
+	}
 	if err := w.checkTargets(); err != nil {
 		return nil, fmt.Errorf("checking graft targets: %w", err)
 	}
@@ -88,16 +86,9 @@ func BeginWorker(root, runID, group string, resources []string) (*Worker, error)
 		}
 		return nil, cause
 	}
-	seen := make(map[string]string, len(targets))
 	for _, file := range slices.Sorted(maps.Keys(targets)) {
-		for _, key := range slices.Sorted(maps.Keys(targets[file])) {
-			if prev, ok := seen[key]; ok {
-				return rollback(fmt.Errorf("duplicate graft entity key %q in %q and %q", key, prev, file))
-			}
-			seen[key] = file
-			if err := c.AcquireClaim(agentID, coord.ClaimRequest{EntityKey: key, File: file, Mode: coord.ClaimEditing}); err != nil {
-				return rollback(fmt.Errorf("acquiring graft claim for %q in %q: %w", key, file, err))
-			}
+		if err := w.claimLocked(file, slices.Sorted(maps.Keys(targets[file]))); err != nil {
+			return rollback(fmt.Errorf("acquiring graft claims for %q: %w", file, err))
 		}
 	}
 	w.startHeartbeat(agentID)

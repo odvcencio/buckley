@@ -90,6 +90,10 @@ func (e *experimentExecutor) Execute(ctx context.Context, task *parallel.AgentTa
 	}
 
 	registry := e.buildRegistry(task, wtPath)
+	if err := registry.StartCoordination(wtPath, task.ID, task.ID, "", nil, false); err != nil {
+		return result, err
+	}
+	defer registry.Close()
 	conversation, err := e.runConversation(runCtx, modelID, registry, task.Prompt, task.Context["system_prompt"], task.Context["temperature"], task.Context["max_tokens"])
 	result.Duration = time.Since(start)
 	result.Output = conversation.output

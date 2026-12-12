@@ -9,6 +9,7 @@ import (
 )
 
 type workDirAware struct {
+	editGuard        EditGuard
 	previewMutation  bool
 	workDir          string
 	readRoots        []string
@@ -17,6 +18,13 @@ type workDirAware struct {
 	maxFileSizeBytes int64
 	maxOutputBytes   int
 	maxExecTime      time.Duration
+}
+
+func (w *workDirAware) SetEditGuard(g EditGuard) {
+	if w == nil {
+		return
+	}
+	w.editGuard = g
 }
 
 func (w *workDirAware) SetWorkDir(dir string) {

@@ -26,6 +26,11 @@ const (
 // reject it, so a graft contract cannot silently run without graft support.
 const ChildContractGraftVersion = "buckley.subagent-contract/v3"
 
+// ChildContractAutoVersion is used for automatic graft registration: the
+// child registers graft resources dynamically, so no explicit graft_coord
+// tool grant is required and normal source scope and tools are preserved.
+const ChildContractAutoVersion = "buckley.subagent-contract/v4"
+
 // ChildContract is the subset of a resolved Request that a Buckley child
 // needs before it builds its own model and tool runtime. ToolsConstrained
 // preserves the important nil-versus-empty distinction: an empty allowlist
@@ -194,18 +199,25 @@ func validateChildContract(contract ChildContract) error {
 		if !hasGraftCoord {
 			return fmt.Errorf("subagent child contract v3 requires explicit graft_coord tool")
 		}
-		hasEdit := false
 		for _, t := range contract.AllowedTools {
 			switch strings.TrimSpace(t) {
-			case "graft_coord", "read_file", "run_verification":
-			case "edit_file":
-				hasEdit = true
+			case "graft_coord", "read_file", "run_verification", "edit_file":
 			default:
 				return fmt.Errorf("subagent child contract v3 allows only graft_coord, read_file, edit_file, and run_verification tools, got %q", t)
 			}
 		}
-		if hasEdit && len(contract.GraftResources) == 0 {
-			return fmt.Errorf("subagent child contract v3 edit_file requires at least one graft_resources entry")
+	case ChildContractAutoVersion:
+		if graftAgentID == "" {
+			return fmt.Errorf("subagent child contract v4 requires graft_agent_id")
+		}
+		if strings.TrimSpace(contract.RunID) == "" {
+			return fmt.Errorf("subagent child contract v4 requires run_id")
+		}
+		if strings.TrimSpace(contract.ParentSessionID) == "" {
+			return fmt.Errorf("subagent child contract v4 requires parent_session_id")
+		}
+		if hasGraftCoord {
+			return fmt.Errorf("subagent child contract v4 must not use explicit graft_coord tool; use v3 for explicit graft_coord")
 		}
 	default:
 		return fmt.Errorf("unsupported subagent child contract version %q", contract.SchemaVersion)

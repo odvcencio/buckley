@@ -30,9 +30,6 @@ func configureGraftWorker(registry *tool.Registry, cwd string, limits acpLoopLim
 	}
 	registry.Register(&builtin.GraftCoordTool{Worker: w})
 	if slices.Contains(allowed, "edit_file") {
-		if len(limits.GraftResources) == 0 {
-			return fmt.Errorf("graft worker: edit_file requires owned resources")
-		}
 		candidate, ok := registry.Get("edit_file")
 		if !ok {
 			return fmt.Errorf("graft worker: edit_file is not registered")
