@@ -90,7 +90,39 @@ func preparePeerWrites(ctx context.Context, params map[string]any, head string) 
 	if _, err := readGitOutput(root, args...); err != nil {
 		return nil, fmt.Errorf("peer write targets must be tracked: %w", err)
 	}
+	cmd, cleanup, err := peerDiffCommand(ctx, head, paths, true)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("peer writes require clean tracked working tree: %w", err)
+	}
 	return paths, nil
+}
+
+func peerDiffCommand(ctx context.Context, head string, paths []string, quiet bool) (*exec.Cmd, func(), error) {
+	// Use a fresh index from HEAD so stale stat cache or assume-unchanged bits in the shared index cannot hide writes.
+	tempDir, err := os.MkdirTemp("", "buckley-peer-patch-*")
+	if err != nil {
+		return nil, nil, fmt.Errorf("peer patch: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tempDir) }
+	env := append(os.Environ(), "GIT_INDEX_FILE="+filepath.Join(tempDir, "index"))
+	readTree := exec.CommandContext(ctx, "git", "read-tree", head)
+	readTree.Env = env
+	if err := readTree.Run(); err != nil {
+		cleanup()
+		return nil, nil, fmt.Errorf("peer patch: %w", err)
+	}
+	diffFlag := "--binary"
+	if quiet {
+		diffFlag = "--quiet"
+	}
+	args := append([]string{"--literal-pathspecs", "diff", diffFlag, "--no-ext-diff", "--no-textconv", head, "--"}, paths...)
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Env = env
+	return cmd, cleanup, nil
 }
 
 func attachPeerPatch(result *builtin.Result, head string, paths []string) {
@@ -107,8 +139,12 @@ func attachPeerPatch(result *builtin.Result, head string, paths []string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	args := append([]string{"--literal-pathspecs", "diff", "--binary", "--no-ext-diff", "--no-textconv", head, "--"}, paths...)
-	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd, cleanup, err := peerDiffCommand(ctx, head, paths, false)
+	if err != nil {
+		fail(err.Error())
+		return
+	}
+	defer cleanup()
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

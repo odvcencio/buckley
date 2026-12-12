@@ -148,3 +148,49 @@ func TestAttachPeerPatch_OnlyDeclaredFileAndApplies(t *testing.T) {
 	}
 	runGitText(t, root, "apply", "--check", patchPath)
 }
+
+func TestAttachPeerPatch_IgnoresCachedStat(t *testing.T) {
+	root, head := peerPatchFixture(t)
+	runGitText(t, root, "update-index", "--assume-unchanged", "--", "file.txt")
+	if err := os.WriteFile(filepath.Join(root, "file.txt"), []byte("two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if diff := runGitText(t, root, "diff", "HEAD", "--", "file.txt"); diff != "" {
+		t.Fatalf("normal git diff HEAD unexpectedly non-empty (cached stat not reproduced): %q", diff)
+	}
+	if _, err := preparePeerWrites(t.Context(), peerPatchParams("file.txt"), head); err == nil {
+		t.Fatal("preparePeerWrites accepted hidden dirty file")
+	}
+	indexPath := filepath.Join(root, ".git", "index")
+	indexBefore, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outsideBefore, err := os.ReadFile(filepath.Join(root, "outside.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := &builtin.Result{Data: map[string]any{}}
+	attachPeerPatch(result, head, []string{"file.txt"})
+	patch, ok := result.Data["patch"].(string)
+	if !ok || !strings.Contains(patch, "+two") {
+		t.Fatalf("patch missing +two despite cached stat: %q", result.Data["patch"])
+	}
+	if strings.Contains(patch, "outside.txt") {
+		t.Fatalf("patch includes undeclared file change: %q", patch)
+	}
+	indexAfter, err := os.ReadFile(indexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(indexBefore) != string(indexAfter) {
+		t.Fatal("attachPeerPatch altered the real .git/index")
+	}
+	outsideAfter, err := os.ReadFile(filepath.Join(root, "outside.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(outsideBefore) != string(outsideAfter) {
+		t.Fatal("attachPeerPatch altered an unrelated file")
+	}
+}
