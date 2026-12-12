@@ -12,6 +12,8 @@ It combines resumable sessions, Arbiter-governed model and tool selection, Claud
 
 Agents working with Buckley should use the [using-buckley](https://github.com/odvcencio/m31labs-skills/blob/main/skills/using-buckley/SKILL.md) skill.
 
+See [context selection and token budgets](docs/context-economy.md) for small-model examples, paired experiments and guidance on distributing swarms.
+
 ## Why Buckley
 
 - One shared runtime powers TUI chat, `buckley -p`, headless sessions, ACP editor flows, and browser control.
@@ -36,7 +38,7 @@ Agents working with Buckley should use the [using-buckley](https://github.com/od
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.10.0
+go install m31labs.dev/buckley/cmd/buckley@v0.11.7
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```

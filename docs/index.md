@@ -1,54 +1,20 @@
----
-layout: home
+# Buckley
 
-hero:
-  name: Buckley
-  text: Tool-first AI agent harness for serious repository work
-  tagline: Durable sessions, governed tools, capable subagents, and one shared runtime across terminal, browser, ACP, and LSP.
-  image:
-    src: /logo.jpg
-    alt: Buckley tool-first AI agent harness
-  actions:
-    - theme: brand
-      text: Get Started
-      link: /CLI
-    - theme: alt
-      text: View on GitHub
-      link: https://github.com/odvcencio/buckley
+Buckley runs coding agents in the terminal, browser and editor. Resume a saved session, choose a model for each task and control which tools can change your repository.
 
-features:
-  - icon: 💾
-    title: Sessions That Survive
-    details: Crash? Power outage? Your work is still there. SQLite persistence means you pick up where you left off.
-  - icon: 🎚️
-    title: Tiered Autonomy
-    details: Four trust levels from "ask everything" to "full auto". Smart command classification knows what's safe. Trusted paths per project.
-  - icon: 📱
-    title: Walk Away, Get Pinged
-    details: Telegram and Slack notifications when Buckley needs you. Respond from your phone. Come back when it matters.
-  - icon: 🔄
-    title: Loop Detection
-    details: AI gets stuck retrying the same thing? Buckley detects it and stops. Tokens aren't free.
-  - icon: 🎯
-    title: Multi-Model Experiments
-    details: Run the same task across different models. See who's actually good, not who has the best marketing.
-  - icon: 🔓
-    title: No Vendor Lock-in
-    details: OpenRouter, OpenAI, Anthropic, Google, or local Ollama. Your choice, always.
-  - icon: ✨
-    title: Code-Aware Terminal Chat
-    details: Tree-sitter highlights supported fenced code blocks. Multiline input and code copying keep technical conversations fluid.
----
+[Explore the context lab](./context-lab.html) to compare three ways to fit source code into a small prompt, or look up a command in the [CLI reference](./CLI.md).
 
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.7.0
+go install m31labs.dev/buckley/cmd/buckley@v0.11.7
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```
 
 ## Core Concepts
+
+Use the [context and token budget guide](./context-economy.md) to pack source for small models, run swarms and compare answers.
 
 ### Five Ways to Use It
 

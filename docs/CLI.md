@@ -1390,7 +1390,7 @@ buckley git-webhook --bind 127.0.0.1:8085
 buckley git-webhook --bind 0.0.0.0:8085 --secret <webhook-secret>
 ```
 
-See the [`git_events` configuration](./CONFIGURATION.md#git_events) for the
+See the [`git_events` configuration](./CONFIGURATION.md#git-events) for the
 listener and release-command settings.
 
 ### agent-server
@@ -1425,6 +1425,10 @@ buckley agent info [--project|path]
 buckley agent subagents [--project|path]
 buckley agent run [--project|--dry-run|--no-tools] [--effort <level>] <subagent>
 ```
+
+#### `agent context`
+
+Available since v0.11.7. Run `buckley agent context --query TEXT [--bytes N]` with UTF-8 source on stdin. Input is limited to 1 MiB and the required query to 4,096 bytes. The output limit is 64 to 65,536 bytes and defaults to 1,650. Empty text, NUL bytes and invalid UTF-8 are rejected. A shortened result starts with `[excerpt]` and uses input-relative line numbers. See [context selection and budgets](./context-economy.md) for a reproducible comparison.
 
 #### `agent swarm`
 
@@ -1492,6 +1496,65 @@ Stdout over 256 KiB in the preview counts the worker as
 incomplete. Failure exits nonzero with a diagnostic on
 stderr. Runs stay durable in Buckley stores under a unique
 parent session.
+
+#### `agent swarm` over `--tailnet`
+
+Available since v0.11.7.
+
+Repeat `--tailnet` once per peer. The caller distributes workers over the listed peers.
+
+```bash
+cat <<'JSON' | buckley agent swarm --tailnet alice@peer-one:/path/to/checkout --tailnet bob@peer-two:/path/to/checkout --file -
+{
+  "model": "openrouter/meta/muse-ember-1.1:free",
+  "workers": [
+    {"initial_task": "Read go.mod and identify the required Go version.", "allowed_tools": ["read_file"]},
+    {"initial_task": "Run go test ./pkg/version and report its status.", "allowed_tools": ["run_verification"]}
+  ],
+  "max_concurrency": 2,
+  "timeout_seconds": 300
+}
+JSON
+```
+
+- Use explicitly trusted checkouts at the same Git commit with no tracked changes on the caller and every peer. Files that are untracked or ignored stay local to each host and are not synced.
+- Install Tailscale and verify the SSH host key for each peer’s Tailscale IPv4 address. Buckley uses noninteractive SSH with strict host key checking and ignores SSH configuration files.
+- Put a native Buckley binary on PATH on each peer with its native config and working model access.
+- Buckley assigns workers round robin and sends one batch to each peer, splitting the global concurrency limit across peers. The peer count must not exceed the worker count or `max_concurrency`.
+- There is no local fallback and no automatic retry. After a disconnect check the peer directly to confirm whether remote work finished before any manual retry.
+- Without `--tailnet-write`, set `allowed_tools` to an empty list or to only `read_file` and `run_verification`, or use economy mode.
+- With `--tailnet-write`, remote editing is limited as described under Remote edits below. Verification can execute repository code on the peer.
+- JSON output keeps a `peer` field on worker results and preserves partial results from peers that completed.
+
+##### Remote edits
+
+Use `--tailnet-write` to allow `edit_file` on the peer. The following example assumes a Buckley checkout on both machines.
+
+```bash
+cat <<'JSON' | buckley agent swarm --tailnet-write --tailnet alice@peer-one:/path/to/checkout --file - > result.json
+{
+  "model": "openrouter/meta/muse-ember-1.1:free",
+  "workers": [
+    {"initial_task": "Add a link to docs/CLI.md under Agent Skill in README.md if missing, then run go test ./pkg/version.", "allowed_tools": ["read_file", "edit_file", "run_verification"], "resources": ["README.md"]}
+  ],
+  "max_concurrency": 1,
+  "timeout_seconds": 300
+}
+JSON
+```
+
+- Edited paths must be existing tracked regular files without symlinks. Buckley uses Graft on the peer. Assign each file exclusively to one worker across all peers. Graft locks are peer-local and do not span hosts. There is no shell access.
+- Grant `run_verification` for a successful check after the last edit. Without one, Buckley reports the task as incomplete. Verification runs repository code, so use a checkout you trust.
+- Edits remain on the peer checkout and are not applied automatically. Even failed workers may return `data.patches` keyed by peer, capped at 4 MiB of UTF-8 per patch. If the patch exceeds the cap or cannot be encoded, recover it from the peer.
+- After a disconnect, inspect the peer directly. Commit or clean its changes there before reusing that checkout.
+
+Review the returned diff and check that it applies on the caller. Use the exact peer name supplied to `--tailnet`. The `-j` option preserves the final newline without adding one.
+
+```bash
+jq -je '.data.patches["alice@peer-one:/path/to/checkout"]' result.json > peer.patch
+git apply --stat peer.patch
+git apply --check peer.patch
+```
 
 ### acp
 
