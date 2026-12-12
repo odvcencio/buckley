@@ -2,8 +2,10 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/tool"
@@ -97,4 +99,43 @@ func formatDroppedTools(dropped []string) string {
 		return ""
 	}
 	return "dropped from --tools: " + strings.Join(dropped, "; ")
+}
+
+// shellPreflightError fails fast when shell was explicitly requested but the
+// one-shot decision dropped it, before any model request is made. Trust
+// guidance is tailored: only an unknown project is told how to allow it,
+// while an operator-restricted project is not offered a local override.
+func shellPreflightError(shell oneShotShellDecision, flag bool, tools []string, intent agentloop.TaskIntent, root string, trust projectTrustStatus) error {
+	if shell.Allow || intent != agentloop.MutationIntent {
+		return nil
+	}
+	if !flag && !slices.Contains(tools, "run_shell") {
+		return nil
+	}
+	reason := strings.TrimSpace(shell.DropReason)
+	if trust != projectTrustTrusted {
+		reason = fmt.Sprintf("needs shell_exec; project is not trusted (trust: %s)", trust)
+	}
+	if reason == "" {
+		reason = "run_shell was requested but is not available"
+	}
+	msg := fmt.Sprintf("shell requested but unavailable; stopped before model request: %s", reason)
+	switch trust {
+	case projectTrustUnknown:
+		if abs, ok := shellPreflightAbsRoot(root); ok {
+			quoted := "'" + strings.ReplaceAll(abs, "'", "'\\''") + "'"
+			msg += fmt.Sprintf("; to trust this project, run: buckley trust allow %s", quoted)
+		}
+	case projectTrustRestricted:
+		msg += fmt.Sprintf("; this project is operator restricted (root: %q) and shell cannot be enabled from this project", root)
+	}
+	msg += "; diagnose with: buckley trust status --worktrees"
+	return fmt.Errorf("%s", msg)
+}
+
+func shellPreflightAbsRoot(root string) (string, bool) {
+	if root == "" || !filepath.IsAbs(root) || strings.ContainsFunc(root, unicode.IsControl) {
+		return "", false
+	}
+	return filepath.Clean(root), true
 }

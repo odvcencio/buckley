@@ -1204,12 +1204,13 @@ func runAgentRun(args []string) error {
 	limits.TaskIntent = opts.taskIntent
 	limits = applyAgentRunExplicitLimits(limits, opts)
 	if opts.allowShell {
-		status, _, _, err := projectTrustStatusForPath(cwd)
+		status, trustRoot, _, err := projectTrustStatusForPath(cwd)
 		if err != nil {
 			return err
 		}
 		if status != projectTrustTrusted {
-			return fmt.Errorf("--allow-shell requires a trusted workspace")
+			shell := decideOneShotShell(oneShotShellRequest{Flag: true, Intent: agentloop.MutationIntent, Trust: status})
+			return shellPreflightError(shell, true, nil, agentloop.MutationIntent, trustRoot, status)
 		}
 	}
 	if outputSchema == "" && subProfile != nil && subProfile.Spec != nil {

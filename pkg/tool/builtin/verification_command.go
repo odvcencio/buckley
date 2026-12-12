@@ -45,6 +45,7 @@ var verificationCommandExecFlags = []string{
 func VerificationCommandHelp() string {
 	return "Accepted commands start with " + strings.Join(verificationShellCommandPrefixes, ", ") +
 		". GOWORK=off, CGO_ENABLED=0 or 1, env, and nice -n N (0 to 19) may come first. " +
+		"GOOS=js or GOOS=wasip1 may be used only for go commands and must be paired with GOARCH=wasm, in either order. " +
 		"Give one command in plain words: no quotes, $, ;, &, |, <, >, backslash, absolute paths, or .. paths."
 }
 
@@ -78,7 +79,22 @@ func isVerificationCommandByte(b byte) bool {
 // isVerificationEnvAssignment reports whether field is one of the few
 // environment assignments a verification command may start with.
 func isVerificationEnvAssignment(field string) bool {
-	return field == "GOWORK=off" || field == "CGO_ENABLED=0" || field == "CGO_ENABLED=1"
+	return field == "GOWORK=off" || field == "CGO_ENABLED=0" || field == "CGO_ENABLED=1" ||
+		field == "GOOS=js" || field == "GOOS=wasip1" || field == "GOARCH=wasm"
+}
+
+// verificationTargetAssignments counts GOOS/GOARCH assignments in the prefix
+// already stripped by stripVerificationWrappers.
+func verificationTargetAssignments(prefix []string) (goos, goarch int) {
+	for _, field := range prefix {
+		switch {
+		case strings.HasPrefix(field, "GOOS="):
+			goos++
+		case strings.HasPrefix(field, "GOARCH="):
+			goarch++
+		}
+	}
+	return goos, goarch
 }
 
 // isNiceLevel reports whether field is a nice level that only lowers priority.
@@ -126,7 +142,8 @@ func IsVerificationCommand(command string) bool {
 // plain sentence that names the first rule the command breaks, so a caller can
 // tell the model what to change instead of only that the call failed.
 func VerificationCommandRejection(command string) string {
-	fields := stripVerificationWrappers(strings.Fields(strings.TrimSpace(command)))
+	originalFields := strings.Fields(strings.TrimSpace(command))
+	fields := stripVerificationWrappers(originalFields)
 	if len(fields) == 0 {
 		return "the command is empty"
 	}
@@ -143,6 +160,14 @@ func VerificationCommandRejection(command string) string {
 	}
 	if !knownPrefix {
 		return unacceptedVerificationCommand(fields)
+	}
+	if goos, goarch := verificationTargetAssignments(originalFields[:len(originalFields)-len(fields)]); goos > 0 || goarch > 0 {
+		if goos != 1 || goarch != 1 {
+			return "GOOS=js or GOOS=wasip1 must be paired with exactly one GOARCH=wasm, and neither may be repeated"
+		}
+		if len(fields) == 0 || fields[0] != "go" {
+			return "GOOS and GOARCH may be used only for go commands"
+		}
 	}
 	// Only spaces are accepted below; inspect the original bytes before normalizing.
 	for i := 0; i < len(command); i++ {
@@ -203,7 +228,7 @@ func VerificationCommandRejection(command string) string {
 func unacceptedVerificationCommand(fields []string) string {
 	head := fields[0]
 	if name, _, hasValue := strings.Cut(head, "="); hasValue {
-		return fmt.Sprintf("%s=... is not accepted here; only GOWORK=off and CGO_ENABLED=0 or 1 are allowed, first or after env, for example GOWORK=off nice -n 10 go test ./...", name)
+		return fmt.Sprintf("%s=... is not accepted here; only GOWORK=off and CGO_ENABLED=0 or 1 are allowed, first or after env, for example GOWORK=off nice -n 10 go test ./...; GOOS=js or GOOS=wasip1 must be paired with GOARCH=wasm for go commands", name)
 	}
 	switch head {
 	case "make":

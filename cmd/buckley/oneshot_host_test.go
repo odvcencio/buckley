@@ -178,13 +178,17 @@ func TestOneShotMutation_FortyHostToolCalls(t *testing.T) {
 			oldQuiet := quietMode
 			quietMode = true
 			t.Cleanup(func() { quietMode = oldQuiet })
+			allowedTools := []string{"read_file", "edit_file", "run_shell", "run_tests"}
+			if mode == "safe" {
+				allowedTools = []string{"read_file", "edit_file", "run_tests"}
+			}
 			var stdout string
 			code := -1
 			stderr := captureStderr(t, func() {
 				stdout = captureStdout(t, func() {
 					code = executeOneShot("Read instructions, check network, edit target.txt, then verify.", cfg, mgr, nil, nil, oneShotOptions{
 						ModelOverride: "openai_compatible/host-test",
-						AllowedTools:  []string{"read_file", "edit_file", "run_shell", "run_tests"},
+						AllowedTools:  allowedTools,
 						Limits:        acpLoopLimits{TaskIntent: agentloop.MutationIntent},
 					})
 				})

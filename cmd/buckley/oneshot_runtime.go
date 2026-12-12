@@ -266,7 +266,9 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		}
 		if !denied {
 			registerOneShotVerification(registry)
-			registry.Remove("run_shell")
+			if !opts.AllowShell && !slices.Contains(opts.AllowedTools, "run_shell") {
+				registry.Remove("run_shell")
+			}
 		}
 	}
 	if limits.allowHostTools {
@@ -431,7 +433,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		}
 	}
 	callerTools := resolveOneShotToolFilter(opts.AgentProfile, registry, opts.AllowedTools)
-	trust, _, _, trustErr := projectTrustStatusForPath(cwd)
+	trust, trustRoot, _, trustErr := projectTrustStatusForPath(cwd)
 	if trustErr != nil {
 		trust = projectTrustUnknown
 	}
@@ -442,6 +444,14 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	if shell.Allow && (limits.ChildContract || opts.AgentProfile != nil) && callerTools != nil && !slices.Contains(callerTools, "run_shell") {
 		shell.Allow = false
 		shell.DropReason = "run_shell is outside the agent's allowed tools"
+	}
+	if trustErr != nil && limits.TaskIntent == agentloop.MutationIntent && (opts.AllowShell || slices.Contains(opts.AllowedTools, "run_shell")) {
+		fmt.Fprintf(os.Stderr, "Error: shell requested but unavailable; stopped before model request: %v; diagnose with: buckley trust status --worktrees\n", trustErr)
+		return 2
+	}
+	if err := shellPreflightError(shell, opts.AllowShell, opts.AllowedTools, limits.TaskIntent, trustRoot, trust); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 2
 	}
 	limits.allowShell = shell.Allow && !limits.allowHostTools
 	toolFilter := callerTools

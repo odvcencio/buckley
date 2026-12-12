@@ -122,12 +122,13 @@ Output tokens include any provider reasoning allowance.
 
 One-shot runs have no approver, so by default they are not offered `run_shell` or other
 destructive tools. A trusted project can opt in to shell for a mutation run by naming
-`run_shell` in `--tools`, passing `--allow-shell`, or setting `oneshot.allow_shell: true`.
-Shell is granted only with `--task-intent mutation` in a project marked trusted
-(`buckley trust allow`); the sandbox, the approval rules and `approval.denied_tools`
-still apply to every command. A request that cannot be granted does not stop the run: the
-trace header prints `dropped from --tools: run_shell (...)` with the reason and, for an
-untrusted project, how to enable it.
+`run_shell` in `--tools`, passing `--allow-shell`, or setting `oneshot.allow_shell` to
+true in config. Shell is granted only with `--task-intent mutation` in a project marked
+trusted. The sandbox and approval rules and `approval.denied_tools` still apply to every
+command. When `run_shell` is explicitly requested through `--tools` or `--allow-shell`
+for a mutation run and shell is unavailable, the command exits before any model call and
+prints the reason. If only the configuration requests shell access or the run is
+read-only, Buckley can continue without a shell.
 
 For `buckley agent run --allow-shell`, include `run_shell` in the agent's tool
 allowlist. The same trust, intent, sandbox, and approval checks apply.
@@ -1580,14 +1581,21 @@ buckley skills show <name>
 
 ### trust
 
-Inspect or update project trust decisions for the current repository.
+Inspect or update project trust decisions for the current repository. Worktree trust is
+per checkout so linked worktrees do not inherit trust from the main checkout. The status
+form below is read only and reports trust for each worktree without changing any
+decision. Review each checkout before granting access.
 
 ```bash
 buckley trust status
-buckley trust allow
+buckley trust status --worktrees [path]
+buckley trust allow <path>
 buckley trust deny
 buckley trust reset
 ```
+
+`run_verification` accepts `GOOS=js` or `GOOS=wasip1` paired with `GOARCH=wasm` for Go
+only. The `-exec` flag and the `-o` flag remain excluded.
 
 ### db
 

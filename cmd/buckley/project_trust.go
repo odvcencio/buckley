@@ -413,6 +413,10 @@ current directory.
   deny     Restrict the project: approval=safe and trust_level=conservative
   reset    Clear the decision, so Buckley asks again
 
+status --worktrees additionally lists each non-bare registered git worktree
+for the project (read-only) with its trust status. It is rejected for any
+other subcommand. Missing or prunable worktrees are skipped.
+
 allow and deny need an existing directory. reset takes any path, so it can
 clear a record for a directory that no longer exists. To name a path that
 starts with a dash, write ./ before it or put -- before it. An empty path is an
@@ -429,8 +433,9 @@ with the value of -c, before this command reads its path.
 // path are errors: the arguments name what to trust, so a typo or an empty
 // variable must never become a trust record. The returned path is trimmed, so
 // the directory check and the stored record see the same text.
-func parseTrustArgs(args []string) (subCmd, target string, err error) {
+func parseTrustArgs(args []string) (subCmd, target string, worktrees bool, err error) {
 	fs := flag.NewFlagSet("trust", flag.ContinueOnError)
+	fs.BoolVar(&worktrees, "worktrees", false, "list registered git worktrees (status only)")
 	fs.SetOutput(io.Discard)
 	fs.Usage = func() {}
 	parse := func(in []string) ([]string, error) {
@@ -447,7 +452,7 @@ func parseTrustArgs(args []string) (subCmd, target string, err error) {
 
 	rest, err := parse(args)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	subCmd = "status"
 	if len(rest) > 0 {
@@ -458,28 +463,89 @@ func parseTrustArgs(args []string) (subCmd, target string, err error) {
 	}
 	if subCmd == "help" {
 		fmt.Print(trustUsage)
-		return "", "", flag.ErrHelp
+		return "", "", false, flag.ErrHelp
 	}
 	if rest, err = parse(rest); err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if len(rest) == 0 {
-		return subCmd, "", nil
+		if worktrees && subCmd != "status" {
+			return "", "", false, fmt.Errorf("buckley trust %s: --worktrees is only valid with status", subCmd)
+		}
+		return subCmd, "", worktrees, nil
 	}
 	target = strings.TrimSpace(rest[0])
 	if target == "" {
-		return "", "", fmt.Errorf("buckley trust %s: empty path (leave it out to use the current directory)", subCmd)
+		return "", "", false, fmt.Errorf("buckley trust %s: empty path (leave it out to use the current directory)", subCmd)
 	}
 	// A flag after the path is still a flag: -h asks for usage and any other
 	// flag is an error. Only a plain word is an unexpected second path.
 	extra, err := parse(rest[1:])
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	if len(extra) > 0 {
-		return "", "", fmt.Errorf("buckley trust %s: unexpected argument %q; it takes at most one path", subCmd, extra[0])
+		return "", "", false, fmt.Errorf("buckley trust %s: unexpected argument %q; it takes at most one path", subCmd, extra[0])
 	}
-	return subCmd, target, nil
+	if worktrees && subCmd != "status" {
+		return "", "", false, fmt.Errorf("buckley trust %s: --worktrees is only valid with status", subCmd)
+	}
+	return subCmd, target, worktrees, nil
+}
+
+type gitWorktreeEntry struct {
+	Path     string
+	Bare     bool
+	Prunable bool
+}
+
+// parseGitWorktreePorcelain parses `git worktree list --porcelain -z` output.
+// Records are split by double NUL and fields by single NUL; newlines are
+// never treated as separators and paths are preserved exactly (no trimming),
+// so embedded-newline and whitespace-padded paths are not conflated.
+func parseGitWorktreePorcelain(out string) []gitWorktreeEntry {
+	var entries []gitWorktreeEntry
+	for _, record := range strings.Split(out, "\x00\x00") {
+		if record == "" {
+			continue
+		}
+		fields := strings.Split(record, "\x00")
+		if !strings.HasPrefix(fields[0], "worktree ") {
+			continue
+		}
+		cur := gitWorktreeEntry{Path: strings.TrimPrefix(fields[0], "worktree ")}
+		for _, field := range fields[1:] {
+			if field == "bare" || strings.HasPrefix(field, "bare ") {
+				cur.Bare = true
+			} else if field == "prunable" || strings.HasPrefix(field, "prunable ") {
+				cur.Prunable = true
+			}
+		}
+		entries = append(entries, cur)
+	}
+	return entries
+}
+
+func printTrustWorktrees(root string, store *projectTrustStore) error {
+	out, err := readGitOutput(root, "worktree", "list", "--porcelain", "-z")
+	if err != nil {
+		return fmt.Errorf("buckley trust status --worktrees: %w", err)
+	}
+	fmt.Println("Worktrees:")
+	for _, e := range parseGitWorktreePorcelain(out) {
+		if e.Bare || e.Prunable {
+			continue
+		}
+		if e.Path != strings.TrimSpace(e.Path) {
+			continue
+		}
+		info, err := os.Stat(e.Path)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		fmt.Printf("  %q %s\n", e.Path, store.Status(e.Path))
+	}
+	return nil
 }
 
 // requireTrustDirectory rejects a path that is not an existing directory, so
@@ -497,7 +563,7 @@ func requireTrustDirectory(subCmd, target string) error {
 }
 
 func runTrustCommand(args []string) error {
-	subCmd, target, err := parseTrustArgs(args)
+	subCmd, target, worktrees, err := parseTrustArgs(args)
 	if err != nil {
 		return err
 	}
@@ -527,6 +593,11 @@ func runTrustCommand(args []string) error {
 		fmt.Printf("Project: %s\n", root)
 		fmt.Printf("Status:  %s\n", status)
 		fmt.Printf("Store:   %s\n", storePath)
+		if worktrees {
+			if err := printTrustWorktrees(root, store); err != nil {
+				return err
+			}
+		}
 	case "allow", "trust":
 		if err := requireTrustDirectory(subCmd, target); err != nil {
 			return err
