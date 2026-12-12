@@ -418,6 +418,9 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			return slices.Contains(opts.AllowedTools, t.Name()) || t.Name() == "submit_artifact"
 		})
 	}
+	if limits.ChildContract && !restrictedGraft && !noToolsChild && limits.SourceScope == nil {
+		registerHyphaeWorkerTools(registry, cfg, cwd, opts.AllowedTools)
+	}
 	if err := validateOneShotTools(registry, opts.AllowedTools); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 2
@@ -450,6 +453,15 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		if (restrictedGraft || limits.AutoGraft) && callerTools != nil && slices.Contains(callerTools, "run_verification") && toolFilter != nil && !slices.Contains(toolFilter, "run_verification") {
 			if _, ok := registry.Get("run_verification"); ok {
 				toolFilter = append(toolFilter, "run_verification")
+			}
+		}
+		if callerTools != nil && toolFilter != nil {
+			for _, name := range []string{"hyphae_read", "hyphae_report"} {
+				if slices.Contains(callerTools, name) && !slices.Contains(toolFilter, name) {
+					if _, ok := registry.Get(name); ok {
+						toolFilter = append(toolFilter, name)
+					}
+				}
 			}
 		}
 	}

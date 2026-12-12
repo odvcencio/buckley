@@ -9,6 +9,36 @@ import (
 	"testing"
 )
 
+func TestSelectProjectSpaceUsesGitRootForNestedWorkDir(t *testing.T) {
+	for _, name := range []string{"gitDirectory", "gitWorktreeFile"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "myproj")
+			nested := filepath.Join(root, "leaf")
+			if err := os.MkdirAll(nested, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			gitPath := filepath.Join(root, ".git")
+			if name == "gitDirectory" {
+				if err := os.Mkdir(gitPath, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(gitPath, []byte("gitdir: ../.git/worktrees/myproj\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			space, found, err := selectProjectSpace([]Space{
+				{URI: "m31labs/leaf"},
+				{URI: "m31labs/myproj"},
+			}, nested, "")
+			if err != nil || !found {
+				t.Fatalf("selectProjectSpace() = %#v, %t, %v", space, found, err)
+			}
+			if space.URI != "hypha://m31labs/myproj" {
+				t.Fatalf("space URI = %q, want git root match over leaf decoy", space.URI)
+			}
+		})
+	}
+}
+
 func TestSelectProjectSpacePrefersConfiguredInstalledSpace(t *testing.T) {
 	spaces := []Space{
 		{URI: "m31labs/buckley", Path: "/knowledge/buckley"},
@@ -95,6 +125,8 @@ func TestFormatProjectKnowledgeContextIncludesSafeRecallGuidance(t *testing.T) {
 		"hypha recall",
 		"hypha show <anchor>",
 		"do not invent a decision",
+		"hyphae_read / hyphae_report only when granted",
+		"signed report spores only on request",
 	} {
 		if !strings.Contains(context, want) {
 			t.Fatalf("context = %q, want %q", context, want)
