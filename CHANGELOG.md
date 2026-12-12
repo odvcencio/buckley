@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-12
+
+### Added
+- Stream and save worker receipts with `--tailnet-receipts`. Run `buckley agent swarm --recover-swarm=ID` in the trusted peer checkout to retrieve completed work without repeating edits.
+- Distribute swarm tasks by estimated size and peer concurrency with `--tailnet-balance`.
+- Use `buckley agent context --spans` to extract matching text from lines that exceed the context budget.
+
+### Changed
+- Reserve input space for Buckbot's final answer and reduce repeated context across review shards.
+- Reduce allocations in tool output previews, conversation projection, vector search and directory listings.
+- Show a preview while large TUI sessions load and skip unchanged Mission Control refreshes.
+- Shorten edit locks and reduce contention during agent status queries, session shutdown and independent browser sessions.
+- Load the documentation search index on demand.
+
+### Fixed
+- Show the newest transcript messages in session details and keep scrollback stable during live updates.
+- Detect peer edits hidden by Git index flags when collecting patches.
+
 ## [0.11.7] - 2026-12-12
 
 ### Added
@@ -865,7 +883,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.7...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.8...HEAD
+[0.11.8]: https://github.com/odvcencio/buckley/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/odvcencio/buckley/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/odvcencio/buckley/compare/v0.11.5...v0.11.6
 [0.11.5]: https://github.com/odvcencio/buckley/compare/v0.11.4...v0.11.5
