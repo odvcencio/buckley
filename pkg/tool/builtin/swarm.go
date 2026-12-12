@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -35,14 +36,15 @@ type swarmWorker struct {
 }
 
 type swarmRecord struct {
-	Index        int      `json:"index"`
-	Model        string   `json:"model"`
-	RunID        string   `json:"run_id,omitempty"`
-	State        string   `json:"state,omitempty"`
-	Answer       string   `json:"answer,omitempty"`
-	Summary      string   `json:"summary,omitempty"`
-	Error        string   `json:"error,omitempty"`
-	EvidenceRefs []string `json:"evidence_refs,omitempty"`
+	Index        int                     `json:"index"`
+	Model        string                  `json:"model"`
+	RunID        string                  `json:"run_id,omitempty"`
+	State        string                  `json:"state,omitempty"`
+	Answer       string                  `json:"answer,omitempty"`
+	Summary      string                  `json:"summary,omitempty"`
+	Error        string                  `json:"error,omitempty"`
+	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
+	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
 }
 
 var swarmWorkerFields = map[string]bool{
@@ -241,6 +243,142 @@ func (r *swarmRecord) applyRun(run agentcoord.Run) {
 	if len(run.Result.EvidenceRefs) > 0 {
 		r.EvidenceRefs = run.Result.EvidenceRefs
 	}
+	if run.Result.Usage != nil {
+		u := *run.Result.Usage
+		r.Usage = &u
+	}
+}
+
+func dedupeSummary(summary, answer string) string {
+	ans := strings.TrimSpace(answer)
+	if ans == "" {
+		return strings.TrimSpace(summary)
+	}
+	padded := "\n" + strings.TrimSpace(summary) + "\n"
+	return strings.TrimSpace(strings.Replace(padded, "\n"+ans+"\n", "\n", 1))
+}
+
+// CompactSwarmData returns a model-facing copy of swarm data without mutating input.
+// Non-swarm data is returned unchanged. Non-brief removes summary text that
+// exactly duplicates the trimmed answer. Brief keeps only index, run_id,
+// state and all evidence references per worker.
+func CompactSwarmData(data map[string]any, brief bool) map[string]any {
+	if data == nil {
+		return data
+	}
+	raw, ok := data["workers"]
+	if !ok {
+		return data
+	}
+	switch workers := raw.(type) {
+	case []swarmRecord:
+		out := maps.Clone(data)
+		if brief {
+			list := make([]map[string]any, len(workers))
+			for i, r := range workers {
+				list[i] = briefSwarmWorker(r.Index, r.RunID, r.State, r.EvidenceRefs)
+			}
+			out["workers"] = list
+			out["compact"] = true
+			out["omitted"] = []string{"answer", "summary"}
+		} else {
+			cp := make([]swarmRecord, len(workers))
+			copy(cp, workers)
+			for i := range cp {
+				cp[i].Summary = dedupeSummary(cp[i].Summary, cp[i].Answer)
+			}
+			out["workers"] = cp
+		}
+		return out
+	case []any:
+		if len(workers) == 0 {
+			return data
+		}
+		for _, item := range workers {
+			m, ok := item.(map[string]any)
+			if !ok {
+				return data
+			}
+			_, hasIndex := m["index"]
+			_, hasState := m["state"]
+			_, hasRun := m["run_id"]
+			if !hasIndex || (!hasState && !hasRun) {
+				return data
+			}
+		}
+		out := maps.Clone(data)
+		if brief {
+			list := make([]map[string]any, len(workers))
+			for i, item := range workers {
+				m, _ := item.(map[string]any)
+				list[i] = briefSwarmWorker(swarmAnyInt(m["index"]), swarmAnyString(m["run_id"]), swarmAnyString(m["state"]), swarmAnyRefs(m["evidence_refs"]))
+			}
+			out["workers"] = list
+			out["compact"] = true
+			out["omitted"] = []string{"answer", "summary"}
+		} else {
+			list := make([]any, len(workers))
+			for i, item := range workers {
+				m, _ := item.(map[string]any)
+				cp := maps.Clone(m)
+				if ans := strings.TrimSpace(swarmAnyString(cp["answer"])); ans != "" {
+					if sum, ok := cp["summary"].(string); ok {
+						if cleaned := dedupeSummary(sum, ans); cleaned == "" {
+							delete(cp, "summary")
+						} else {
+							cp["summary"] = cleaned
+						}
+					}
+				}
+				list[i] = cp
+			}
+			out["workers"] = list
+		}
+		return out
+	}
+	return data
+}
+
+func swarmAnyString(v any) string { s, _ := v.(string); return s }
+
+func swarmAnyInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	case float32:
+		return int(n)
+	}
+	return 0
+}
+
+func swarmAnyRefs(v any) []string {
+	switch refs := v.(type) {
+	case []string:
+		return refs
+	case []any:
+		out := make([]string, 0, len(refs))
+		for _, r := range refs {
+			if s, ok := r.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func briefSwarmWorker(index int, runID, state string, refs []string) map[string]any {
+	m := map[string]any{"index": index, "run_id": runID, "state": state}
+	if len(refs) > 0 {
+		copied := make([]string, len(refs))
+		copy(copied, refs)
+		m["evidence_refs"] = copied
+	}
+	return m
 }
 
 func swarmResult(records []swarmRecord, groupErr string) *Result {
@@ -248,10 +386,28 @@ func swarmResult(records []swarmRecord, groupErr string) *Result {
 	if groupErr == "" {
 		summary = fmt.Sprintf("swarm completed (%d workers)", len(records))
 	}
+	usage := agentcoord.WorkerUsage{}
+	for _, r := range records {
+		if r.Usage == nil {
+			usage.Missing = true
+			continue
+		}
+		usage.InputTokens += r.Usage.InputTokens
+		usage.OutputTokens += r.Usage.OutputTokens
+		usage.ModelRequests += r.Usage.ModelRequests
+		usage.StreamRetries += r.Usage.StreamRetries
+		usage.ToolCalls += r.Usage.ToolCalls
+		if r.Usage.Estimated {
+			usage.Estimated = true
+		}
+		if r.Usage.Missing {
+			usage.Missing = true
+		}
+	}
 	return &Result{
 		Success:     groupErr == "",
 		Error:       groupErr,
-		Data:        map[string]any{"workers": records},
+		Data:        map[string]any{"workers": records, "usage": usage},
 		DisplayData: map[string]any{"summary": summary},
 	}
 }

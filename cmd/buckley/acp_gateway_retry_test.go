@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -181,6 +182,47 @@ func TestStreamACPTurn_ToolHistoryReplayOnlyWhenStreamIsReplaySafe(t *testing.T)
 	}
 	if got := atomic.LoadInt32(requests); got != 2 {
 		t.Fatalf("replay-safe requests = %d, want 2", got)
+	}
+}
+
+func TestStreamACPTurn_GatewayBackoffCancellationAggregatesAttempts(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	old := acpStreamRetrySleep
+	var sleeps int32
+	acpStreamRetrySleep = func(ctx context.Context, attempt int) error {
+		n := atomic.AddInt32(&sleeps, 1)
+		if n == 2 {
+			cancel()
+			return ctx.Err()
+		}
+		return nil
+	}
+	t.Cleanup(func() { acpStreamRetrySleep = old })
+	mgr, requests, _ := newACPHTTPStreamManager(t, func(w http.ResponseWriter, r *http.Request, ordinal int32) {
+		acpSSEChunk(t, w, "partial", "", "")
+		writeACPUsageEvent(t, w, model.Usage{PromptTokens: 9, CompletionTokens: 2, TotalTokens: 11})
+		acpSSEErrorChunk(w, "502", "bad gateway")
+	})
+	collector := &collectingStream{}
+	turn, err := streamACPTurnWithDelivery(ctx, mgr, model.ChatRequest{
+		Model:    "gpt-4o",
+		Messages: []model.Message{{Role: "user", Content: "answer"}},
+	}, collector.fn, false)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if got := atomic.LoadInt32(requests); got != 2 {
+		t.Fatalf("provider requests = %d, want 2 (no replay after cancellation)", got)
+	}
+	if got := len(turn.Attempts); got != 2 {
+		t.Fatalf("attempts = %d, want 2", got)
+	}
+	if got := turn.Usage.TotalTokens; got != 22 {
+		t.Fatalf("total tokens = %d, want 22", got)
+	}
+	if got := len(collector.messageChunks()); got != 0 {
+		t.Fatalf("delivered fragments = %d, want 0 buffered fragments delivered", got)
 	}
 }
 

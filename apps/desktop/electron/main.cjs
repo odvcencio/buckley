@@ -1,4 +1,4 @@
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, dialog } = require('electron');
 const fs = require('node:fs');
 const { parseBind, formatHost, normalizeURL, waitForBackend: waitForBackendImpl } = require('./backend.cjs');
 const path = require('node:path');
@@ -25,14 +25,17 @@ function startBackend() {
   if (AUTH_TOKEN) {
     args.push('--auth-token', AUTH_TOKEN);
   }
-  backendProcess = spawn(BUCKLEY_BIN, args, { stdio: 'inherit' });
-  backendProcess.on('exit', (code, signal) => {
+  const child = spawn(BUCKLEY_BIN, args, { stdio: 'inherit' });
+  backendProcess = child;
+  const clearIfCurrent = () => { if (backendProcess === child) backendProcess = undefined; };
+  child.on('exit', (code, signal) => {
     const exitLabel = signal ?? code ?? 'unknown';
     console.log(`[buckley] backend exited (${exitLabel})`);
-    backendProcess = undefined;
+    clearIfCurrent();
   });
-  backendProcess.on('error', (err) => {
+  child.on('error', (err) => {
     console.error('[buckley] failed to launch backend', err);
+    clearIfCurrent();
   });
 }
 
@@ -76,7 +79,28 @@ function resolveBuckleyBin(explicitPath) {
 }
 
 async function waitForBackend(timeoutMs = 15000) {
-  await waitForBackendImpl({ timeoutMs, hostname: bindInfo.host, port: bindInfo.port, enabled: SPAWN_BACKEND });
+  return waitForBackendImpl({ timeoutMs, hostname: bindInfo.host, port: bindInfo.port, enabled: SPAWN_BACKEND });
+}
+
+async function waitForBackendWithPrompt(win) {
+  for (;;) {
+    startBackend();
+    const result = await waitForBackend();
+    if (result.status === 'ready' || result.status === 'disabled') return true;
+    if (!win || win.isDestroyed()) return false;
+    const detail = result.statusCode === 200 ? 'Backend returned HTTP 200 with an unexpected health response.' : result.statusCode ? `Backend returned unexpected status ${result.statusCode}.` : 'Backend did not become ready in time.';
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: ['Retry', 'Quit'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Buckley backend unavailable',
+      message: 'Buckley backend unavailable',
+      detail,
+    });
+    if (!win || win.isDestroyed()) return false;
+    if (response !== 0) { app.quit(); return false; }
+  }
 }
 
 async function createWindow() {
@@ -93,14 +117,15 @@ async function createWindow() {
   });
 
   if (SPAWN_BACKEND) {
-    await waitForBackend();
+    const ready = await waitForBackendWithPrompt(mainWindow);
+    if (!ready || !mainWindow || mainWindow.isDestroyed()) return;
   }
 
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   await mainWindow.loadURL(UI_URL);
 }
 
 app.on('ready', async () => {
-  startBackend();
   await createWindow();
 });
 

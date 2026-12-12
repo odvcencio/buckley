@@ -108,6 +108,7 @@ type CapturedOutput struct {
 	CapturedBytes int64
 	LimitBytes    int64
 	Truncated     bool
+	Usage         *agentcoord.WorkerUsage
 }
 
 // CapturedRunner is an optional process-adapter capability that avoids
@@ -154,27 +155,28 @@ func (d CommandDelivery) Acknowledge(err error) {
 }
 
 type Snapshot struct {
-	ID              string    `json:"id"`
-	SessionID       string    `json:"session_id,omitempty"`
-	ParentSessionID string    `json:"parent_session_id,omitempty"`
-	ParentRunID     string    `json:"parent_run_id,omitempty"`
-	TaskID          string    `json:"task_id,omitempty"`
-	TurnID          string    `json:"turn_id,omitempty"`
-	AttemptID       string    `json:"attempt_id,omitempty"`
-	LeaseGeneration int64     `json:"lease_generation,omitempty"`
-	Agent           string    `json:"agent,omitempty"`
-	Spec            string    `json:"spec,omitempty"`
-	Task            string    `json:"task,omitempty"`
-	State           State     `json:"state"`
-	PID             int       `json:"pid,omitempty"`
-	StartedAt       time.Time `json:"started_at"`
-	FinishedAt      time.Time `json:"finished_at,omitempty"`
-	Output          string    `json:"output,omitempty"`
-	Answer          *string   `json:"-"`
-	Error           string    `json:"error,omitempty"`
-	OutputBytes     int64     `json:"output_bytes,omitempty"`
-	CapturedBytes   int64     `json:"captured_output_bytes,omitempty"`
-	OutputTruncated bool      `json:"output_truncated,omitempty"`
+	ID              string                  `json:"id"`
+	SessionID       string                  `json:"session_id,omitempty"`
+	ParentSessionID string                  `json:"parent_session_id,omitempty"`
+	ParentRunID     string                  `json:"parent_run_id,omitempty"`
+	TaskID          string                  `json:"task_id,omitempty"`
+	TurnID          string                  `json:"turn_id,omitempty"`
+	AttemptID       string                  `json:"attempt_id,omitempty"`
+	LeaseGeneration int64                   `json:"lease_generation,omitempty"`
+	Agent           string                  `json:"agent,omitempty"`
+	Spec            string                  `json:"spec,omitempty"`
+	Task            string                  `json:"task,omitempty"`
+	State           State                   `json:"state"`
+	PID             int                     `json:"pid,omitempty"`
+	StartedAt       time.Time               `json:"started_at"`
+	FinishedAt      time.Time               `json:"finished_at,omitempty"`
+	Output          string                  `json:"output,omitempty"`
+	Answer          *string                 `json:"-"`
+	Error           string                  `json:"error,omitempty"`
+	OutputBytes     int64                   `json:"output_bytes,omitempty"`
+	CapturedBytes   int64                   `json:"captured_output_bytes,omitempty"`
+	OutputTruncated bool                    `json:"output_truncated,omitempty"`
+	Usage           *agentcoord.WorkerUsage `json:"usage,omitempty"`
 	// OutputSpoolPath is intentionally process-local and never serialized. A
 	// lifecycle observer may consume it synchronously before Manager removes it.
 	OutputSpoolPath string `json:"-"`
@@ -613,6 +615,7 @@ func (m *Manager) run(ctx context.Context, current *run, request Request) {
 	current.snapshot.CapturedBytes = capture.CapturedBytes
 	current.snapshot.OutputTruncated = capture.Truncated
 	current.snapshot.OutputSpoolPath = capture.SpoolPath
+	current.snapshot.Usage = cloneWorkerUsage(capture.Usage)
 	eventType := telemetry.EventSubagentCompleted
 	var rawError string
 	switch {
@@ -1047,12 +1050,21 @@ func (m *Manager) observe(snapshot Snapshot) {
 	}
 }
 
+func cloneWorkerUsage(u *agentcoord.WorkerUsage) *agentcoord.WorkerUsage {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	return &c
+}
+
 func cloneSnapshot(snapshot Snapshot) Snapshot {
 	snapshot.SourceScope = agentcoord.CloneSourceScope(snapshot.SourceScope)
 	if snapshot.Answer != nil {
 		answer := *snapshot.Answer
 		snapshot.Answer = &answer
 	}
+	snapshot.Usage = cloneWorkerUsage(snapshot.Usage)
 	return snapshot
 }
 

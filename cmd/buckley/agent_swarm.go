@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/oklog/ulid/v2"
+	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 	"m31labs.dev/buckley/pkg/toolargs"
@@ -108,6 +109,10 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 }
 
 func runAgentSwarm(args []string) error {
+	compact := false
+	entities := ""
+	entitiesSet := false
+	fileSet := false
 	file := "-"
 	for i := 0; i < len(args); i++ {
 		switch {
@@ -115,17 +120,56 @@ func runAgentSwarm(args []string) error {
 			if i+1 >= len(args) {
 				return fmt.Errorf("usage: buckley agent swarm --file PATH")
 			}
+			fileSet = true
 			i++
 			file = args[i]
 		case strings.HasPrefix(args[i], "--file="):
+			fileSet = true
 			file = strings.TrimPrefix(args[i], "--file=")
+		case args[i] == "--entities":
+			if entitiesSet {
+				return fmt.Errorf("duplicate --entities flag")
+			}
+			if i+1 >= len(args) || args[i+1] == "" {
+				return fmt.Errorf("usage: buckley agent swarm --entities PATH")
+			}
+			entitiesSet = true
+			i++
+			entities = args[i]
+		case strings.HasPrefix(args[i], "--entities="):
+			if entitiesSet {
+				return fmt.Errorf("duplicate --entities flag")
+			}
+			entitiesSet = true
+			entities = strings.TrimPrefix(args[i], "--entities=")
+			if entities == "" {
+				return fmt.Errorf("usage: buckley agent swarm --entities PATH")
+			}
+		case args[i] == "--compact":
+			compact = true
 		case args[i] == "-h" || args[i] == "--help":
-			fmt.Println("usage: buckley agent swarm --file PATH")
+			fmt.Println("usage: buckley agent swarm [--compact] --file PATH")
+			fmt.Println("usage: buckley agent swarm --entities PATH")
+			fmt.Println("Example: buckley agent swarm --entities pkg/example/example.go")
 			fmt.Println("Reads one JSON swarm request from PATH, or stdin when PATH is - or omitted.")
+			fmt.Println("For graft-guarded writes, explicitly allow graft_coord (with read_file/edit_file) and claim graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0 in resources; a graft repository must exist in the workspace. Explicitly allow run_verification (with edit_file) for verification after edits; otherwise the run reports incomplete.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")
 		}
+	}
+	if entitiesSet {
+		if compact || fileSet {
+			return fmt.Errorf("--entities cannot be combined with --compact or --file")
+		}
+		resources, err := graft.EntityResources(".", entities)
+		if err != nil {
+			return err
+		}
+		if resources == nil {
+			resources = []string{}
+		}
+		return json.NewEncoder(os.Stdout).Encode(resources)
 	}
 	var data []byte
 	var err error
@@ -167,6 +211,9 @@ func runAgentSwarm(args []string) error {
 	defer stop()
 	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
 	if result != nil {
+		if compact {
+			result.Data = builtin.CompactSwarmData(result.Data, false)
+		}
 		if encErr := json.NewEncoder(os.Stdout).Encode(result); encErr != nil {
 			return fmt.Errorf("encode swarm result: %w", encErr)
 		}

@@ -2,6 +2,7 @@ package agentloop
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -91,6 +92,151 @@ func TestTokenBudget_DoesNotChargeRateLimitRejection(t *testing.T) {
 	result, err := ctrl.Run(t.Context())
 	if err != nil || requests != 2 || result.Message.Content != "Done" {
 		t.Fatalf("result = %#v, requests = %d, error = %v, want success after one rejection", result, requests, err)
+	}
+}
+
+func TestTokenBudget_AdmittedShardsShareFixedOutputAndReturnUnused(t *testing.T) {
+	for _, admitted := range []int{1, 2, 8} {
+		t.Run(fmt.Sprintf("admitted_%d", admitted), func(t *testing.T) {
+			const totalOutput = 4096
+			parent := NewTokenBudget(100000, totalOutput)
+			wantShare := totalOutput / admitted
+			wantInputSpent := 0
+			wantOutputSpent := 0
+			remainingWeight := float64(admitted)
+			children := make([]*TokenBudget, admitted)
+			for i := 0; i < admitted; i++ {
+				child := parent.ReserveShare(1, remainingWeight)
+				remainingWeight--
+				if child.output != wantShare {
+					t.Fatalf("shard %d output = %d, want %d", i+1, child.output, wantShare)
+				}
+				children[i] = child
+			}
+			for _, child := range children {
+				ctrl := &Controller{cfg: ControllerConfig{TokenBudget: child}}
+				_, reserved, err := ctrl.reserveRequestTokens(model.ChatRequest{Model: "openrouter/example:free", MaxTokens: wantShare})
+				if err != nil {
+					t.Fatal(err)
+				}
+				usage := model.Usage{PromptTokens: reserved.input, CompletionTokens: 1, TotalTokens: reserved.input + 1}
+				if err := child.settle(reserved, usage); err != nil {
+					t.Fatal(err)
+				}
+				wantInputSpent += usage.PromptTokens
+				wantOutputSpent += usage.CompletionTokens
+				child.ReturnUnusedTo(parent)
+			}
+			if parent.shared.input != 100000-wantInputSpent {
+				t.Fatalf("shared input = %d, want %d", parent.shared.input, 100000-wantInputSpent)
+			}
+			if parent.output != totalOutput-wantOutputSpent {
+				t.Fatalf("returned output = %d, want %d", parent.output, totalOutput-wantOutputSpent)
+			}
+		})
+	}
+}
+
+func TestTokenBudget_ReserveShareOneOfEight(t *testing.T) {
+	parent := NewTokenBudget(50_000, 32_768)
+	child := parent.ReserveShare(1, 8)
+	if child == nil || child.shared != parent.shared {
+		t.Fatal("child must share the parent input balance")
+	}
+	if child.output != 4096 {
+		t.Fatalf("child output = %d, want 4096", child.output)
+	}
+	if parent.output != 32_768-4096 {
+		t.Fatalf("parent output = %d, want %d", parent.output, 32_768-4096)
+	}
+	zero := NewTokenBudget(1000, 0).ReserveShare(1, 1)
+	if zero == nil || zero.output != 0 || zero.shared == nil {
+		t.Fatalf("zero-output child = %+v, want real zero child sharing input", zero)
+	}
+	full := NewTokenBudget(1000, 500).ReserveShare(3, 3)
+	if full.output != 500 {
+		t.Fatalf("full-share child output = %d, want 500", full.output)
+	}
+	ceilParent := NewTokenBudget(1000, 10)
+	if got := ceilParent.ReserveShare(1, 3); got.output != 4 {
+		t.Fatalf("ceil child output = %d, want 4", got.output)
+	}
+}
+
+func TestTokenBudget_ReserveShareEqualShardsTinyBalances(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		tokenBalance int
+		wantAdmitted int
+	}{
+		{name: "one token", tokenBalance: 1, wantAdmitted: 1},
+		{name: "two tokens", tokenBalance: 2, wantAdmitted: 2},
+		{name: "eight tokens", tokenBalance: 8, wantAdmitted: 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := NewTokenBudget(4096, tc.tokenBalance)
+			remainingWeight := 8.0
+			admitted := 0
+			total := 0
+			for i := 0; i < 8; i++ {
+				w := 1.0
+				rem := remainingWeight
+				remainingWeight -= w
+				child := parent.ReserveShare(w, max(w, rem))
+				if child.output > 0 {
+					admitted++
+				}
+				total += child.output
+			}
+			if admitted != tc.wantAdmitted {
+				t.Fatalf("admitted = %d, want %d", admitted, tc.wantAdmitted)
+			}
+			if total != tc.tokenBalance || parent.output != 0 {
+				t.Fatalf("total = %d parent output = %d, want %d and 0", total, parent.output, tc.tokenBalance)
+			}
+		})
+	}
+}
+
+func TestTokenBudget_ReserveShareUnequalAndReturnUnused(t *testing.T) {
+	parent := NewTokenBudget(50_000, 9000)
+	first := parent.ReserveShare(1, 3)
+	second := parent.ReserveShare(2, 3)
+	if first.output != 3000 || second.output != 4000 {
+		t.Fatalf("children = %d, %d, want 3000, 4000", first.output, second.output)
+	}
+	if parent.output != 2000 {
+		t.Fatalf("parent output = %d, want 2000", parent.output)
+	}
+	ctrl := &Controller{cfg: ControllerConfig{TokenBudget: second}}
+	_, reserved, err := ctrl.reserveRequestTokens(model.ChatRequest{Model: "openrouter/example:free", MaxTokens: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.output != 3000 {
+		t.Fatalf("second output after charge = %d, want 3000", second.output)
+	}
+	inputBefore := parent.shared.input
+	second.ReturnUnusedTo(parent)
+	if second.output != 0 || parent.output != 5000 {
+		t.Fatalf("after return child=%d parent=%d, want 0, 5000", second.output, parent.output)
+	}
+	if parent.shared.input != inputBefore {
+		t.Fatalf("return unused changed shared input: %d -> %d", inputBefore, parent.shared.input)
+	}
+	_ = reserved
+	second.ReturnUnusedTo(parent)
+	if parent.output != 5000 {
+		t.Fatalf("second return double-counted: parent output = %d, want 5000", parent.output)
+	}
+	foreign := NewTokenBudget(1000, 100)
+	first.ReturnUnusedTo(foreign)
+	if first.output != 3000 || foreign.output != 100 {
+		t.Fatalf("foreign return moved tokens: child=%d foreign=%d", first.output, foreign.output)
+	}
+	first.ReturnUnusedTo(nil)
+	if first.output != 3000 {
+		t.Fatalf("nil-parent return zeroed child: %d", first.output)
 	}
 }
 

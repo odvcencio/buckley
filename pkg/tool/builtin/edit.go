@@ -11,10 +11,18 @@ import (
 
 // EditFileTool performs targeted string replacement edits in a file
 // Similar to Claude Code's Edit tool - makes exact replacements
+// EditGuard optionally serializes and validates edits. Implementations
+// must be safe for concurrent use if the tool is used concurrently.
+type EditGuard interface {
+	LockEdit(absPath string) (func() error, error)
+	ValidateEdit(absPath, before, after string) error
+}
+
 type EditFileTool struct {
 	workDirAware
 	// ShowDiffPreview when true will return diff preview requiring approval
 	ShowDiffPreview bool
+	Guard           EditGuard
 }
 
 func (t *EditFileTool) Name() string {
@@ -61,7 +69,37 @@ func (t *EditFileTool) Parameters() ParameterSchema {
 	}
 }
 
-func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
+func (t *EditFileTool) Execute(params map[string]any) (result *Result, err error) {
+	if t.Guard == nil {
+		return t.executeEdit(params)
+	}
+	path, ok := params["path"].(string)
+	if !ok {
+		return &Result{Success: false, Error: "path parameter must be a string"}, nil
+	}
+	absPath, resolveErr := resolvePath(t.workDir, path)
+	if resolveErr != nil {
+		return &Result{Success: false, Error: resolveErr.Error()}, nil
+	}
+	unlock, lockErr := t.Guard.LockEdit(absPath)
+	if lockErr != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("failed to lock file for edit: %v", lockErr)}, nil
+	}
+	if unlock == nil {
+		unlock = func() error { return nil }
+	}
+	defer func() {
+		if unlockErr := unlock(); unlockErr != nil && err == nil {
+			err = fmt.Errorf("failed to unlock file after edit: %w", unlockErr)
+			if result == nil {
+				result = &Result{Success: false, Error: err.Error()}
+			}
+		}
+	}()
+	return t.executeEdit(params)
+}
+
+func (t *EditFileTool) executeEdit(params map[string]any) (*Result, error) {
 	path, ok := params["path"].(string)
 	if !ok {
 		return &Result{
@@ -152,6 +190,12 @@ func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
 			count = 1
 		}
 		replacements += count
+	}
+
+	if t.Guard != nil {
+		if err := t.Guard.ValidateEdit(absPath, oldContent, newContent); err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("edit rejected by guard: %v", err)}, nil
+		}
 	}
 
 	if t.previewMutation {

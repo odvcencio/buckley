@@ -1180,10 +1180,13 @@ type acpLoopLimits struct {
 	OnContinuation        func(int, string)
 	OnStop                func(agentloop.Termination)
 	OnResult              func(*agentloop.Result)
+	OnStreamRetries       func(int)
 	ValidateFinalResponse func(string) error
 	SubmittedResponse     func() (string, bool)
 	RequiredSourceText    []string
 	SourceScope           *agentcoord.SourceScope
+	GraftAgentID          string
+	GraftResources        []string
 	// executionRoute is supplied only by a one-shot output contract that
 	// negotiated from this exact route. ACP otherwise resolves its own route.
 	executionRoute          model.ModelRoute
@@ -1609,6 +1612,9 @@ func newACPLoopController(
 			}
 		}
 		turn, err := streamACPTurnWithDelivery(ctx, mgr, req, modelStream, deferModelDelivery)
+		if limits.OnStreamRetries != nil && len(turn.Attempts) > 1 {
+			limits.OnStreamRetries(len(turn.Attempts) - 1)
+		}
 		state.currentObservedToolDelta = turn.ObservedToolDelta
 		resp := buildACPStreamChatResponse(req, turn)
 		usageForUpdate := turn.Usage
@@ -1941,13 +1947,15 @@ func streamACPTurnWithDelivery(ctx context.Context, mgr *model.Manager, req mode
 	// inference is presented as an accepted assistant answer.
 	attempts := []acpStreamAttemptEvidence{{turn: first, err: firstErr}}
 	cur, curErr := first, firstErr
+	var waitErr error
 	for retries := 0; ; retries++ {
 		if retries >= acpStreamRetryLimit(ctx, cur, curErr) {
 			break
 		}
 		if isRetryableHTTPGatewayError(curErr) {
-			if waitErr := acpStreamRetrySleep(ctx, retries+1); waitErr != nil {
-				return cur, errors.Join(waitErr, curErr)
+			if err := acpStreamRetrySleep(ctx, retries+1); err != nil {
+				waitErr = err
+				break
 			}
 		}
 		next, nextErr := streamACPTurnAttempt(ctx, mgr, req, stream, true)
@@ -1965,7 +1973,10 @@ func streamACPTurnWithDelivery(ctx context.Context, mgr *model.Manager, req mode
 
 	cur.Attempts = attempts
 	cur.Usage = aggregateACPStreamAttemptUsage(attempts)
-	errs := make([]error, 0, len(attempts))
+	errs := make([]error, 0, len(attempts)+1)
+	if waitErr != nil {
+		errs = append(errs, waitErr)
+	}
 	for _, attempt := range attempts {
 		errs = append(errs, attempt.err)
 	}

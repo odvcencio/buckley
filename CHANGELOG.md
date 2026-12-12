@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-11
+
+### Added
+- Add opt-in `graft_coord` in Graft repos for swarms and subagents with peer messages and guarded edits in shared files.
+- Add `agent swarm --entities PATH` to list declarations workers can claim.
+- Add `--compact` swarm results with IDs, evidence, and usage.
+- Support large tasks via verified stdin.
+
+### Changed
+- Make Buckbot split capped budgets and report skipped paths.
+- Make interrupted ACP streams preserve partial output and usage.
+- Make the TUI retain full consultations.
+- Make the desktop check backend health and offer retry or quit.
+
+### Fixed
+- Fix Mistral tool ID collisions.
+
 ## [0.11.3] - 2026-12-11
 
 ### Added
@@ -801,7 +818,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.3...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.4...HEAD
+[0.11.4]: https://github.com/odvcencio/buckley/compare/v0.11.3...v0.11.4
 [0.11.3]: https://github.com/odvcencio/buckley/compare/v0.11.2...v0.11.3
 [0.11.2]: https://github.com/odvcencio/buckley/compare/v0.11.1...v0.11.2
 [0.11.1]: https://github.com/odvcencio/buckley/compare/v0.11.0...v0.11.1

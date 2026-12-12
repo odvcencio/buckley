@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentloop"
@@ -1062,15 +1063,35 @@ func runPRReviewSharded(
 	for i, shard := range shards.Shards {
 		shardSizes[i] = len(shard.Context)
 	}
-	budget := newReviewShardBudget(opts.maxCostUSD, reviewShardWeights(shardSizes, prCtx.HasReviewFeedback()))
-	shardTokenBudgets := opts.tokenBudget.SplitOutput(len(shards.Shards))
+	allWeights := reviewShardWeights(shardSizes, prCtx.HasReviewFeedback())
+	selectedCount := len(shards.Shards)
+	if opts.requestBudget != nil {
+		selectedCount = min(max(opts.requestBudget.Remaining(), 0), len(shards.Shards))
+		if selectedCount < len(shards.Shards) {
+			concurrency = 1
+		}
+	}
+	weights := allWeights[:selectedCount]
+	var selectedWeight float64
+	for _, w := range weights {
+		selectedWeight += w
+	}
+	budget := newReviewShardBudget(opts.maxCostUSD, weights)
+	var tokenMu sync.Mutex
+	remainingWeight := selectedWeight
+	markBudgetExhausted := func(index int, shard diffsignal.Shard) {
+		shardIncompleteErrors[index] = fmt.Errorf("shard %d: review model request budget exhausted before shard preparation; unreviewed files: %s", index+1, strings.Join(shard.Files, ", "))
+	}
+	for i := selectedCount; i < len(shards.Shards); i++ {
+		markBudgetExhausted(i, shards.Shards[i])
+	}
 	run := func(shardCtx context.Context, shard diffsignal.Shard, index int) (*commands.ParsedReview, error) {
+		if opts.requestBudget != nil && opts.requestBudget.Remaining() <= 0 {
+			markBudgetExhausted(index, shard)
+			return nil, nil
+		}
 		if err := shardCtx.Err(); err != nil {
 			return nil, err
-		}
-		if opts.requestBudget != nil && opts.requestBudget.Remaining() <= 0 {
-			shardIncompleteErrors[index] = fmt.Errorf("shard %d: review model request budget exhausted before shard preparation", index+1)
-			return nil, nil
 		}
 		primary := index == 0
 		shardPlan := resolveReviewExecutionPlan(opts.engine, rules.ReviewPlanFacts{
@@ -1081,7 +1102,16 @@ func runPRReviewSharded(
 		})
 		shardOpts := opts.withExecutionPlan(shardPlan)
 		if opts.tokenBudget != nil {
-			shardOpts.tokenBudget = shardTokenBudgets[index]
+			tokenMu.Lock()
+			w := weights[index]
+			rem := remainingWeight
+			remainingWeight -= w
+			child := opts.tokenBudget.ReserveShare(w, max(w, rem))
+			tokenMu.Unlock()
+			shardOpts.tokenBudget = child
+			if child != nil {
+				defer child.ReturnUnusedTo(opts.tokenBudget)
+			}
 		}
 		if gateLoweredReasoning {
 			shardOpts.reasoningEffort = lowerReasoningEffort(shardOpts.reasoningEffort)
@@ -1164,7 +1194,7 @@ func runPRReviewSharded(
 		return shardResult.parsed, nil
 	}
 
-	shardReviews, runErr := commands.RunPRShardsConcurrently(ctx, shards.Shards, concurrency, run)
+	shardReviews, runErr := commands.RunPRShardsConcurrently(ctx, shards.Shards[:selectedCount], concurrency, run)
 	runErr = errors.Join(runErr, errors.Join(shardIncompleteErrors...))
 	if runErr != nil {
 		spinner.StopWithError(runErr.Error())

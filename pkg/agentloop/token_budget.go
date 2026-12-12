@@ -2,6 +2,7 @@ package agentloop
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"m31labs.dev/buckley/pkg/conversation"
@@ -71,6 +72,51 @@ func (b *TokenBudget) SplitOutput(count int) []*TokenBudget {
 	}
 	b.output -= perChild*count + extra
 	return children
+}
+
+// ReserveShare allocates a fraction of the remaining output, proportionally
+// to weight/totalWeight, to a new child sharing the input balance. The
+// allocation is rounded up to at least one token when output is available
+// and clamped to the remaining output. Invalid weights yield a real
+// zero-capacity child sharing the same input balance.
+func (b *TokenBudget) ReserveShare(weight, totalWeight float64) *TokenBudget {
+	if b == nil || b.shared == nil {
+		return &TokenBudget{}
+	}
+	if weight > 0 && weight == totalWeight {
+		return b.SplitOutput(1)[0]
+	}
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	alloc := 0
+	if weight > 0 && totalWeight > 0 && weight <= totalWeight && b.output > 0 {
+		alloc = int(math.Ceil(float64(b.output) * weight / totalWeight))
+		if alloc < 1 {
+			alloc = 1
+		}
+		if alloc > b.output {
+			alloc = b.output
+		}
+	}
+	b.output -= alloc
+	return &TokenBudget{shared: b.shared, output: alloc}
+}
+
+// ReturnUnusedTo transfers the child's remaining unused output balance to
+// parent, exactly once, and zeroes the child. Charged reservations are not
+// restored. Invalid inputs or a parent from another budget are ignored.
+func (b *TokenBudget) ReturnUnusedTo(parent *TokenBudget) {
+	if b == nil || b.shared == nil || parent == nil || parent.shared == nil || parent == b || parent.shared != b.shared {
+		return
+	}
+	b.shared.mu.Lock()
+	defer b.shared.mu.Unlock()
+	if b.output <= 0 {
+		b.output = 0
+		return
+	}
+	parent.output += b.output
+	b.output = 0
 }
 
 // ShouldSynthesize reports whether the remaining output no longer leaves

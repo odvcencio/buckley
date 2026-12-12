@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"m31labs.dev/buckley/internal/commandoutput"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/evidence"
+	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/persona"
 	"m31labs.dev/buckley/pkg/runledger"
 	"m31labs.dev/buckley/pkg/subagent"
@@ -623,7 +626,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			},
 			"resources": {
 				Type:        "array",
-				Description: "Workspace-relative paths to claim or release.",
+				Description: "Workspace-relative paths to claim or release. For graft-guarded writes, explicitly allow graft_coord (alongside read_file/edit_file) and claim graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0; a graft repository must exist in the workspace. Explicitly allow run_verification (alongside edit_file) if the worker should run verification after edits; otherwise the run reports incomplete.",
 				Items:       &PropertySchema{Type: "string"},
 			},
 			"reason": {
@@ -659,7 +662,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 						"max_tool_calls":     {Type: "integer"},
 						"max_cost_usd":       {Type: "number"},
 						"timeout_seconds":    {Type: "integer"},
-						"resources":          {Type: "array", Items: &PropertySchema{Type: "string"}},
+						"resources":          {Type: "array", Description: "Workspace-relative paths to claim, or graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0 when graft_coord is explicitly allowed (with read_file/edit_file); a graft repository must exist in the workspace. Explicitly allow run_verification for verification after edits.", Items: &PropertySchema{Type: "string"}},
 					},
 				},
 			},
@@ -1139,7 +1142,7 @@ func (r *buckleySubagentRunner) runLegacy(ctx context.Context, request subagent.
 	return output, nil
 }
 
-func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagent.Request, started func(pid int), commands <-chan subagent.CommandDelivery) (subagent.CapturedOutput, error) {
+func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagent.Request, started func(pid int), commands <-chan subagent.CommandDelivery) (capture subagent.CapturedOutput, err error) {
 	command := strings.TrimSpace(r.command)
 	if command == "" {
 		command = os.Args[0]
@@ -1156,7 +1159,43 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		return subagent.CapturedOutput{}, err
 	}
 	defer cleanup()
-	contract, err := subagent.EncodeChildContract(subagent.ChildContractFromRequest(request))
+	args, taskStdin := largeTaskStdin(args, request.Task)
+	resolved := subagent.ChildContractFromRequest(request)
+	var worker *graft.Worker
+	if slices.Contains(request.AllowedTools, "graft_coord") {
+		for _, tool := range request.AllowedTools {
+			if tool != "graft_coord" && tool != "read_file" && tool != "edit_file" && tool != "run_verification" {
+				return subagent.CapturedOutput{}, fmt.Errorf("graft_coord subagent allows only graft_coord, read_file, edit_file, and run_verification tools, got %q", tool)
+			}
+		}
+		if slices.Contains(request.AllowedTools, "edit_file") && len(request.WorkspaceClaims) == 0 {
+			return subagent.CapturedOutput{}, fmt.Errorf("graft_coord subagent with edit_file requires at least one workspace resource claim")
+		}
+		if resolved.SourceScope != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("graft_coord subagent does not allow source scope")
+		}
+		worker, err = graft.BeginWorker(r.workDir, request.ID, request.ParentSessionID, request.WorkspaceClaims)
+		if err != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("begin graft worker: %w", err)
+		}
+		resolved.SchemaVersion = subagent.ChildContractGraftVersion
+		resolved.GraftAgentID = worker.ID()
+		resolved.GraftResources = request.WorkspaceClaims
+	} else {
+		for _, resource := range request.WorkspaceClaims {
+			if strings.Contains(resource, "::decl:") {
+				return subagent.CapturedOutput{}, fmt.Errorf("graft entity claim %q requires explicitly allowing graft_coord", resource)
+			}
+		}
+	}
+	defer func() {
+		if worker != nil {
+			if cerr := worker.Close(); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("close graft worker: %w", cerr))
+			}
+		}
+	}()
+	contract, err := subagent.EncodeChildContract(resolved)
 	if err != nil {
 		return subagent.CapturedOutput{}, err
 	}
@@ -1168,13 +1207,30 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		}
 		defer mailbox.Close()
 	}
+	usagePath := ""
+	if usageDir, err := os.MkdirTemp("", "buckley-child-usage-"); err == nil {
+		defer os.RemoveAll(usageDir)
+		if usageFile, err := os.CreateTemp(usageDir, "usage-*"); err == nil {
+			usagePath = usageFile.Name()
+			if err := usageFile.Close(); err != nil {
+				usagePath = ""
+			}
+		}
+	}
 	cmd := exec.CommandContext(ctx, command, args...)
 	cleanupProcess := configureSubagentCancellation(cmd)
 	defer cleanupProcess()
 	cmd.Dir = r.workDir
 	cmd.Env = replaceEnvironmentValue(GetDelegationGuard().PrepareChildEnv(), subagent.ChildContractEnv, contract)
+	if taskStdin != nil {
+		cmd.Stdin = taskStdin
+		cmd.Env = replaceEnvironmentValue(cmd.Env, subagent.ChildTaskStdinEnv, subagent.ChildTaskStdinMarker)
+	}
 	if mailbox != nil {
 		cmd.Env = replaceEnvironmentValue(cmd.Env, subagent.ChildMailboxEnv, mailbox.Path())
+	}
+	if usagePath != "" {
+		cmd.Env = replaceEnvironmentValue(cmd.Env, childUsagePathEnv, usagePath)
 	}
 	limit := r.outputSpoolLimit
 	if limit <= 0 {
@@ -1205,6 +1261,9 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	close(stopRelay)
 	<-relayStopped
 	capture, captureErr := spool.finish()
+	if usagePath != "" {
+		capture.Usage = readChildUsageFile(usagePath)
+	}
 	answer, answerTruncated := answerCapture.Finish()
 	capture.Answer = &answer
 	if captureErr != nil {
@@ -1385,6 +1444,17 @@ func subagentCommandArgs(request subagent.Request) ([]string, func(), error) {
 		return nil, nil, fmt.Errorf("close generic subagent profile: %w", err)
 	}
 	return []string{"agent", "run", path, "worker", request.Task}, func() { _ = os.Remove(path) }, nil
+}
+
+const largeSubagentTaskThreshold = 16 * 1024
+
+func largeTaskStdin(args []string, task string) ([]string, *strings.Reader) {
+	if len(task) <= largeSubagentTaskThreshold || len(args) == 0 {
+		return args, nil
+	}
+	out := append([]string(nil), args...)
+	out[len(out)-1] = subagent.ChildTaskSentinel(task)
+	return out, strings.NewReader(task)
 }
 
 func replaceEnvironmentValue(env []string, key, value string) []string {

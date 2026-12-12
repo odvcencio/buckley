@@ -22,6 +22,10 @@ const (
 	maxChildContractBytes           = 64 * 1024
 )
 
+// ChildContractGraftVersion is used for graft-mode children. Older children
+// reject it, so a graft contract cannot silently run without graft support.
+const ChildContractGraftVersion = "buckley.subagent-contract/v3"
+
 // ChildContract is the subset of a resolved Request that a Buckley child
 // needs before it builds its own model and tool runtime. ToolsConstrained
 // preserves the important nil-versus-empty distinction: an empty allowlist
@@ -44,6 +48,8 @@ type ChildContract struct {
 	Budget           agentcoord.Budget       `json:"budget,omitempty"`
 	ApprovalPosture  string                  `json:"approval_posture,omitempty"`
 	OutputSchema     string                  `json:"output_schema,omitempty"`
+	GraftAgentID     string                  `json:"graft_agent_id,omitempty"`
+	GraftResources   []string                `json:"graft_resources,omitempty"`
 }
 
 // ChildContractFromRequest selects the resolved fields that must survive the
@@ -81,6 +87,9 @@ func EncodeChildContract(contract ChildContract) (string, error) {
 		contract.SchemaVersion = childContractVersion
 		if contract.SourceScope != nil {
 			contract.SchemaVersion = childContractSourceScopeVersion
+		}
+		if strings.TrimSpace(contract.GraftAgentID) != "" {
+			contract.SchemaVersion = ChildContractGraftVersion
 		}
 	}
 	if err := validateChildContract(contract); err != nil {
@@ -127,6 +136,7 @@ func DecodeChildContract(value string) (contract ChildContract, present bool, er
 		return ChildContract{}, true, err
 	}
 	contract.AllowedTools = copyStrings(contract.AllowedTools)
+	contract.GraftResources = copyStrings(contract.GraftResources)
 	contract.SourceScope = agentcoord.CloneSourceScope(contract.SourceScope)
 	if contract.ToolsConstrained && contract.AllowedTools == nil {
 		contract.AllowedTools = []string{}
@@ -135,14 +145,67 @@ func DecodeChildContract(value string) (contract ChildContract, present bool, er
 }
 
 func validateChildContract(contract ChildContract) error {
+	graftAgentID := strings.TrimSpace(contract.GraftAgentID)
+	for _, r := range contract.GraftResources {
+		if strings.TrimSpace(r) == "" {
+			return fmt.Errorf("subagent child contract graft_resources must not contain empty entries")
+		}
+	}
+	hasGraftCoord := false
+	for _, t := range contract.AllowedTools {
+		if strings.TrimSpace(t) == "graft_coord" {
+			hasGraftCoord = true
+		}
+	}
+	if graftAgentID == "" && (len(contract.GraftResources) > 0 || hasGraftCoord) {
+		return fmt.Errorf("subagent child contract graft_resources and graft_coord require graft_agent_id")
+	}
 	switch contract.SchemaVersion {
 	case childContractVersion:
 		if contract.SourceScope != nil {
 			return fmt.Errorf("source_scope requires subagent child contract v2")
 		}
+		if graftAgentID != "" || len(contract.GraftResources) > 0 {
+			return fmt.Errorf("graft requires subagent child contract v3")
+		}
 	case childContractSourceScopeVersion:
 		if contract.SourceScope == nil {
 			return fmt.Errorf("subagent child contract v2 requires source_scope")
+		}
+		if graftAgentID != "" || len(contract.GraftResources) > 0 {
+			return fmt.Errorf("graft requires subagent child contract v3")
+		}
+	case ChildContractGraftVersion:
+		if graftAgentID == "" {
+			return fmt.Errorf("subagent child contract v3 requires graft_agent_id")
+		}
+		if contract.SourceScope != nil {
+			return fmt.Errorf("subagent child contract v3 must not set source_scope")
+		}
+		if strings.TrimSpace(contract.RunID) == "" {
+			return fmt.Errorf("subagent child contract v3 requires run_id")
+		}
+		if strings.TrimSpace(contract.ParentSessionID) == "" {
+			return fmt.Errorf("subagent child contract v3 requires parent_session_id")
+		}
+		if !contract.ToolsConstrained {
+			return fmt.Errorf("subagent child contract v3 requires tools_constrained")
+		}
+		if !hasGraftCoord {
+			return fmt.Errorf("subagent child contract v3 requires explicit graft_coord tool")
+		}
+		hasEdit := false
+		for _, t := range contract.AllowedTools {
+			switch strings.TrimSpace(t) {
+			case "graft_coord", "read_file", "run_verification":
+			case "edit_file":
+				hasEdit = true
+			default:
+				return fmt.Errorf("subagent child contract v3 allows only graft_coord, read_file, edit_file, and run_verification tools, got %q", t)
+			}
+		}
+		if hasEdit && len(contract.GraftResources) == 0 {
+			return fmt.Errorf("subagent child contract v3 edit_file requires at least one graft_resources entry")
 		}
 	default:
 		return fmt.Errorf("unsupported subagent child contract version %q", contract.SchemaVersion)

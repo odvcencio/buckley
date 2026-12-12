@@ -478,6 +478,82 @@ func TestRunConsultation_WaitStatesAndReportFormatting(t *testing.T) {
 	}
 }
 
+func TestFormatSubagentStatusAndReport_ShowEntireAnswerBeyondBound(t *testing.T) {
+	sentinel := "SENTINEL-ANSWER-END"
+	answer := strings.Repeat("a", 5200) + sentinel
+	run := agentcoord.Run{ID: "run-1", State: agentcoord.RunCompleted, Task: agentcoord.TaskSpec{Task: "q"}, Result: agentcoord.Result{Summary: "short summary differing from answer", Answer: &answer, EvidenceRefs: []string{"ev-1", "ev-2"}}}
+	status, ok := formatSubagentCommandResult("status", &builtin.Result{Success: true, Data: map[string]any{"run": run}})
+	if !ok || !strings.Contains(status, sentinel) || !strings.Contains(status, answer) || !strings.Contains(status, "completed") || !strings.Contains(status, "Evidence: ev-1, ev-2") || strings.Contains(status, "short summary differing") {
+		t.Fatalf("status = %q len=%d", status[:min(len(status), 300)], len(status))
+	}
+	report := formatConsultationReport("google/model", run)
+	if !strings.Contains(report, "short summary differing from answer") || !strings.Contains(report, answer) || !strings.Contains(report, sentinel) || !strings.Contains(report, "Evidence: ev-1, ev-2") || strings.Count(report, sentinel) != 1 {
+		t.Fatalf("report missing complete answer or duplicated it")
+	}
+	// Exact containment: no duplicate answer when summary already contains it.
+	run.Result.Summary = answer
+	report = formatConsultationReport("google/model", run)
+	if strings.Count(report, sentinel) != 1 {
+		t.Fatalf("report duplicated contained answer")
+	}
+	// List remains bounded and does not show answer/evidence.
+	list, _ := formatSubagentCommandResult("list", &builtin.Result{Success: true, Data: map[string]any{"runs": []agentcoord.Run{run}}})
+	if strings.Contains(list, sentinel) || len(list) > 512 {
+		t.Fatalf("list changed: %q", list)
+	}
+	// Error shown in status.
+	run.Result.Error = "boom-error"
+	status, _ = formatSubagentCommandResult("status", &builtin.Result{Success: true, Data: map[string]any{"run": run}})
+	if !strings.Contains(status, "boom-error") {
+		t.Fatalf("status missing error: %q", status[:min(len(status), 300)])
+	}
+}
+
+func TestFormatConsultationReport_SummaryPrefixOfAnswerShownOnce(t *testing.T) {
+	answer := strings.Repeat("a", 5200) + "SENTINEL-ANSWER-END"
+	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunCompleted, Result: agentcoord.Result{Summary: strings.Repeat("a", 4096), Answer: &answer, EvidenceRefs: []string{"ev-1"}}}
+	report := formatConsultationReport("google/model", run)
+	if strings.Count(report, "SENTINEL-ANSWER-END") != 1 || !strings.Contains(report, answer) || !strings.Contains(report, "Evidence: ev-1") {
+		t.Fatalf("report = %q len=%d", report[:min(len(report), 300)], len(report))
+	}
+	if strings.Count(report, strings.Repeat("a", 4096)) != 1 {
+		t.Fatalf("report duplicated truncated summary prefix: len=%d", len(report))
+	}
+	advisory := formatConsultationAdvisory("google/model", run)
+	if !strings.Contains(advisory, "[Truncated: consultation report surpassed") || !strings.Contains(advisory, "Evidence: ev-1\n</advisory-consultation-report>") {
+		t.Fatalf("advisory lost bounds or evidence: %q", advisory[:min(len(advisory), 300)])
+	}
+	// Truncated summary at 4096 bytes ends with "..." and is a prefix of the answer once the dots are removed.
+	truncatedSummary := strings.Repeat("a", 4093) + "..."
+	if len(truncatedSummary) != 4096 {
+		t.Fatalf("truncatedSummary len=%d, want 4096", len(truncatedSummary))
+	}
+	run.Result.Summary = truncatedSummary
+	run.Result.Error = "boom-error"
+	report = formatConsultationReport("google/model", run)
+	if strings.Count(report, "SENTINEL-ANSWER-END") != 1 || !strings.Contains(report, answer) || !strings.Contains(report, "Evidence: ev-1") || !strings.Contains(report, "boom-error") {
+		t.Fatalf("truncated-prefix report missing answer, error, or evidence: %q len=%d", report[:min(len(report), 300)], len(report))
+	}
+	if strings.Contains(report, truncatedSummary) {
+		t.Fatalf("report duplicated truncated summary: len=%d", len(report))
+	}
+}
+
+func TestFormatConsultationReport_EqualSummaryAndAnswerShownOnce(t *testing.T) {
+	answer := "same text SENTINEL-ANSWER-END"
+	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunCompleted, Result: agentcoord.Result{Summary: answer, Answer: &answer, EvidenceRefs: []string{"ev-1"}}}
+	report := formatConsultationReport("google/model", run)
+	if strings.Count(report, "SENTINEL-ANSWER-END") != 1 || !strings.Contains(report, answer) || !strings.Contains(report, "Evidence: ev-1") {
+		t.Fatalf("report = %q", report)
+	}
+	empty := "  "
+	run.Result.Answer = &empty
+	advisory := formatConsultationAdvisory("google/model", run)
+	if !strings.Contains(advisory, answer) {
+		t.Fatalf("advisory did not fall back to summary: %q", advisory)
+	}
+}
+
 func TestFormatConsultationAdvisory_PrefersCapturedAnswer(t *testing.T) {
 	answer := "The delimiter is missing."
 	run := agentcoord.Run{ID: "consult-1", State: agentcoord.RunCompleted, Result: agentcoord.Result{

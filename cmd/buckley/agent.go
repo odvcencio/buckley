@@ -1086,6 +1086,9 @@ func runAgentRun(args []string) error {
 		if childContract.Effort != "" {
 			opts.effort = childContract.Effort
 		}
+		if err := resolveAgentRunStdinTask(&opts, contractPresent, os.Stdin); err != nil {
+			return err
+		}
 	}
 	if len(opts.requiredSourceText) > 0 && strings.TrimSpace(subProfile.Spec.Metadata["buckley.output_schema"]) != artifactv1.SchemaVersion {
 		return fmt.Errorf("--require-source-text requires the buckley.artifact/v1 output schema")
@@ -1180,6 +1183,26 @@ func runAgentRun(args []string) error {
 	return nil
 }
 
+func resolveAgentRunStdinTask(opts *agentRunOptions, contractPresent bool, stdin io.Reader) error {
+	if !contractPresent || opts == nil {
+		return nil
+	}
+	if _, ok := subagent.ParseChildTaskSentinel(opts.task); !ok {
+		return nil
+	}
+	marker := os.Getenv(subagent.ChildTaskStdinEnv)
+	_ = os.Unsetenv(subagent.ChildTaskStdinEnv)
+	if marker != subagent.ChildTaskStdinMarker {
+		return fmt.Errorf("subagent stdin task marker missing or invalid")
+	}
+	task, err := subagent.ResolveChildTaskFromStdin(opts.task, marker, stdin)
+	if err != nil {
+		return err
+	}
+	opts.task = task
+	return nil
+}
+
 func applyAgentRunExplicitLimits(limits acpLoopLimits, opts agentRunOptions) acpLoopLimits {
 	if opts.maxModelRequests > 0 {
 		limits.MaxModelRequests = minPositiveLimit(limits.MaxModelRequests, opts.maxModelRequests)
@@ -1212,6 +1235,8 @@ func acpLoopLimitsFromChildContract(contract subagent.ChildContract) (acpLoopLim
 		ParentSessionID:   strings.TrimSpace(contract.ParentSessionID),
 		ChildContract:     true,
 		SourceScope:       agentcoord.CloneSourceScope(contract.SourceScope),
+		GraftAgentID:      strings.TrimSpace(contract.GraftAgentID),
+		GraftResources:    append([]string(nil), contract.GraftResources...),
 	}, nil
 }
 

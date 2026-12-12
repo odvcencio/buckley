@@ -78,7 +78,7 @@ func normalizeChatMessagesWithOptions(messages []Message, providerID, modelID st
 
 	normalized := make([]Message, 0, len(messages))
 	idMap := map[string]string{}
-	seenIDs := map[string]int{}
+	seenIDs := map[string]uint64{}
 	toolSeq := 0
 
 	for _, msg := range messages {
@@ -253,7 +253,7 @@ func sanitizeToolCallID(id, providerID, modelID string) string {
 	}
 }
 
-func uniqueToolCallID(id string, seen map[string]int, providerID, modelID string) string {
+func uniqueToolCallID(id string, seen map[string]uint64, providerID, modelID string) string {
 	if id == "" {
 		id = sanitizeToolCallID("tool", providerID, modelID)
 	}
@@ -264,18 +264,24 @@ func uniqueToolCallID(id string, seen map[string]int, providerID, modelID string
 
 	base := id
 	if isMistralLike(providerID, modelID) {
-		stem := base
-		if len(stem) > 6 {
-			stem = stem[:6]
-		}
-		for index := seen[base] + 1; ; index++ {
-			candidate := sanitizeToolCallID(fmt.Sprintf("%s%03d", stem, index), providerID, modelID)
+		// Monotonic cursor under an impossible sanitized key; bounded by
+		// len(seen)+1 probes (pigeonhole guarantees a free ID there).
+		const seqKey = "\x00mistral-seq"
+		const namespaceSize uint64 = 101559956668416 // 36^9
+		for probes := 0; probes < len(seen)+1; probes++ {
+			seq := seen[seqKey]
+			if seq >= namespaceSize {
+				panic("mistral tool call ID namespace exhausted")
+			}
+			seen[seqKey] = seq + 1
+			candidate := mistralSeqID(seq)
 			if seen[candidate] == 0 {
-				seen[base] = index
+				seen[base]++
 				seen[candidate] = 1
 				return candidate
 			}
 		}
+		panic("mistral tool call ID allocation invariant violated: no free ID within len(seen)+1 probes")
 	}
 
 	for {
@@ -286,6 +292,19 @@ func uniqueToolCallID(id string, seen map[string]int, providerID, modelID string
 			return candidate
 		}
 	}
+}
+
+// mistralSeqID encodes n as a nine-character, zero-padded base36 string
+// using only ASCII alphanumerics, so it always passes Mistral sanitization
+// unchanged at exactly nine characters.
+func mistralSeqID(n uint64) string {
+	const digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+	var buf [9]byte
+	for i := 8; i >= 0; i-- {
+		buf[i] = digits[n%36]
+		n /= 36
+	}
+	return string(buf[:])
 }
 
 func isAnthropicLike(providerID, modelID string) bool {

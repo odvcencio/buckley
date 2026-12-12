@@ -82,13 +82,25 @@ type TaskSpec struct {
 	Metadata        map[string]string `json:"metadata,omitempty"`
 }
 
+// WorkerUsage is structured token and request usage for one child attempt.
+type WorkerUsage struct {
+	InputTokens   int  `json:"input_tokens"`
+	OutputTokens  int  `json:"output_tokens"`
+	ModelRequests int  `json:"model_requests"`
+	StreamRetries int  `json:"stream_retries"`
+	ToolCalls     int  `json:"tool_calls"`
+	Estimated     bool `json:"estimated"`
+	Missing       bool `json:"missing"`
+}
+
 // Result is the structured terminal result of one child attempt. Output stays
 // bounded; full replayable bodies belong in EvidenceRefs.
 type Result struct {
-	Summary      string   `json:"summary,omitempty"`
-	Answer       *string  `json:"-"` // nil when the adapter did not capture a separate answer
-	Error        string   `json:"error,omitempty"`
-	EvidenceRefs []string `json:"evidence_refs,omitempty"`
+	Summary      string       `json:"summary,omitempty"`
+	Answer       *string      `json:"-"` // nil when the adapter did not capture a separate answer
+	Error        string       `json:"error,omitempty"`
+	EvidenceRefs []string     `json:"evidence_refs,omitempty"`
+	Usage        *WorkerUsage `json:"usage,omitempty"`
 }
 
 // Run is the projection shared by every child-agent adapter.

@@ -38,6 +38,9 @@ func TestBuckleySubagentRunner_ShutdownRetainsOutputAndCleansDescendants(t *test
 			manager := subagent.NewManager(&buckleySubagentRunner{command: script, workDir: root}, 1)
 			t.Cleanup(func() { _ = manager.Close() })
 			opts := subagent.SpawnOptions{Task: "wait for cancellation"}
+			if mode == "cancel" {
+				opts.Task = strings.Repeat("é", 70000)
+			}
 			if mode == "deadline" {
 				opts.TimeoutSeconds = 1
 			}

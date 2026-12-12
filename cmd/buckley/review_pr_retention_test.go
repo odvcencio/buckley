@@ -423,6 +423,80 @@ func TestRunPRReviewSharded_DepletedRequestBudget(t *testing.T) {
 	}
 }
 
+func TestRunPRReviewSharded_RequestBudgetDispatchTable(t *testing.T) {
+	paths := []string{"a.go", "b.go", "c.go", "d.go", "e.go", "f.go", "g.go", "h.go"}
+	for _, tt := range []struct {
+		requests int
+	}{
+		{requests: 1},
+		{requests: 2},
+		{requests: 8},
+	} {
+		t.Run(fmt.Sprintf("requests_%d_of_8", tt.requests), func(t *testing.T) {
+			head := retentionTempGitHead(t)
+			withFakeGH(t, head)
+			responses := make(map[string]retentionShardResponse, len(paths))
+			for i, path := range paths {
+				resp := retentionShardResponse{review: retentionReview(path, "B", false), trace: retentionTrace(fmt.Sprintf("shard-%d", i+1), 10, 4)}
+				if i == 0 {
+					resp.delay = 5 * time.Millisecond
+				}
+				responses[fmt.Sprintf("%d", i+1)] = resp
+			}
+			runner := &retentionShardRunner{responses: responses}
+			framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+			opts := retentionOptions()
+			opts.tokenBudget = agentloop.NewTokenBudget(100000, 4096)
+			opts.requestBudget = agentloop.NewRequestBudget(tt.requests)
+			result, _, err := runPRReviewSharded(t.Context(), framework, opts, retentionPRContext(head, paths...), nil, retentionShards(paths...), silentReviewProgress{})
+			if runner.calls.Load() != int32(tt.requests) {
+				t.Fatalf("runner calls = %d, want %d dispatched requests", runner.calls.Load(), tt.requests)
+			}
+			if tt.requests == len(paths) {
+				return
+			}
+			if err == nil || result == nil || !result.incomplete || result.parsed != nil {
+				t.Fatalf("result = %#v, err = %v, want incomplete review with nil parsed (ineligible for approval)", result, err)
+			}
+			for i := tt.requests; i < len(paths); i++ {
+				for _, text := range []string{fmt.Sprintf("shard %d:", i+1), paths[i]} {
+					if !strings.Contains(err.Error(), text) {
+						t.Errorf("error %q does not contain %q for skipped shard %d", err.Error(), text, i+1)
+					}
+				}
+			}
+			if strings.Contains(err.Error(), "shard 1: skipped") || strings.Contains(err.Error(), "shard 1: review model request budget exhausted") || strings.Contains(err.Error(), "shard 1: review model request budget exhausted before shard preparation") {
+				t.Errorf("error %q must not report the reviewed primary shard as skipped", err.Error())
+			}
+		})
+	}
+}
+
+func TestRunPRReviewSharded_SkippedShardsReportUnreviewedPaths(t *testing.T) {
+	head := retentionTempGitHead(t)
+	withFakeGH(t, head)
+	runner := &retentionShardRunner{responses: map[string]retentionShardResponse{
+		"1": {review: retentionReview("a.go", "A", false), trace: retentionTrace("first", 10, 4)},
+		"2": {review: retentionReview("b.go", "B", false), trace: retentionTrace("second", 10, 4)},
+	}}
+	framework := oneshot.NewFramework(nil, nil).WithAgentRunner(runner)
+	opts := retentionOptions()
+	opts.concurrency = 2
+	opts.requestBudget = &agentloop.RequestBudget{}
+	result, _, err := runPRReviewSharded(t.Context(), framework, opts, retentionPRContext(head, "a.go", "b.go"), nil, retentionShards("a.go", "b.go"), silentReviewProgress{})
+	if runner.calls.Load() != 0 {
+		t.Fatalf("runner calls = %d, want 0", runner.calls.Load())
+	}
+	if err == nil || result == nil || !result.incomplete || result.parsed != nil {
+		t.Fatalf("result = %#v, err = %v, want an incomplete review with nil parsed", result, err)
+	}
+	for _, text := range []string{"shard 1:", "a.go", "shard 2:", "b.go", "unreviewed"} {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("error %q does not contain %q (skipped shard paths must be reported)", err.Error(), text)
+		}
+	}
+}
+
 func TestAggregatePRShardTracesFlattensNestedPrimaryAndCriticAttempts(t *testing.T) {
 	primary1 := retentionTrace("s1-primary-1", 10, 2)
 	primary1.ModelExecutions = []transparency.ExecutionIdentityTrace{retentionExecutionIdentity("req-1", "sel-1", "provider-1", "resp-model-1", "resp-1", false)}

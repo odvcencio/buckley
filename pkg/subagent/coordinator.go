@@ -1993,6 +1993,9 @@ func (c *Coordinator) finishDurably(ctx context.Context, spec agentcoord.AgentTa
 		"lease_generation": spec.LeaseGeneration,
 		"pid":              snapshot.PID,
 	}
+	if snapshot.Usage != nil {
+		outcome["usage"] = *snapshot.Usage
+	}
 	if snapshot.Answer != nil && len(*snapshot.Answer) <= maxInlineAnswerBytes {
 		outcome["answer"] = *snapshot.Answer
 	}
@@ -2302,6 +2305,7 @@ func (c *Coordinator) agentRunFromSnapshot(ctx context.Context, snapshot Snapsho
 		Answer:       snapshot.Answer,
 		Error:        terminalErrorProjection(snapshot.Error, nil),
 		EvidenceRefs: refs,
+		Usage:        cloneWorkerUsage(snapshot.Usage),
 	}
 	if durabilityErr != "" {
 		state = agentcoord.AgentRunFailed
@@ -2326,6 +2330,34 @@ func (c *Coordinator) agentRunFromSnapshot(ctx context.Context, snapshot Snapsho
 	}, nil
 }
 
+func workerUsageFromOutcome(outcome map[string]any) *agentcoord.WorkerUsage {
+	if outcome == nil {
+		return nil
+	}
+	switch raw := outcome["usage"].(type) {
+	case nil:
+		return nil
+	case *agentcoord.WorkerUsage:
+		if raw == nil {
+			return nil
+		}
+		usage := *raw
+		return &usage
+	case agentcoord.WorkerUsage:
+		usage := raw
+		return &usage
+	case map[string]any:
+		if raw == nil {
+			return nil
+		}
+		get := func(k string) int { return mapInt(raw, k) }
+		tb := func(k string) bool { b, _ := raw[k].(bool); return b }
+		return &agentcoord.WorkerUsage{InputTokens: get("input_tokens"), OutputTokens: get("output_tokens"), ModelRequests: get("model_requests"), StreamRetries: get("stream_retries"), ToolCalls: get("tool_calls"), Estimated: tb("estimated"), Missing: tb("missing")}
+	default:
+		return nil
+	}
+}
+
 func (c *Coordinator) agentRunFromLedger(durable runledger.AgentRun, spec agentcoord.AgentTaskSpec, unattached bool) agentcoord.AgentRun {
 	state := stateFromLedger(durable.Status)
 	if unattached && (state == agentcoord.AgentRunQueued || state == agentcoord.AgentRunRunning) {
@@ -2335,6 +2367,7 @@ func (c *Coordinator) agentRunFromLedger(durable runledger.AgentRun, spec agentc
 		Summary:      boundedCoordinatorText(mapString(durable.Outcome, "summary"), 4096),
 		Error:        terminalErrorProjection(mapString(durable.Outcome, "error"), nil),
 		EvidenceRefs: mapStrings(durable.Outcome, "evidence_refs"),
+		Usage:        workerUsageFromOutcome(durable.Outcome),
 	}
 	if answer, ok := durable.Outcome["answer"].(string); ok {
 		result.Answer = &answer

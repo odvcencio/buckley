@@ -98,6 +98,8 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 			}
 		}
 	}
+	data = builtin.CompactSwarmData(data, false)
+	_, isSwarm := data["workers"]
 	payload := map[string]any{"success": r.Success}
 	if r.Error != "" {
 		payload["error"] = r.Error
@@ -111,6 +113,33 @@ func ToModelOutputWithLimit(r *builtin.Result, limit int) (string, error) {
 	}
 	if limit <= 0 || len(encoded) <= limit {
 		return encoded, nil
+	}
+	if isSwarm {
+		briefData := builtin.CompactSwarmData(data, true)
+		if list, ok := briefData["workers"].([]map[string]any); ok && briefData["compact"] == true {
+			briefPayload := map[string]any{"success": r.Success}
+			if r.Error != "" {
+				briefPayload["error"] = modelOutputPrefix(r.Error, 512)
+			}
+			briefPayload["data"] = briefData
+			if briefEncoded, berr := codec.MarshalString(briefPayload); berr == nil && len(briefEncoded) <= limit {
+				return briefEncoded, nil
+			} else if berr == nil {
+				strippedData := maps.Clone(briefData)
+				strippedWorkers := make([]map[string]any, len(list))
+				for i, w := range list {
+					worker := maps.Clone(w)
+					delete(worker, "evidence_refs")
+					strippedWorkers[i] = worker
+				}
+				strippedData["workers"] = strippedWorkers
+				strippedData["omitted"] = []string{"answer", "summary", "evidence_refs"}
+				briefPayload["data"] = strippedData
+				if strippedEncoded, serr := codec.MarshalString(briefPayload); serr == nil && len(strippedEncoded) <= limit {
+					return strippedEncoded, nil
+				}
+			}
+		}
 	}
 	original := encoded
 	originalBytes := len(encoded)
