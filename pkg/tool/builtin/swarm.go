@@ -38,6 +38,7 @@ type swarmWorker struct {
 type swarmRecord struct {
 	Index        int                     `json:"index"`
 	Model        string                  `json:"model"`
+	Peer         string                  `json:"peer,omitempty"`
 	RunID        string                  `json:"run_id,omitempty"`
 	State        string                  `json:"state,omitempty"`
 	Answer       string                  `json:"answer,omitempty"`
@@ -412,7 +413,34 @@ func swarmResult(records []swarmRecord, groupErr string) *Result {
 	}
 }
 
+func DispatchSwarm(ctx context.Context, params map[string]any, peers []string, send func(context.Context, string, []byte) ([]byte, error)) (*Result, error) {
+	return dispatchSwarm(ctx, params, peers, send, false)
+}
+
+func DispatchWritableSwarm(ctx context.Context, params map[string]any, peers []string, send func(context.Context, string, []byte) ([]byte, error)) (*Result, error) {
+	return dispatchSwarm(ctx, params, peers, send, true)
+}
+
+func dispatchSwarm(ctx context.Context, params map[string]any, peers []string, send func(context.Context, string, []byte) ([]byte, error), allowWrites bool) (*Result, error) {
+	if len(peers) == 0 {
+		return swarmResult(nil, "peers must be non-empty"), nil
+	}
+	for _, peer := range peers {
+		if strings.TrimSpace(peer) == "" {
+			return swarmResult(nil, "peers must be non-empty"), nil
+		}
+	}
+	if send == nil {
+		return swarmResult(nil, "send must be non-nil"), nil
+	}
+	return (&SubagentTool{}).runSwarm(ctx, nil, params, false, peers, send, allowWrites)
+}
+
 func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool) (*Result, error) {
+	return t.runSwarm(ctx, coordinator, params, userInitiated, nil, nil, false)
+}
+
+func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool, peers []string, send func(context.Context, string, []byte) ([]byte, error), allowWrites bool) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -507,6 +535,9 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(groupTimeout)*time.Second)
 	defer cancel()
+	if send != nil {
+		return dispatchPeerWorkers(waitCtx, params, workers, concurrency, peers, send, allowWrites), nil
+	}
 	records := make([]swarmRecord, len(workers))
 	launched := make([]bool, len(workers))
 	done := make([]bool, len(workers))

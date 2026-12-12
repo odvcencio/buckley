@@ -16,7 +16,8 @@ func WithSQLiteWriteTransaction(ctx context.Context, db *sql.DB, fn func(conn *s
 		return err
 	}
 	defer conn.Close()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	// Retry only BEGIN IMMEDIATE for fast BUSY_SNAPSHOT failures; fn/commit are never retried.
+	if err := beginImmediateWithRetry(ctx, conn, 500*time.Millisecond); err != nil {
 		return fmt.Errorf("begin SQLite write: %w", err)
 	}
 	committed := false

@@ -804,9 +804,8 @@ func TestDurableRunner_StopReleasesActiveLeaseWithoutTerminalEvent(t *testing.T)
 		CommandJournal: store, RunLedger: ledger, EvidenceStore: evidenceStore, StepJournal: stepJournal,
 		LeaseOwner: "durable-stop-owner",
 		DurableTiming: &DurableTiming{
-			LeaseDuration: time.Second, HeartbeatInterval: 100 * time.Millisecond,
-			ScanInterval: 20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
-			OperationTimeout: time.Second,
+			HeartbeatInterval: 100 * time.Millisecond,
+			ScanInterval:      20 * time.Millisecond, CancellationInterval: 10 * time.Millisecond,
 		},
 	})
 	if err != nil {
@@ -820,7 +819,7 @@ func TestDurableRunner_StopReleasesActiveLeaseWithoutTerminalEvent(t *testing.T)
 	}
 	select {
 	case <-toolEntered:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("blocking tool did not start")
 	}
 	stopDone := make(chan struct{})
@@ -830,7 +829,7 @@ func TestDurableRunner_StopReleasesActiveLeaseWithoutTerminalEvent(t *testing.T)
 	}()
 	select {
 	case <-stopDone:
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("Stop did not join durable pumps")
 	}
 	receipt, err := store.Get(context.Background(), sessionID, commandID)

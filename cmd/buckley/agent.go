@@ -28,7 +28,7 @@ import (
 
 func runAgentCommand(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|swarm|coord|run> [args...]")
+		return fmt.Errorf("usage: buckley agent <init|list|check|show|info|subagent|subagents|swarm|coord|run|context> [args...]")
 	}
 	switch args[0] {
 	case "init":
@@ -49,9 +49,48 @@ func runAgentCommand(args []string) error {
 		return runAgentRun(args[1:])
 	case "coord":
 		return runAgentCoord(args[1:])
+	case "context":
+		return runAgentContext(args[1:], os.Stdin, os.Stdout)
 	default:
-		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, swarm, coord, or run)", args[0])
+		return fmt.Errorf("unknown agent subcommand: %s (use init, list, check, show, info, subagent, subagents, swarm, coord, run, or context)", args[0])
 	}
+}
+
+func runAgentContext(args []string, in io.Reader, out io.Writer) error {
+	fs := flag.NewFlagSet("agent context", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	query := fs.String("query", "", "query terms to prioritize content around (required, non-blank)")
+	budget := fs.Int("bytes", 1650, "byte budget for packed output (64..65536)")
+	if err := fs.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			fmt.Fprintln(out, "Usage: buckley agent context --query <terms> [--bytes <budget>]")
+			fmt.Fprintln(out, "Reads source from stdin and writes a context pack around the query to stdout.")
+			fmt.Fprintln(out, "Example: echo \"some source\" | buckley agent context --query needle --bytes 1650")
+			fs.SetOutput(out)
+			fs.PrintDefaults()
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("agent context: unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if strings.TrimSpace(*query) == "" {
+		return fmt.Errorf("agent context: --query must be non-blank")
+	}
+	if *budget < 64 || *budget > 65536 {
+		return fmt.Errorf("agent context: --bytes must be between 64 and 65536, got %d", *budget)
+	}
+	data, err := io.ReadAll(io.LimitReader(in, (1<<20)+1))
+	if err != nil {
+		return err
+	}
+	output, err := projectcontext.PackSource(string(data), *query, *budget)
+	if err != nil {
+		return err
+	}
+	_, err = io.WriteString(out, output)
+	return err
 }
 
 func runAgentCoord(args []string) error {

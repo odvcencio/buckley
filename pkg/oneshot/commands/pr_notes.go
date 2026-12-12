@@ -183,6 +183,9 @@ func noteSections(note PRNote, template map[string]bool, checklist bool) []Autho
 		}
 		return ""
 	}
+	if sec, ok := fastSingleSection(note, kindOf); ok {
+		return sec
+	}
 	// note.Text was sanitized when the note was made; it is not scanned for
 	// comments again.
 	d := readMarkdown(note.text)
@@ -230,11 +233,13 @@ func noteSections(note PRNote, template map[string]bool, checklist bool) []Autho
 			}
 			continue
 		}
-		if label, ok := labelLine(d, i); ok && (cur == nil || curLevel == 0) {
-			if kind := kindOf(label); kind != "" {
-				flush()
-				cur, curLevel = &AuthorSection{kind: kind, heading: label, source: note.Path}, 0
-				continue
+		if cur == nil || curLevel == 0 {
+			if label, ok := labelLine(d, i); ok {
+				if kind := kindOf(label); kind != "" {
+					flush()
+					cur, curLevel = &AuthorSection{kind: kind, heading: label, source: note.Path}, 0
+					continue
+				}
 			}
 		}
 		if cur != nil {
@@ -243,6 +248,58 @@ func noteSections(note PRNote, template map[string]bool, checklist bool) []Autho
 	}
 	flush()
 	return out
+}
+
+// fastSingleSection handles the unambiguous case of one carried section
+// whose body is plain paragraphs, without building the Markdown++ AST.
+// Any markup or other structure falls through to the slow path.
+func fastSingleSection(note PRNote, kindOf func(string) string) ([]AuthorSection, bool) {
+	text := note.text
+	nl := strings.IndexByte(text, '\n')
+	if nl < 0 {
+		return nil, false
+	}
+	first := text[:nl]
+	i := 0
+	for i < len(first) && first[i] == '#' {
+		i++
+	}
+	if i == 0 || i > 6 || i >= len(first) || first[i] != ' ' {
+		return nil, false
+	}
+	rawHeading := first[i+1:]
+	hasLetter := false
+	for j := 0; j < len(rawHeading); j++ {
+		c := rawHeading[j]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			hasLetter = true
+			continue
+		}
+		if c != ' ' {
+			return nil, false
+		}
+	}
+	if !hasLetter {
+		return nil, false
+	}
+	heading := strings.TrimSpace(rawHeading)
+	kind := kindOf(heading)
+	if kind == "" {
+		return nil, false
+	}
+	for j := nl + 1; j < len(text); j++ {
+		c := text[j]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == '\t' || c == '\n' || c == '.' || c == ',' {
+			continue
+		}
+		return nil, false
+	}
+	lines := strings.Split(text, "\n")
+	body := trimBlankEdges(lines[1:])
+	if body == "" {
+		return nil, false
+	}
+	return []AuthorSection{{kind: kind, heading: plainHeading(heading), body: body, source: note.Path}}, true
 }
 
 // labelLine reports whether lines[i] is a short label on a line of its own: it

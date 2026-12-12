@@ -44,13 +44,31 @@ func appendPRContextProviderEvidence(sb *strings.Builder, evidence []PRContextEv
 
 func projectPRContextEvidenceBodies(evidence []PRContextEvidence, budgetTokens int) {
 	remaining := budgetTokens
+	// The omission marker in projectPRSupportingText costs about 13
+	// estimated tokens; below 16 useful tokens beyond it, a share is
+	// too small to project a long body usefully.
+	const markerTokens = 13
 	for i := range evidence {
 		itemsLeft := len(evidence) - i
 		share := 0
 		if remaining > 0 && itemsLeft > 0 {
 			share = remaining / itemsLeft
+			if remaining%itemsLeft != 0 {
+				share++
+			}
 		}
-		evidence[i].Body = projectPRSupportingText(evidence[i].Body, share)
+		maxTokens := share
+		if remaining > 0 && reviewEstimateTokens(evidence[i].Body) > share && share < 16+markerTokens {
+			maxTokens = remaining
+			if maxTokens > 32 {
+				maxTokens = 32
+			}
+		}
+		projected := projectPRSupportingText(evidence[i].Body, maxTokens)
+		if strings.TrimSpace(projected) == "…" {
+			projected = ""
+		}
+		evidence[i].Body = projected
 		remaining -= reviewEstimateTokens(evidence[i].Body)
 		if remaining < 0 {
 			remaining = 0

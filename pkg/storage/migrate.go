@@ -98,7 +98,7 @@ func MigrateSQLiteWithSetup(db *sql.DB, table string, migrations []SQLiteMigrati
 			return nil
 		}
 	}
-	if err := beginImmediateWithRetry(ctx, conn); err != nil {
+	if err := beginImmediateWithRetry(ctx, conn, 0); err != nil {
 		return fmt.Errorf("begin migration transaction: %w", err)
 	}
 	committed := false
@@ -170,10 +170,14 @@ const (
 // beginImmediateWithRetry takes the write lock, retrying after each busy
 // timeout so a writer that holds the lock longer than one timeout does not
 // fail a process that is only starting up.
-func beginImmediateWithRetry(ctx context.Context, conn *sql.Conn) error {
+func beginImmediateWithRetry(ctx context.Context, conn *sql.Conn, maxRetryElapsed time.Duration) error {
 	var err error
+	start := time.Now()
 	for attempt := 0; attempt < migrationBeginAttempts; attempt++ {
 		if _, err = conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err == nil || !IsSQLiteBusyError(err) {
+			return err
+		}
+		if attempt == migrationBeginAttempts-1 || (maxRetryElapsed > 0 && time.Since(start) >= maxRetryElapsed) {
 			return err
 		}
 		select {

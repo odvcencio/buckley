@@ -137,18 +137,49 @@ func (c *Controller) reserveRequestTokens(req model.ChatRequest) (model.ChatRequ
 		return req, requestTokens{}, nil
 	}
 	b.shared.mu.Lock()
-	defer b.shared.mu.Unlock()
-	if b.shared.input <= 0 || b.output <= 0 {
+	inputAvail, outputAvail := b.shared.input, b.output
+	b.shared.mu.Unlock()
+	for {
+		normalized, reserved, err := c.prepareRequestTokens(req, inputAvail, outputAvail)
+		b.shared.mu.Lock()
+		if err != nil {
+			if b.shared.input > inputAvail || b.output > outputAvail {
+				inputAvail, outputAvail = b.shared.input, b.output
+				b.shared.mu.Unlock()
+				continue
+			}
+			b.shared.mu.Unlock()
+			return req, requestTokens{}, err
+		}
+		if b.output != outputAvail || reserved.input > b.shared.input {
+			inputAvail, outputAvail = b.shared.input, b.output
+			b.shared.mu.Unlock()
+			continue
+		}
+		b.shared.input -= reserved.input
+		b.output -= reserved.output
+		b.shared.mu.Unlock()
+		// Use the caller's qualified model ID to preserve its bound route.
+		normalized.Model = req.Model
+		return normalized, reserved, nil
+	}
+}
+
+// prepareRequestTokens performs the costly normalization, conservative
+// estimation and tool-result projection for a snapshot of the available
+// balances, without holding the budget lock.
+func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, outputAvail int) (model.ChatRequest, requestTokens, error) {
+	if inputAvail <= 0 || outputAvail <= 0 {
 		return req, requestTokens{}, &costCeilingError{reason: "review token budget exhausted before model dispatch"}
 	}
 	requestedOutput := requestOutputAllowance(req, 0, 0)
-	allowance := min(b.output, requestedOutput)
+	allowance := min(outputAvail, requestedOutput)
 	if requestOffersTools(req) {
 		// Hold back the synthesis reserve from inspection requests while
 		// conservatively clamping tiny first passes. Tools-disabled
 		// synthesis requests keep the full remaining shard allowance.
 		reserve, _ := synthesisReserve(requestedOutput)
-		allowance = min(allowance, max(b.output-reserve, 0))
+		allowance = min(allowance, max(outputAvail-reserve, 0))
 		if allowance <= 0 {
 			return req, requestTokens{}, &costCeilingError{reason: "review token budget exhausted: output reserved for synthesis"}
 		}
@@ -167,7 +198,7 @@ func (c *Controller) reserveRequestTokens(req model.ChatRequest) (model.ChatRequ
 		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound model input: %v", err)}
 	}
 	sourceMessages := normalized.Messages
-	for limit := 8 << 10; reserved.input > b.shared.input && limit >= 1<<10; limit /= 2 {
+	for limit := 8 << 10; reserved.input > inputAvail && limit >= 1<<10; limit /= 2 {
 		projected, changed := conversation.ProjectToolResultMessages(sourceMessages, limit)
 		if !changed {
 			continue
@@ -178,16 +209,12 @@ func (c *Controller) reserveRequestTokens(req model.ChatRequest) (model.ChatRequ
 			return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound projected model input: %v", err)}
 		}
 	}
-	if reserved.input > b.shared.input {
-		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget exhausted: request needs up to %d input tokens and %d remain", reserved.input, b.shared.input)}
+	if reserved.input > inputAvail {
+		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget exhausted: request needs up to %d input tokens and %d remain", reserved.input, inputAvail)}
 	}
 	if reserved.output <= 0 || reserved.output > allowance {
 		return req, requestTokens{}, &costCeilingError{reason: "review token budget cannot enforce the model output allowance"}
 	}
-	b.shared.input -= reserved.input
-	b.output -= reserved.output
-	// Use the caller's qualified model ID to preserve its bound route.
-	normalized.Model = req.Model
 	return normalized, reserved, nil
 }
 

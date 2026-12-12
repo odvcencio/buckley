@@ -303,7 +303,12 @@ func buildHeuristicSummary(messages []Message, decision compactionDecision) stri
 		}
 	}
 
-	var excerpts []string
+	type excerptCandidate struct {
+		role string
+		text string
+	}
+	var candidates []excerptCandidate
+	firstUser, lastUser := -1, -1
 	for _, msg := range messages {
 		if msg.Role != "user" && msg.Role != "assistant" {
 			continue
@@ -323,10 +328,33 @@ func buildHeuristicSummary(messages []Message, decision compactionDecision) stri
 		if text == "" {
 			continue
 		}
-		excerpts = append(excerpts, fmt.Sprintf("- %s: %s", msg.Role, truncateCompactionRunes(collapseWhitespace(text), 160)))
-		if len(excerpts) >= 6 {
-			break
+		if msg.Role == "user" {
+			if firstUser < 0 {
+				firstUser = len(candidates)
+			}
+			lastUser = len(candidates)
 		}
+		candidates = append(candidates, excerptCandidate{role: msg.Role, text: text})
+	}
+	selected := make([]bool, len(candidates))
+	selectedCount := 0
+	pin := func(i int) {
+		if i >= 0 && !selected[i] {
+			selected[i] = true
+			selectedCount++
+		}
+	}
+	pin(firstUser)
+	pin(lastUser)
+	for i := len(candidates) - 1; i >= 0 && selectedCount < 6; i-- {
+		pin(i)
+	}
+	var excerpts []string
+	for i, c := range candidates {
+		if !selected[i] {
+			continue
+		}
+		excerpts = append(excerpts, fmt.Sprintf("- %s: %s", c.role, truncateCompactionRunes(collapseWhitespace(c.text), 160)))
 	}
 	if len(excerpts) > 0 {
 		b.WriteString("\n\nKey turns:\n")

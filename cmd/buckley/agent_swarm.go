@@ -108,10 +108,39 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	return params, nil
 }
 
+func emitSwarmResult(result *builtin.Result, compact bool, execErr error) error {
+	if result != nil {
+		if compact {
+			result.Data = builtin.CompactSwarmData(result.Data, false)
+		}
+		if encErr := json.NewEncoder(os.Stdout).Encode(result); encErr != nil {
+			return fmt.Errorf("encode swarm result: %w", encErr)
+		}
+	}
+	if execErr != nil {
+		return fmt.Errorf("run swarm: %w", execErr)
+	}
+	if result == nil {
+		return fmt.Errorf("run swarm: empty result")
+	}
+	if !result.Success {
+		if result.Error != "" {
+			return fmt.Errorf("run swarm: %s", result.Error)
+		}
+		return fmt.Errorf("run swarm failed")
+	}
+	return nil
+}
+
 func runAgentSwarm(args []string) error {
 	compact := false
 	entities := ""
 	entitiesSet := false
+	var tailnetPeers []string
+	tailnetWrite := false
+
+	receiveHead := ""
+	receiveSet := false
 	fileSet := false
 	file := "-"
 	for i := 0; i < len(args); i++ {
@@ -145,6 +174,29 @@ func runAgentSwarm(args []string) error {
 			if entities == "" {
 				return fmt.Errorf("usage: buckley agent swarm --entities PATH")
 			}
+		case args[i] == "--tailnet":
+			if i+1 >= len(args) || args[i+1] == "" {
+				return fmt.Errorf("usage: buckley agent swarm --tailnet [user@]node:/absolute/checkout")
+			}
+			i++
+			tailnetPeers = append(tailnetPeers, args[i])
+		case strings.HasPrefix(args[i], "--tailnet="):
+			v := strings.TrimPrefix(args[i], "--tailnet=")
+			if v == "" {
+				return fmt.Errorf("usage: buckley agent swarm --tailnet [user@]node:/absolute/checkout")
+			}
+			tailnetPeers = append(tailnetPeers, v)
+		case args[i] == "--tailnet-write":
+			if tailnetWrite {
+				return fmt.Errorf("duplicate --tailnet-write flag")
+			}
+			tailnetWrite = true
+		case strings.HasPrefix(args[i], "--receive-writes="):
+			if receiveSet {
+				return fmt.Errorf("duplicate --receive-writes flag")
+			}
+			receiveSet = true
+			receiveHead = strings.TrimPrefix(args[i], "--receive-writes=")
 		case args[i] == "--compact":
 			compact = true
 		case args[i] == "-h" || args[i] == "--help":
@@ -155,12 +207,35 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("Edits lock the changed declarations automatically. Other changes lock the file.")
 			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks.")
 			fmt.Println("Inspect running workers and locks with buckley agent coord status --json.")
+			fmt.Println("--tailnet [user@]node:/absolute/checkout may be repeated to run workers on tailnet peers.")
+			fmt.Println("Local and peer checkouts must be trusted, with matching HEAD and no tracked changes.")
+			fmt.Println("By default tailnet workers must use allowed_tools [] or only read_file / run_verification.")
+			fmt.Println("--tailnet cannot be combined with --entities.")
+			fmt.Println("--tailnet-write allows edit_file on declared, tracked resources. Review data.patches before applying.")
+			fmt.Println("--receive-writes=HEAD is an internal receiver flag and cannot be combined with --tailnet, --tailnet-write, or --entities.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")
 		}
 	}
+	if tailnetWrite && len(tailnetPeers) == 0 {
+		return fmt.Errorf("--tailnet-write requires --tailnet")
+	}
+	if receiveSet {
+		if !validTailnetHead(receiveHead) {
+			return fmt.Errorf("invalid head %q: expected 40 or 64 lowercase hex characters", receiveHead)
+		}
+		if len(tailnetPeers) > 0 || tailnetWrite || entitiesSet {
+			return fmt.Errorf("--receive-writes cannot be combined with --tailnet, --tailnet-write, or --entities")
+		}
+		if file != "-" {
+			return fmt.Errorf("--receive-writes requires --file -")
+		}
+	}
 	if entitiesSet {
+		if len(tailnetPeers) > 0 {
+			return fmt.Errorf("--tailnet cannot be combined with --entities")
+		}
 		if compact || fileSet {
 			return fmt.Errorf("--entities cannot be combined with --compact or --file")
 		}
@@ -192,6 +267,53 @@ func runAgentSwarm(args []string) error {
 	if err != nil {
 		return err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var paths []string
+	if receiveSet {
+		var err error
+		paths, err = preparePeerWrites(ctx, params, receiveHead)
+		if err != nil {
+			return err
+		}
+
+	}
+	if len(tailnetPeers) > 0 {
+		for _, peer := range tailnetPeers {
+			_, _, _, err := parseTailnetPeer(peer)
+			if err != nil {
+				return err
+			}
+		}
+		status, root, _, err := projectTrustStatusForPath(".")
+		if err != nil {
+			return err
+		}
+		if status != projectTrustTrusted {
+			return fmt.Errorf("tailnet swarm requires trusted project")
+		}
+		statusOut, err := readGitOutput(root, "status", "--porcelain", "--untracked-files=no")
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(statusOut) != "" {
+			return fmt.Errorf("tailnet swarm requires clean tracked working tree")
+		}
+		headOut, err := readGitOutput(root, "rev-parse", "HEAD")
+		if err != nil {
+			return err
+		}
+		head := strings.TrimSpace(headOut)
+		if head == "" {
+			return fmt.Errorf("tailnet swarm requires HEAD")
+		}
+		if tailnetWrite {
+			result, execErr := builtin.DispatchWritableSwarm(ctx, params, tailnetPeers, tailnetSender(head, true))
+			return emitSwarmResult(result, compact, execErr)
+		}
+		result, execErr := builtin.DispatchSwarm(ctx, params, tailnetPeers, tailnetSender(head, false))
+		return emitSwarmResult(result, compact, execErr)
+	}
 	stores, closeStores, err := openGoalStores()
 	if err != nil {
 		return fmt.Errorf("swarm storage failure: %w", err)
@@ -209,28 +331,9 @@ func runAgentSwarm(args []string) error {
 		return fmt.Errorf("get working directory: %w", err)
 	}
 	registry.SetWorkDir(workDir)
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
-	if result != nil {
-		if compact {
-			result.Data = builtin.CompactSwarmData(result.Data, false)
-		}
-		if encErr := json.NewEncoder(os.Stdout).Encode(result); encErr != nil {
-			return fmt.Errorf("encode swarm result: %w", encErr)
-		}
+	if receiveSet && result != nil {
+		attachPeerPatch(result, receiveHead, paths)
 	}
-	if execErr != nil {
-		return fmt.Errorf("run swarm: %w", execErr)
-	}
-	if result == nil {
-		return fmt.Errorf("run swarm: empty result")
-	}
-	if !result.Success {
-		if result.Error != "" {
-			return fmt.Errorf("run swarm: %s", result.Error)
-		}
-		return fmt.Errorf("run swarm failed")
-	}
-	return nil
+	return emitSwarmResult(result, compact, execErr)
 }
