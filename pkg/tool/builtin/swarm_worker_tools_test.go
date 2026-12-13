@@ -15,6 +15,7 @@ import (
 func clearScratchEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("BUCKLEY_SWARM_CONTROL_SOCKET", "")
+	t.Setenv("BUCKLEY_SCRATCH_GRPC_ADDR", "")
 	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
 	t.Setenv("BUCKLEY_SCRATCH", "")
 	t.Setenv("BUCKLEY_SCRATCH_DIR", "")
@@ -388,5 +389,89 @@ func TestRequestScopeViaSwarmControlSocket(t *testing.T) {
 	resources, ok := signal["resources"].([]any)
 	if !ok || len(resources) != 2 || resources[0] != "pkg/billing/" || resources[1] != "docs/billing.md" {
 		t.Fatalf("signal resources = %v", signal["resources"])
+	}
+}
+
+func TestScratchPutQueryViaGRPCAddr(t *testing.T) {
+	clearScratchEnv(t)
+	dir := t.TempDir()
+	store, err := scratch.Open(dir, scratch.Options{})
+	if err != nil {
+		t.Fatalf("scratch.Open: %v", err)
+	}
+	defer store.Close()
+
+	srv, err := scratch.StartGRPCServer(store)
+	if err != nil {
+		t.Fatalf("StartGRPCServer: %v", err)
+	}
+	defer srv.Close()
+
+	t.Setenv("BUCKLEY_SCRATCH_GRPC_ADDR", srv.Addr())
+	t.Setenv("BUCKLEY_SWARM_ID", "sw-grpc")
+	t.Setenv("BUCKLEY_WORKER_ID", "w-grpc")
+
+	putRes, err := NewScratchPutTool().Execute(map[string]any{
+		"text": "shared gRPC scratch entry",
+		"kind": "finding",
+		"file": "pkg/a.go",
+	})
+	if err != nil || !putRes.Success {
+		t.Fatalf("scratch_put via grpc = (%+v, %v)", putRes, err)
+	}
+	if putRes.Data["backend"] != "corkscrewdb-grpc" {
+		t.Fatalf("put backend = %v, want corkscrewdb-grpc", putRes.Data["backend"])
+	}
+
+	qRes, err := NewScratchQueryTool().Execute(map[string]any{
+		"query": "shared gRPC",
+	})
+	if err != nil || !qRes.Success {
+		t.Fatalf("scratch_query via grpc = (%+v, %v)", qRes, err)
+	}
+	if qRes.Data["backend"] != "corkscrewdb-grpc" {
+		t.Fatalf("query backend = %v, want corkscrewdb-grpc", qRes.Data["backend"])
+	}
+	if qRes.Data["count"] != 1 {
+		t.Fatalf("query count = %v, want 1", qRes.Data["count"])
+	}
+}
+
+func TestRepoRecallTool_ReadMissingStoreAndGotchaRoundtrip(t *testing.T) {
+	clearScratchEnv(t)
+	workDir := t.TempDir()
+
+	tool := NewRepoRecallTool(workDir)
+	missingRes, err := tool.Execute(map[string]any{"query": "overlay lock"})
+	if err != nil || !missingRes.Success {
+		t.Fatalf("missing repo_recall = (%+v, %v)", missingRes, err)
+	}
+	if missingRes.Data["exists"] != false || missingRes.Data["count"] != 0 {
+		t.Fatalf("unexpected missing store data: %+v", missingRes.Data)
+	}
+	if scratch.RepoMemoryExists(workDir) {
+		t.Fatal("querying empty repo should not create .buckley/repo.csdb")
+	}
+
+	putRes, err := tool.Execute(map[string]any{
+		"put_gotcha": true,
+		"text":       "never lock package dir without releasing file mutex",
+		"file":       "pkg/overlay/reconcile.go",
+		"symbol":     "Reconciler.CommitBatch",
+	})
+	if err != nil || !putRes.Success {
+		t.Fatalf("repo_recall put_gotcha = (%+v, %v)", putRes, err)
+	}
+
+	hitRes, err := tool.Execute(map[string]any{
+		"query":  "file mutex",
+		"file":   "pkg/overlay/reconcile.go",
+		"symbol": "Reconciler.CommitBatch",
+	})
+	if err != nil || !hitRes.Success {
+		t.Fatalf("repo_recall query = (%+v, %v)", hitRes, err)
+	}
+	if hitRes.Data["exists"] != true || hitRes.Data["count"] != 1 {
+		t.Fatalf("unexpected query result: %+v", hitRes.Data)
 	}
 }

@@ -18,6 +18,7 @@ type corkscrewStore struct {
 	db       *corkscrewdb.DB
 	coll     *corkscrewdb.Collection
 	provider corkscrewdb.EmbeddingProvider
+	remote   bool
 	mu       sync.RWMutex
 }
 
@@ -278,4 +279,9 @@ func (s *corkscrewStore) Close() error {
 	return err
 }
 
-func (s *corkscrewStore) Backend() string { return "corkscrewdb" }
+func (s *corkscrewStore) Backend() string {
+	if s.remote {
+		return "corkscrewdb-grpc"
+	}
+	return "corkscrewdb"
+}

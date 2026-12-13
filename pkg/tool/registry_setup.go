@@ -76,8 +76,10 @@ func (r *Registry) registerBuiltins(cfg registryOptions) {
 	// Wave 1 declaration and swarm worker tools
 	register(&builtin.ReadDeclTool{})
 	register(&builtin.EditDeclTool{})
+	register(&builtin.BatchEditDeclsTool{})
 	register(builtin.NewScratchPutTool())
 	register(builtin.NewScratchQueryTool())
+	register(builtin.NewRepoRecallTool())
 	register(builtin.NewRequestScopeTool())
 
 	// Register built-in refactoring tools
@@ -169,8 +171,10 @@ func defaultToolKinds() map[string]string {
 		// Wave 1 declaration and swarm worker tools
 		"read_decl":     "read",
 		"edit_decl":     "edit",
+		"edit_decls":    "edit",
 		"scratch_put":   "edit",
 		"scratch_query": "search",
+		"repo_recall":   "search",
 		"request_scope": "think",
 
 		// Refactoring

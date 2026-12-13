@@ -109,6 +109,14 @@ func (r *Registry) coordinatedTool(ctx context.Context, t Tool) Tool {
 		c := *tt
 		c.SetEditGuard(w)
 		return &c
+	case *builtin.EditDeclTool:
+		c := *tt
+		c.Guard = w
+		return &c
+	case *builtin.BatchEditDeclsTool:
+		c := *tt
+		c.Guard = w
+		return &c
 	case *builtin.GenerateDocstringTool:
 		c := *tt
 		c.SetEditGuard(w)

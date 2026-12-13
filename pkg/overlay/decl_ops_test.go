@@ -170,3 +170,66 @@ func TestUnifiedDiffForChanges(t *testing.T) {
 		t.Errorf("unexpected diff:\n%s", got)
 	}
 }
+
+func TestDeleteDecl_RemovesDeclarationAndCollapsesBlankLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.go")
+	writeHydrateTestFile(t, dir, "a.go", "package sample\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Keep() int {\n\treturn 2\n}\n")
+
+	res, err := DeleteDecl(dir, "a.go", "Alpha")
+	if err != nil {
+		t.Fatalf("DeleteDecl: %v", err)
+	}
+	if !res.Deleted || res.OldStartLine != 3 || res.OldEndLine != 5 {
+		t.Fatalf("unexpected DeleteDecl result: %+v", res)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "package sample\n\nfunc Keep() int {\n\treturn 2\n}\n"
+	if string(data) != want {
+		t.Errorf("got %q, want %q", string(data), want)
+	}
+}
+
+func TestBatchEditDecls_AtomicRollbackAndMultiDecl(t *testing.T) {
+	dir := t.TempDir()
+	origA := "package sample\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Beta() int {\n\treturn 2\n}\n"
+	origB := "package sample\n\nfunc Gamma() int {\n\treturn 3\n}\n"
+	writeHydrateTestFile(t, dir, "a.go", origA)
+	writeHydrateTestFile(t, dir, "b.go", origB)
+
+	// Failure on second edit must restore first file cleanly.
+	_, err := BatchEditDecls(dir, []DeclBatchEdit{
+		{RelPath: "a.go", Symbol: "Alpha", Replacement: "func Alpha() int {\n\treturn 10\n}"},
+		{RelPath: "b.go", Symbol: "DoesNotExist", Replacement: "func DoesNotExist() {}"},
+	})
+	if err == nil {
+		t.Fatal("expected error for missing symbol in batch")
+	}
+	gotA, _ := os.ReadFile(filepath.Join(dir, "a.go"))
+	if string(gotA) != origA {
+		t.Fatalf("rollback failed: got %q, want %q", string(gotA), origA)
+	}
+
+	// Valid multi-decl + delete batch across two files.
+	results, err := BatchEditDecls(dir, []DeclBatchEdit{
+		{RelPath: "a.go", Symbol: "Alpha", Replacement: "func Alpha() int {\n\treturn 10\n\t// extra line\n}"},
+		{RelPath: "a.go", Symbol: "Beta", Delete: true},
+		{RelPath: "b.go", Symbol: "Gamma", Replacement: "func Gamma() int {\n\treturn 30\n}"},
+	})
+	if err != nil {
+		t.Fatalf("BatchEditDecls: %v", err)
+	}
+	if len(results) != 3 || !results[1].Deleted {
+		t.Fatalf("unexpected batch results: %+v", results)
+	}
+	decls, err := ListFileDecls(dir, "a.go")
+	if err != nil {
+		t.Fatalf("ListFileDecls: %v", err)
+	}
+	if len(decls) != 1 || decls[0].Symbol != "Alpha" {
+		t.Fatalf("unexpected remaining decls: %+v", decls)
+	}
+}

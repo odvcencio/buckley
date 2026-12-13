@@ -162,9 +162,10 @@ func TestSwarmV3_WorkerEnvExtrasAndRunnerPropagation(t *testing.T) {
 	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", shortControlDirForTest(t))
 
 	ctrl := &swarmController{
-		swarmID:    "sw_env_test",
-		controlDir: "/tmp/ctrl-env",
-		socketPath: "/tmp/ctrl-env/ctl.sock",
+		swarmID:         "sw_env_test",
+		controlDir:      "/tmp/ctrl-env",
+		socketPath:      "/tmp/ctrl-env/ctl.sock",
+		scratchGRPCAddr: "127.0.0.1:43210",
 	}
 	w := swarmWorker{
 		index:            0,
@@ -176,8 +177,31 @@ func TestSwarmV3_WorkerEnvExtrasAndRunnerPropagation(t *testing.T) {
 	env := buildWorkerEnvExtras(ctrl, w, false, time.Now().Add(time.Minute))
 	if env["BUCKLEY_SWARM_ID"] != "sw_env_test" ||
 		env["BUCKLEY_WORKER_ID"] != "worker-alpha" ||
-		env["BUCKLEY_SWARM_CONTROL_SOCKET"] != "/tmp/ctrl-env/ctl.sock" {
+		env["BUCKLEY_SWARM_CONTROL_SOCKET"] != "/tmp/ctrl-env/ctl.sock" ||
+		env["BUCKLEY_SCRATCH_GRPC_ADDR"] != "127.0.0.1:43210" {
 		t.Fatalf("unexpected env extras: %+v", env)
+	}
+	// Disabled scratch omits BUCKLEY_SCRATCH_GRPC_ADDR.
+	disabledEnv := buildWorkerEnvExtras(ctrl, w, true, time.Now().Add(time.Minute))
+	if disabledEnv["BUCKLEY_SCRATCH_GRPC_ADDR"] != "" || disabledEnv["BUCKLEY_SCRATCH_DISABLED"] != "1" {
+		t.Fatalf("unexpected disabled env: %+v", disabledEnv)
+	}
+
+	gotchaDir := t.TempDir()
+	if got := buildRepoGotchaHydrationBlock(context.Background(), gotchaDir, []string{"pkg/overlay/reconcile.go"}, 4096); got != "" {
+		t.Fatalf("expected empty hydration when repo memory missing, got %q", got)
+	}
+	repoStore, err := scratch.OpenRepoMemory(gotchaDir, scratch.Options{})
+	if err != nil {
+		t.Fatalf("OpenRepoMemory: %v", err)
+	}
+	if _, err := scratch.PutGotcha(context.Background(), repoStore, "pkg/overlay/reconcile.go", "Reconciler.CommitBatch", "sort target files before locking", nil); err != nil {
+		repoStore.Close()
+		t.Fatalf("PutGotcha: %v", err)
+	}
+	repoStore.Close()
+	if got := buildRepoGotchaHydrationBlock(context.Background(), gotchaDir, []string{"pkg/overlay/reconcile.go::decl:Reconciler.CommitBatch"}, 4096); !strings.Contains(got, "sort target files before locking") {
+		t.Fatalf("expected gotcha hydration block, got %q", got)
 	}
 	t.Setenv(subagent.ChildEnvelopeEnv, env[subagent.ChildEnvelopeEnv])
 	decoded, ok, err := subagent.EnvelopeFromEnv()

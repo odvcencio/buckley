@@ -47,7 +47,8 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		switch k {
 		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "verification_wrapper",
 			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
-			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context":
+			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
+			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -244,7 +245,7 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		}
 		params["worker_defaults"] = m
 	}
-	for _, bKey := range []string{"dry_run", "scratch", "promote_by_initiative"} {
+	for _, bKey := range []string{"dry_run", "scratch", "promote_by_initiative", "bisect_on_verify_failure", "allow_self_spawn"} {
 		if v, present := envelope[bKey]; present {
 			b, ok := v.(bool)
 			if !ok {
@@ -252,6 +253,13 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 			}
 			params[bKey] = b
 		}
+	}
+	if v, present := envelope["quality_gates"]; present && v != nil {
+		arr, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request quality_gates: quality_gates must be an array")
+		}
+		params["quality_gates"] = arr
 	}
 	if v, present := envelope["max_verify_concurrency"]; present {
 		n, ok := v.(float64)
@@ -318,6 +326,18 @@ func emitSwarmResult(result *builtin.Result, compact bool, execErr error) error 
 func runAgentSwarm(args []string) error {
 	if len(args) > 0 && isSwarmControlSubcommand(args[0]) {
 		return runAgentSwarmControlSubcommand(args[0], args[1:])
+	}
+	for idx, arg := range args {
+		if arg == "--plan" {
+			workDir, err := os.Getwd()
+			if err != nil {
+				return fmt.Errorf("get working directory: %w", err)
+			}
+			planArgs := make([]string, 0, len(args)-1)
+			planArgs = append(planArgs, args[:idx]...)
+			planArgs = append(planArgs, args[idx+1:]...)
+			return runSwarmCtlPlan(workDir, planArgs)
+		}
 	}
 	compact := false
 	entities := ""
@@ -974,15 +994,7 @@ func runAgentSwarm(args []string) error {
 		return fmt.Errorf("swarm storage failure: %w", err)
 	}
 	defer closeStores()
-	registry := tool.NewEmptyRegistry()
-	defer registry.Close()
-	subagentTool := &builtin.SubagentTool{}
-	sessionID := ulid.Make().String()
-	subagentTool.SetTelemetry(nil, sessionID)
-	subagentTool.SetDurability(stores.ledger, stores.evidence)
-	registry.Register(subagentTool)
-	registry.SetWorkDir(workDir)
-	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
+	result, execErr := executeLocalSwarmParams(ctx, workDir, stores, params)
 
 	if receiveSet && result != nil {
 		attachPeerPatch(result, receiveHead, paths)
@@ -1013,4 +1025,16 @@ func runAgentSwarm(args []string) error {
 		return execErr
 	}
 	return emitSwarmResult(result, compact, execErr)
+}
+
+func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalStores, params map[string]any) (*builtin.Result, error) {
+	registry := tool.NewEmptyRegistry()
+	defer registry.Close()
+	subagentTool := &builtin.SubagentTool{}
+	sessionID := ulid.Make().String()
+	subagentTool.SetTelemetry(nil, sessionID)
+	subagentTool.SetDurability(stores.ledger, stores.evidence)
+	registry.Register(subagentTool)
+	registry.SetWorkDir(workDir)
+	return registry.ExecuteWithContext(ctx, "spawn_subagent", params)
 }

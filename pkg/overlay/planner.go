@@ -15,10 +15,25 @@ import (
 )
 
 type PlanOptions struct {
-	Model             string
-	MaxConcurrency    int
-	MaxFilesPerWorker int
-	AutoVerify        bool
+	Model                string
+	MaxConcurrency       int
+	MaxFilesPerWorker    int
+	MaxEntitiesPerWorker int
+	AutoVerify           bool
+}
+
+type planCompUnit struct {
+	dirs  []string
+	files []string
+}
+
+type planTopology struct {
+	absRoot   string
+	opts      PlanOptions
+	sumByPath map[string]model.FileSummary
+	units     []planCompUnit
+	compDeps  []map[int]bool
+	unitWaves [][]int
 }
 
 type PlannedWorker struct {
@@ -43,18 +58,31 @@ type SwarmPlan struct {
 // PlanSwarmDAG analyzes target files/directories with Canopy and produces a
 // topological multi-wave swarm DAG grouped by local import dependencies.
 func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (SwarmPlan, error) {
-	if strings.TrimSpace(workDir) == "" {
-		return SwarmPlan{}, fmt.Errorf("plan swarm: workDir is required")
-	}
-	absRoot, err := canonicalWorkDir(workDir)
+	topo, err := buildPlanTopology(workDir, targets, opts)
 	if err != nil {
 		return SwarmPlan{}, err
 	}
+	return buildSwarmPlanFromSlices(topo, goal, func(unit planCompUnit) []string {
+		return unit.files
+	}, topo.opts.MaxFilesPerWorker), nil
+}
+
+func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (planTopology, error) {
+	if strings.TrimSpace(workDir) == "" {
+		return planTopology{}, fmt.Errorf("plan swarm: workDir is required")
+	}
+	absRoot, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return planTopology{}, err
+	}
 	if len(targets) == 0 {
-		return SwarmPlan{}, fmt.Errorf("plan swarm: at least one target path is required")
+		return planTopology{}, fmt.Errorf("plan swarm: at least one target path is required")
 	}
 	if opts.MaxFilesPerWorker <= 0 {
 		opts.MaxFilesPerWorker = 3
+	}
+	if opts.MaxEntitiesPerWorker <= 0 {
+		opts.MaxEntitiesPerWorker = opts.MaxFilesPerWorker
 	}
 	if opts.MaxConcurrency <= 0 {
 		opts.MaxConcurrency = 4
@@ -69,7 +97,7 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		rel := cleanOverlayRel(stripDeclSuffix(rawTarget))
 		if err := ValidateRelPath(rel); err != nil {
 			if rawTarget != "." {
-				return SwarmPlan{}, fmt.Errorf("plan swarm: invalid target %q: %w", rawTarget, err)
+				return planTopology{}, fmt.Errorf("plan swarm: invalid target %q: %w", rawTarget, err)
 			}
 			rel = "."
 		}
@@ -79,7 +107,7 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 		info, serr := os.Stat(absTarget)
 		if serr != nil {
-			return SwarmPlan{}, fmt.Errorf("plan swarm: stat %q: %w", rel, serr)
+			return planTopology{}, fmt.Errorf("plan swarm: stat %q: %w", rel, serr)
 		}
 		if !info.IsDir() {
 			if structuralShouldSkipWide(rel) {
@@ -129,14 +157,12 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 	}
 	files := structuralSortedKeys(fileSet)
 	if len(files) == 0 {
-		return SwarmPlan{}, fmt.Errorf("plan swarm: no supported source files found under %v", targets)
+		return planTopology{}, fmt.Errorf("plan swarm: no supported source files found under %v", targets)
 	}
 
-	var idxFiles []string
-	idxFiles = append(idxFiles, files...)
 	sumByPath := map[string]model.FileSummary{}
 	if builder != nil {
-		if idx, berr := builder.BuildPaths(context.Background(), absRoot, idxFiles); berr == nil && idx != nil {
+		if idx, berr := builder.BuildPaths(context.Background(), absRoot, files); berr == nil && idx != nil {
 			for _, f := range idx.Files {
 				r := cleanOverlayRel(f.Path)
 				if r != "" && r != "." {
@@ -146,7 +172,6 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 	}
 
-	// Group by enclosing directory unit.
 	dirFiles := map[string][]string{}
 	for _, f := range files {
 		dir := path.Dir(f)
@@ -165,7 +190,6 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 	}
 
 	modRoot, modulePath := modulePathForDir(absRoot)
-	// edges[u][v] = true means unit u must run before unit v (v imports u).
 	edges := make([]map[int]bool, len(dirs))
 	for i := range edges {
 		edges[i] = map[int]bool{}
@@ -204,14 +228,9 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 	}
 
-	// Collapse strongly connected components (Tarjan) into supernodes so cycles cannot break DAG scheduling.
 	sccs := planTarjanSCC(len(dirs), edges)
 	compOf := make([]int, len(dirs))
-	type compUnit struct {
-		dirs  []string
-		files []string
-	}
-	units := make([]compUnit, len(sccs))
+	units := make([]planCompUnit, len(sccs))
 	for cid, members := range sccs {
 		var cdirs []string
 		var cfiles []string
@@ -223,11 +242,11 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 		slices.Sort(cdirs)
 		slices.Sort(cfiles)
-		units[cid] = compUnit{dirs: cdirs, files: cfiles}
+		units[cid] = planCompUnit{dirs: cdirs, files: cfiles}
 	}
 
-	compDeps := make([]map[int]bool, len(units)) // compDeps[v] = set of u that v depends on
-	compOut := make([]map[int]bool, len(units))  // compOut[u] = set of v that depend on u
+	compDeps := make([]map[int]bool, len(units))
+	compOut := make([]map[int]bool, len(units))
 	for i := range units {
 		compDeps[i] = map[int]bool{}
 		compOut[i] = map[int]bool{}
@@ -244,7 +263,6 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 	}
 
-	// Sort units deterministically by their first dir.
 	unitOrder := make([]int, len(units))
 	for i := range unitOrder {
 		unitOrder[i] = i
@@ -253,7 +271,6 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		return strings.Compare(units[a].dirs[0], units[b].dirs[0])
 	})
 
-	// Level-by-level topological wave computation.
 	indegree := make([]int, len(units))
 	for v := range units {
 		indegree[v] = len(compDeps[v])
@@ -284,21 +301,37 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 		}
 		unitWaves = append(unitWaves, wave)
 	}
+	return planTopology{
+		absRoot:   absRoot,
+		opts:      opts,
+		sumByPath: sumByPath,
+		units:     units,
+		compDeps:  compDeps,
+		unitWaves: unitWaves,
+	}, nil
+}
 
-	// Build workers wave by wave, splitting unit files into shards <= MaxFilesPerWorker.
-	workersByUnit := make([][]string, len(units))
+func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func(planCompUnit) []string, shardSize int) SwarmPlan {
+	if shardSize <= 0 {
+		shardSize = 3
+	}
+	workersByUnit := make([][]string, len(topo.units))
 	var workers []PlannedWorker
 	var waveWorkerIDs [][]string
 	usedIDs := map[string]bool{}
 	trimmedGoal := strings.TrimSpace(goal)
-	for waveIdx, uWave := range unitWaves {
+	for waveIdx, uWave := range topo.unitWaves {
 		var wIDs []string
 		shardSeq := 0
 		for _, u := range uWave {
-			unit := units[u]
+			unit := topo.units[u]
+			resources := unitResources(unit)
+			if len(resources) == 0 {
+				continue
+			}
 			var depIDs []string
-			depUnitList := make([]int, 0, len(compDeps[u]))
-			for du := range compDeps[u] {
+			depUnitList := make([]int, 0, len(topo.compDeps[u]))
+			for du := range topo.compDeps[u] {
 				depUnitList = append(depUnitList, du)
 			}
 			sort.Ints(depUnitList)
@@ -306,12 +339,12 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 				depIDs = append(depIDs, workersByUnit[du]...)
 			}
 			slug := sanitizePlanSlug(unit.dirs[0])
-			for start := 0; start < len(unit.files); start += opts.MaxFilesPerWorker {
-				end := start + opts.MaxFilesPerWorker
-				if end > len(unit.files) {
-					end = len(unit.files)
+			for start := 0; start < len(resources); start += shardSize {
+				end := start + shardSize
+				if end > len(resources) {
+					end = len(resources)
 				}
-				shard := slices.Clone(unit.files[start:end])
+				shard := slices.Clone(resources[start:end])
 				shardSeq++
 				id := fmt.Sprintf("w%d_%d_%s", waveIdx+1, shardSeq, slug)
 				if len(id) > 64 {
@@ -335,7 +368,18 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 				if len(depIDs) > 0 {
 					fmt.Fprintf(&taskBuilder, " Builds on upstream workers: %s.", strings.Join(depIDs, ", "))
 				}
-				taskBuilder.WriteString(" Stay within declared resources and verify edits before finishing.")
+				hasDecl := false
+				for _, r := range shard {
+					if strings.Contains(r, "::decl:") {
+						hasDecl = true
+						break
+					}
+				}
+				if hasDecl {
+					taskBuilder.WriteString(" Use read_decl, edit_decl, or edit_decls for scoped declarations, stay within declared resources, and verify edits before finishing.")
+				} else {
+					taskBuilder.WriteString(" Stay within declared resources and verify edits before finishing.")
+				}
 
 				pw := PlannedWorker{
 					ID:          id,
@@ -344,26 +388,28 @@ func PlanSwarmDAG(workDir, goal string, targets []string, opts PlanOptions) (Swa
 					InitialTask: taskBuilder.String(),
 					Hydrate:     true,
 				}
-				if opts.AutoVerify {
-					pw.VerificationCommand = SuggestVerificationCommand(absRoot, shard, nil)
+				if topo.opts.AutoVerify {
+					pw.VerificationCommand = SuggestVerificationCommand(topo.absRoot, shard, nil)
 				}
 				workers = append(workers, pw)
 				workersByUnit[u] = append(workersByUnit[u], id)
 				wIDs = append(wIDs, id)
 			}
 		}
-		waveWorkerIDs = append(waveWorkerIDs, wIDs)
+		if len(wIDs) > 0 {
+			waveWorkerIDs = append(waveWorkerIDs, wIDs)
+		}
 	}
 
 	return SwarmPlan{
 		Action:         "swarm",
-		Model:          strings.TrimSpace(opts.Model),
-		MaxConcurrency: opts.MaxConcurrency,
+		Model:          strings.TrimSpace(topo.opts.Model),
+		MaxConcurrency: topo.opts.MaxConcurrency,
 		Overlay:        true,
 		Hydrate:        true,
 		Workers:        workers,
 		Waves:          waveWorkerIDs,
-	}, nil
+	}
 }
 
 func planTarjanSCC(n int, edges []map[int]bool) [][]int {

@@ -906,6 +906,7 @@ func printHelp() {
 	fmt.Println("  agent run [--project|--dry-run|--no-tools] Invoke or preview a named subagent")
 	fmt.Println("  agent swarm --file PATH          Run a portable swarm request from a JSON file (or stdin)")
 	fmt.Println("  agent coord status [--json]      Show coordination status")
+	fmt.Println("  recall [--put-gotcha ...] [query] Query or record persistent CorkScrewDB repo memory")
 	fmt.Println("  agent-server                     HTTP proxy for ACP editor workflows (inline propose/apply)")
 	fmt.Println("  lsp [--coordinator addr]         Start LSP server on stdio (editor integration)")
 	fmt.Println("  acp [--workdir dir] [--log file] Start ACP agent on stdio (Zed/JetBrains/Neovim)")
@@ -1621,6 +1622,8 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runBuckbotCommand, args[1:])
 	case "agent":
 		return true, runCommand(runAgentCommand, args[1:])
+	case "recall":
+		return true, runCommand(runRecallCommand, args[1:])
 	case "execute-task":
 		return true, runCommand(runExecuteTaskCommand, args[1:])
 	case "exec-program":

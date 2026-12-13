@@ -464,6 +464,15 @@ func (r *Reconciler) CommitBatch(ctx context.Context, verifyFn func(ctx context.
 	return r.commitStagedLocked(ctx, staged, verifyFn)
 }
 
+// BisectResult describes the outcome of CommitWithBisect, separating the
+// passing subset promoted to disk from isolated failing workers.
+type BisectResult struct {
+	Receipt          OverlayReceipt
+	CommittedWorkers []string
+	CulpritWorkers   []string
+	Bisected         bool
+}
+
 // CommitSelected merges and promotes only the staged workers present in allowedWorkerIDs.
 func (r *Reconciler) CommitSelected(ctx context.Context, allowedWorkerIDs map[string]bool, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
 	if r == nil {
@@ -479,6 +488,139 @@ func (r *Reconciler) CommitSelected(ctx context.Context, allowedWorkerIDs map[st
 		}
 	}
 	return r.commitStagedLocked(ctx, staged, verifyFn)
+}
+
+// CommitWithBisect attempts CommitBatch first; if combined verification or
+// reconciliation fails with multiple staged workers, it binary-searches the
+// failing subset to isolate CulpritWorkers and commits the remaining passing
+// workers via CommitSelected.
+func (r *Reconciler) CommitWithBisect(ctx context.Context, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (BisectResult, error) {
+	if r == nil {
+		return BisectResult{}, fmt.Errorf("overlay: nil reconciler")
+	}
+
+	r.mu.Lock()
+	ordered := orderedStagedWorkers(append([]stagedWorker(nil), r.staged...))
+	ids := make([]string, 0, len(ordered))
+	for _, sw := range ordered {
+		ids = append(ids, sw.workerID)
+	}
+	r.mu.Unlock()
+
+	receipt, err := r.CommitBatch(ctx, verifyFn)
+	if err == nil {
+		return BisectResult{
+			Receipt:          receipt,
+			CommittedWorkers: ids,
+		}, nil
+	}
+	if len(ids) <= 1 {
+		return BisectResult{
+			Receipt:        receipt,
+			CulpritWorkers: ids,
+		}, err
+	}
+
+	checkSubset := func(cand []string) error {
+		if len(cand) == 0 {
+			return nil
+		}
+		allowed := make(map[string]bool, len(cand))
+		for _, id := range cand {
+			allowed[id] = true
+		}
+		r.mu.Lock()
+		var sub []stagedWorker
+		for _, sw := range r.staged {
+			if allowed[sw.workerID] {
+				sub = append(sub, sw)
+			}
+		}
+		combinedChanges, subReceipt, _, prepErr := r.prepareStagedLocked(ctx, sub, nil)
+		r.mu.Unlock()
+		if prepErr != nil {
+			return prepErr
+		}
+		if len(subReceipt.ConflictFiles) > 0 {
+			return fmt.Errorf("overlay reconciliation conflict on %v", subReceipt.ConflictFiles)
+		}
+		if verifyFn != nil && len(combinedChanges) > 0 {
+			delta, _ := AnalyzeChanges(r.absRoot, combinedChanges)
+			combined, cerr := PrepareCombinedSession(r.absRoot, combinedChanges)
+			if cerr != nil {
+				return fmt.Errorf("overlay: prepare combined session: %w", cerr)
+			}
+			verr := verifyFn(ctx, combined, delta)
+			_ = combined.Close()
+			if verr != nil {
+				return verr
+			}
+		}
+		return nil
+	}
+
+	var isolate func(goodPrefix, failing []string) (string, bool)
+	isolate = func(goodPrefix, failing []string) (string, bool) {
+		if len(failing) == 0 {
+			return "", false
+		}
+		if len(failing) == 1 {
+			return failing[0], true
+		}
+		mid := len(failing) / 2
+		left := failing[:mid]
+		right := failing[mid:]
+		probe := append(append([]string(nil), goodPrefix...), left...)
+		if checkSubset(probe) != nil {
+			return isolate(goodPrefix, left)
+		}
+		nextGood := append(append([]string(nil), goodPrefix...), left...)
+		return isolate(nextGood, right)
+	}
+
+	remaining := slices.Clone(ids)
+	var culprits []string
+	for len(remaining) > 0 && checkSubset(remaining) != nil {
+		culprit, ok := isolate(nil, remaining)
+		if !ok {
+			break
+		}
+		culprits = append(culprits, culprit)
+		next := make([]string, 0, len(remaining)-1)
+		for _, id := range remaining {
+			if id != culprit {
+				next = append(next, id)
+			}
+		}
+		remaining = next
+	}
+
+	if len(remaining) == 0 {
+		return BisectResult{
+			Receipt:        receipt,
+			CulpritWorkers: culprits,
+			Bisected:       true,
+		}, err
+	}
+
+	allowed := make(map[string]bool, len(remaining))
+	for _, id := range remaining {
+		allowed[id] = true
+	}
+	selReceipt, selErr := r.CommitSelected(ctx, allowed, verifyFn)
+	if selErr != nil {
+		return BisectResult{
+			Receipt:        selReceipt,
+			CulpritWorkers: culprits,
+			Bisected:       true,
+		}, selErr
+	}
+	return BisectResult{
+		Receipt:          selReceipt,
+		CommittedWorkers: remaining,
+		CulpritWorkers:   culprits,
+		Bisected:         true,
+	}, nil
 }
 
 // PrepareRepairChanges reconciles staged changes and synthesizes explicit conflict
@@ -754,8 +896,7 @@ func orderedStagedWorkers(staged []stagedWorker) []stagedWorker {
 	return out
 }
 
-func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
-
+func (r *Reconciler) prepareStagedLocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) ([]FileChange, OverlayReceipt, StructuralDelta, error) {
 	backendName := string(BackendBwrapDirs)
 	if len(r.backends) > 0 {
 		uniform := true
@@ -835,21 +976,29 @@ func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWork
 
 	if len(receipt.ConflictFiles) > 0 {
 		receipt.Patch = buildPatch(combinedChanges)
-		return receipt, fmt.Errorf("overlay reconciliation conflict on %v", receipt.ConflictFiles)
+		return combinedChanges, receipt, delta, fmt.Errorf("overlay reconciliation conflict on %v", receipt.ConflictFiles)
 	}
 
 	if verifyFn != nil && len(combinedChanges) > 0 {
 		combined, err := PrepareCombinedSession(r.absRoot, combinedChanges)
 		if err != nil {
 			receipt.Patch = buildPatch(combinedChanges)
-			return receipt, fmt.Errorf("overlay: prepare combined session: %w", err)
+			return combinedChanges, receipt, delta, fmt.Errorf("overlay: prepare combined session: %w", err)
 		}
 		err = verifyFn(ctx, combined, delta)
 		_ = combined.Close()
 		if err != nil {
 			receipt.Patch = buildPatch(combinedChanges)
-			return receipt, fmt.Errorf("combined overlay verification failed: %w", err)
+			return combinedChanges, receipt, delta, fmt.Errorf("combined overlay verification failed: %w", err)
 		}
+	}
+	return combinedChanges, receipt, delta, nil
+}
+
+func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
+	combinedChanges, receipt, _, err := r.prepareStagedLocked(ctx, staged, verifyFn)
+	if err != nil {
+		return receipt, err
 	}
 
 	for _, ch := range combinedChanges {

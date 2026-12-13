@@ -23,7 +23,7 @@ import (
 
 func isSwarmControlSubcommand(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "list", "status", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan", "diff", "scratch", "grant-scope":
+	case "list", "status", "dashboard", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan", "diff", "scratch", "grant-scope":
 		return true
 	default:
 		return false
@@ -41,6 +41,8 @@ func runAgentSwarmControlSubcommand(subcmd string, args []string) error {
 		return runSwarmCtlList(workDir, args)
 	case "status":
 		return runSwarmCtlStatus(workDir, args)
+	case "dashboard":
+		return runSwarmCtlDashboard(workDir, args)
 	case "watch":
 		return runSwarmCtlWatch(workDir, args)
 	case "wait":
@@ -189,6 +191,94 @@ func runSwarmCtlStatus(workDir string, args []string) error {
 		fmt.Printf("  - %s\tstate=%s\tmodel=%s\tattempts=%d%s\n", label, w.State, w.Model, w.Attempts, extra)
 	}
 	return nil
+}
+
+func runSwarmCtlDashboard(workDir string, args []string) error {
+	var (
+		jsonFlag   bool
+		eventLimit int
+	)
+	swarmID, err := parseCtlFlagSet("dashboard", args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&jsonFlag, "json", false, "output JSON")
+		fs.IntVar(&eventLimit, "events", 10, "maximum recent events to display")
+	})
+	if err != nil {
+		return err
+	}
+	if eventLimit <= 0 {
+		eventLimit = 10
+	}
+	dir, err := builtin.ResolveSwarmDir(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	snap, err := loadSwarmState(dir)
+	if err != nil {
+		return err
+	}
+	events, _, _ := builtin.TailSwarmEvents(filepath.Join(dir, "events.jsonl"), 0)
+	if len(events) > eventLimit {
+		events = events[len(events)-eventLimit:]
+	}
+	counts := map[string]int{
+		"total":     len(snap.Workers),
+		"completed": 0,
+		"running":   0,
+		"failed":    0,
+		"pending":   0,
+		"skipped":   0,
+	}
+	for _, w := range snap.Workers {
+		switch strings.ToLower(strings.TrimSpace(w.State)) {
+		case "completed":
+			counts["completed"]++
+		case "running", "retrying":
+			counts["running"]++
+		case "failed", "cancelled", "canceled":
+			counts["failed"]++
+		case "skipped":
+			counts["skipped"]++
+		default:
+			counts["pending"]++
+		}
+	}
+	if jsonFlag {
+		return encodeCtlJSON(map[string]any{
+			"state":   snap,
+			"summary": counts,
+			"events":  events,
+		})
+	}
+	fmt.Printf("Dashboard: %s  state=%s  paused=%v  pid=%d\n", snap.SwarmID, snap.State, snap.Paused, snap.PID)
+	fmt.Printf("Workers: total=%d completed=%d running=%d pending=%d failed=%d skipped=%d\n",
+		counts["total"], counts["completed"], counts["running"], counts["pending"], counts["failed"], counts["skipped"])
+	for _, w := range snap.Workers {
+		label := w.ID
+		if label == "" {
+			label = fmt.Sprintf("#%d", w.Index)
+		}
+		fmt.Printf("  %-24s state=%-10s attempts=%d model=%s\n", label, w.State, w.Attempts, w.Model)
+	}
+	if len(events) > 0 {
+		fmt.Println("Recent Events:")
+		for _, ev := range events {
+			if ev.WorkerID != "" {
+				fmt.Printf("  [%s] %s (%s): %s\n", ev.Timestamp, ev.Type, ev.WorkerID, ev.Message)
+			} else {
+				fmt.Printf("  [%s] %s: %s\n", ev.Timestamp, ev.Type, ev.Message)
+			}
+		}
+	}
+	return nil
+}
+
+func loadSwarmState(dir string) (builtin.SwarmStateSnapshot, error) {
+	if cli, cerr := builtin.NewSwarmControlClient(dir); cerr == nil {
+		if live, lerr := cli.Status(context.Background()); lerr == nil {
+			return live, nil
+		}
+	}
+	return builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
 }
 
 func runSwarmCtlWatch(workDir string, args []string) error {
@@ -739,12 +829,17 @@ func runSwarmCtlAbort(workDir string, args []string) error {
 func runSwarmCtlPlan(workDir string, args []string) error {
 	fs := flag.NewFlagSet("agent swarm plan", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
+	dirFlag := fs.String("dir", workDir, "workspace directory to plan")
 	targetsCSV := fs.String("targets", "", "comma-separated target files/directories")
 	goal := fs.String("goal", "", "goal description")
 	model := fs.String("model", "", "worker model")
 	maxConc := fs.Int("max-concurrency", 0, "max concurrency (1..8)")
 	maxFiles := fs.Int("max-files-per-worker", 0, "max files per worker (default 3)")
+	maxEntities := fs.Int("max-entities", 0, "max entity slices per worker (default 3)")
+	fileSlices := fs.Bool("file-slices", false, "plan whole-file slices instead of entity-level ::decl slices")
 	noAutoVerify := fs.Bool("no-auto-verify", false, "omit automatic verification commands")
+	execute := fs.Bool("execute", false, "execute the generated plan immediately")
+	compact := fs.Bool("compact", false, "compact result JSON when using --execute")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("agent swarm plan: %w", err)
 	}
@@ -758,16 +853,60 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	if len(targets) == 0 {
 		return fmt.Errorf("agent swarm plan requires --targets or positional paths")
 	}
-	plan, err := overlay.PlanSwarmDAG(workDir, *goal, targets, overlay.PlanOptions{
-		Model:             *model,
-		MaxConcurrency:    *maxConc,
-		MaxFilesPerWorker: *maxFiles,
-		AutoVerify:        !*noAutoVerify,
-	})
+	opts := overlay.PlanOptions{
+		Model:                *model,
+		MaxConcurrency:       *maxConc,
+		MaxFilesPerWorker:    *maxFiles,
+		MaxEntitiesPerWorker: *maxEntities,
+		AutoVerify:           !*noAutoVerify,
+	}
+	var (
+		plan overlay.SwarmPlan
+		err  error
+	)
+	if *fileSlices {
+		plan, err = overlay.PlanSwarmDAG(*dirFlag, *goal, targets, opts)
+	} else {
+		plan, err = overlay.PlanEntitySlices(*dirFlag, *goal, targets, opts)
+	}
 	if err != nil {
 		return err
 	}
-	return encodeCtlJSON(plan)
+	if !*execute {
+		return encodeCtlJSON(plan)
+	}
+	execEnvelope := struct {
+		Action         string                  `json:"action"`
+		Model          string                  `json:"model,omitempty"`
+		MaxConcurrency int                     `json:"max_concurrency,omitempty"`
+		Overlay        bool                    `json:"overlay"`
+		Hydrate        bool                    `json:"hydrate"`
+		Workers        []overlay.PlannedWorker `json:"workers"`
+	}{
+		Action:         plan.Action,
+		Model:          plan.Model,
+		MaxConcurrency: plan.MaxConcurrency,
+		Overlay:        plan.Overlay,
+		Hydrate:        plan.Hydrate,
+		Workers:        plan.Workers,
+	}
+	reqBytes, err := json.Marshal(execEnvelope)
+	if err != nil {
+		return fmt.Errorf("marshal planned swarm request: %w", err)
+	}
+	params, err := parseSwarmParams(reqBytes)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	stores, closeStores, err := openGoalStores()
+	if err != nil {
+		return fmt.Errorf("swarm storage failure: %w", err)
+	}
+	defer closeStores()
+	result, execErr := executeLocalSwarmParams(ctx, *dirFlag, stores, params)
+	return emitSwarmResult(result, *compact, execErr)
 }
 
 func launchDetachedSwarm(workDir, swarmID string, params map[string]any, compact bool) error {

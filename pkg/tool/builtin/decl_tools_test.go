@@ -56,6 +56,16 @@ func TestReadDeclTool_ReadsFunctionAndMethod(t *testing.T) {
 	if want := "func Alpha() int {\n\treturn 1\n}"; res.Data["content"] != want {
 		t.Errorf("content = %q, want %q", res.Data["content"], want)
 	}
+
+	// Listing mode when symbol is omitted.
+	listRes, err := tool.Execute(map[string]any{"path": "methods.go"})
+	if err != nil || !listRes.Success {
+		t.Fatalf("list Execute = (%+v, %v), want success", listRes, err)
+	}
+	decls, ok := listRes.Data["declarations"].([]map[string]any)
+	if !ok || len(decls) < 2 {
+		t.Fatalf("expected >= 2 listed declarations, got %#v", listRes.Data["declarations"])
+	}
 }
 
 func TestEditDeclTool_ReplacesDeclarationAndReportsDiagnostics(t *testing.T) {
@@ -115,5 +125,54 @@ func TestEditDeclTool_ReplacesDeclarationAndReportsDiagnostics(t *testing.T) {
 	}
 	if diagnostics, _ := res.Data["diagnostics"].(string); diagnostics == "" {
 		t.Error("diagnostics = empty, want syntax diagnostics for invalid replacement")
+	}
+}
+
+func TestEditDeclTool_DeleteAndBatchEditDeclsGuard(t *testing.T) {
+	dir := t.TempDir()
+	pathA := filepath.Join(dir, "a.go")
+	origA := "package sample\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Keep() int {\n\treturn 2\n}\n"
+	if err := os.WriteFile(pathA, []byte(origA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	guard := &fakeEditGuard{}
+	delTool := &EditDeclTool{Guard: guard}
+	delTool.SetWorkDir(dir)
+
+	res, err := delTool.Execute(map[string]any{
+		"path":   "a.go",
+		"symbol": "Alpha",
+		"delete": true,
+	})
+	if err != nil {
+		t.Fatalf("delete Execute error: %v", err)
+	}
+	if !res.Success || res.Data["deleted"] != true {
+		t.Fatalf("expected delete success, got %+v", res)
+	}
+	if guard.lockedPath != pathA || guard.validatedPath != pathA || guard.unlocks != 1 {
+		t.Fatalf("expected guard lock/validate/unlock on %s, got locked=%q validated=%q unlocks=%d", pathA, guard.lockedPath, guard.validatedPath, guard.unlocks)
+	}
+
+	batchTool := &BatchEditDeclsTool{Guard: guard}
+	batchTool.SetWorkDir(dir)
+	res, err = batchTool.Execute(map[string]any{
+		"edits": []any{
+			map[string]any{
+				"path":        "a.go",
+				"symbol":      "Keep",
+				"replacement": "func Keep() int {\n\treturn 99\n}",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("batch Execute error: %v", err)
+	}
+	if !res.Success || res.Data["count"] != 1 {
+		t.Fatalf("expected batch success, got %+v", res)
+	}
+	if guard.unlocks != 2 || !strings.Contains(guard.after, "return 99") {
+		t.Fatalf("expected second guard cycle with return 99, got unlocks=%d after=%q", guard.unlocks, guard.after)
 	}
 }

@@ -530,11 +530,13 @@ type swarmController struct {
 	batchOverlay *overlay.OverlayReceipt
 	commits      []swarmCommitSummary
 
-	scratchMu     sync.Mutex
-	scratchStore  scratch.Store
-	eventMu       sync.Mutex
-	recentEvents  []swarmControlEvent
-	eventNotifyCh chan struct{}
+	scratchMu       sync.Mutex
+	scratchStore    scratch.Store
+	scratchGRPC     *scratch.GRPCServer
+	scratchGRPCAddr string
+	eventMu         sync.Mutex
+	recentEvents    []swarmControlEvent
+	eventNotifyCh   chan struct{}
 
 	wakeCh chan struct{}
 }

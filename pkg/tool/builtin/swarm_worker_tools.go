@@ -133,9 +133,20 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
-	if err != nil {
-		return &Result{Success: false, Error: fmt.Sprintf("scratch_put: open scratch store: %v", err)}, nil
+	var (
+		store scratch.Store
+		err   error
+	)
+	if grpcAddr := swarmScratchGRPCAddr(); grpcAddr != "" {
+		store, err = scratch.OpenRemote(grpcAddr, configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_put: connect grpc scratch: %v", err)}, nil
+		}
+	} else {
+		store, err = scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_put: open scratch store: %v", err)}, nil
+		}
 	}
 	defer store.Close()
 
@@ -268,9 +279,20 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
-	if err != nil {
-		return &Result{Success: false, Error: fmt.Sprintf("scratch_query: open scratch store: %v", err)}, nil
+	var (
+		store scratch.Store
+		err   error
+	)
+	if grpcAddr := swarmScratchGRPCAddr(); grpcAddr != "" {
+		store, err = scratch.OpenRemote(grpcAddr, configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_query: connect grpc scratch: %v", err)}, nil
+		}
+	} else {
+		store, err = scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_query: open scratch store: %v", err)}, nil
+		}
 	}
 	defer store.Close()
 
@@ -388,6 +410,169 @@ func swarmControlSocket() string {
 	return strings.TrimSpace(os.Getenv("BUCKLEY_SWARM_CONTROL_SOCKET"))
 }
 
+// swarmScratchGRPCAddr returns the parent swarm CorkScrewDB gRPC endpoint, if any.
+func swarmScratchGRPCAddr() string {
+	return strings.TrimSpace(os.Getenv("BUCKLEY_SCRATCH_GRPC_ADDR"))
+}
+
+// RepoRecallTool searches or records persistent repository memories and
+// gotchas in <workDir>/.buckley/repo.csdb.
+type RepoRecallTool struct{ workDirAware }
+
+// NewRepoRecallTool returns a RepoRecallTool rooted at workDir (or cwd).
+func NewRepoRecallTool(workDir ...string) *RepoRecallTool {
+	t := &RepoRecallTool{}
+	if len(workDir) > 0 {
+		t.SetWorkDir(workDir[0])
+	}
+	return t
+}
+
+func (t *RepoRecallTool) Name() string { return "repo_recall" }
+
+func (t *RepoRecallTool) Description() string {
+	return "Query persistent CorkScrewDB repository memory (.buckley/repo.csdb) for historical findings or gotchas, or store a persistent gotcha with put_gotcha=true."
+}
+
+func (t *RepoRecallTool) Parameters() ParameterSchema {
+	return ParameterSchema{
+		Type: "object",
+		Properties: map[string]PropertySchema{
+			"query": {
+				Type:        "string",
+				Description: "Semantic or keyword query for recalling repository knowledge",
+			},
+			"put_gotcha": {
+				Type:        "boolean",
+				Description: "When true, store a persistent gotcha entry instead of searching",
+				Default:     false,
+			},
+			"text": {
+				Type:        "string",
+				Description: "Gotcha text to persist when put_gotcha is true",
+			},
+			"kind": {
+				Type:        "string",
+				Description: "Optional kind filter (defaults to \"gotcha\" when storing)",
+			},
+			"file": {
+				Type:        "string",
+				Description: "Optional workspace-relative file filter or target",
+			},
+			"symbol": {
+				Type:        "string",
+				Description: "Optional symbol filter or target",
+			},
+			"limit": {
+				Type:        "integer",
+				Description: "Maximum number of hits to return (default 10)",
+				Default:     10,
+			},
+			"lexical_only": {
+				Type:        "boolean",
+				Description: "Restrict search to lexical BM25 matching",
+				Default:     false,
+			},
+		},
+	}
+}
+
+func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
+	if scratch.IsDisabledByEnv() {
+		return &Result{Success: true, Data: map[string]any{"disabled": true}}, nil
+	}
+	root := swarmToolRoot(t)
+	ctx, cancel := swarmExecContext(t)
+	defer cancel()
+
+	putGotcha := parseBool(params["put_gotcha"], false)
+	text := strings.TrimSpace(swarmStringParam(params, "text"))
+	file := strings.TrimSpace(swarmStringParam(params, "file"))
+	symbol := strings.TrimSpace(swarmStringParam(params, "symbol"))
+	kind := strings.TrimSpace(swarmStringParam(params, "kind"))
+
+	if putGotcha || (text != "" && strings.TrimSpace(swarmStringParam(params, "query")) == "") {
+		if text == "" {
+			return &Result{Success: false, Error: "text parameter is required when storing a gotcha"}, nil
+		}
+		store, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+		}
+		defer store.Close()
+
+		var saved scratch.Entry
+		if kind == "" || kind == "gotcha" {
+			saved, err = scratch.PutGotcha(ctx, store, file, symbol, text, nil)
+		} else {
+			saved, err = store.Put(ctx, scratch.Entry{
+				Kind:   kind,
+				File:   file,
+				Symbol: symbol,
+				Text:   text,
+			})
+		}
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("repo_recall: store entry: %v", err)}, nil
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"entry":   saved,
+				"backend": store.Backend(),
+			},
+		}, nil
+	}
+
+	if !scratch.RepoMemoryExists(root) {
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"hits":   []scratch.Hit{},
+				"count":  0,
+				"exists": false,
+			},
+		}, nil
+	}
+
+	store, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+	}
+	defer store.Close()
+
+	query := strings.TrimSpace(swarmStringParam(params, "query"))
+	if query == "" {
+		query = strings.TrimSpace(strings.TrimSpace(file) + " " + symbol)
+	}
+	if query == "" {
+		query = "gotcha"
+	}
+	hits, err := store.Query(ctx, scratch.QueryOptions{
+		Query:       query,
+		Kind:        kind,
+		File:        file,
+		Symbol:      symbol,
+		Limit:       parseInt(params["limit"], 10),
+		LexicalOnly: parseBool(params["lexical_only"], false),
+	})
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("repo_recall: %v", err)}, nil
+	}
+	if hits == nil {
+		hits = []scratch.Hit{}
+	}
+	return &Result{
+		Success: true,
+		Data: map[string]any{
+			"hits":    hits,
+			"count":   len(hits),
+			"exists":  true,
+			"backend": store.Backend(),
+		},
+	}, nil
+}
+
 // swarmToolRoot resolves the effective work directory for a tool whose
 // embedded workDirAware may be unset (nil tools fall back to the cwd).
 func swarmToolRoot(t any) string {
@@ -398,6 +583,10 @@ func swarmToolRoot(t any) string {
 			workDir = tool.workDir
 		}
 	case *ScratchQueryTool:
+		if tool != nil {
+			workDir = tool.workDir
+		}
+	case *RepoRecallTool:
 		if tool != nil {
 			workDir = tool.workDir
 		}
@@ -423,6 +612,10 @@ func swarmExecContext(t any) (context.Context, context.CancelFunc) {
 			return tool.execContext()
 		}
 	case *ScratchQueryTool:
+		if tool != nil {
+			return tool.execContext()
+		}
+	case *RepoRecallTool:
 		if tool != nil {
 			return tool.execContext()
 		}

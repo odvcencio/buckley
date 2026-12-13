@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -20,14 +21,23 @@ type DeclSpan struct {
 	Text      string
 }
 
-// DeclEditResult reports the line movement caused by an EditDecl replacement.
+// DeclEditResult reports the line movement caused by an EditDecl or DeleteDecl operation.
 type DeclEditResult struct {
 	RelPath      string
 	Symbol       string
 	OldStartLine int
 	OldEndLine   int
 	NewEndLine   int
+	Deleted      bool
 	Diagnostics  string
+}
+
+// DeclBatchEdit describes one declaration replacement or deletion inside BatchEditDecls.
+type DeclBatchEdit struct {
+	RelPath     string `json:"path"`
+	Symbol      string `json:"symbol"`
+	Replacement string `json:"replacement"`
+	Delete      bool   `json:"delete,omitempty"`
 }
 
 type declTargetInfo struct {
@@ -197,6 +207,166 @@ func EditDecl(workDir, relPath, symbol, replacement string) (DeclEditResult, err
 		NewEndLine:   info.sym.StartLine + len(replLines) - 1,
 		Diagnostics:  SyntaxDiagnostics(info.rel, []byte(updated)),
 	}, nil
+}
+
+// DeleteDecl removes the single declaration matching symbol, collapsing a
+// redundant blank line at the cut boundary while preserving permissions.
+func DeleteDecl(workDir, relPath, symbol string) (DeclEditResult, error) {
+	info, err := resolveDecl(workDir, relPath, symbol)
+	if err != nil {
+		return DeclEditResult{}, err
+	}
+	fullPath := joinRel(info.absRoot, info.rel)
+	fileInfo, err := os.Stat(fullPath)
+	if err != nil {
+		return DeclEditResult{}, fmt.Errorf("overlay: stat %s: %w", info.rel, err)
+	}
+	cutIdx := info.sym.StartLine - 1
+	newLines := make([]string, 0, len(info.lines)-(info.sym.EndLine-info.sym.StartLine+1))
+	newLines = append(newLines, info.lines[:cutIdx]...)
+	newLines = append(newLines, info.lines[info.sym.EndLine:]...)
+	if cutIdx > 0 && cutIdx < len(newLines) &&
+		strings.TrimSpace(newLines[cutIdx-1]) == "" &&
+		strings.TrimSpace(newLines[cutIdx]) == "" {
+		newLines = append(newLines[:cutIdx], newLines[cutIdx+1:]...)
+	}
+	updated := strings.Join(newLines, "\n")
+	if err := os.WriteFile(fullPath, []byte(updated), fileInfo.Mode().Perm()); err != nil {
+		return DeclEditResult{}, fmt.Errorf("overlay: write %s: %w", info.rel, err)
+	}
+	newEnd := info.sym.StartLine - 1
+	if newEnd < 0 {
+		newEnd = 0
+	}
+	return DeclEditResult{
+		RelPath:      info.rel,
+		Symbol:       hydrateDisplayName(info.sym),
+		OldStartLine: info.sym.StartLine,
+		OldEndLine:   info.sym.EndLine,
+		NewEndLine:   newEnd,
+		Deleted:      true,
+		Diagnostics:  SyntaxDiagnostics(info.rel, []byte(updated)),
+	}, nil
+}
+
+// BatchEditDecls applies a sequence of declaration replacements/deletions
+// atomically: either all edits succeed or every modified file is restored to its
+// original content and permissions.
+func BatchEditDecls(workDir string, edits []DeclBatchEdit) ([]DeclEditResult, error) {
+	if len(edits) == 0 {
+		return nil, fmt.Errorf("overlay: empty declaration edit batch")
+	}
+	absRoot, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+
+	type fileSnapshot struct {
+		path string
+		data []byte
+		perm os.FileMode
+	}
+	backups := map[string]fileSnapshot{}
+	for i, edit := range edits {
+		if !edit.Delete && strings.TrimSpace(edit.Replacement) == "" {
+			return nil, fmt.Errorf("overlay: batch edit[%d]: empty replacement for declaration in %s", i, edit.RelPath)
+		}
+		rel, _, err := parseDeclTarget(edit.RelPath, edit.Symbol)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, err)
+		}
+		if _, seen := backups[rel]; !seen {
+			fullPath := joinRel(absRoot, rel)
+			st, err := os.Stat(fullPath)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: batch edit[%d]: stat %s: %w", i, rel, err)
+			}
+			raw, err := os.ReadFile(fullPath)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: batch edit[%d]: read %s: %w", i, rel, err)
+			}
+			backups[rel] = fileSnapshot{path: fullPath, data: raw, perm: st.Mode().Perm()}
+		}
+	}
+
+	restoreAll := func() {
+		for _, snap := range backups {
+			_ = os.WriteFile(snap.path, snap.data, snap.perm)
+		}
+	}
+
+	results := make([]DeclEditResult, 0, len(edits))
+	for i, edit := range edits {
+		var res DeclEditResult
+		var applyErr error
+		if edit.Delete {
+			res, applyErr = DeleteDecl(absRoot, edit.RelPath, edit.Symbol)
+		} else {
+			res, applyErr = EditDecl(absRoot, edit.RelPath, edit.Symbol, edit.Replacement)
+		}
+		if applyErr != nil {
+			restoreAll()
+			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, applyErr)
+		}
+		results = append(results, res)
+	}
+	return results, nil
+}
+
+// ListFileDecls returns all declarations in relPath sorted by 1-based start line.
+func ListFileDecls(workDir, relPath string) ([]DeclSpan, error) {
+	rel := cleanOverlayRel(stripDeclSuffix(relPath))
+	if err := ValidateRelPath(rel); err != nil {
+		return nil, err
+	}
+	absRoot, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+	builder := sharedIndexBuilder()
+	if builder == nil {
+		return nil, fmt.Errorf("overlay: declaration index unavailable for %s", rel)
+	}
+	idx, err := builder.BuildPaths(context.Background(), absRoot, []string{rel})
+	if err != nil {
+		return nil, fmt.Errorf("overlay: index %s: %w", rel, err)
+	}
+	if idx == nil {
+		return nil, fmt.Errorf("overlay: declaration index unavailable for %s", rel)
+	}
+	content, err := os.ReadFile(joinRel(absRoot, rel))
+	if err != nil {
+		return nil, fmt.Errorf("overlay: read %s: %w", rel, err)
+	}
+	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
+
+	var syms []model.Symbol
+	for _, f := range idx.Files {
+		if cleanOverlayRel(f.Path) == rel {
+			syms = append(syms, f.Symbols...)
+		}
+	}
+	slices.SortFunc(syms, func(a, b model.Symbol) int {
+		if a.StartLine != b.StartLine {
+			return a.StartLine - b.StartLine
+		}
+		return a.EndLine - b.EndLine
+	})
+	spans := make([]DeclSpan, 0, len(syms))
+	for _, sym := range syms {
+		if sym.StartLine < 1 || sym.EndLine < sym.StartLine || sym.EndLine > len(lines) {
+			continue
+		}
+		spans = append(spans, DeclSpan{
+			RelPath:   rel,
+			Symbol:    hydrateDisplayName(sym),
+			Kind:      sym.Kind,
+			StartLine: sym.StartLine,
+			EndLine:   sym.EndLine,
+			Text:      strings.Join(lines[sym.StartLine-1:sym.EndLine], "\n"),
+		})
+	}
+	return spans, nil
 }
 
 func truncateToBytes(s string, maxBytes int) string {

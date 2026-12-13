@@ -85,12 +85,12 @@ func applySwarmRolePreset(w *swarmWorker) {
 		w.allowedTools = []string{
 			"read_file", "read_decl", "search_text", "find_files", "list_directory",
 			"code_outline", "find_symbol", "code_refs", "code_impact", "get_function_signature",
-			"scratch_put", "scratch_query", "request_scope",
+			"scratch_put", "scratch_query", "repo_recall", "request_scope",
 		}
 	case "reviewer":
 		w.allowedTools = []string{
 			"read_file", "read_decl", "search_text", "find_files", "list_directory",
-			"code_outline", "find_symbol", "code_refs", "scratch_query",
+			"code_outline", "find_symbol", "code_refs", "scratch_query", "repo_recall",
 		}
 	case "verifier":
 		w.allowedTools = []string{
@@ -98,9 +98,9 @@ func applySwarmRolePreset(w *swarmWorker) {
 		}
 	case "implementer", "repairer":
 		w.allowedTools = []string{
-			"read_file", "read_decl", "edit_file", "edit_decl", "write_file", "apply_patch",
+			"read_file", "read_decl", "edit_file", "edit_decl", "edit_decls", "write_file", "apply_patch",
 			"search_text", "find_files", "list_directory", "code_outline", "find_symbol",
-			"run_verification", "scratch_put", "scratch_query", "request_scope",
+			"run_verification", "scratch_put", "scratch_query", "repo_recall", "request_scope",
 		}
 	case "review":
 		w.allowedTools = []string{"read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}
@@ -226,6 +226,9 @@ func buildWorkerEnvExtras(
 		}
 		if ctrl.controlDir != "" && !scratchDisabled {
 			env["BUCKLEY_SCRATCH_DIR"] = ctrl.controlDir + "/scratch.csdb"
+		}
+		if grpcAddr := ctrl.scratchGRPCAddress(); grpcAddr != "" && !scratchDisabled {
+			env["BUCKLEY_SCRATCH_GRPC_ADDR"] = grpcAddr
 		}
 	}
 	if scratchDisabled {
@@ -566,10 +569,7 @@ func buildResumedPartialBlock(changes []overlay.FileChange) string {
 	return b.String()
 }
 
-func persistPartialOverlay(controlDir, workerLabel string, changes []overlay.FileChange) {
-	if strings.TrimSpace(controlDir) == "" || len(changes) == 0 {
-		return
-	}
+func sanitizePartialLabel(workerLabel string) string {
 	safeLabel := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
@@ -579,8 +579,16 @@ func persistPartialOverlay(controlDir, workerLabel string, changes []overlay.Fil
 		}
 	}, strings.TrimSpace(workerLabel))
 	if safeLabel == "" {
-		safeLabel = "worker"
+		return "worker"
 	}
+	return safeLabel
+}
+
+func persistPartialOverlay(controlDir, workerLabel string, changes []overlay.FileChange) {
+	if strings.TrimSpace(controlDir) == "" || len(changes) == 0 {
+		return
+	}
+	safeLabel := sanitizePartialLabel(workerLabel)
 	dir := filepath.Join(controlDir, "partials")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
@@ -650,6 +658,60 @@ func buildScratchHydrationBlock(ctx context.Context, store scratch.Store, swarmI
 		}
 		if len(text) > 512 {
 			text = text[:512] + "..."
+		}
+		line := "- "
+		if len(meta) > 0 {
+			line += "[" + strings.Join(meta, ", ") + "] "
+		}
+		line += text + "\n"
+		if used+len(line) > maxBytes {
+			break
+		}
+		b.WriteString(line)
+		used += len(line)
+		added++
+	}
+	if added == 0 {
+		return ""
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func buildRepoGotchaHydrationBlock(ctx context.Context, workDir string, resources []string, maxBytes int) string {
+	if strings.TrimSpace(workDir) == "" || !scratch.RepoMemoryExists(workDir) {
+		return ""
+	}
+	if maxBytes <= 0 {
+		maxBytes = 4096
+	}
+	store, err := scratch.OpenRepoMemory(workDir, configuredScratchOptions())
+	if err != nil {
+		return ""
+	}
+	defer store.Close()
+
+	hits, err := scratch.RecallGotchas(ctx, store, resources, 5)
+	if err != nil || len(hits) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("[repo-gotchas]\n## Persistent Repository Gotchas (Auto-Retrieved)\n")
+	used := b.Len()
+	added := 0
+	for _, h := range hits {
+		text := strings.TrimSpace(h.Entry.Text)
+		if text == "" {
+			continue
+		}
+		if len(text) > 512 {
+			text = text[:512] + "..."
+		}
+		var meta []string
+		if h.Entry.File != "" {
+			meta = append(meta, "file="+h.Entry.File)
+		}
+		if h.Entry.Symbol != "" {
+			meta = append(meta, "symbol="+h.Entry.Symbol)
 		}
 		line := "- "
 		if len(meta) > 0 {

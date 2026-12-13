@@ -96,13 +96,27 @@ func (c *swarmController) initScratchStore(disabled bool) {
 			store = opened
 		}
 	}
+	var grpcSrv *scratch.GRPCServer
+	var grpcAddr string
+	if store != nil {
+		if srv, err := scratch.StartGRPCServer(store); err == nil {
+			grpcSrv = srv
+			grpcAddr = srv.Addr()
+		}
+	}
 	if store == nil {
 		store = scratch.NewDisabledStore()
 	}
 	c.scratchMu.Lock()
 	prev := c.scratchStore
+	prevGRPC := c.scratchGRPC
 	c.scratchStore = store
+	c.scratchGRPC = grpcSrv
+	c.scratchGRPCAddr = grpcAddr
 	c.scratchMu.Unlock()
+	if prevGRPC != nil {
+		_ = prevGRPC.Close()
+	}
 	if prev != nil {
 		_ = prev.Close()
 	}
@@ -127,11 +141,27 @@ func (c *swarmController) closeScratchStore() {
 	}
 	c.scratchMu.Lock()
 	store := c.scratchStore
+	grpcSrv := c.scratchGRPC
 	c.scratchStore = nil
+	c.scratchGRPC = nil
+	c.scratchGRPCAddr = ""
 	c.scratchMu.Unlock()
+	if grpcSrv != nil {
+		_ = grpcSrv.Close()
+	}
 	if store != nil {
 		_ = store.Close()
 	}
+}
+
+func (c *swarmController) scratchGRPCAddress() string {
+	if c == nil {
+		return ""
+	}
+	c.scratchMu.Lock()
+	addr := c.scratchGRPCAddr
+	c.scratchMu.Unlock()
+	return addr
 }
 
 func (c *swarmController) currentScratchStore() scratch.Store {
