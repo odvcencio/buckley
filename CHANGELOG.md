@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-13
+
+### Added & Changed
+- **CorkScrewDB `v0.7.0` with Embedded `omni-563k-refined` (`pkg/scratch`)**: Upgraded `m31labs.dev/corkscrewdb` to `v0.7.0` and enabled `WithEosOmniDefaults()` (4-bit TurboQuant, code-aware BM25F, automatic Matryoshka prefix funneling, and 4x exact rerank), with configurable `scratch.embedder` / `scratch.embedder_dim` / `scratch.models_dir` overrides and YAML `scratch.enabled` propagation into worker scratch tools.
+- **Offline Local Semantic Code Search (`pkg/embeddings`, `pkg/runtime`)**: Added `LocalProvider` and `NewLocalSearcher` backed by embedded CorkScrewDB providers (`default`, `auto`, `@dim`, `.omni`/`.mll`, catalog aliases) and wired them into `runtime.ConfigureToolRegistry` (shared by headless and TUI registries), with opt-out via `embeddings.enabled: false`, `BUCKLEY_EMBEDDINGS_DISABLED=1`, or `BUCKLEY_EMBEDDINGS=0`.
+- **Test Pipe-Buffer Fix (`cmd/buckley`)**: Drained stdout/stderr test pipes concurrently in `captureStdout` and `captureStderr` to avoid 64 KB pipe deadlocks on `buckley info --json`.
+
 ## [0.14.0] - 2026-12-13
 
 ### Added
@@ -928,7 +935,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/odvcencio/buckley/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/odvcencio/buckley/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/odvcencio/buckley/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/odvcencio/buckley/compare/v0.12.0...v0.13.0
