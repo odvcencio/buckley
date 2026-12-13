@@ -23,6 +23,7 @@ import (
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
 )
 
 const maxEnrichBytes = 16 * 1024
@@ -347,19 +348,12 @@ func NewSwarmControlClient(controlDir string) (*SwarmControlClient, error) {
 	} else {
 		sock = filepath.Join(controlDir, "ctl.sock")
 	}
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", sock)
-			},
-		},
+	cli, err := NewSwarmControlClientFromSocket(sock)
+	if err != nil {
+		return nil, err
 	}
-	return &SwarmControlClient{
-		controlDir: controlDir,
-		socketPath: sock,
-		httpClient: client,
-	}, nil
+	cli.controlDir = controlDir
+	return cli, nil
 }
 
 func NewSwarmControlClientForSwarm(workDir, swarmID string) (*SwarmControlClient, string, error) {
@@ -534,6 +528,12 @@ type swarmController struct {
 	batchOverlay *overlay.OverlayReceipt
 	commits      []swarmCommitSummary
 
+	scratchMu     sync.Mutex
+	scratchStore  scratch.Store
+	eventMu       sync.Mutex
+	recentEvents  []swarmControlEvent
+	eventNotifyCh chan struct{}
+
 	wakeCh chan struct{}
 }
 
@@ -577,11 +577,12 @@ func newSwarmController(
 	attempts := make([]int, n)
 	for i, w := range workers {
 		records[i] = swarmRecord{
-			Index:     w.index,
-			Model:     w.model,
-			ID:        w.id,
-			DependsOn: w.dependsOn,
-			Role:      w.role,
+			Index:      w.index,
+			Model:      w.model,
+			ID:         w.id,
+			Initiative: w.initiative,
+			DependsOn:  w.dependsOn,
+			Role:       w.role,
 		}
 		pkgs, ver := workerGoPackageConflicts(w, economy)
 		workerPkgs[i] = pkgs
@@ -632,11 +633,14 @@ func newSwarmController(
 		workerVerifies:       workerVerifies,
 		activePkgs:           make(map[string]pkgLockCount),
 		pending:              pending,
+		eventNotifyCh:        make(chan struct{}),
 		wakeCh:               make(chan struct{}, 1),
 	}
 
+	ctrl.initScratchStore(false)
 	if controlDir != "" {
 		if err := ctrl.startSocketServer(); err != nil {
+			ctrl.closeScratchStore()
 			return nil, err
 		}
 		ctrl.writeStateSnapshotLocked()
@@ -669,6 +673,12 @@ func (c *swarmController) startSocketServer() error {
 	mux.HandleFunc("/v1/resume", c.handleResume)
 	mux.HandleFunc("/v1/add", c.handleAdd)
 	mux.HandleFunc("/v1/abort", c.handleAbort)
+	mux.HandleFunc("/v1/diff", c.handleDiff)
+	mux.HandleFunc("/v1/scratch/put", c.handleScratchPut)
+	mux.HandleFunc("/v1/scratch/query", c.handleScratchQuery)
+	mux.HandleFunc("/v1/worker_signal", c.handleWorkerSignal)
+	mux.HandleFunc("/v1/grant_scope", c.handleGrantScope)
+	mux.HandleFunc("/v1/wait", c.handleWaitUntil)
 
 	c.httpServer = &http.Server{Handler: mux}
 	go func() {
@@ -692,6 +702,7 @@ func (c *swarmController) close() {
 	if c.socketPath != "" {
 		_ = os.Remove(c.socketPath)
 	}
+	c.closeScratchStore()
 }
 
 func (c *swarmController) poke() {
@@ -715,6 +726,7 @@ func (c *swarmController) emitEvent(evType string, workerID string, index int, r
 		Message:   message,
 		Data:      data,
 	}
+	c.recordAndNotifyEvent(ev)
 	if c.progressWriter != nil {
 		label := workerID
 		if label == "" && index >= 0 {
@@ -772,22 +784,23 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 	}
 
 	return SwarmStateSnapshot{
-		SwarmID:     c.swarmID,
-		WorkDir:     c.workDir,
-		ControlDir:  c.controlDir,
-		SocketPath:  c.socketPath,
-		State:       state,
-		Paused:      c.paused,
-		PauseReason: c.pauseReason,
-		StartedAt:   c.startedAt,
-		UpdatedAt:   time.Now().UTC(),
-		FinishedAt:  c.finishedAt,
-		PID:         os.Getpid(),
-		Error:       c.groupErr,
-		Workers:     recs,
-		Usage:       usage,
-		Overlay:     overlayCopy,
-		Commits:     commitsCopy,
+		SwarmID:        c.swarmID,
+		WorkDir:        c.workDir,
+		ControlDir:     c.controlDir,
+		ScratchBackend: c.scratchStoreBackend(),
+		SocketPath:     c.socketPath,
+		State:          state,
+		Paused:         c.paused,
+		PauseReason:    c.pauseReason,
+		StartedAt:      c.startedAt,
+		UpdatedAt:      time.Now().UTC(),
+		FinishedAt:     c.finishedAt,
+		PID:            os.Getpid(),
+		Error:          c.groupErr,
+		Workers:        recs,
+		Usage:          usage,
+		Overlay:        overlayCopy,
+		Commits:        commitsCopy,
 	}
 }
 

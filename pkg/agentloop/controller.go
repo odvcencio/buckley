@@ -3770,6 +3770,10 @@ func (c *Controller) observeToolRound(ctx context.Context, state *toolRoundState
 				}
 			}
 		}
+		if c.cfg.StepJournal == nil && state.firstIndex+index == state.batchSize-1 && (c.effectiveMaxModelRequests() > 0 || c.cfg.MaxCostUSD > 0) {
+			snap := progress.Snapshot()
+			content += formatBudgetFooter(c.totals.modelRequests, c.effectiveMaxModelRequests(), c.totals.toolCalls+index+1, c.totals.costUSD, c.cfg.MaxCostUSD, snap.StateChangedCalls, snap.LastVerificationPassed)
+		}
 		if c.cfg.History != nil {
 			c.cfg.History.Append(model.Message{
 				Role:       "tool",

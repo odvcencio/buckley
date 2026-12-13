@@ -21,14 +21,15 @@ import (
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
 )
 
 const (
 	defaultSwarmTimeoutSeconds = 120
 	maxSwarmTimeoutSeconds     = 3600
-	maxSwarmWorkers            = 64
+	maxSwarmWorkers            = 128
 	defaultSwarmConcurrency    = 4
-	maxSwarmConcurrency        = 8
+	maxSwarmConcurrency        = 32
 )
 
 type swarmWorker struct {
@@ -54,6 +55,8 @@ type swarmWorker struct {
 	fallbackModel       string
 	pauseBefore         bool
 	autoCommit          *bool
+	initiative          string
+	autoContext         *bool
 }
 
 type swarmRecord struct {
@@ -62,6 +65,8 @@ type swarmRecord struct {
 	Peer         string                  `json:"peer,omitempty"`
 	RunID        string                  `json:"run_id,omitempty"`
 	ID           string                  `json:"id,omitempty"`
+	Initiative   string                  `json:"initiative,omitempty"`
+	Promoted     bool                    `json:"promoted,omitempty"`
 	DependsOn    []string                `json:"depends_on,omitempty"`
 	Role         string                  `json:"role,omitempty"`
 	State        string                  `json:"state,omitempty"`
@@ -123,7 +128,7 @@ var swarmWorkerFields = map[string]bool{
 	"isolation": true, "id": true, "depends_on": true, "hydrate": true,
 	"role": true, "gate": true, "handoff": true,
 	"max_retries": true, "fallback_model": true, "pause_before": true,
-	"auto_commit": true,
+	"auto_commit": true, "initiative": true, "auto_context": true,
 }
 
 var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
@@ -216,6 +221,21 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		}
 		w.id = s
 	}
+	if v, present := m["initiative"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].initiative must be a string", index)
+		}
+		w.initiative = strings.TrimSpace(s)
+	}
+	if v, present := m["auto_context"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].auto_context must be a bool", index)
+		}
+		ptr := b
+		w.autoContext = &ptr
+	}
 	if v, present := m["depends_on"]; present && v == nil {
 		return swarmWorker{}, fmt.Errorf("workers[%d].depends_on must not be null", index)
 	}
@@ -248,10 +268,10 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			return swarmWorker{}, fmt.Errorf("workers[%d].role must be a string", index)
 		}
 		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "", "worker", "scout", "review", "repair":
+		case "", "worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "verifier":
 			w.role = strings.ToLower(strings.TrimSpace(s))
 		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, or repair", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, reviewer, repair, repairer, implementer, or verifier", index)
 		}
 	}
 	if v, present := m["gate"]; present {
@@ -394,10 +414,8 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		}
 	}
 	w.verificationCommand = verificationCommand
-	if w.role == "review" && w.allowedTools == nil {
-		w.allowedTools = []string{"read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}
-	}
-	if w.role == "review" && w.gate == nil {
+	applySwarmRolePreset(&w)
+	if (w.role == "review" || w.role == "reviewer") && w.gate == nil {
 		tr := true
 		w.gate = &tr
 	}
@@ -444,10 +462,10 @@ func (w swarmWorker) params() map[string]any {
 }
 
 func workerIsWritable(w swarmWorker, economy bool) bool {
-	if economy || w.role == "review" || w.role == "scout" {
+	if economy || w.role == "review" || w.role == "reviewer" || w.role == "scout" || w.role == "verifier" {
 		return false
 	}
-	return w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch")
+	return w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "edit_decl") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch")
 }
 
 func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
@@ -1092,6 +1110,56 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		commitPush = b
 	}
+	dryRun := false
+	if v, present := params["dry_run"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "dry_run must be a bool"), nil
+		}
+		dryRun = b
+	}
+	scratchEnabled := !scratch.IsDisabledByEnv()
+	if v, present := params["scratch"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "scratch must be a bool"), nil
+		}
+		scratchEnabled = b && !scratch.IsDisabledByEnv()
+	}
+	autoContextDefault := false
+	if v, present := params["auto_context"]; present {
+		switch val := v.(type) {
+		case bool:
+			autoContextDefault = val
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(val), "auto") {
+				return swarmResult(nil, "auto_context must be a bool or \"auto\""), nil
+			}
+			autoContextDefault = true
+		default:
+			return swarmResult(nil, "auto_context must be a bool or \"auto\""), nil
+		}
+	}
+	promoteByInitiative := false
+	if v, present := params["promote_by_initiative"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "promote_by_initiative must be a bool"), nil
+		}
+		promoteByInitiative = b
+	}
+	maxVerifyConcurrency := 0
+	if v, present := params["max_verify_concurrency"]; present {
+		n, _, ierr := swarmIntValue(v, "max_verify_concurrency")
+		if ierr != nil || n < 0 {
+			return swarmResult(nil, "max_verify_concurrency must be a non-negative integer"), nil
+		}
+		maxVerifyConcurrency = n
+	}
+	modelPool, err := parseSwarmModelPool(params)
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
+	}
 	var resumeSnap *swarmResumeSnapshot
 	if rawSnap, present := params["_resume_snapshot"]; present && rawSnap != nil {
 		switch s := rawSnap.(type) {
@@ -1106,9 +1174,17 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if !ok || len(rawWorkers) == 0 || len(rawWorkers) > maxSwarmWorkers {
 		return swarmResult(nil, fmt.Sprintf("workers must be an array of 1 to %d workers", maxSwarmWorkers)), nil
 	}
+	rawWorkers, err = mergeSwarmWorkerDefaults(params, rawWorkers)
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
+	}
 	workers := make([]swarmWorker, len(rawWorkers))
 	for i, raw := range rawWorkers {
-		w, err := parseSwarmWorker(raw, i, explicitGroupTimeout, defaults)
+		workerDefaults := defaults
+		if workerDefaults.model == "" && len(modelPool) > 0 {
+			workerDefaults.model = modelPool[i%len(modelPool)]
+		}
+		w, err := parseSwarmWorker(raw, i, explicitGroupTimeout, workerDefaults)
 		if err != nil {
 			return swarmResult(nil, err.Error()), nil
 		}
@@ -1219,6 +1295,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if groupTimeout <= 0 {
 		groupTimeout = deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, depIndices)
 	}
+	if dryRun {
+		return &Result{
+			Success: true,
+			Data: buildSwarmDryRunPreview(
+				workDir, workers, depIndices, concurrency, maxVerifyConcurrency,
+				overlayEnabled, scratchEnabled, autoContextDefault, promoteByInitiative,
+			),
+		}, nil
+	}
+	var verifySem chan struct{}
+	if maxVerifyConcurrency > 0 {
+		verifySem = make(chan struct{}, maxVerifyConcurrency)
+	}
 	if err := GetDelegationGuard().CheckAndRecordSwarm(len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
@@ -1264,6 +1353,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		return swarmResult(nil, err.Error()), nil
 	}
 	defer ctrl.close()
+	if !scratchEnabled {
+		_ = ctrl.SetScratchDisabled(true)
+	}
 
 	// Restore completed workers & staged overlay changes when resuming.
 	if resumeSnap != nil {
@@ -1405,8 +1497,17 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		if forceRehydrate {
 			wantHydrate = true
 		}
-		if wantHydrate && strings.TrimSpace(workDir) != "" && len(w.resources) > 0 {
-			hydrated, _ := overlay.HydrateContext(workDir, w.resources, seedChanges, overlay.HydrateOptions{})
+		wantAutoCtx := autoContextDefault
+		if w.autoContext != nil {
+			wantAutoCtx = *w.autoContext
+		}
+		if (wantHydrate || wantAutoCtx) && strings.TrimSpace(workDir) != "" && len(w.resources) > 0 {
+			var hydrated string
+			if wantAutoCtx {
+				hydrated, _ = overlay.PackAutoContext(workDir, w.resources, seedChanges, 24*1024)
+			} else {
+				hydrated, _ = overlay.HydrateContext(workDir, w.resources, seedChanges, overlay.HydrateOptions{})
+			}
 			if hydrated != "" {
 				promptBlocks = append(promptBlocks, hydrated)
 			}
@@ -1436,6 +1537,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		launchParams["task_id"] = taskID
 		if len(depRunIDs) > 0 {
 			launchParams["dependencies"] = depRunIDs
+		}
+		if runner != nil {
+			var workerDeadline time.Time
+			if dl, ok := waitCtx.Deadline(); ok {
+				workerDeadline = dl
+			}
+			runner.registerWorkerEnv(taskID, buildWorkerEnvExtras(ctrl, w, !scratchEnabled, workerDeadline))
 		}
 		if batch != nil {
 			batch.registerWorkerLaunch(taskID, depRunIDs, seedChanges)
@@ -1651,13 +1759,15 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 
 			runOK := c.run.State == agentcoord.RunCompleted && werr == nil && ctrl.records[c.index].Error == ""
-			if runOK && w.role == "review" && (w.gate == nil || *w.gate) {
-				passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
-				ctrl.records[c.index].GatePassed = &passed
-				if !passed {
-					runOK = false
-					ctrl.records[c.index].State = "failed"
-					ctrl.records[c.index].Error = "review gate rejected: " + gateReason
+			if (runOK && w.role == "review") || (runOK && w.role == "reviewer") {
+				if w.gate == nil || *w.gate {
+					passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
+					ctrl.records[c.index].GatePassed = &passed
+					if !passed {
+						runOK = false
+						ctrl.records[c.index].State = "failed"
+						ctrl.records[c.index].Error = "review gate rejected: " + gateReason
+					}
 				}
 			}
 
@@ -1796,6 +1906,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				emitRecord(se.idx)
 			}
 			ctrl.writeSnapshot(snap)
+			if doneNow && runOK && overlayEnabled && promoteByInitiative && w.initiative != "" {
+				batchOverlay = maybePromoteReadyInitiative(waitCtx, workDir, ctrl, batch, verifySem, economy, defaults.verificationCommand, verificationWrapper, w.initiative, batchOverlay)
+			}
 
 			if werr != nil && !c.run.State.Terminal() {
 				if waitErr == nil {
@@ -1932,7 +2045,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if batch != nil && batch.reconciler != nil {
 		stagedCount := batch.reconciler.StagedWorkerCount()
 		if stagedCount > 0 && groupErr == "" {
-			verifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, stagedCount)
+			verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, stagedCount))
 			receiptVal, commitErr := batch.reconciler.CommitBatch(waitCtx, verifyFn)
 			if commitErr != nil && autoRepair && maxRepairAttempts > 0 {
 				var repairErr error
@@ -1946,7 +2059,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				commitErr = repairErr
 			}
 			if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
-				batchOverlay = &receiptVal
+				batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 			}
 			if commitErr != nil {
 				groupErr = fmt.Sprintf("overlay reconcile failed: %v", commitErr)
@@ -1959,10 +2072,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 			}
 			if len(allowed) > 0 {
-				verifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, len(allowed))
+				verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, len(allowed)))
 				receiptVal, selErr := batch.reconciler.CommitSelected(waitCtx, allowed, verifyFn)
 				if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
-					batchOverlay = &receiptVal
+					batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 				}
 				if selErr != nil {
 					groupErr = fmt.Sprintf("%s; partial commit failed: %v", groupErr, selErr)

@@ -1,0 +1,493 @@
+package builtin
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"sort"
+	"strings"
+	"time"
+
+	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
+	"m31labs.dev/buckley/pkg/subagent"
+)
+
+func mergeSwarmWorkerDefaults(params map[string]any, rawWorkers []any) ([]any, error) {
+	if params == nil {
+		return rawWorkers, nil
+	}
+	v, present := params["worker_defaults"]
+	if !present || v == nil {
+		return rawWorkers, nil
+	}
+	defaultsMap, ok := v.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("worker_defaults must be an object")
+	}
+	for k := range defaultsMap {
+		if !swarmWorkerFields[k] {
+			return nil, fmt.Errorf("worker_defaults contains unknown field %q", k)
+		}
+	}
+	out := make([]any, len(rawWorkers))
+	for i, raw := range rawWorkers {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			out[i] = raw
+			continue
+		}
+		cloned := make(map[string]any, len(m)+len(defaultsMap))
+		for k, dv := range defaultsMap {
+			cloned[k] = dv
+		}
+		for k, wv := range m {
+			cloned[k] = wv
+		}
+		out[i] = cloned
+	}
+	return out, nil
+}
+
+func parseSwarmModelPool(params map[string]any) ([]string, error) {
+	if params == nil {
+		return nil, nil
+	}
+	v, present := params["model_pool"]
+	if !present || v == nil {
+		return nil, nil
+	}
+	pool, err := swarmStringSlice(v, "model_pool")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, m := range pool {
+		trimmed := strings.TrimSpace(m)
+		if trimmed == "" {
+			return nil, fmt.Errorf("model_pool must not contain empty model strings")
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
+}
+
+func applySwarmRolePreset(w *swarmWorker) {
+	if w == nil || w.allowedTools != nil {
+		return
+	}
+	switch w.role {
+	case "scout":
+		w.allowedTools = []string{
+			"read_file", "read_decl", "search_text", "find_files", "list_directory",
+			"code_outline", "find_symbol", "code_refs", "code_impact", "get_function_signature",
+			"scratch_put", "scratch_query", "request_scope",
+		}
+	case "reviewer":
+		w.allowedTools = []string{
+			"read_file", "read_decl", "search_text", "find_files", "list_directory",
+			"code_outline", "find_symbol", "code_refs", "scratch_query",
+		}
+	case "verifier":
+		w.allowedTools = []string{
+			"read_file", "read_decl", "search_text", "run_verification", "scratch_put", "scratch_query",
+		}
+	case "implementer", "repairer":
+		w.allowedTools = []string{
+			"read_file", "read_decl", "edit_file", "edit_decl", "write_file", "apply_patch",
+			"search_text", "find_files", "list_directory", "code_outline", "find_symbol",
+			"run_verification", "scratch_put", "scratch_query", "request_scope",
+		}
+	case "review":
+		w.allowedTools = []string{"read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}
+	}
+}
+
+func buildSwarmDryRunPreview(
+	workDir string,
+	workers []swarmWorker,
+	depIndices [][]int,
+	concurrency int,
+	verifyConcurrency int,
+	overlayEnabled bool,
+	scratchEnabled bool,
+	autoContextDefault bool,
+	promoteByInitiative bool,
+) map[string]any {
+	n := len(workers)
+	waveOf := make([]int, n)
+	maxWave := 0
+	var resolveWave func(int) int
+	resolveWave = func(idx int) int {
+		if waveOf[idx] > 0 {
+			return waveOf[idx]
+		}
+		wNum := 1
+		if idx < len(depIndices) {
+			for _, dep := range depIndices[idx] {
+				if dw := resolveWave(dep) + 1; dw > wNum {
+					wNum = dw
+				}
+			}
+		}
+		waveOf[idx] = wNum
+		if wNum > maxWave {
+			maxWave = wNum
+		}
+		return wNum
+	}
+	for i := range workers {
+		resolveWave(i)
+	}
+
+	waves := make([][]string, maxWave)
+	initiatives := map[string][]string{}
+	workerPreviews := make([]map[string]any, 0, n)
+	for i, w := range workers {
+		label := w.id
+		if label == "" {
+			label = fmt.Sprintf("#%d", w.index)
+		}
+		wIdx := waveOf[i] - 1
+		if wIdx >= 0 && wIdx < len(waves) {
+			waves[wIdx] = append(waves[wIdx], label)
+		}
+		if w.initiative != "" {
+			initiatives[w.initiative] = append(initiatives[w.initiative], label)
+		}
+		resolvedVC := w.verificationCommand
+		if resolvedVC == "auto" && strings.TrimSpace(workDir) != "" {
+			if suggested := overlay.SuggestVerificationCommand(workDir, w.resources, nil); suggested != "" {
+				resolvedVC = suggested
+			}
+		}
+		pkgs, verifies := workerGoPackageConflicts(w, false)
+		workerPreviews = append(workerPreviews, map[string]any{
+			"index":                w.index,
+			"id":                   label,
+			"model":                w.model,
+			"role":                 w.role,
+			"initiative":           w.initiative,
+			"wave":                 waveOf[i],
+			"depends_on":           w.dependsOn,
+			"resources":            w.resources,
+			"verification_command": resolvedVC,
+			"go_packages":          pkgs,
+			"verifies":             verifies,
+		})
+	}
+	initNames := make([]string, 0, len(initiatives))
+	for k := range initiatives {
+		initNames = append(initNames, k)
+	}
+	sort.Strings(initNames)
+	sortedInitiatives := make(map[string][]string, len(initiatives))
+	for _, k := range initNames {
+		sortedInitiatives[k] = initiatives[k]
+	}
+
+	return map[string]any{
+		"dry_run":               true,
+		"worker_count":          n,
+		"max_concurrency":       concurrency,
+		"max_verify_concurrency": verifyConcurrency,
+		"overlay_enabled":       overlayEnabled,
+		"scratch_enabled":       scratchEnabled,
+		"auto_context":          autoContextDefault,
+		"promote_by_initiative": promoteByInitiative,
+		"waves":                 waves,
+		"initiatives":           sortedInitiatives,
+		"workers":               workerPreviews,
+	}
+}
+
+func buildWorkerEnvExtras(
+	ctrl *swarmController,
+	w swarmWorker,
+	scratchDisabled bool,
+	deadline time.Time,
+) map[string]string {
+	env := make(map[string]string, 6)
+	workerID := w.id
+	if workerID == "" {
+		workerID = fmt.Sprintf("#%d", w.index)
+	}
+	env["BUCKLEY_WORKER_ID"] = workerID
+	if ctrl != nil {
+		if ctrl.swarmID != "" {
+			env["BUCKLEY_SWARM_ID"] = ctrl.swarmID
+		}
+		if ctrl.socketPath != "" {
+			env["BUCKLEY_SWARM_CONTROL_SOCKET"] = ctrl.socketPath
+		}
+		if ctrl.controlDir != "" && !scratchDisabled {
+			env["BUCKLEY_SCRATCH_DIR"] = ctrl.controlDir + "/scratch.csdb"
+		}
+	}
+	if scratchDisabled {
+		env["BUCKLEY_SCRATCH_DISABLED"] = "1"
+	}
+
+	var childEnv subagent.DelegationEnvelope
+	if parentEnv, ok, err := subagent.EnvelopeFromEnv(); err == nil && ok {
+		if next, aerr := parentEnv.Attenuate(w.maxModelRequests, w.maxCostUSD, deadline, w.resources); aerr == nil {
+			childEnv = next
+		} else {
+			childEnv = parentEnv
+			childEnv.Depth++
+		}
+	} else {
+		var deadlineUnix int64
+		if !deadline.IsZero() {
+			deadlineUnix = deadline.Unix()
+		}
+		childEnv = subagent.DelegationEnvelope{
+			Depth:             1,
+			MaxDepth:          MaxDelegationDepth,
+			RemainingRequests: w.maxModelRequests,
+			RemainingCostUSD:  w.maxCostUSD,
+			DeadlineUnix:      deadlineUnix,
+			AllowedRoots:      append([]string(nil), w.resources...),
+		}
+	}
+	if ctrl != nil {
+		if ctrl.swarmID != "" {
+			childEnv.ParentSwarmID = ctrl.swarmID
+		}
+		if ctrl.socketPath != "" {
+			childEnv.ParentSocket = ctrl.socketPath
+		}
+		if ctrl.controlDir != "" && !scratchDisabled {
+			childEnv.ScratchDir = ctrl.controlDir + "/scratch.csdb"
+		}
+	}
+	childEnv.WorkerID = workerID
+	childEnv.ScratchDisabled = scratchDisabled
+	if encoded, err := subagent.EncodeEnvelope(childEnv); err == nil && encoded != "" {
+		env[subagent.ChildEnvelopeEnv] = encoded
+	}
+	return env
+}
+
+func withVerifySemaphore(ctx context.Context, sem chan struct{}, fn func() error) error {
+	if sem == nil {
+		return fn()
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+		return fn()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func wrapVerifyFnWithSemaphore(sem chan struct{}, verifyFn func(context.Context, *overlay.Session, overlay.StructuralDelta) error) func(context.Context, *overlay.Session, overlay.StructuralDelta) error {
+	if sem == nil || verifyFn == nil {
+		return verifyFn
+	}
+	return func(ctx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
+		return withVerifySemaphore(ctx, sem, func() error {
+			return verifyFn(ctx, combined, delta)
+		})
+	}
+}
+
+func mergeOverlayReceipts(dst *overlay.OverlayReceipt, src overlay.OverlayReceipt) *overlay.OverlayReceipt {
+	if src.Backend == "" && len(src.PromotedFiles) == 0 && len(src.MergedFiles) == 0 && len(src.ConflictFiles) == 0 && src.Patch == "" {
+		return dst
+	}
+	if dst == nil {
+		cp := src
+		return &cp
+	}
+	if dst.Backend == "" {
+		dst.Backend = src.Backend
+	}
+	for _, f := range src.PromotedFiles {
+		if !containsString(dst.PromotedFiles, f) {
+			dst.PromotedFiles = append(dst.PromotedFiles, f)
+		}
+	}
+	for _, f := range src.MergedFiles {
+		if !containsString(dst.MergedFiles, f) {
+			dst.MergedFiles = append(dst.MergedFiles, f)
+		}
+	}
+	for _, f := range src.ConflictFiles {
+		if !containsString(dst.ConflictFiles, f) {
+			dst.ConflictFiles = append(dst.ConflictFiles, f)
+		}
+	}
+	for _, f := range src.SuggestedTests {
+		if !containsString(dst.SuggestedTests, f) {
+			dst.SuggestedTests = append(dst.SuggestedTests, f)
+		}
+	}
+	if len(src.Patch) > 0 {
+		if dst.Patch != "" {
+			dst.Patch += "\n"
+		}
+		dst.Patch += src.Patch
+	}
+	if src.SignatureChanged {
+		dst.SignatureChanged = true
+	}
+	return dst
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *SubagentTool) executeSwarmControlActionV3(ctx context.Context, action string, params map[string]any) (*Result, error) {
+	t.mu.Lock()
+	workDir := t.workDir
+	t.mu.Unlock()
+
+	swarmID := delegateStringParam(params, "swarm_id")
+	var cli *SwarmControlClient
+	var err error
+	if controlDir := delegateStringParam(params, "control_dir"); controlDir != "" {
+		cli, err = NewSwarmControlClient(controlDir)
+	} else {
+		cli, _, err = NewSwarmControlClientForSwarm(workDir, swarmID)
+	}
+	if err != nil {
+		return &Result{Success: false, Error: err.Error()}, nil
+	}
+
+	switch action {
+	case "swarm_diff":
+		res, err := cli.Diff(ctx, delegateStringParam(params, "target"))
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"diff": res}}, nil
+	case "swarm_scratch_put":
+		entry := scratch.Entry{
+			ID:       delegateStringParam(params, "id"),
+			SwarmID:  swarmID,
+			WorkerID: delegateStringParam(params, "worker_id"),
+			Kind:     delegateStringParam(params, "kind"),
+			Symbol:   delegateStringParam(params, "symbol"),
+			File:     delegateStringParam(params, "file"),
+			Text:     delegateStringParam(params, "text"),
+		}
+		if rawMeta, ok := params["metadata"].(map[string]any); ok && len(rawMeta) > 0 {
+			entry.Metadata = make(map[string]string, len(rawMeta))
+			for k, v := range rawMeta {
+				entry.Metadata[k] = fmt.Sprint(v)
+			}
+		}
+		res, err := cli.ScratchPut(ctx, entry)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"entry": res.Entry, "backend": res.Backend}}, nil
+	case "swarm_scratch_query":
+		q := scratch.QueryOptions{
+			Query:       delegateStringParam(params, "query"),
+			SwarmID:     swarmID,
+			WorkerID:    delegateStringParam(params, "worker_id"),
+			Kind:        delegateStringParam(params, "kind"),
+			Symbol:      delegateStringParam(params, "symbol"),
+			File:        delegateStringParam(params, "file"),
+			Limit:       parseInt(params["limit"], 0),
+			LexicalOnly: parseBoolParam(params["lexical_only"], false),
+		}
+		res, err := cli.ScratchQuery(ctx, q)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"hits": res.Hits, "count": res.Count, "backend": res.Backend}}, nil
+	case "swarm_grant_scope":
+		resources := delegateStringSliceParam(params, "resources")
+		res, err := cli.GrantScope(ctx, SwarmGrantScopeRequest{
+			Target:    delegateStringParam(params, "target"),
+			Resources: resources,
+			Message:   delegateStringParam(params, "message"),
+		})
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"control": res}}, nil
+	case "swarm_wait_until":
+		events := delegateStringSliceParam(params, "events")
+		res, err := cli.WaitUntil(ctx, events)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"wait": res}}, nil
+	default:
+		return &Result{Success: false, Error: fmt.Sprintf("unknown swarm v3 action: %s", action)}, nil
+	}
+}
+
+func maybePromoteReadyInitiative(
+	ctx context.Context,
+	workDir string,
+	ctrl *swarmController,
+	batch *swarmOverlayBatch,
+	verifySem chan struct{},
+	economy bool,
+	defaultVC string,
+	verificationWrapper string,
+	initiative string,
+	batchOverlay *overlay.OverlayReceipt,
+) *overlay.OverlayReceipt {
+	if ctrl == nil || batch == nil || batch.reconciler == nil || strings.TrimSpace(initiative) == "" {
+		return batchOverlay
+	}
+	ctrl.mu.Lock()
+	var indices []int
+	allowed := make(map[string]bool)
+	for idx, w := range ctrl.workers {
+		if w.initiative != initiative || ctrl.recalled[idx] {
+			continue
+		}
+		if !ctrl.done[idx] || !ctrl.succeeded[idx] || ctrl.records[idx].Promoted {
+			ctrl.mu.Unlock()
+			return batchOverlay
+		}
+		indices = append(indices, idx)
+		if workerIsWritable(w, economy) && ctrl.records[idx].RunID != "" {
+			allowed[ctrl.records[idx].RunID] = true
+		}
+	}
+	ctrl.mu.Unlock()
+
+	if len(allowed) > 0 {
+		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, defaultVC, verificationWrapper, len(allowed)))
+		receiptVal, err := batch.reconciler.CommitSelected(ctx, allowed, verifyFn)
+		batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
+		if err != nil {
+			ctrl.emitEvent("initiative.promote_failed", initiative, -1, "", err.Error(), map[string]any{"workers": len(indices)})
+			return batchOverlay
+		}
+		for runID := range allowed {
+			batch.reconciler.DiscardWorker(runID)
+		}
+		ctrl.emitEvent("initiative.promoted", initiative, -1, "", fmt.Sprintf("promoted %d files", len(receiptVal.PromotedFiles)), map[string]any{"files": receiptVal.PromotedFiles})
+	}
+	ctrl.mu.Lock()
+	for _, idx := range indices {
+		ctrl.records[idx].Promoted = true
+	}
+	snap := ctrl.snapshotLocked()
+	ctrl.mu.Unlock()
+	ctrl.writeSnapshot(snap)
+	return batchOverlay
+}
+
+func mapsCloneOrNil(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	return maps.Clone(m)
+}

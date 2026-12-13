@@ -1,0 +1,119 @@
+package builtin
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const declToolTestMethods = "package sample\n\ntype Bar struct{}\n\nfunc (b *Bar) Baz() string {\n\treturn \"baz\"\n}\n\nfunc Alpha() int {\n\treturn 1\n}\n"
+
+func TestReadDeclTool_ReadsFunctionAndMethod(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "methods.go"), []byte(declToolTestMethods), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := &ReadDeclTool{}
+	tool.SetWorkDir(dir)
+
+	res, err := tool.Execute(map[string]any{"path": "methods.go", "symbol": "Bar.Baz"})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.Data["path"] != "methods.go" {
+		t.Errorf("path = %v, want methods.go", res.Data["path"])
+	}
+	if symbol, _ := res.Data["symbol"].(string); !strings.Contains(symbol, "Baz") {
+		t.Errorf("symbol = %q, want it to contain Baz", symbol)
+	}
+	if kind, _ := res.Data["kind"].(string); !strings.Contains(kind, "method") {
+		t.Errorf("kind = %q, want it to contain method", kind)
+	}
+	if res.Data["start_line"] != 5 || res.Data["end_line"] != 7 {
+		t.Errorf("span = %v-%v, want 5-7", res.Data["start_line"], res.Data["end_line"])
+	}
+	if want := "func (b *Bar) Baz() string {\n\treturn \"baz\"\n}"; res.Data["content"] != want {
+		t.Errorf("content = %q, want %q", res.Data["content"], want)
+	}
+
+	res, err = tool.Execute(map[string]any{"path": "methods.go", "symbol": "Alpha"})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.Data["symbol"] != "Alpha" {
+		t.Errorf("symbol = %v, want Alpha", res.Data["symbol"])
+	}
+	if res.Data["start_line"] != 9 || res.Data["end_line"] != 11 {
+		t.Errorf("span = %v-%v, want 9-11", res.Data["start_line"], res.Data["end_line"])
+	}
+	if want := "func Alpha() int {\n\treturn 1\n}"; res.Data["content"] != want {
+		t.Errorf("content = %q, want %q", res.Data["content"], want)
+	}
+}
+
+func TestEditDeclTool_ReplacesDeclarationAndReportsDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "a.go")
+	content := "package sample\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Keep() int {\n\treturn 2\n}\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := &EditDeclTool{}
+	tool.SetWorkDir(dir)
+
+	res, err := tool.Execute(map[string]any{
+		"path":        "a.go",
+		"symbol":      "Alpha",
+		"replacement": "func Alpha() int {\n\treturn 42\n}\n",
+	})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.Data["path"] != "a.go" || res.Data["symbol"] != "Alpha" {
+		t.Errorf("path/symbol = %v/%v, want a.go/Alpha", res.Data["path"], res.Data["symbol"])
+	}
+	if res.Data["old_start_line"] != 3 || res.Data["old_end_line"] != 5 || res.Data["new_end_line"] != 5 {
+		t.Errorf("lines = old %v-%v new_end %v, want 3-5/5", res.Data["old_start_line"], res.Data["old_end_line"], res.Data["new_end_line"])
+	}
+	if res.Data["diagnostics"] != "" {
+		t.Errorf("diagnostics = %q, want empty", res.Data["diagnostics"])
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "package sample\n\nfunc Alpha() int {\n\treturn 42\n}\n\nfunc Keep() int {\n\treturn 2\n}\n"
+	if string(data) != want {
+		t.Errorf("file content = %q, want %q", data, want)
+	}
+
+	// A syntactically invalid replacement still applies (matching
+	// overlay.EditDecl) but its diagnostics are reported.
+	res, err = tool.Execute(map[string]any{
+		"path":        "a.go",
+		"symbol":      "Alpha",
+		"replacement": "func Alpha() int {\n\treturn 43\n",
+	})
+	if err != nil {
+		t.Fatalf("Execute error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected success, got %+v", res)
+	}
+	if res.Data["old_start_line"] != 3 || res.Data["old_end_line"] != 5 || res.Data["new_end_line"] != 4 {
+		t.Errorf("lines = old %v-%v new_end %v, want 3-5/4", res.Data["old_start_line"], res.Data["old_end_line"], res.Data["new_end_line"])
+	}
+	if diagnostics, _ := res.Data["diagnostics"].(string); diagnostics == "" {
+		t.Error("diagnostics = empty, want syntax diagnostics for invalid replacement")
+	}
+}

@@ -537,8 +537,8 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 		Properties: map[string]PropertySchema{
 			"action": {
 				Type:        "string",
-				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, release, or swarm control actions (swarm_status, swarm_steer, swarm_enrich, swarm_redirect, swarm_recall, swarm_pause, swarm_resume, swarm_add, swarm_abort, swarm_plan) (default spawn)",
-				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan"},
+				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, release, or swarm control actions (swarm_status, swarm_steer, swarm_enrich, swarm_redirect, swarm_recall, swarm_pause, swarm_resume, swarm_add, swarm_abort, swarm_plan, swarm_diff, swarm_scratch_put, swarm_scratch_query, swarm_grant_scope, swarm_wait_until) (default spawn)",
+				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan", "swarm_diff", "swarm_scratch_put", "swarm_scratch_query", "swarm_grant_scope", "swarm_wait_until"},
 				Default:     "spawn",
 			},
 			"limit": {
@@ -822,6 +822,8 @@ func (t *SubagentTool) executeWithContext(ctx context.Context, params map[string
 		return &Result{Success: true, Data: map[string]any{"id": id}, DisplayData: map[string]any{"summary": fmt.Sprintf("Subagent %s claim release recorded", id)}, ShouldAbridge: true}, nil
 	case "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan":
 		return t.executeSwarmControlAction(ctx, action, params)
+	case "swarm_diff", "swarm_scratch_put", "swarm_scratch_query", "swarm_grant_scope", "swarm_wait_until":
+		return t.executeSwarmControlActionV3(ctx, action, params)
 	default:
 		return &Result{Success: false, Error: fmt.Sprintf("unknown subagent action: %s", action)}, nil
 	}
@@ -1222,6 +1224,30 @@ type buckleySubagentRunner struct {
 	outputSpoolLimit int64
 	mu               sync.Mutex
 	activeBatch      *swarmOverlayBatch
+	workerEnv        map[string]map[string]string
+}
+
+func (r *buckleySubagentRunner) registerWorkerEnv(taskID string, env map[string]string) {
+	if r == nil || strings.TrimSpace(taskID) == "" || len(env) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.workerEnv == nil {
+		r.workerEnv = make(map[string]map[string]string)
+	}
+	r.workerEnv[taskID] = mapsCloneOrNil(env)
+}
+
+func (r *buckleySubagentRunner) takeWorkerEnv(taskID string) map[string]string {
+	if r == nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	env := r.workerEnv[taskID]
+	delete(r.workerEnv, taskID)
+	return env
 }
 
 func (r *buckleySubagentRunner) OverlaySupported() bool {
@@ -1453,6 +1479,9 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	}
 	if batch != nil && batch.verificationWrapper != "" {
 		cmd.Env = replaceEnvironmentValue(cmd.Env, "BUCKLEY_VERIFICATION_WRAPPER", batch.verificationWrapper)
+	}
+	for k, v := range r.takeWorkerEnv(request.TaskID) {
+		cmd.Env = replaceEnvironmentValue(cmd.Env, k, v)
 	}
 	if taskStdin != nil {
 		cmd.Stdin = taskStdin

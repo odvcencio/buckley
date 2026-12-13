@@ -73,6 +73,13 @@ func (r *Registry) registerBuiltins(cfg registryOptions) {
 	register(&builtin.CodeRefsTool{})
 	register(&builtin.CodeImpactTool{})
 
+	// Wave 1 declaration and swarm worker tools
+	register(&builtin.ReadDeclTool{})
+	register(&builtin.EditDeclTool{})
+	register(builtin.NewScratchPutTool())
+	register(builtin.NewScratchQueryTool())
+	register(builtin.NewRequestScopeTool())
+
 	// Register built-in refactoring tools
 	register(&builtin.RenameSymbolTool{})
 	register(&builtin.ExtractFunctionTool{})
@@ -158,6 +165,13 @@ func defaultToolKinds() map[string]string {
 		"code_callgraph": "search",
 		"code_refs":      "search",
 		"code_impact":    "read",
+
+		// Wave 1 declaration and swarm worker tools
+		"read_decl":     "read",
+		"edit_decl":     "edit",
+		"scratch_put":   "edit",
+		"scratch_query": "search",
+		"request_scope": "think",
 
 		// Refactoring
 		"rename_symbol":    "edit",

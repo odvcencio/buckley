@@ -17,12 +17,13 @@ import (
 	"github.com/oklog/ulid/v2"
 
 	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 func isSwarmControlSubcommand(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "list", "status", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan":
+	case "list", "status", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan", "diff", "scratch", "grant-scope":
 		return true
 	default:
 		return false
@@ -62,6 +63,12 @@ func runAgentSwarmControlSubcommand(subcmd string, args []string) error {
 		return runSwarmCtlAbort(workDir, args)
 	case "plan":
 		return runSwarmCtlPlan(workDir, args)
+	case "diff":
+		return runSwarmCtlDiff(workDir, args)
+	case "scratch":
+		return runSwarmCtlScratch(workDir, args)
+	case "grant-scope":
+		return runSwarmCtlGrantScope(workDir, args)
 	default:
 		return fmt.Errorf("unknown swarm subcommand %q", subcmd)
 	}
@@ -240,8 +247,10 @@ func runSwarmCtlWatch(workDir string, args []string) error {
 }
 
 func runSwarmCtlWait(workDir string, args []string) error {
+	var until string
 	var timeoutSec int
 	swarmID, err := parseCtlFlagSet("wait", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&until, "until", "", "comma-separated events to wait for")
 		fs.IntVar(&timeoutSec, "timeout", 0, "wait timeout in seconds")
 	})
 	if err != nil {
@@ -260,6 +269,30 @@ func runSwarmCtlWait(workDir string, args []string) error {
 	}
 	defer cancel()
 
+	if strings.TrimSpace(until) != "" {
+		events := splitSwarmCSV(until)
+		if len(events) == 0 {
+			return fmt.Errorf("agent swarm wait: --until requires at least one event")
+		}
+		cli, _, cerr := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+		if cerr != nil {
+			return cerr
+		}
+		res, werr := cli.WaitUntil(ctx, events)
+		if werr != nil {
+			return werr
+		}
+		if err := encodeCtlJSON(res); err != nil {
+			return err
+		}
+		if !res.Matched && res.Snapshot.State != "completed" {
+			if res.Snapshot.Error != "" {
+				return fmt.Errorf("swarm %s %s: %s", res.Snapshot.SwarmID, res.Snapshot.State, res.Snapshot.Error)
+			}
+			return fmt.Errorf("swarm %s %s", res.Snapshot.SwarmID, res.Snapshot.State)
+		}
+		return nil
+	}
 	statePath := filepath.Join(dir, "state.json")
 	resultPath := filepath.Join(dir, "result.json")
 	for {
@@ -287,6 +320,148 @@ func runSwarmCtlWait(workDir string, args []string) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+func splitSwarmCSV(value string) []string {
+	var out []string
+	for _, item := range strings.Split(value, ",") {
+		if s := strings.TrimSpace(item); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func runSwarmCtlDiff(workDir string, args []string) error {
+	var worker string
+	swarmID, err := parseCtlFlagSet("diff", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&worker, "worker", "", "worker id (omit for combined diff)")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Diff(context.Background(), strings.TrimSpace(worker))
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlScratch(workDir string, args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: buckley agent swarm scratch (put|query) [flags]")
+	}
+	rest := args
+	prefix := ""
+	if len(args) > 1 && !strings.HasPrefix(args[0], "-") && (strings.EqualFold(args[1], "put") || strings.EqualFold(args[1], "query")) {
+		prefix = args[0]
+		rest = args[1:]
+	}
+	action := strings.ToLower(strings.TrimSpace(rest[0]))
+	subArgs := rest[1:]
+	if prefix != "" {
+		subArgs = append([]string{prefix}, subArgs...)
+	}
+	switch action {
+	case "put":
+		return runSwarmCtlScratchPut(workDir, subArgs)
+	case "query":
+		return runSwarmCtlScratchQuery(workDir, subArgs)
+	default:
+		return fmt.Errorf("agent swarm scratch: unknown action %q (want put or query)", rest[0])
+	}
+}
+
+func runSwarmCtlScratchPut(workDir string, args []string) error {
+	var text, kind, symbol, file string
+	swarmID, err := parseCtlFlagSet("scratch put", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&text, "text", "", "scratch note text")
+		fs.StringVar(&kind, "kind", "", "scratch entry kind")
+		fs.StringVar(&symbol, "symbol", "", "associated symbol")
+		fs.StringVar(&file, "file", "", "associated file")
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(text) == "" {
+		return fmt.Errorf("agent swarm scratch put: --text is required")
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	entry := scratch.Entry{Kind: strings.TrimSpace(kind), Symbol: strings.TrimSpace(symbol), File: strings.TrimSpace(file), Text: text}
+	res, err := cli.ScratchPut(context.Background(), entry)
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlScratchQuery(workDir string, args []string) error {
+	var query, kind, symbol, file string
+	var limit int
+	var lexicalOnly bool
+	swarmID, err := parseCtlFlagSet("scratch query", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&query, "query", "", "scratch search query")
+		fs.StringVar(&kind, "kind", "", "scratch entry kind")
+		fs.StringVar(&symbol, "symbol", "", "associated symbol")
+		fs.StringVar(&file, "file", "", "associated file")
+		fs.IntVar(&limit, "limit", 0, "maximum hits")
+		fs.BoolVar(&lexicalOnly, "lexical-only", false, "lexical search only")
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(query) == "" {
+		return fmt.Errorf("agent swarm scratch query: --query is required")
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	opts := scratch.QueryOptions{Query: query, Kind: strings.TrimSpace(kind), Symbol: strings.TrimSpace(symbol), File: strings.TrimSpace(file), Limit: limit, LexicalOnly: lexicalOnly}
+	res, err := cli.ScratchQuery(context.Background(), opts)
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlGrantScope(workDir string, args []string) error {
+	var target, resourcesCSV, message string
+	swarmID, err := parseCtlFlagSet("grant-scope", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&target, "target", "", "worker target")
+		fs.StringVar(&resourcesCSV, "resources", "", "comma-separated resources")
+		fs.StringVar(&message, "message", "", "grant message")
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(target) == "" {
+		return fmt.Errorf("agent swarm grant-scope: --target is required")
+	}
+	resources := splitSwarmCSV(resourcesCSV)
+	if len(resources) == 0 {
+		return fmt.Errorf("agent swarm grant-scope: --resources is required")
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.GrantScope(context.Background(), builtin.SwarmGrantScopeRequest{
+		Target:    strings.TrimSpace(target),
+		Resources: resources,
+		Message:   message,
+	})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
 }
 
 func runSwarmCtlSteer(workDir string, args []string) error {

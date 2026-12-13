@@ -84,6 +84,11 @@ func (f *swarmQueueFake) Wait(ctx context.Context, id string) (agentcoord.Run, e
 	return agentcoord.Run{ID: id, State: agentcoord.RunCompleted, Result: agentcoord.Result{Answer: &ans}}, nil
 }
 
+func (f *swarmQueueFake) Cancel(_ context.Context, id, _ string) (agentcoord.Run, error) {
+	f.releaseAll()
+	return agentcoord.Run{ID: id, State: agentcoord.RunCancelled}, nil
+}
+
 func (f *swarmQueueFake) snapshot() []agentcoord.TaskSpec {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -195,13 +200,13 @@ func TestSwarmQueue_InvalidParams(t *testing.T) {
 		name string
 		fun  func() map[string]any
 	}{
-		{"65workers", func() map[string]any { return map[string]any{"workers": swarmWorkers(65)} }},
+		{"129workers", func() map[string]any { return map[string]any{"workers": swarmWorkers(maxSwarmWorkers + 1)} }},
 		{"emptyWorkers", func() map[string]any { return map[string]any{"workers": []any{}} }},
 		{"timeoutFraction", func() map[string]any { p := one(nil); p["timeout_seconds"] = 1.5; return p }},
 		{"timeoutString", func() map[string]any { p := one(nil); p["timeout_seconds"] = "60"; return p }},
 		{"limitNegative", func() map[string]any { p := one(nil); p["max_concurrency"] = -1; return p }},
 		{"limitZero", func() map[string]any { p := one(nil); p["max_concurrency"] = 0; return p }},
-		{"limit9", func() map[string]any { p := one(nil); p["max_concurrency"] = 9; return p }},
+		{"limit33", func() map[string]any { p := one(nil); p["max_concurrency"] = maxSwarmConcurrency + 1; return p }},
 		{"limitFraction", func() map[string]any { p := one(nil); p["max_concurrency"] = 1.5; return p }},
 		{"limitNull", func() map[string]any { p := one(nil); p["max_concurrency"] = nil; return p }},
 		{"economyNonBool", func() map[string]any { p := one(nil); p["economy"] = "yes"; return p }},

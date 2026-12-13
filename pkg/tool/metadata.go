@@ -253,6 +253,41 @@ var toolMetadataOverrides = map[string]ToolMetadata{
 		Intent:   "Spawning subagent",
 		Summary:  "Subagent completed",
 	},
+	"read_decl": {
+		Category: CategoryFilesystem,
+		Impact:   ImpactReadOnly,
+		Cost:     CostFree,
+		Intent:   "Reading declaration",
+		Summary:  "Declaration read",
+	},
+	"edit_decl": {
+		Category: CategoryFilesystem,
+		Impact:   ImpactModifying,
+		Cost:     CostFree,
+		Intent:   "Editing declaration",
+		Summary:  "Declaration edited",
+	},
+	"scratch_put": {
+		Category: CategoryPlanning,
+		Impact:   ImpactModifying,
+		Cost:     CostFree,
+		Intent:   "Storing scratch note",
+		Summary:  "Scratch note stored",
+	},
+	"scratch_query": {
+		Category: CategoryPlanning,
+		Impact:   ImpactReadOnly,
+		Cost:     CostFree,
+		Intent:   "Querying scratch space",
+		Summary:  "Scratch query completed",
+	},
+	"request_scope": {
+		Category: CategoryPlanning,
+		Impact:   ImpactModifying,
+		Cost:     CostFree,
+		Intent:   "Requesting scope from parent swarm",
+		Summary:  "Scope request sent",
+	},
 }
 
 // inferMetadata attempts to infer reasonable metadata from tool name and description

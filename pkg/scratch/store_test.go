@@ -1,0 +1,207 @@
+package scratch_test
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+
+	"m31labs.dev/buckley/pkg/scratch"
+)
+
+func openTest(t *testing.T) scratch.Store {
+	t.Helper()
+	// Ensure env does not disable.
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	s, err := scratch.Open(t.TempDir(), scratch.Options{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if s.Backend() != "corkscrewdb" {
+		t.Fatalf("Backend = %q, want corkscrewdb", s.Backend())
+	}
+	return s
+}
+
+func TestStore_PutQueryHistoryDelete(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	in := scratch.Entry{
+		SwarmID: "swarm-1", WorkerID: "worker-1", Kind: "note", Symbol: "Foo", File: "a.go",
+		Text:     "hello corkscrew world uniquealpha",
+		Metadata: map[string]string{"extra": "x"},
+	}
+	out, err := s.Put(ctx, in)
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if out.ID == "" {
+		t.Fatal("Put returned empty ID")
+	}
+	if out.Metadata["swarm_id"] != "swarm-1" || out.Metadata["extra"] != "x" {
+		t.Fatalf("metadata not propagated: %v", out.Metadata)
+	}
+	// Ensure caller map not mutated with swarm_id injected? clone should protect.
+	if _, ok := in.Metadata["swarm_id"]; ok {
+		t.Fatal("Put mutated caller metadata")
+	}
+
+	// Hybrid query
+	hits, err := s.Query(ctx, scratch.QueryOptions{Query: "corkscrew uniquealpha", Limit: 10})
+	if err != nil {
+		t.Fatalf("Query hybrid: %v", err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("hybrid query returned no hits")
+	}
+	found := false
+	for _, h := range hits {
+		if h.Entry.ID == out.ID {
+			found = true
+			if h.Entry.SwarmID != "swarm-1" || h.Entry.Kind != "note" || h.Entry.Symbol != "Foo" || h.Entry.File != "a.go" {
+				t.Fatalf("hit fields not mapped: %+v", h.Entry)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("hybrid hits missing %s: %+v", out.ID, hits)
+	}
+
+	// LexicalOnly + metadata filter
+	hits, err = s.Query(ctx, scratch.QueryOptions{Query: "corkscrew", LexicalOnly: true, SwarmID: "swarm-1", Kind: "note"})
+	if err != nil {
+		t.Fatalf("Query lexical: %v", err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("lexical filtered query returned no hits")
+	}
+	// Mismatched filter should return none (or at least not this entry)
+	hits, err = s.Query(ctx, scratch.QueryOptions{Query: "corkscrew", LexicalOnly: true, SwarmID: "nope"})
+	if err != nil {
+		t.Fatalf("Query mismatched: %v", err)
+	}
+	for _, h := range hits {
+		if h.Entry.ID == out.ID {
+			t.Fatal("mismatched swarm filter returned entry")
+		}
+	}
+
+	// History
+	hist, err := s.History(ctx, out.ID)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(hist) == 0 {
+		t.Fatal("History empty")
+	}
+	if !strings.Contains(hist[len(hist)-1].Text, "uniquealpha") {
+		t.Fatalf("history text = %q", hist[len(hist)-1].Text)
+	}
+
+	// Delete then history should be empty (tombstones skipped)
+	if err := s.Delete(ctx, out.ID); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	hist, err = s.History(ctx, out.ID)
+	if err != nil {
+		t.Fatalf("History after delete: %v", err)
+	}
+	if len(hist) != 0 {
+		t.Fatalf("History after delete = %d, want 0", len(hist))
+	}
+}
+
+func TestStore_ConcurrentPutQuery(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Put(ctx, scratch.Entry{SwarmID: "s1", Text: fmt.Sprintf("concurrent token%d hello", i)})
+			if err != nil {
+				t.Errorf("Put %d: %v", i, err)
+			}
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Query(ctx, scratch.QueryOptions{Query: "concurrent hello", SwarmID: "s1"})
+			if err != nil {
+				t.Errorf("Query %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestDisabledStore(t *testing.T) {
+	s := scratch.NewDisabledStore()
+	if s.Backend() != "disabled" {
+		t.Fatalf("Backend = %q", s.Backend())
+	}
+	ctx := context.Background()
+	out, err := s.Put(ctx, scratch.Entry{ID: "x", Text: "hi"})
+	if err != nil || out.ID != "x" {
+		t.Fatalf("Put disabled: %+v %v", out, err)
+	}
+	if hits, err := s.Query(ctx, scratch.QueryOptions{Query: "hi"}); err != nil || len(hits) != 0 {
+		t.Fatalf("Query disabled: %v %v", hits, err)
+	}
+	if hist, err := s.History(ctx, "x"); err != nil || len(hist) != 0 {
+		t.Fatalf("History disabled: %v %v", hist, err)
+	}
+	if err := s.Delete(ctx, "x"); err != nil {
+		t.Fatalf("Delete disabled: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close disabled: %v", err)
+	}
+}
+
+func TestIsDisabledByEnvAndOpenOptOut(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want bool
+	}{
+		{"disabled 1", map[string]string{"BUCKLEY_SCRATCH_DISABLED": "1"}, true},
+		{"disabled TRUE", map[string]string{"BUCKLEY_SCRATCH_DISABLED": " TRUE "}, true},
+		{"disabled yes", map[string]string{"BUCKLEY_SCRATCH_DISABLED": "yes"}, true},
+		{"disabled on", map[string]string{"BUCKLEY_SCRATCH_DISABLED": "on"}, true},
+		{"scratch 0", map[string]string{"BUCKLEY_SCRATCH": "0"}, true},
+		{"scratch false", map[string]string{"BUCKLEY_SCRATCH": "false"}, true},
+		{"scratch off", map[string]string{"BUCKLEY_SCRATCH": " Off "}, true},
+		{"enabled", map[string]string{"BUCKLEY_SCRATCH_DISABLED": "", "BUCKLEY_SCRATCH": "1"}, false},
+		{"empty", map[string]string{"BUCKLEY_SCRATCH_DISABLED": "", "BUCKLEY_SCRATCH": ""}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUCKLEY_SCRATCH_DISABLED", tc.env["BUCKLEY_SCRATCH_DISABLED"])
+			t.Setenv("BUCKLEY_SCRATCH", tc.env["BUCKLEY_SCRATCH"])
+			if got := scratch.IsDisabledByEnv(); got != tc.want {
+				t.Fatalf("IsDisabledByEnv = %v, want %v", got, tc.want)
+			}
+			if tc.want {
+				s, err := scratch.Open(t.TempDir(), scratch.Options{})
+				if err != nil {
+					t.Fatalf("Open disabled: %v", err)
+				}
+				if s.Backend() != "disabled" {
+					t.Fatalf("Open disabled Backend = %q", s.Backend())
+				}
+				_ = s.Close()
+			}
+		})
+	}
+	// Options.Disabled
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	s, err := scratch.Open(t.TempDir(), scratch.Options{Disabled: true})
+	if err != nil || s.Backend() != "disabled" {
+		t.Fatalf("Options.Disabled: %v %v", s, err)
+	}
+}

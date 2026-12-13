@@ -1,0 +1,392 @@
+package builtin
+
+import (
+	"encoding/json"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"m31labs.dev/buckley/pkg/scratch"
+)
+
+func clearScratchEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_SOCKET", "")
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	t.Setenv("BUCKLEY_SCRATCH_DIR", "")
+	t.Setenv("BUCKLEY_SWARM_ID", "")
+	t.Setenv("BUCKLEY_WORKER_ID", "")
+}
+
+func TestScratchPutQueryDirectRoundtrip(t *testing.T) {
+	clearScratchEnv(t)
+	dir := t.TempDir()
+
+	putTool := NewScratchPutTool(dir)
+	res, err := putTool.Execute(map[string]any{
+		"text":    "quixotic zephyr needle in the scratch haystack",
+		"id":      "entry-1",
+		"kind":    "note",
+		"symbol":  "FindThing",
+		"file":    "pkg/find.go",
+		"metadata": map[string]any{"source": "direct-test"},
+	})
+	if err != nil {
+		t.Fatalf("scratch_put execute: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("scratch_put failed: %s", res.Error)
+	}
+	if got := res.Data["backend"]; got != "corkscrewdb" {
+		t.Fatalf("backend = %v, want corkscrewdb", got)
+	}
+	entry, ok := res.Data["entry"].(scratch.Entry)
+	if !ok {
+		t.Fatalf("entry type = %T, want scratch.Entry", res.Data["entry"])
+	}
+	if entry.ID != "entry-1" {
+		t.Fatalf("entry ID = %q, want entry-1", entry.ID)
+	}
+	if entry.Text != "quixotic zephyr needle in the scratch haystack" {
+		t.Fatalf("entry Text = %q", entry.Text)
+	}
+	if entry.Kind != "note" || entry.Symbol != "FindThing" || entry.File != "pkg/find.go" {
+		t.Fatalf("entry kind/symbol/file = %q/%q/%q", entry.Kind, entry.Symbol, entry.File)
+	}
+	if entry.Metadata["source"] != "direct-test" {
+		t.Fatalf("entry metadata = %v", entry.Metadata)
+	}
+
+	queryTool := &ScratchQueryTool{}
+	queryTool.SetWorkDir(dir)
+	qres, err := queryTool.Execute(map[string]any{
+		"query":        "quixotic zephyr",
+		"kind":         "note",
+		"limit":        float64(5),
+		"lexical_only": true,
+	})
+	if err != nil {
+		t.Fatalf("scratch_query execute: %v", err)
+	}
+	if !qres.Success {
+		t.Fatalf("scratch_query failed: %s", qres.Error)
+	}
+	if got := qres.Data["backend"]; got != "corkscrewdb" {
+		t.Fatalf("query backend = %v, want corkscrewdb", got)
+	}
+	count, _ := qres.Data["count"].(int)
+	if count < 1 {
+		t.Fatalf("query count = %v, want >= 1 (data=%v)", qres.Data["count"], qres.Data)
+	}
+	hits, ok := qres.Data["hits"].([]scratch.Hit)
+	if !ok {
+		t.Fatalf("hits type = %T, want []scratch.Hit", qres.Data["hits"])
+	}
+	found := false
+	for _, hit := range hits {
+		if hit.Entry.ID == "entry-1" {
+			found = true
+			if hit.Entry.Text != entry.Text {
+				t.Fatalf("hit text = %q, want %q", hit.Entry.Text, entry.Text)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("hits do not contain entry-1: %+v", hits)
+	}
+}
+
+func TestScratchToolsDisabledByEnv(t *testing.T) {
+	clearScratchEnv(t)
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "1")
+	// Disabled takes precedence even when a control socket is configured.
+	t.Setenv("BUCKLEY_SWARM_CONTROL_SOCKET", "/nonexistent/swarm.sock")
+
+	putRes, err := NewScratchPutTool(t.TempDir()).Execute(map[string]any{"text": "hello"})
+	if err != nil {
+		t.Fatalf("scratch_put execute: %v", err)
+	}
+	if !putRes.Success || putRes.Data["disabled"] != true {
+		t.Fatalf("scratch_put disabled result = %+v", putRes.Data)
+	}
+
+	queryRes, err := NewScratchQueryTool(t.TempDir()).Execute(map[string]any{"query": "hello"})
+	if err != nil {
+		t.Fatalf("scratch_query execute: %v", err)
+	}
+	if !queryRes.Success || queryRes.Data["disabled"] != true {
+		t.Fatalf("scratch_query disabled result = %+v", queryRes.Data)
+	}
+}
+
+func TestScratchToolsRequireTextAndQuery(t *testing.T) {
+	clearScratchEnv(t)
+
+	res, err := NewScratchPutTool(t.TempDir()).Execute(map[string]any{"text": "   "})
+	if err != nil {
+		t.Fatalf("scratch_put execute: %v", err)
+	}
+	if res.Success || res.Error == "" {
+		t.Fatalf("empty text should fail, got %+v", res)
+	}
+
+	res, err = NewScratchQueryTool(t.TempDir()).Execute(map[string]any{})
+	if err != nil {
+		t.Fatalf("scratch_query execute: %v", err)
+	}
+	if res.Success || res.Error == "" {
+		t.Fatalf("missing query should fail, got %+v", res)
+	}
+}
+
+func TestRequestScopeNoSocket(t *testing.T) {
+	clearScratchEnv(t)
+
+	res, err := NewRequestScopeTool().Execute(map[string]any{
+		"action":  "ask",
+		"message": "which database should I use?",
+	})
+	if err != nil {
+		t.Fatalf("request_scope execute: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("request_scope failed: %s", res.Error)
+	}
+	if res.Data["sent"] != false {
+		t.Fatalf("sent = %v, want false", res.Data["sent"])
+	}
+	if res.Data["reason"] != "no parent swarm control socket" {
+		t.Fatalf("reason = %v", res.Data["reason"])
+	}
+}
+
+func TestRequestScopeValidation(t *testing.T) {
+	clearScratchEnv(t)
+	tool := NewRequestScopeTool()
+
+	res, err := tool.Execute(map[string]any{"action": "explode", "message": "hi"})
+	if err != nil {
+		t.Fatalf("request_scope execute: %v", err)
+	}
+	if res.Success || res.Error == "" {
+		t.Fatalf("invalid action should fail, got %+v", res)
+	}
+
+	res, err = tool.Execute(map[string]any{"action": "blocked"})
+	if err != nil {
+		t.Fatalf("request_scope execute: %v", err)
+	}
+	if res.Success || res.Error == "" {
+		t.Fatalf("missing message should fail, got %+v", res)
+	}
+}
+
+type mockSwarmControl struct {
+	mu        sync.Mutex
+	putEntry  scratch.Entry
+	queryOpts scratch.QueryOptions
+	signal    map[string]any
+	puts      int
+	queries   int
+	signals   int
+}
+
+func (m *mockSwarmControl) snapshot() (scratch.Entry, scratch.QueryOptions, map[string]any, int, int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.putEntry, m.queryOpts, m.signal, m.puts, m.queries, m.signals
+}
+
+func writeMockJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// startMockSwarmControlSocket serves the swarm wire protocol on a short
+// Unix socket under /tmp so the path never overflows sun_path.
+func startMockSwarmControlSocket(t *testing.T) (string, *mockSwarmControl) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bsw-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+
+	sockPath := filepath.Join(dir, "sw.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sockPath, err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	mock := &mockSwarmControl{}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/scratch/put", func(w http.ResponseWriter, r *http.Request) {
+		var entry scratch.Entry
+		if err := json.NewDecoder(r.Body).Decode(&entry); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mock.mu.Lock()
+		mock.putEntry = entry
+		mock.puts++
+		mock.mu.Unlock()
+		writeMockJSON(w, map[string]any{"entry": entry, "backend": "mock"})
+	})
+	mux.HandleFunc("/v1/scratch/query", func(w http.ResponseWriter, r *http.Request) {
+		var opts scratch.QueryOptions
+		if err := json.NewDecoder(r.Body).Decode(&opts); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		hits := []any{
+			map[string]any{
+				"Entry": map[string]any{"ID": "entry-9", "Text": "mock hit needle"},
+				"Score": 1.5,
+			},
+		}
+		mock.mu.Lock()
+		mock.queryOpts = opts
+		mock.queries++
+		mock.mu.Unlock()
+		writeMockJSON(w, map[string]any{"hits": hits, "count": len(hits), "backend": "mock"})
+	})
+	mux.HandleFunc("/v1/worker_signal", func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mock.mu.Lock()
+		mock.signal = payload
+		mock.signals++
+		mock.mu.Unlock()
+		writeMockJSON(w, SwarmControlActionResult{Success: true, Action: "worker_signal", Message: "accepted"})
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() { _ = server.Serve(ln) }()
+	t.Cleanup(func() { _ = server.Close() })
+
+	return sockPath, mock
+}
+
+func TestScratchToolsViaSwarmControlSocket(t *testing.T) {
+	clearScratchEnv(t)
+	sockPath, mock := startMockSwarmControlSocket(t)
+	t.Setenv("BUCKLEY_SWARM_CONTROL_SOCKET", sockPath)
+	t.Setenv("BUCKLEY_WORKER_ID", "worker-env")
+
+	putRes, err := NewScratchPutTool(t.TempDir()).Execute(map[string]any{
+		"text":      "needle via socket",
+		"id":        "entry-9",
+		"kind":      "finding",
+		"symbol":    "DoThing",
+		"file":      "pkg/do.go",
+		"worker_id": "worker-7",
+		"metadata":  map[string]string{"via": "socket"},
+	})
+	if err != nil {
+		t.Fatalf("scratch_put execute: %v", err)
+	}
+	if !putRes.Success {
+		t.Fatalf("scratch_put failed: %s", putRes.Error)
+	}
+	if got := putRes.Data["backend"]; got != "mock" {
+		t.Fatalf("put backend = %v, want mock", got)
+	}
+	entrySaved, ok := putRes.Data["entry"].(scratch.Entry)
+	if !ok {
+		t.Fatalf("put entry type = %T, want scratch.Entry (%v)", putRes.Data["entry"], putRes.Data["entry"])
+	}
+	if entrySaved.Text != "needle via socket" {
+		t.Fatalf("put entry Text = %v", entrySaved.Text)
+	}
+
+	queryRes, err := NewScratchQueryTool(t.TempDir()).Execute(map[string]any{
+		"query":        "needle",
+		"kind":         "finding",
+		"worker_id":    "worker-7",
+		"limit":        float64(3),
+		"lexical_only": true,
+	})
+	if err != nil {
+		t.Fatalf("scratch_query execute: %v", err)
+	}
+	if !queryRes.Success {
+		t.Fatalf("scratch_query failed: %s", queryRes.Error)
+	}
+	if got := queryRes.Data["backend"]; got != "mock" {
+		t.Fatalf("query backend = %v, want mock", got)
+	}
+	if got := queryRes.Data["count"]; got != 1 {
+		t.Fatalf("query count = %v (%T), want 1", got, got)
+	}
+
+	gotEntry, gotOpts, _, puts, queries, _ := mock.snapshot()
+	if puts != 1 || queries != 1 {
+		t.Fatalf("mock puts/queries = %d/%d, want 1/1", puts, queries)
+	}
+	if gotEntry.Text != "needle via socket" || gotEntry.ID != "entry-9" ||
+		gotEntry.Kind != "finding" || gotEntry.Symbol != "DoThing" || gotEntry.File != "pkg/do.go" {
+		t.Fatalf("mock put entry = %+v", gotEntry)
+	}
+	if gotEntry.WorkerID != "worker-7" {
+		t.Fatalf("mock put WorkerID = %q, want worker-7 (explicit param beats env)", gotEntry.WorkerID)
+	}
+	if gotEntry.Metadata["via"] != "socket" {
+		t.Fatalf("mock put metadata = %v", gotEntry.Metadata)
+	}
+	if gotOpts.Query != "needle" || gotOpts.Kind != "finding" || gotOpts.WorkerID != "worker-7" ||
+		gotOpts.Limit != 3 || !gotOpts.LexicalOnly {
+		t.Fatalf("mock query opts = %+v", gotOpts)
+	}
+}
+
+func TestRequestScopeViaSwarmControlSocket(t *testing.T) {
+	clearScratchEnv(t)
+	sockPath, mock := startMockSwarmControlSocket(t)
+	t.Setenv("BUCKLEY_SWARM_CONTROL_SOCKET", sockPath)
+	t.Setenv("BUCKLEY_WORKER_ID", "worker-42")
+
+	res, err := NewRequestScopeTool().Execute(map[string]any{
+		"action":    "expand_scope",
+		"message":   "need access to the billing package",
+		"resources": []any{"pkg/billing/", "docs/billing.md"},
+	})
+	if err != nil {
+		t.Fatalf("request_scope execute: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("request_scope failed: %s", res.Error)
+	}
+	if res.Data["sent"] != true {
+		t.Fatalf("sent = %v, want true", res.Data["sent"])
+	}
+	resp, ok := res.Data["response"].(SwarmControlActionResult)
+	if !ok {
+		t.Fatalf("response type = %T, want SwarmControlActionResult", res.Data["response"])
+	}
+	if !resp.Success || resp.Action != "worker_signal" {
+		t.Fatalf("response = %+v", resp)
+	}
+
+	_, _, signal, _, _, signals := mock.snapshot()
+	if signals != 1 {
+		t.Fatalf("mock signals = %d, want 1", signals)
+	}
+	if signal["worker_id"] != "worker-42" {
+		t.Fatalf("signal worker_id = %v, want worker-42", signal["worker_id"])
+	}
+	if signal["action"] != "expand_scope" || signal["message"] != "need access to the billing package" {
+		t.Fatalf("signal action/message = %v/%v", signal["action"], signal["message"])
+	}
+	resources, ok := signal["resources"].([]any)
+	if !ok || len(resources) != 2 || resources[0] != "pkg/billing/" || resources[1] != "docs/billing.md" {
+		t.Fatalf("signal resources = %v", signal["resources"])
+	}
+}

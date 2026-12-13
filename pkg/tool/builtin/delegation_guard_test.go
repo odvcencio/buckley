@@ -199,10 +199,10 @@ func TestDelegationGuard_CheckAndRecordSwarm(t *testing.T) {
 
 	// Overshoot rejects without partial accounting; exact fill then succeeds.
 	guard = newGuard()
-	require.NoError(t, guard.CheckAndRecordSwarm(60, DelegationCheckOptions{}))
+	require.NoError(t, guard.CheckAndRecordSwarm(maxSwarmWorkers-4, DelegationCheckOptions{}))
 	err = guard.CheckAndRecordSwarm(5, DelegationCheckOptions{SkipSameToolCooldown: true})
 	assert.ErrorContains(t, err, "rate limit exceeded")
-	assert.Len(t, guard.delegationTimes, 60)
+	assert.Len(t, guard.delegationTimes, maxSwarmWorkers-4)
 	require.NoError(t, guard.CheckAndRecordSwarm(4, DelegationCheckOptions{SkipSameToolCooldown: true}))
 	assert.Len(t, guard.delegationTimes, maxSwarmWorkers)
 

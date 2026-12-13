@@ -51,22 +51,23 @@ type swarmControlEvent struct {
 // SwarmStateSnapshot is the live state persisted to state.json and served over
 // GET /v1/status by the swarm control server.
 type SwarmStateSnapshot struct {
-	SwarmID     string                  `json:"swarm_id"`
-	WorkDir     string                  `json:"work_dir"`
-	ControlDir  string                  `json:"control_dir,omitempty"`
-	SocketPath  string                  `json:"socket_path,omitempty"`
-	State       string                  `json:"state"`
-	Paused      bool                    `json:"paused"`
-	PauseReason string                  `json:"pause_reason,omitempty"`
-	StartedAt   time.Time               `json:"started_at"`
-	UpdatedAt   time.Time               `json:"updated_at"`
-	FinishedAt  *time.Time              `json:"finished_at,omitempty"`
-	PID         int                     `json:"pid"`
-	Error       string                  `json:"error,omitempty"`
-	Workers     []swarmRecord           `json:"workers"`
-	Usage       agentcoord.WorkerUsage  `json:"usage"`
-	Overlay     *overlay.OverlayReceipt `json:"overlay,omitempty"`
-	Commits     []swarmCommitSummary    `json:"commits,omitempty"`
+	SwarmID        string                  `json:"swarm_id"`
+	WorkDir        string                  `json:"work_dir"`
+	ControlDir     string                  `json:"control_dir,omitempty"`
+	ScratchBackend string                  `json:"scratch_backend,omitempty"`
+	SocketPath     string                  `json:"socket_path,omitempty"`
+	State          string                  `json:"state"`
+	Paused         bool                    `json:"paused"`
+	PauseReason    string                  `json:"pause_reason,omitempty"`
+	StartedAt      time.Time               `json:"started_at"`
+	UpdatedAt      time.Time               `json:"updated_at"`
+	FinishedAt     *time.Time              `json:"finished_at,omitempty"`
+	PID            int                     `json:"pid"`
+	Error          string                  `json:"error,omitempty"`
+	Workers        []swarmRecord           `json:"workers"`
+	Usage          agentcoord.WorkerUsage  `json:"usage"`
+	Overlay        *overlay.OverlayReceipt `json:"overlay,omitempty"`
+	Commits        []swarmCommitSummary    `json:"commits,omitempty"`
 }
 
 // SwarmSummary describes a discovered live or recent swarm under the user cache.

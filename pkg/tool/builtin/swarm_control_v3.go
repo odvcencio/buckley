@@ -1,0 +1,606 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
+)
+
+const maxRecentControlEvents = 256
+
+// SwarmDiffResult holds staged overlay diffs and structural deltas for a worker or batch.
+type SwarmDiffResult struct {
+	WorkerID          string   `json:"worker_id,omitempty"`
+	Files             []string `json:"files,omitempty"`
+	Diff              string   `json:"diff,omitempty"`
+	ModifiedSymbols   []string `json:"modified_symbols,omitempty"`
+	ChangedSignatures []string `json:"changed_signatures,omitempty"`
+	ImpactedFiles     []string `json:"impacted_files,omitempty"`
+	SignatureChanged  bool     `json:"signature_changed,omitempty"`
+}
+
+// SwarmWorkerSignalRequest represents an upward signal from a running swarm worker.
+type SwarmWorkerSignalRequest struct {
+	WorkerID  string   `json:"worker_id,omitempty"`
+	Action    string   `json:"action"`
+	Message   string   `json:"message"`
+	Resources []string `json:"resources,omitempty"`
+}
+
+// SwarmGrantScopeRequest dynamically expands a worker's declared resources.
+type SwarmGrantScopeRequest struct {
+	Target    string   `json:"target"`
+	Resources []string `json:"resources"`
+	Message   string   `json:"message,omitempty"`
+}
+
+// SwarmScratchPutResult is the JSON envelope returned by /v1/scratch/put.
+type SwarmScratchPutResult struct {
+	Entry   scratch.Entry `json:"entry"`
+	Backend string        `json:"backend"`
+}
+
+// SwarmScratchQueryResult is the JSON envelope returned by /v1/scratch/query.
+type SwarmScratchQueryResult struct {
+	Hits    []scratch.Hit `json:"hits"`
+	Count   int           `json:"count"`
+	Backend string        `json:"backend"`
+}
+
+// SwarmWaitUntilResult is returned by /v1/wait when a matching event fires or the swarm ends.
+type SwarmWaitUntilResult struct {
+	Matched  bool               `json:"matched"`
+	Event    *swarmControlEvent `json:"event,omitempty"`
+	Snapshot SwarmStateSnapshot `json:"snapshot"`
+}
+
+// NewSwarmControlClientFromSocket connects directly to a swarm Unix control socket.
+func NewSwarmControlClientFromSocket(socketPath string) (*SwarmControlClient, error) {
+	sock := strings.TrimSpace(socketPath)
+	if sock == "" {
+		return nil, fmt.Errorf("socket path is required")
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+	return &SwarmControlClient{
+		socketPath: sock,
+		httpClient: client,
+	}, nil
+}
+
+func (c *swarmController) initScratchStore(disabled bool) {
+	if c == nil {
+		return
+	}
+	var store scratch.Store
+	if !disabled && strings.TrimSpace(c.controlDir) != "" && !scratch.IsDisabledByEnv() {
+		opened, err := scratch.Open(filepath.Join(c.controlDir, "scratch.csdb"), scratch.Options{})
+		if err == nil {
+			store = opened
+		}
+	}
+	if store == nil {
+		store = scratch.NewDisabledStore()
+	}
+	c.scratchMu.Lock()
+	prev := c.scratchStore
+	c.scratchStore = store
+	c.scratchMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+}
+
+// SetScratchDisabled swaps the controller's scratch store between enabled CorkScrewDB and no-op disabled mode.
+func (c *swarmController) SetScratchDisabled(disabled bool) error {
+	if c == nil {
+		return nil
+	}
+	c.initScratchStore(disabled)
+	c.mu.Lock()
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+	c.writeSnapshot(snap)
+	return nil
+}
+
+func (c *swarmController) closeScratchStore() {
+	if c == nil {
+		return
+	}
+	c.scratchMu.Lock()
+	store := c.scratchStore
+	c.scratchStore = nil
+	c.scratchMu.Unlock()
+	if store != nil {
+		_ = store.Close()
+	}
+}
+
+func (c *swarmController) currentScratchStore() scratch.Store {
+	if c == nil {
+		return scratch.NewDisabledStore()
+	}
+	c.scratchMu.Lock()
+	store := c.scratchStore
+	c.scratchMu.Unlock()
+	if store == nil {
+		return scratch.NewDisabledStore()
+	}
+	return store
+}
+
+func (c *swarmController) scratchStoreBackend() string {
+	return c.currentScratchStore().Backend()
+}
+
+func (c *swarmController) recordAndNotifyEvent(ev swarmControlEvent) {
+	if c == nil {
+		return
+	}
+	c.eventMu.Lock()
+	c.recentEvents = append(c.recentEvents, ev)
+	if len(c.recentEvents) > maxRecentControlEvents {
+		drop := len(c.recentEvents) - maxRecentControlEvents
+		c.recentEvents = append([]swarmControlEvent(nil), c.recentEvents[drop:]...)
+	}
+	if c.eventNotifyCh != nil {
+		close(c.eventNotifyCh)
+	}
+	c.eventNotifyCh = make(chan struct{})
+	c.eventMu.Unlock()
+}
+
+func (c *swarmController) Diff(ctx context.Context, workerID string) (SwarmDiffResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return SwarmDiffResult{}, ctx.Err()
+	}
+	workerID = strings.TrimSpace(workerID)
+	out := SwarmDiffResult{WorkerID: workerID}
+	if c == nil || c.batch == nil || c.batch.reconciler == nil {
+		return out, nil
+	}
+	var workerRunIDs []string
+	if workerID != "" {
+		c.mu.Lock()
+		targets, err := c.resolveTargetsLocked(workerID)
+		if err == nil {
+			for _, idx := range targets {
+				if rid := strings.TrimSpace(c.records[idx].RunID); rid != "" {
+					workerRunIDs = append(workerRunIDs, rid)
+				} else if id := strings.TrimSpace(c.workers[idx].id); id != "" {
+					workerRunIDs = append(workerRunIDs, id)
+				}
+			}
+		}
+		c.mu.Unlock()
+		if len(workerRunIDs) == 0 {
+			workerRunIDs = []string{workerID}
+		}
+	}
+	changes, err := c.batch.reconciler.ExportStagedChanges(workerRunIDs)
+	if err != nil {
+		return out, err
+	}
+	if len(changes) == 0 {
+		return out, nil
+	}
+	out.Diff = overlay.UnifiedDiffForChanges(changes)
+	for _, ch := range changes {
+		if ch.RelPath != "" && !slices.Contains(out.Files, ch.RelPath) {
+			out.Files = append(out.Files, ch.RelPath)
+		}
+	}
+	if delta, derr := overlay.AnalyzeChanges(c.workDir, changes); derr == nil {
+		if len(delta.ChangedFiles) > 0 {
+			out.Files = delta.ChangedFiles
+		}
+		out.ModifiedSymbols = delta.ModifiedSymbols
+		out.ChangedSignatures = delta.ChangedSignatures
+		out.ImpactedFiles = delta.ImpactedFiles
+		out.SignatureChanged = delta.SignatureChanged
+	}
+	return out, nil
+}
+
+func (c *swarmController) ScratchPut(ctx context.Context, entry scratch.Entry) (SwarmScratchPutResult, error) {
+	store := c.currentScratchStore()
+	if strings.TrimSpace(entry.SwarmID) == "" {
+		entry.SwarmID = c.swarmID
+	}
+	saved, err := store.Put(ctx, entry)
+	if err != nil {
+		return SwarmScratchPutResult{}, err
+	}
+	return SwarmScratchPutResult{Entry: saved, Backend: store.Backend()}, nil
+}
+
+func (c *swarmController) ScratchQuery(ctx context.Context, q scratch.QueryOptions) (SwarmScratchQueryResult, error) {
+	store := c.currentScratchStore()
+	hits, err := store.Query(ctx, q)
+	if err != nil {
+		return SwarmScratchQueryResult{}, err
+	}
+	if hits == nil {
+		hits = []scratch.Hit{}
+	}
+	return SwarmScratchQueryResult{
+		Hits:    hits,
+		Count:   len(hits),
+		Backend: store.Backend(),
+	}, nil
+}
+
+func (c *swarmController) WorkerSignal(ctx context.Context, req SwarmWorkerSignalRequest) (SwarmControlActionResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return SwarmControlActionResult{}, ctx.Err()
+	}
+	action := strings.TrimSpace(req.Action)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		return SwarmControlActionResult{}, fmt.Errorf("message is required")
+	}
+	var evType string
+	switch action {
+	case "expand_scope":
+		evType = "worker.needs_scope"
+	case "ask":
+		evType = "worker.question"
+	case "blocked":
+		evType = "worker.blocked"
+	default:
+		return SwarmControlActionResult{}, fmt.Errorf("action must be expand_scope, ask, or blocked")
+	}
+
+	idx := -1
+	runID := ""
+	workerLabel := strings.TrimSpace(req.WorkerID)
+	if workerLabel != "" {
+		c.mu.Lock()
+		if targets, err := c.resolveTargetsLocked(workerLabel); err == nil && len(targets) > 0 {
+			idx = targets[0]
+			runID = c.records[idx].RunID
+			if label := c.workerIDOrIndex(idx); label != "" {
+				workerLabel = label
+			}
+		}
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		c.writeSnapshot(snap)
+	}
+	data := map[string]any{"action": action}
+	if len(req.Resources) > 0 {
+		data["resources"] = append([]string(nil), req.Resources...)
+	}
+	c.emitEvent(evType, workerLabel, idx, runID, msg, data)
+	c.mu.Lock()
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+	return SwarmControlActionResult{
+		Success:  true,
+		Action:   "worker_signal",
+		SwarmID:  c.swarmID,
+		Message:  msg,
+		Snapshot: snap,
+	}, nil
+}
+
+func (c *swarmController) GrantScope(ctx context.Context, req SwarmGrantScopeRequest) (SwarmControlActionResult, error) {
+	if len(req.Resources) == 0 {
+		return SwarmControlActionResult{}, fmt.Errorf("resources are required")
+	}
+	c.mu.Lock()
+	targets, err := c.resolveTargetsLocked(req.Target)
+	if err != nil {
+		c.mu.Unlock()
+		return SwarmControlActionResult{}, err
+	}
+	var addedAll []string
+	for _, idx := range targets {
+		for _, r := range req.Resources {
+			r = strings.TrimSpace(r)
+			if r == "" {
+				continue
+			}
+			if !slices.Contains(c.workers[idx].resources, r) {
+				c.workers[idx].resources = append(c.workers[idx].resources, r)
+			}
+			if !slices.Contains(addedAll, r) {
+				addedAll = append(addedAll, r)
+			}
+		}
+		if c.rehydrateOnLaunch != nil && !c.launched[idx] {
+			c.rehydrateOnLaunch[idx] = true
+		}
+	}
+	c.mu.Unlock()
+
+	note := strings.TrimSpace(req.Message)
+	if note == "" {
+		note = "granted scope: " + strings.Join(addedAll, ", ")
+	} else {
+		note = note + " (granted scope: " + strings.Join(addedAll, ", ") + ")"
+	}
+	_ = c.deliverMessageToTargets(ctx, targets, "[SCOPE GRANTED]", note, "worker.scope_granted")
+	c.mu.Lock()
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+	return SwarmControlActionResult{
+		Success:  true,
+		Action:   "grant_scope",
+		SwarmID:  c.swarmID,
+		Targets:  targets,
+		Added:    addedAll,
+		Message:  note,
+		Snapshot: snap,
+	}, nil
+}
+
+func (c *swarmController) WaitUntil(ctx context.Context, events []string) (SwarmWaitUntilResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	want := map[string]bool{}
+	for _, ev := range events {
+		if s := strings.TrimSpace(ev); s != "" {
+			want[s] = true
+		}
+	}
+	check := func(startIdx int) (SwarmWaitUntilResult, int, chan struct{}, bool) {
+		c.eventMu.Lock()
+		n := len(c.recentEvents)
+		for i := startIdx; i < n; i++ {
+			ev := c.recentEvents[i]
+			if len(want) == 0 || want[ev.Type] || want[ev.WorkerID] || (ev.WorkerID != "" && want[ev.WorkerID+":"+ev.Type]) {
+				evCopy := ev
+				c.eventMu.Unlock()
+				c.mu.Lock()
+				snap := c.snapshotLocked()
+				c.mu.Unlock()
+				return SwarmWaitUntilResult{Matched: true, Event: &evCopy, Snapshot: snap}, n, nil, true
+			}
+		}
+		ch := c.eventNotifyCh
+		c.eventMu.Unlock()
+
+		c.mu.Lock()
+		snap := c.snapshotLocked()
+		c.mu.Unlock()
+		if snap.State != "running" {
+			return SwarmWaitUntilResult{Matched: false, Snapshot: snap}, n, nil, true
+		}
+		return SwarmWaitUntilResult{}, n, ch, false
+	}
+
+	cursor := 0
+	for {
+		res, nextCursor, notifyCh, ready := check(cursor)
+		if ready {
+			return res, nil
+		}
+		cursor = nextCursor
+		if notifyCh == nil {
+			select {
+			case <-ctx.Done():
+				return SwarmWaitUntilResult{}, ctx.Err()
+			case <-time.After(25 * time.Millisecond):
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return SwarmWaitUntilResult{}, ctx.Err()
+		case <-notifyCh:
+		}
+	}
+}
+
+func (c *swarmController) handleDiff(w http.ResponseWriter, r *http.Request) {
+	workerID := strings.TrimSpace(r.URL.Query().Get("worker_id"))
+	if r.Method == http.MethodPost {
+		var body struct {
+			WorkerID string `json:"worker_id"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err == nil && strings.TrimSpace(body.WorkerID) != "" {
+			workerID = strings.TrimSpace(body.WorkerID)
+		}
+	} else if r.Method != http.MethodGet {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	res, err := c.Diff(r.Context(), workerID)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *swarmController) handleScratchPut(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var entry scratch.Entry
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&entry); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("decode scratch put: %v", err)})
+		return
+	}
+	res, err := c.ScratchPut(r.Context(), entry)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *swarmController) handleScratchQuery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var q scratch.QueryOptions
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&q); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("decode scratch query: %v", err)})
+		return
+	}
+	res, err := c.ScratchQuery(r.Context(), q)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *swarmController) handleWorkerSignal(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req SwarmWorkerSignalRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("decode worker signal: %v", err)})
+		return
+	}
+	res, err := c.WorkerSignal(r.Context(), req)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, SwarmControlActionResult{Success: false, Action: "worker_signal", SwarmID: c.swarmID, Error: err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *swarmController) handleGrantScope(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req SwarmGrantScopeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("decode grant scope: %v", err)})
+		return
+	}
+	res, err := c.GrantScope(r.Context(), req)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, SwarmControlActionResult{Success: false, Action: "grant_scope", SwarmID: c.swarmID, Error: err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *swarmController) handleWaitUntil(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	rawEvents := strings.TrimSpace(r.URL.Query().Get("events"))
+	var events []string
+	if rawEvents != "" {
+		for _, tok := range strings.Split(rawEvents, ",") {
+			if s := strings.TrimSpace(tok); s != "" {
+				events = append(events, s)
+			}
+		}
+	}
+	res, err := c.WaitUntil(r.Context(), events)
+	if err != nil {
+		status := http.StatusBadRequest
+		if r.Context().Err() != nil {
+			status = http.StatusRequestTimeout
+		}
+		writeHTTPJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
+func (c *SwarmControlClient) Diff(ctx context.Context, workerID string) (SwarmDiffResult, error) {
+	var out SwarmDiffResult
+	route := "/v1/diff"
+	if strings.TrimSpace(workerID) != "" {
+		route += "?worker_id=" + url.QueryEscape(strings.TrimSpace(workerID))
+	}
+	if err := c.doJSON(ctx, http.MethodGet, route, nil, &out); err != nil {
+		return SwarmDiffResult{}, err
+	}
+	return out, nil
+}
+
+func (c *SwarmControlClient) ScratchPut(ctx context.Context, entry scratch.Entry) (SwarmScratchPutResult, error) {
+	var out SwarmScratchPutResult
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/scratch/put", entry, &out); err != nil {
+		return SwarmScratchPutResult{}, err
+	}
+	return out, nil
+}
+
+func (c *SwarmControlClient) ScratchQuery(ctx context.Context, q scratch.QueryOptions) (SwarmScratchQueryResult, error) {
+	var out SwarmScratchQueryResult
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/scratch/query", q, &out); err != nil {
+		return SwarmScratchQueryResult{}, err
+	}
+	return out, nil
+}
+
+func (c *SwarmControlClient) WorkerSignal(ctx context.Context, req SwarmWorkerSignalRequest) (SwarmControlActionResult, error) {
+	return c.postAction(ctx, "/v1/worker_signal", req)
+}
+
+func (c *SwarmControlClient) GrantScope(ctx context.Context, req SwarmGrantScopeRequest) (SwarmControlActionResult, error) {
+	return c.postAction(ctx, "/v1/grant_scope", req)
+}
+
+func (c *SwarmControlClient) WaitUntil(ctx context.Context, events []string) (SwarmWaitUntilResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	route := "/v1/wait"
+	if len(events) > 0 {
+		route += "?events=" + url.QueryEscape(strings.Join(events, ","))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://buckley.swarm"+route, nil)
+	if err != nil {
+		return SwarmWaitUntilResult{}, err
+	}
+	waitClient := &http.Client{Transport: c.httpClient.Transport}
+	resp, err := waitClient.Do(req)
+	if err != nil {
+		return SwarmWaitUntilResult{}, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return SwarmWaitUntilResult{}, err
+	}
+	var out SwarmWaitUntilResult
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &out)
+	}
+	if resp.StatusCode >= 400 {
+		var errEnv struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &errEnv) == nil && errEnv.Error != "" {
+			return SwarmWaitUntilResult{}, fmt.Errorf("%s", errEnv.Error)
+		}
+		return SwarmWaitUntilResult{}, fmt.Errorf("control server %s: status %d", route, resp.StatusCode)
+	}
+	return out, nil
+}
