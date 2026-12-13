@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.9] - 2026-12-12
+
+### Added
+- Support shared and per-worker `verification_command` declarations in `buckley agent swarm` that auto-run before final synthesis, plus a grace `run_verification` round when unverified edits reach the model request limit.
+- Allow single-quoted `-run` filter patterns and Node/TypeScript checks (`node --test`, `tsc --noEmit`, `npx --no-install tsc --noEmit`, `npm run check`, `npm run typecheck`) in `run_verification`.
+- Expose read-only discovery tools (`search_text`, `find_files`, `list_directory`, `code_outline`, `find_symbol`) to Graft and tailnet swarm workers.
+- Grant guarded read-only listing and search commands (`ls`, `rg`, `grep`, `git grep`, `git ls-files`) with explicit `permissions.deny` protections for headless `agy` read-only runs.
+
+### Changed
+- Derive default swarm envelope timeouts from worker timeouts, concurrency, and Go package serialization bounds (`maxSwarmTimeoutSeconds` raised to 3600s).
+- Serialize writable swarm workers targeting `.go` files in the same Go package when verification is active to prevent mid-edit package compilation collisions.
+
 ## [0.11.8] - 2026-12-12
 
 ### Added
@@ -883,7 +895,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.8...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.9...HEAD
+[0.11.9]: https://github.com/odvcencio/buckley/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/odvcencio/buckley/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/odvcencio/buckley/compare/v0.11.6...v0.11.7
 [0.11.6]: https://github.com/odvcencio/buckley/compare/v0.11.5...v0.11.6
