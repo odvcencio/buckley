@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-13
+
+### Added
+- **Resumable Failed Worker Overlays & Partial Artifacts (`pkg/tool/builtin`)**: Captured partial overlay edits from failed/budget-exhausted workers onto `swarmOverlayBatch` + `swarmRecord.PartialFiles` (persisted under `<controlDir>/partials/`), folding base snapshots cleanly across retries so retried workers resume from prior edits without reconciliation conflicts.
+- **Automatic CorkScrewDB Scratchpad Hydration (`pkg/tool/builtin`)**: Queried the swarm's embedded CorkScrewDB scratchpad before launching workers and injected bounded relevant notes (`## Shared Swarm Scratchpad (Relevant Notes)`) directly into `initial_task`.
+- **Polyglot `run_verification` Allowlist (`pkg/tool/builtin`)**: Added `pnpm`, `yarn`, `bun`, `vitest`, `deno`, `uv run pytest`, `ruff check`, `mypy`, `just`, and `zig` verification prefixes while preserving existing execution-flag and shell-syntax guards.
+- **Env Embedder Overrides, `buckley info` Visibility & `buckley goal` Semantic Search (`pkg/config`, `pkg/runtime`, `cmd/buckley`)**: Added `BUCKLEY_EMBEDDINGS_MODEL`, `BUCKLEY_EMBEDDINGS_MODELS_DIR`, `BUCKLEY_SCRATCH_EMBEDDER`, and `BUCKLEY_SCRATCH_MODELS_DIR`; exposed scratch/embeddings settings in `buckley info --json`; wired `store.DB()` offline semantic search into `buildGoalToolRegistry`.
+
+### Fixed & Removed
+- **Concurrent Graft Repository Locking (`pkg/graft`)**: Added per-repo in-process mutex serialization and bounded backoff retries (`acquireRepoLock`) across `BeginWorker`, `LockEdit`, and `LockFiles`.
+- **Dead-Code Elimination Across Waves 1–3 (`scripts/deadcode-baseline.txt`)**: Reduced unreachable functions in `./cmd/buckley` from `660` to `485` (`175` removed across `pkg/` packages).
+
 ## [0.14.1] - 2026-12-13
 
 ### Added & Changed
@@ -935,7 +947,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/odvcencio/buckley/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/odvcencio/buckley/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/odvcencio/buckley/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/odvcencio/buckley/compare/v0.13.0...v0.13.1
