@@ -38,7 +38,7 @@ See [context selection and token budgets](docs/context-economy.md) for small-mod
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.11.7
+go install m31labs.dev/buckley/cmd/buckley@v0.15.1
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```
@@ -87,6 +87,9 @@ The planner, builder, review, and runtime layers share the same governance stack
   JSON, Markdown++, SARIF, FluffyUI, and ACP clients.
 - Versioned empirical model profiles and Arbiter receipts that make dynamic
   protocol choices measurable, bounded, and reversible.
+- Swarm v4 multi-worker orchestration with Canopy topological + `::decl:` entity-locked planning (`buckley agent swarm --plan` / `--execute`), isolated overlays with `CommitWithBisect` culprit isolation, declarative `quality_gates`, adaptive cooldown model pools, speculative `race_models`, live steering, cross-process `--resume`, and `buckley agent swarm dashboard`.
+- Declaration-level editing tools (`read_decl`, `edit_decl` with `delete=true`, and atomic rollback `edit_decls`) enforced through Graft locks.
+- Embedded CorkScrewDB (`omni-563k-refined`) shared swarm scratch over gRPC plus persistent `.buckley/repo.csdb` repository memory (`repo_recall`, `buckley recall`, and automatic `[repo-gotchas]` hydration).
 
 ## Commands People Actually Use
 
