@@ -159,6 +159,7 @@ type Config struct {
 	Personality    PersonalityConfig    `yaml:"personality"`
 	Memory         MemoryConfig         `yaml:"memory"`
 	Scratch        ScratchConfig        `yaml:"scratch"`
+	Embeddings     EmbeddingsConfig     `yaml:"embeddings"`
 	Orchestrator   OrchestratorConfig   `yaml:"orchestrator"`
 	Execution      ExecutionModeConfig  `yaml:"execution"`
 	Oneshot        OneshotModeConfig    `yaml:"oneshot"`

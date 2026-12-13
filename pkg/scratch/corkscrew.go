@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -14,9 +15,83 @@ import (
 
 // corkscrewStore wraps m31labs.dev/corkscrewdb.
 type corkscrewStore struct {
-	db   *corkscrewdb.DB
-	coll *corkscrewdb.Collection
-	mu   sync.RWMutex
+	db       *corkscrewdb.DB
+	coll     *corkscrewdb.Collection
+	provider corkscrewdb.EmbeddingProvider
+	mu       sync.RWMutex
+}
+
+func ParseEmbedderSpec(spec string, explicitDim int) (name string, dim int, err error) {
+	if explicitDim < 0 {
+		return "", 0, fmt.Errorf("scratch: embedder dim must not be negative: %d", explicitDim)
+	}
+	name = strings.TrimSpace(spec)
+	if idx := strings.LastIndex(name, "@"); idx >= 0 {
+		suffix := strings.TrimSpace(name[idx+1:])
+		parsed, parseErr := strconv.Atoi(suffix)
+		if parseErr != nil {
+			return "", 0, fmt.Errorf("scratch: parse embedder dim %q: %w", suffix, parseErr)
+		}
+		if parsed <= 0 {
+			return "", 0, fmt.Errorf("scratch: embedder dim must be positive: %d", parsed)
+		}
+		dim = parsed
+		name = strings.TrimSpace(name[:idx])
+	}
+	if explicitDim > 0 {
+		dim = explicitDim
+	}
+	return name, dim, nil
+}
+
+func OpenProvider(embedder string, dim int, modelsDir string) (corkscrewdb.EmbeddingProvider, error) {
+	name, resolvedDim, err := ParseEmbedderSpec(embedder, dim)
+	if err != nil {
+		return nil, fmt.Errorf("scratch: parse embedder: %w", err)
+	}
+	var eo []corkscrewdb.EosEmbedderOption
+	if resolvedDim > 0 {
+		eo = append(eo, corkscrewdb.WithOutputDim(resolvedDim))
+	}
+	switch strings.ToLower(name) {
+	case "", "default", "omni-563k", "embedded":
+		prov, err := corkscrewdb.OpenDefaultOmniProvider(eo...)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: open default embedder: %w", err)
+		}
+		return prov, nil
+	case "auto":
+		prov, err := corkscrewdb.OpenBestAvailableEosOmniProvider(modelsDir, eo...)
+		if err == nil {
+			return prov, nil
+		}
+		prov, fallbackErr := corkscrewdb.OpenDefaultOmniProvider(eo...)
+		if fallbackErr != nil {
+			return nil, fmt.Errorf("scratch: open best available embedder %v; fallback to default embedder: %w", err, fallbackErr)
+		}
+		return prov, nil
+	default:
+		lower := strings.ToLower(name)
+		if strings.HasSuffix(lower, ".omni") {
+			prov, err := corkscrewdb.OpenEosOmniProvider(name, eo...)
+			if err != nil {
+				return nil, fmt.Errorf("scratch: open eos omni embedder %q: %w", name, err)
+			}
+			return prov, nil
+		}
+		if strings.HasSuffix(lower, ".mll") {
+			prov, err := corkscrewdb.OpenEosEmbedderProvider(name, eo...)
+			if err != nil {
+				return nil, fmt.Errorf("scratch: open eos embedder %q: %w", name, err)
+			}
+			return prov, nil
+		}
+		prov, err := corkscrewdb.OpenEosCatalogProvider(name, modelsDir, eo...)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: open eos catalog embedder %q: %w", name, err)
+		}
+		return prov, nil
+	}
 }
 
 // Open opens a corkscrewdb-backed store in dir, or a disabled store when requested.
@@ -28,12 +103,25 @@ func Open(dir string, opts Options) (Store, error) {
 	if strings.TrimSpace(collName) == "" {
 		collName = "scratch"
 	}
-	db, err := corkscrewdb.Open(dir)
+	if strings.TrimSpace(opts.Embedder) == "" && opts.EmbedderDim == 0 {
+		db, err := corkscrewdb.Open(dir)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: open corkscrewdb: %w", err)
+		}
+		coll := db.Collection(collName, corkscrewdb.WithEosOmniDefaults())
+		return &corkscrewStore{db: db, coll: coll}, nil
+	}
+	prov, err := OpenProvider(opts.Embedder, opts.EmbedderDim, opts.ModelsDir)
 	if err != nil {
+		return nil, fmt.Errorf("scratch: open embedder provider: %w", err)
+	}
+	db, err := corkscrewdb.Open(dir, corkscrewdb.WithProvider(prov))
+	if err != nil {
+		prov.Close()
 		return nil, fmt.Errorf("scratch: open corkscrewdb: %w", err)
 	}
-	coll := db.Collection(collName, corkscrewdb.WithAutoBM25())
-	return &corkscrewStore{db: db, coll: coll}, nil
+	coll := db.Collection(collName, corkscrewdb.WithEosOmniDefaults())
+	return &corkscrewStore{db: db, coll: coll, provider: prov}, nil
 }
 
 func newID() string {
@@ -178,10 +266,16 @@ func (s *corkscrewStore) Delete(_ context.Context, id string) error {
 }
 
 func (s *corkscrewStore) Close() error {
-	if s.db == nil {
-		return nil
+	var err error
+	if s.db != nil {
+		err = s.db.Close()
 	}
-	return s.db.Close()
+	if s.provider != nil {
+		if cerr := s.provider.Close(); err == nil {
+			err = cerr
+		}
+	}
+	return err
 }
 
 func (s *corkscrewStore) Backend() string { return "corkscrewdb" }

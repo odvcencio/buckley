@@ -6,9 +6,12 @@ import (
 )
 
 type ScratchConfig struct {
-	Enabled    *bool  `yaml:"enabled,omitempty"`
-	Path       string `yaml:"path,omitempty"`
-	MaxEntries int    `yaml:"max_entries,omitempty"`
+	Enabled     *bool  `yaml:"enabled,omitempty"`
+	Path        string `yaml:"path,omitempty"`
+	MaxEntries  int    `yaml:"max_entries,omitempty"`
+	Embedder    string `yaml:"embedder,omitempty"`
+	EmbedderDim int    `yaml:"embedder_dim,omitempty"`
+	ModelsDir   string `yaml:"models_dir,omitempty"`
 }
 
 func (c ScratchConfig) IsEnabled() bool {

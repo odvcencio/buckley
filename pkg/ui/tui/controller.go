@@ -1500,14 +1500,18 @@ func buildRegistry(cfg *config.Config, store *storage.Store, workDir string, hub
 
 	// Permission middleware is installed in Controller.configureSessionPermissions
 	// once the interactive approval broker and rules evaluator are bound.
-	handles, err := runtime.ConfigureToolRegistry(context.Background(), registry, runtime.RegistryOptions{
+	registryOpts := runtime.RegistryOptions{
 		Config:           cfg,
 		WorkDir:          workDir,
 		SessionID:        sessionID,
 		Telemetry:        hub,
 		DefaultMaxOutput: defaultTUIMaxOutputBytes,
 		SkipPermissions:  true,
-	})
+	}
+	if store != nil {
+		registryOpts.DB = store.DB()
+	}
+	handles, err := runtime.ConfigureToolRegistry(context.Background(), registry, registryOpts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: failed to configure runtime tools: %v\n", err)
 		if handles != nil {

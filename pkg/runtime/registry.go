@@ -4,9 +4,11 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"time"
 
 	"m31labs.dev/buckley/pkg/config"
+	"m31labs.dev/buckley/pkg/embeddings"
 	"m31labs.dev/buckley/pkg/mcp"
 	"m31labs.dev/buckley/pkg/policy"
 	"m31labs.dev/buckley/pkg/telemetry"
@@ -47,6 +50,12 @@ type RegistryOptions struct {
 	SessionID        string
 	Telemetry        *telemetry.Hub
 	DefaultMaxOutput int
+
+	// DB, when set, enables offline semantic search tools backed by the
+	// shared embeddings table unless SkipSemanticSearch is set (or
+	// embeddings are disabled in Config).
+	DB                 *sql.DB
+	SkipSemanticSearch bool
 
 	// Permissions installs tool.NewPermissionMiddleware unless SkipPermissions is set.
 	SkipPermissions bool
@@ -81,6 +90,7 @@ type RegistryHandles struct {
 	ProjectTrusted bool
 	Warnings       []string
 	closed         bool
+	closers        []io.Closer
 	coordination   *tool.Registry
 }
 
@@ -102,7 +112,9 @@ func (h *RegistryHandles) Activate() error {
 	return hooks.Activate()
 }
 
-// Close releases all attached plugin hooks and MCP server connections.
+// Close releases all attached plugin hooks, MCP server connections, and
+// any additional closers registered during configuration (such as the
+// semantic-search embedder).
 // It is safe to call on nil handles or repeatedly.
 func (h *RegistryHandles) Close() error {
 	if h == nil {
@@ -117,6 +129,8 @@ func (h *RegistryHandles) Close() error {
 	hooks := h.Hooks
 	mcpMgr := h.MCPManager
 	coordination := h.coordination
+	closers := h.closers
+	h.closers = nil
 	h.mu.Unlock()
 
 	var errs []error
@@ -133,6 +147,14 @@ func (h *RegistryHandles) Close() error {
 	if coordination != nil {
 		if err := coordination.CloseCoordination(); err != nil {
 			errs = append(errs, fmt.Errorf("close coordination: %w", err))
+		}
+	}
+	for _, closer := range closers {
+		if closer == nil {
+			continue
+		}
+		if err := closer.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close registry handle: %w", err))
 		}
 	}
 	return errors.Join(errs...)
@@ -233,6 +255,24 @@ func ConfigureToolRegistry(ctx context.Context, registry *tool.Registry, opts Re
 		registry.EnableTelemetry(opts.Telemetry, opts.SessionID)
 	} else if strings.TrimSpace(opts.SessionID) != "" {
 		registry.EnableTelemetry(nil, opts.SessionID)
+	}
+
+	if !opts.SkipSemanticSearch && opts.DB != nil && (opts.Config == nil || opts.Config.Embeddings.IsEnabled()) {
+		localOpts := embeddings.LocalOptions{}
+		if opts.Config != nil {
+			localOpts.Model = opts.Config.Embeddings.Model
+			localOpts.Dim = opts.Config.Embeddings.Dim
+			localOpts.ModelsDir = opts.Config.Embeddings.ModelsDir
+		}
+		searcher, prov, err := embeddings.NewLocalSearcher(opts.DB, localOpts)
+		if err != nil {
+			msg := fmt.Sprintf("failed to initialize semantic search: %v", err)
+			handles.Warnings = append(handles.Warnings, msg)
+			slog.Warn("runtime semantic search initialization failed", "error", err)
+		} else {
+			registry.EnableSemanticSearch(searcher)
+			handles.closers = append(handles.closers, prov)
+		}
 	}
 
 	if !opts.SkipMCP && opts.Config != nil && opts.Config.MCP.Enabled {

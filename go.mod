@@ -38,7 +38,7 @@ require (
 	k8s.io/client-go v0.30.3
 	m31labs.dev/arbiter v1.14.0
 	m31labs.dev/canopy v0.19.0
-	m31labs.dev/corkscrewdb v0.6.0
+	m31labs.dev/corkscrewdb v0.7.0
 	m31labs.dev/fluffyui v0.6.3
 	m31labs.dev/gosx v0.37.1
 	m31labs.dev/mdpp v0.5.0

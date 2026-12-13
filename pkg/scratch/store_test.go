@@ -205,3 +205,133 @@ func TestIsDisabledByEnvAndOpenOptOut(t *testing.T) {
 		t.Fatalf("Options.Disabled: %v %v", s, err)
 	}
 }
+
+func putQueryRoundTrip(t *testing.T, s scratch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	out, err := s.Put(ctx, scratch.Entry{
+		SwarmID: "swarm-embedder",
+		Text:    "hello corkscrew embedded embedder uniquebeta",
+	})
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	hits, err := s.Query(ctx, scratch.QueryOptions{Query: "corkscrew embedded uniquebeta", Limit: 10})
+	if err != nil {
+		t.Fatalf("Query: %v", err)
+	}
+	found := false
+	for _, h := range hits {
+		if h.Entry.ID == out.ID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("query hits missing %s: %+v", out.ID, hits)
+	}
+}
+
+func TestOpen_DefaultEmbeddedOmni(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	s, err := scratch.Open(t.TempDir(), scratch.Options{})
+	if err != nil {
+		t.Fatalf("Open default: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.Backend() != "corkscrewdb" {
+		t.Fatalf("Backend = %q, want corkscrewdb", s.Backend())
+	}
+	putQueryRoundTrip(t, s)
+}
+
+func TestOpen_AutoEmbedderFallsBackToEmbedded(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	modelsDir := t.TempDir()
+	s, err := scratch.Open(t.TempDir(), scratch.Options{Embedder: "auto", ModelsDir: modelsDir})
+	if err != nil {
+		t.Fatalf("Open auto with empty models dir: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.Backend() != "corkscrewdb" {
+		t.Fatalf("Backend = %q, want corkscrewdb", s.Backend())
+	}
+	putQueryRoundTrip(t, s)
+}
+
+func TestOpen_DefaultEmbedderWithDimSuffix(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	s, err := scratch.Open(t.TempDir(), scratch.Options{Embedder: "default@256"})
+	if err != nil {
+		t.Fatalf("Open default@256: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if s.Backend() != "corkscrewdb" {
+		t.Fatalf("Backend = %q, want corkscrewdb", s.Backend())
+	}
+	putQueryRoundTrip(t, s)
+}
+
+func TestOpen_InvalidCatalogAlias(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	s, err := scratch.Open(t.TempDir(), scratch.Options{
+		Embedder:  "no-such-catalog-alias-buckley-test",
+		ModelsDir: t.TempDir(),
+	})
+	if err == nil {
+		if s != nil {
+			_ = s.Close()
+		}
+		t.Fatal("Open invalid catalog alias: want error, got nil")
+	}
+	if s != nil {
+		t.Fatalf("Open invalid catalog alias store = %v, want nil", s)
+	}
+	if !strings.Contains(err.Error(), "no-such-catalog-alias-buckley-test") {
+		t.Fatalf("Open invalid catalog alias error = %q, want alias mentioned", err)
+	}
+}
+
+func TestParseEmbedderSpec(t *testing.T) {
+	tests := []struct {
+		name        string
+		spec        string
+		explicitDim int
+		wantName    string
+		wantDim     int
+		wantErr     bool
+	}{
+		{name: "empty", spec: "", wantName: "", wantDim: 0},
+		{name: "trimmed", spec: "  auto  ", wantName: "auto", wantDim: 0},
+		{name: "catalog with dim suffix", spec: "eos-embed-omni-pro-12l-q8@256", wantName: "eos-embed-omni-pro-12l-q8", wantDim: 256},
+		{name: "default with dim suffix", spec: "default@256", wantName: "default", wantDim: 256},
+		{name: "explicit dim without suffix", spec: "default", explicitDim: 128, wantName: "default", wantDim: 128},
+		{name: "explicit dim overrides suffix", spec: "default@256", explicitDim: 512, wantName: "default", wantDim: 512},
+		{name: "non-int suffix", spec: "default@abc", wantErr: true},
+		{name: "zero suffix", spec: "default@0", wantErr: true},
+		{name: "negative suffix", spec: "default@-1", wantErr: true},
+		{name: "empty suffix", spec: "default@", wantErr: true},
+		{name: "negative explicit dim", spec: "default", explicitDim: -1, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			name, dim, err := scratch.ParseEmbedderSpec(tt.spec, tt.explicitDim)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("ParseEmbedderSpec(%q, %d) = %q, %d, nil; want error", tt.spec, tt.explicitDim, name, dim)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseEmbedderSpec(%q, %d): %v", tt.spec, tt.explicitDim, err)
+			}
+			if name != tt.wantName || dim != tt.wantDim {
+				t.Fatalf("ParseEmbedderSpec(%q, %d) = %q, %d; want %q, %d", tt.spec, tt.explicitDim, name, dim, tt.wantName, tt.wantDim)
+			}
+		})
+	}
+}

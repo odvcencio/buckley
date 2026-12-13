@@ -1394,34 +1394,38 @@ func TestNewOneShotProgressStream_QuietModeDisablesCallback(t *testing.T) {
 	}
 }
 
-func captureStdout(t *testing.T, fn func()) string {
+func captureOutputFile(t *testing.T, target **os.File, fn func()) string {
 	t.Helper()
-	old := os.Stdout
+	old := *target
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatalf("pipe: %v", err)
 	}
-	os.Stdout = w
+	outCh := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(r)
+		_ = r.Close()
+		outCh <- data
+	}()
+	*target = w
+	defer func() {
+		*target = old
+		_ = w.Close()
+	}()
 	fn()
 	_ = w.Close()
-	os.Stdout = old
-	out, _ := io.ReadAll(r)
-	return string(out)
+	*target = old
+	return string(<-outCh)
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	return captureOutputFile(t, &os.Stdout, fn)
 }
 
 func captureStderr(t *testing.T, fn func()) string {
 	t.Helper()
-	old := os.Stderr
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stderr = w
-	fn()
-	_ = w.Close()
-	os.Stderr = old
-	out, _ := io.ReadAll(r)
-	return string(out)
+	return captureOutputFile(t, &os.Stderr, fn)
 }
 
 func TestDispatchSubcommandHelpVersionAndBatch(t *testing.T) {

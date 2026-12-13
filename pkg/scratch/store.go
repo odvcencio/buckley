@@ -51,8 +51,11 @@ type QueryOptions struct {
 
 // Options controls opening a Store.
 type Options struct {
-	Disabled   bool
-	Collection string
+	Disabled    bool
+	Collection  string
+	Embedder    string
+	EmbedderDim int
+	ModelsDir   string
 }
 
 // IsDisabledByEnv reports whether scratch is disabled via environment.

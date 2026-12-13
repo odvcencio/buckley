@@ -189,7 +189,6 @@ pkg/embeddings/search_selection.go searchCandidates.Less
 pkg/embeddings/search_selection.go searchCandidates.Pop
 pkg/embeddings/search_selection.go searchCandidates.Push
 pkg/embeddings/search_selection.go searchCandidates.Swap
-pkg/embeddings/searcher.go NewSearcher
 pkg/embeddings/service.go CosineSimilarity
 pkg/embeddings/service.go NewService
 pkg/embeddings/service.go Service.ClearCache

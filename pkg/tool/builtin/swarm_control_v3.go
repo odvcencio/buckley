@@ -91,7 +91,7 @@ func (c *swarmController) initScratchStore(disabled bool) {
 	}
 	var store scratch.Store
 	if !disabled && strings.TrimSpace(c.controlDir) != "" && !scratch.IsDisabledByEnv() {
-		opened, err := scratch.Open(filepath.Join(c.controlDir, "scratch.csdb"), scratch.Options{})
+		opened, err := scratch.Open(filepath.Join(c.controlDir, "scratch.csdb"), configuredScratchOptions())
 		if err == nil {
 			store = opened
 		}

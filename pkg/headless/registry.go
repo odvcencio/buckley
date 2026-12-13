@@ -965,7 +965,7 @@ func (r *Registry) buildToolRegistry(sessionID string, project string, ledger ru
 	// evaluator and parked-decision sink in newInertRunner; skip duplicating it
 	// here while delegating middleware config, containers, trust-gated plugins
 	// and hooks, MCP servers, workdir, and dynamic discovery to pkg/runtime.
-	handles, err := runtime.ConfigureToolRegistry(context.Background(), tools, runtime.RegistryOptions{
+	registryOpts := runtime.RegistryOptions{
 		Config:              r.config,
 		WorkDir:             project,
 		SessionID:           sessionID,
@@ -974,7 +974,11 @@ func (r *Registry) buildToolRegistry(sessionID string, project string, ledger ru
 		SkipPermissions:     true,
 		SkipHooks:           customPrepareHooks != nil,
 		DeferHookActivation: true,
-	})
+	}
+	if r.store != nil {
+		registryOpts.DB = r.store.DB()
+	}
+	handles, err := runtime.ConfigureToolRegistry(context.Background(), tools, registryOpts)
 	if err != nil {
 		return nil, nil, err
 	}

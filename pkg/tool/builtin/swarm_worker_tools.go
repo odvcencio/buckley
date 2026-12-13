@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/scratch"
 )
 
@@ -23,6 +24,21 @@ func NewScratchPutTool(workDir ...string) *ScratchPutTool {
 		t.SetWorkDir(workDir[0])
 	}
 	return t
+}
+
+// configuredScratchOptions loads the shared Buckley config and returns the
+// scratch embedder settings from it, falling back to defaults when the
+// config cannot be loaded.
+func configuredScratchOptions() scratch.Options {
+	opts := scratch.Options{}
+	cfg, err := config.Load()
+	if err == nil && cfg != nil {
+		opts.Disabled = !cfg.Scratch.IsEnabled()
+		opts.Embedder = cfg.Scratch.Embedder
+		opts.EmbedderDim = cfg.Scratch.EmbedderDim
+		opts.ModelsDir = cfg.Scratch.ModelsDir
+	}
+	return opts
 }
 
 func (t *ScratchPutTool) Name() string { return "scratch_put" }
@@ -82,14 +98,14 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 		return &Result{Success: false, Error: "text parameter must be a non-empty string"}, nil
 	}
 	entry := scratch.Entry{
-		ID:        strings.TrimSpace(swarmStringParam(params, "id")),
-		SwarmID:   swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), os.Getenv("BUCKLEY_SWARM_ID")),
-		WorkerID:  swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), os.Getenv("BUCKLEY_WORKER_ID")),
-		Kind:      strings.TrimSpace(swarmStringParam(params, "kind")),
-		Symbol:    strings.TrimSpace(swarmStringParam(params, "symbol")),
-		File:      strings.TrimSpace(swarmStringParam(params, "file")),
-		Text:      text,
-		Metadata:  swarmMetadataParam(params["metadata"]),
+		ID:       strings.TrimSpace(swarmStringParam(params, "id")),
+		SwarmID:  swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), os.Getenv("BUCKLEY_SWARM_ID")),
+		WorkerID: swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), os.Getenv("BUCKLEY_WORKER_ID")),
+		Kind:     strings.TrimSpace(swarmStringParam(params, "kind")),
+		Symbol:   strings.TrimSpace(swarmStringParam(params, "symbol")),
+		File:     strings.TrimSpace(swarmStringParam(params, "file")),
+		Text:     text,
+		Metadata: swarmMetadataParam(params["metadata"]),
 	}
 
 	ctx, cancel := swarmExecContext(t)
@@ -117,7 +133,7 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), scratch.Options{})
+	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("scratch_put: open scratch store: %v", err)}, nil
 	}
@@ -252,7 +268,7 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), scratch.Options{})
+	store, err := scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("scratch_query: open scratch store: %v", err)}, nil
 	}
