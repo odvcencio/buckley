@@ -501,22 +501,24 @@ type swarmController struct {
 	abortReason string
 	groupErr    string
 
-	workers            []swarmWorker
-	records            []swarmRecord
-	depIndices         [][]int
-	waivedDeps         map[int]map[int]bool
-	launched           []bool
-	done               []bool
-	succeeded          []bool
-	failed             []bool
-	recalled           []bool
-	attempts           []int
-	activeAttemptToken []uint64
-	nextToken          uint64
-	rehydrateOnLaunch  []bool
-	queuedUpdates      [][]string
-	retryFeedback      []string
-	attemptStarted     []time.Time
+	workers              []swarmWorker
+	records              []swarmRecord
+	depIndices           [][]int
+	waivedDeps           map[int]map[int]bool
+	launched             []bool
+	done                 []bool
+	succeeded            []bool
+	failed               []bool
+	recalled             []bool
+	attempts             []int
+	activeAttemptToken   []uint64
+	nextToken            uint64
+	rehydrateOnLaunch    []bool
+	queuedUpdates        [][]string
+	retryFeedback        []string
+	attemptStarted       []time.Time
+	workerPartialChanges [][]overlay.FileChange
+	workerTaskIDs        []string
 
 	workerPkgs     [][]string
 	workerVerifies []bool
@@ -629,6 +631,8 @@ func newSwarmController(
 		queuedUpdates:        make([][]string, n),
 		retryFeedback:        make([]string, n),
 		attemptStarted:       make([]time.Time, n),
+		workerPartialChanges: make([][]overlay.FileChange, n),
+		workerTaskIDs:        make([]string, n),
 		workerPkgs:           workerPkgs,
 		workerVerifies:       workerVerifies,
 		activePkgs:           make(map[string]pkgLockCount),
@@ -1971,6 +1975,8 @@ func (c *swarmController) Add(req SwarmAddRequest) (SwarmControlActionResult, er
 		c.queuedUpdates = append(c.queuedUpdates, nil)
 		c.retryFeedback = append(c.retryFeedback, "")
 		c.attemptStarted = append(c.attemptStarted, time.Time{})
+		c.workerPartialChanges = append(c.workerPartialChanges, nil)
+		c.workerTaskIDs = append(c.workerTaskIDs, "")
 		c.pending = append(c.pending, i)
 		addedIndices = append(addedIndices, i)
 		label := c.workerIDOrIndex(i)

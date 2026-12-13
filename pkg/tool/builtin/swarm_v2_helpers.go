@@ -374,7 +374,7 @@ func runCombinedOverlayAutoRepair(
 			launchParams["verification_command"] = vc
 		}
 		// Seed this repair session with the combined + conflict-marked repairChanges.
-		batch.registerWorkerLaunch(taskID, nil, repairChanges)
+		batch.registerWorkerLaunch(taskID, nil, repairChanges, nil)
 		if ctrl != nil {
 			ctrl.emitEvent("overlay.repair", fmt.Sprintf("__repair_%d", attempt), -1, "", fmt.Sprintf("starting repair attempt %d/%d", attempt, maxRepairAttempts), map[string]any{"conflicts": conflictFiles})
 		}

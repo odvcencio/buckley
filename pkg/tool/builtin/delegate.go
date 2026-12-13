@@ -1164,8 +1164,9 @@ func delegateStringSliceParam(params map[string]any, key string) []string {
 }
 
 type swarmWorkerLaunch struct {
-	depRunIDs   []string
-	seedChanges []overlay.FileChange
+	depRunIDs     []string
+	seedChanges   []overlay.FileChange
+	resumePartial []overlay.FileChange
 }
 
 type swarmOverlayBatch struct {
@@ -1174,9 +1175,52 @@ type swarmOverlayBatch struct {
 	mu                  sync.Mutex
 	workerReceipts      map[string]overlay.OverlayReceipt
 	launches            map[string]swarmWorkerLaunch
+	partialChanges      map[string][]overlay.FileChange
 }
 
-func (b *swarmOverlayBatch) registerWorkerLaunch(taskID string, depRunIDs []string, seedChanges []overlay.FileChange) {
+func cloneOverlayChanges(changes []overlay.FileChange) []overlay.FileChange {
+	if changes == nil {
+		return nil
+	}
+	cloned := append(changes[:0:0], changes...)
+	for i := range cloned {
+		if changes[i].Base != nil {
+			cloned[i].Base = append(changes[i].Base[:0:0], changes[i].Base...)
+		}
+		if changes[i].After != nil {
+			cloned[i].After = append(changes[i].After[:0:0], changes[i].After...)
+		}
+	}
+	return cloned
+}
+
+func (b *swarmOverlayBatch) recordPartialChanges(taskID string, changes []overlay.FileChange) {
+	if b == nil || strings.TrimSpace(taskID) == "" || len(changes) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.partialChanges == nil {
+		b.partialChanges = make(map[string][]overlay.FileChange)
+	}
+	b.partialChanges[taskID] = cloneOverlayChanges(changes)
+}
+
+func (b *swarmOverlayBatch) takePartialChanges(taskID string) []overlay.FileChange {
+	if b == nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	changes, ok := b.partialChanges[taskID]
+	if !ok {
+		return nil
+	}
+	delete(b.partialChanges, taskID)
+	return changes
+}
+
+func (b *swarmOverlayBatch) registerWorkerLaunch(taskID string, depRunIDs []string, seedChanges, resumePartial []overlay.FileChange) {
 	if b == nil {
 		return
 	}
@@ -1189,33 +1233,25 @@ func (b *swarmOverlayBatch) registerWorkerLaunch(taskID string, depRunIDs []stri
 	if depRunIDs != nil {
 		clonedDeps = append(depRunIDs[:0:0], depRunIDs...)
 	}
-	var clonedSeed []overlay.FileChange
-	if seedChanges != nil {
-		clonedSeed = append(seedChanges[:0:0], seedChanges...)
-		for i := range clonedSeed {
-			if seedChanges[i].Base != nil {
-				clonedSeed[i].Base = append(seedChanges[i].Base[:0:0], seedChanges[i].Base...)
-			}
-			if seedChanges[i].After != nil {
-				clonedSeed[i].After = append(seedChanges[i].After[:0:0], seedChanges[i].After...)
-			}
-		}
+	b.launches[taskID] = swarmWorkerLaunch{
+		depRunIDs:     clonedDeps,
+		seedChanges:   cloneOverlayChanges(seedChanges),
+		resumePartial: cloneOverlayChanges(resumePartial),
 	}
-	b.launches[taskID] = swarmWorkerLaunch{depRunIDs: clonedDeps, seedChanges: clonedSeed}
 }
 
-func (b *swarmOverlayBatch) takeWorkerLaunch(taskID string) ([]string, []overlay.FileChange) {
+func (b *swarmOverlayBatch) takeWorkerLaunch(taskID string) ([]string, []overlay.FileChange, []overlay.FileChange) {
 	if b == nil || strings.TrimSpace(taskID) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	entry, ok := b.launches[taskID]
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	delete(b.launches, taskID)
-	return entry.depRunIDs, entry.seedChanges
+	return entry.depRunIDs, entry.seedChanges, entry.resumePartial
 }
 
 type buckleySubagentRunner struct {
@@ -1387,8 +1423,9 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	batch := r.currentBatch()
 	var depRunIDs []string
 	var seedChanges []overlay.FileChange
+	var resumePartial []overlay.FileChange
 	if batch != nil && strings.TrimSpace(request.TaskID) != "" {
-		depRunIDs, seedChanges = batch.takeWorkerLaunch(request.TaskID)
+		depRunIDs, seedChanges, resumePartial = batch.takeWorkerLaunch(request.TaskID)
 	}
 	workDir := r.getWorkDir()
 	worker, err := graft.BeginWorker(workDir, resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
@@ -1534,6 +1571,13 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		return capture, fmt.Errorf("capture buckley subagent output: %w", captureErr)
 	}
 	if runErr != nil {
+		if sess != nil && batch != nil && strings.TrimSpace(request.TaskID) != "" {
+			if partial, chErr := sess.Changes(); chErr == nil {
+				if merged := mergeOverlayChanges(resumePartial, partial); len(merged) > 0 {
+					batch.recordPartialChanges(request.TaskID, merged)
+				}
+			}
+		}
 		return capture, fmt.Errorf("buckley subagent: %w", runErr)
 	}
 	if answerTruncated && !capture.Truncated {
@@ -1550,6 +1594,9 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 			changes, chErr := sess.Changes()
 			if chErr != nil {
 				return capture, fmt.Errorf("overlay changes: %w", chErr)
+			}
+			if len(resumePartial) > 0 {
+				changes = mergeOverlayChanges(resumePartial, changes)
 			}
 			if err := batch.reconciler.StageWithDeps(request.ID, depRunIDs, sess.Backend(), changes); err != nil {
 				return capture, fmt.Errorf("stage overlay changes: %w", err)

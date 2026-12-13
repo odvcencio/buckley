@@ -17,10 +17,16 @@ func IsVerificationCall(params map[string]any) bool {
 var verificationShellCommandPrefixes = []string{
 	"go build", "go vet", "go test", "golangci-lint run", "staticcheck",
 	"npm test", "npm run test", "npm run build", "npm run lint", "npm run check", "npm run typecheck",
+	"pnpm test", "pnpm run test", "pnpm run build", "pnpm run lint", "pnpm run check", "pnpm run typecheck",
+	"yarn test", "yarn build", "yarn lint", "yarn typecheck",
+	"bun test", "vitest run", "npx --no-install vitest run",
+	"deno test", "deno check",
 	"node --test", "tsc", "npx --no-install tsc",
 	"cargo build", "cargo test", "cargo check", "cargo clippy",
 	"pytest", "python -m pytest", "python3 -m pytest",
+	"uv run pytest", "ruff check", "mypy",
 	"make test", "make check", "make build", "make vet", "make lint",
+	"just test", "just check", "zig build", "zig test",
 }
 
 var verificationNoOpCommands = map[string]bool{"true": true, "false": true, "echo": true, "printf": true, ":": true}

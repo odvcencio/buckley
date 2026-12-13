@@ -84,6 +84,7 @@ type swarmRecord struct {
 	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
 	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
 	Overlay      *overlay.OverlayReceipt `json:"overlay,omitempty"`
+	PartialFiles []string                `json:"partial_files,omitempty"`
 }
 
 type swarmReceiptContextKey struct{}
@@ -1448,6 +1449,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		ctrl.retryFeedback[i] = ""
 		forceRehydrate := ctrl.rehydrateOnLaunch[i]
 		ctrl.rehydrateOnLaunch[i] = false
+		partialChanges := ctrl.workerPartialChanges[i]
+		ctrl.workerPartialChanges[i] = nil
+		taskID := "swarm-" + uuid.NewString()
+		ctrl.workerTaskIDs[i] = taskID
+		workerLabel := ctrl.workerIDOrIndex(i)
 		workersSnap := append([]swarmWorker(nil), ctrl.workers...)
 		recordsSnap := append([]swarmRecord(nil), ctrl.records...)
 		depListSnap := append([]int(nil), ctrl.depIndices[i]...)
@@ -1455,7 +1461,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		ctrl.mu.Unlock()
 
 		var seedChanges []overlay.FileChange
-		if batch != nil && batch.reconciler != nil && len(depRunIDs) > 0 {
+		if batch != nil && batch.reconciler != nil && len(depListSnap) > 0 {
 			var sErr error
 			seedChanges, sErr = batch.reconciler.SeedChangesForWorkers(depRunIDs)
 			if sErr != nil {
@@ -1467,6 +1473,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				emitRecord(i)
 				return false
 			}
+		}
+		if len(partialChanges) > 0 {
+			seedChanges = mergeOverlayChanges(seedChanges, partialChanges)
 		}
 
 		launchParams := w.params()
@@ -1524,6 +1533,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		if w.role == "review" {
 			promptBlocks = append(promptBlocks, buildReviewContextBlock(seedChanges))
 		}
+		if len(partialChanges) > 0 {
+			if partialBlock := buildResumedPartialBlock(partialChanges); partialBlock != "" {
+				promptBlocks = append(promptBlocks, partialBlock)
+			}
+		}
+		if scratchEnabled && ctrl != nil && ctrl.scratchStore != nil {
+			if scratchBlock := buildScratchHydrationBlock(waitCtx, ctrl.scratchStore, ctrl.swarmID, workerLabel, w.task, w.resources, 4096); scratchBlock != "" {
+				promptBlocks = append(promptBlocks, scratchBlock)
+			}
+		}
 		if feedback != "" {
 			promptBlocks = append(promptBlocks, feedback)
 		}
@@ -1533,7 +1552,6 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		promptBlocks = append(promptBlocks, w.task)
 		launchParams["initial_task"] = strings.Join(promptBlocks, "\n\n")
 
-		taskID := "swarm-" + uuid.NewString()
 		launchParams["task_id"] = taskID
 		if len(depRunIDs) > 0 {
 			launchParams["dependencies"] = depRunIDs
@@ -1546,7 +1564,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			runner.registerWorkerEnv(taskID, buildWorkerEnvExtras(ctrl, w, !scratchEnabled, workerDeadline))
 		}
 		if batch != nil {
-			batch.registerWorkerLaunch(taskID, depRunIDs, seedChanges)
+			batch.registerWorkerLaunch(taskID, depRunIDs, seedChanges, partialChanges)
 		}
 		res, err := t.spawnAdmitted(waitCtx, coordinator, launchParams, userInitiated, true)
 
@@ -1741,6 +1759,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			ctrl.records[c.index].applyRun(c.run)
 			w := ctrl.workers[c.index]
 			attempt := ctrl.attempts[c.index]
+			lastTaskID := ctrl.workerTaskIDs[c.index]
 			durMS := time.Since(ctrl.attemptStarted[c.index]).Milliseconds()
 			if batch != nil && c.run.ID != "" {
 				batch.mu.Lock()
@@ -1759,6 +1778,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 
 			runOK := c.run.State == agentcoord.RunCompleted && werr == nil && ctrl.records[c.index].Error == ""
+			var capturedPartial []overlay.FileChange
+			if runOK {
+				ctrl.workerPartialChanges[c.index] = nil
+				ctrl.records[c.index].PartialFiles = nil
+			} else if batch != nil && lastTaskID != "" {
+				if partial := batch.takePartialChanges(lastTaskID); len(partial) > 0 {
+					ctrl.workerPartialChanges[c.index] = partial
+					ctrl.records[c.index].PartialFiles = overlayChangePaths(partial)
+					capturedPartial = partial
+				}
+			}
+			partialLabel := ctrl.workerIDOrIndex(c.index)
+			partialControlDir := ctrl.controlDir
 			if (runOK && w.role == "review") || (runOK && w.role == "reviewer") {
 				if w.gate == nil || *w.gate {
 					passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
@@ -1776,6 +1808,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				wantAutoCommit = *w.autoCommit
 			}
 			ctrl.mu.Unlock()
+			if len(capturedPartial) > 0 {
+				persistPartialOverlay(partialControlDir, partialLabel, capturedPartial)
+			}
 
 			// Non-overlay workers invoke `buckley commit` before marking succeeded & unblocking dependents.
 			if runOK && !overlayEnabled && wantAutoCommit && workerIsWritable(w, economy) {

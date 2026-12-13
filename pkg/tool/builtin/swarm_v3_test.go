@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/subagent"
 )
 
@@ -273,5 +275,141 @@ func TestSwarmV3_InitiativePromotionHelperAndActions(t *testing.T) {
 		"target":      "wb",
 	}); err != nil || !res.Success {
 		t.Fatalf("swarm_diff = %+v, err=%v", res, err)
+	}
+}
+
+func TestMergeOverlayChanges_AndResumedPartialBlock(t *testing.T) {
+	base := []overlay.FileChange{
+		{RelPath: "a.go", Base: []byte("v0"), BaseExists: true, BaseMode: 0o644, After: []byte("v1"), AfterMode: 0o644},
+		{RelPath: "b.go", After: []byte("b1"), AfterMode: 0o644},
+	}
+	extra := []overlay.FileChange{
+		{RelPath: "a.go", Base: []byte("stale-base"), BaseExists: true, BaseMode: 0o644, After: []byte("v2"), AfterMode: 0o644},
+		{RelPath: "c.go", After: []byte("c1"), AfterMode: 0o644},
+	}
+	merged := mergeOverlayChanges(base, extra)
+	if len(merged) != 3 {
+		t.Fatalf("merged len = %d, want 3", len(merged))
+	}
+	if string(merged[0].Base) != "v0" || string(merged[0].After) != "v2" {
+		t.Fatalf("merged[0] = %+v, want base v0 and after v2", merged[0])
+	}
+	if merged[2].RelPath != "c.go" || string(merged[2].After) != "c1" {
+		t.Fatalf("merged[2] = %+v, want c.go", merged[2])
+	}
+
+	block := buildResumedPartialBlock(extra)
+	if !strings.Contains(block, "## Resumed Partial Overlay") || !strings.Contains(block, "`a.go`") || !strings.Contains(block, "`c.go`") {
+		t.Fatalf("unexpected resumed partial block:\n%s", block)
+	}
+	if buildResumedPartialBlock(nil) != "" {
+		t.Fatal("expected empty block for nil changes")
+	}
+}
+
+func TestBuildScratchHydrationBlock_RetrievesRelevantNotes(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	store, err := scratch.Open(filepath.Join(t.TempDir(), "scratch.csdb"), scratch.Options{})
+	if err != nil {
+		t.Fatalf("scratch.Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if _, err := store.Put(ctx, scratch.Entry{
+		SwarmID:  "sw-hyd",
+		WorkerID: "scout-1",
+		Kind:     "finding",
+		Symbol:   "TokenRefresh",
+		File:     "pkg/auth/refresh.go",
+		Text:     "TokenRefresh holds mutex mu before calling renewSessionToken",
+	}); err != nil {
+		t.Fatalf("store.Put: %v", err)
+	}
+
+	block := buildScratchHydrationBlock(ctx, store, "sw-hyd", "impl-1", "Fix TokenRefresh renewSessionToken race", []string{"pkg/auth/refresh.go"}, 4096)
+	if !strings.Contains(block, "## Shared Swarm Scratchpad (Relevant Notes)") || !strings.Contains(block, "renewSessionToken") {
+		t.Fatalf("expected hydrated scratch block to include relevant note, got:\n%s", block)
+	}
+	if got := buildScratchHydrationBlock(ctx, nil, "sw-hyd", "impl-1", "task", nil, 4096); got != "" {
+		t.Fatalf("expected empty block for nil store, got %q", got)
+	}
+}
+
+func TestSwarmV3_ResumesPartialOverlayOnRetry(t *testing.T) {
+	installDelegationGuardForTest(t)
+	t.Setenv(DelegationDepthEnvVar, "0")
+
+	workDir := t.TempDir()
+	targetPath := filepath.Join(workDir, "target.txt")
+	if err := os.WriteFile(targetPath, []byte("initial\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl, err := newSwarmController(
+		"sw-partial", workDir, shortControlDirForTest(t), nil, &swarmOverlayBatch{launches: map[string]swarmWorkerLaunch{}},
+		context.Background(), func() {}, nil, map[string]any{}, swarmDefaults{},
+		true, true, true, false, 1, "", overlay.ModeOverlay, 1, false, false, "completed", nil,
+		[]swarmWorker{{index: 0, id: "w0", task: "finish target", resources: []string{"target.txt"}}},
+		[][]int{{}},
+	)
+	if err != nil {
+		t.Fatalf("newSwarmController: %v", err)
+	}
+	defer ctrl.close()
+
+	ctrl.batch.recordPartialChanges("task-1", []overlay.FileChange{
+		{RelPath: "target.txt", Base: []byte("initial\n"), BaseExists: true, BaseMode: 0o644, After: []byte("partial-step\n"), AfterMode: 0o644},
+	})
+	partial := ctrl.batch.takePartialChanges("task-1")
+	if len(partial) != 1 {
+		t.Fatalf("takePartialChanges = %d, want 1", len(partial))
+	}
+	if second := ctrl.batch.takePartialChanges("task-1"); len(second) != 0 {
+		t.Fatalf("second takePartialChanges = %d, want 0", len(second))
+	}
+	ctrl.mu.Lock()
+	ctrl.workerPartialChanges[0] = partial
+	ctrl.records[0].PartialFiles = overlayChangePaths(partial)
+	ctrl.mu.Unlock()
+	persistPartialOverlay(ctrl.controlDir, "w0", partial)
+
+	savedData, err := os.ReadFile(filepath.Join(ctrl.controlDir, "partials", "w0.json"))
+	if err != nil || !strings.Contains(string(savedData), "target.txt") {
+		t.Fatalf("persisted partial overlay read error=%v data=%q", err, string(savedData))
+	}
+
+	var calls atomic.Int32
+	mgr := subagent.NewManager(builtinSubagentRunnerFunc(func(_ context.Context, req subagent.Request, _ func(int)) (string, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			return "partial", fmt.Errorf("simulated budget stop")
+		}
+		if !strings.Contains(req.Task, "Retry Attempt 1 of 1") {
+			return "", fmt.Errorf("retry missing feedback:\n%s", req.Task)
+		}
+		return "completed from retry", nil
+	}), 4)
+	t.Cleanup(func() { _ = mgr.Close() })
+	coord := subagent.NewCoordinator(mgr)
+
+	tool := &SubagentTool{workDir: workDir, coordinator: coord, manager: mgr}
+	res, err := tool.swarm(context.Background(), coord, map[string]any{
+		"max_concurrency": 1,
+		"max_retries":     1,
+		"overlay":         true,
+		"workers": []any{
+			map[string]any{"id": "w0", "model": "m", "resources": []any{"target.txt"}, "initial_task": "update target"},
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("swarm error: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("expected swarm retry success, got %+v", res)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls = %d, want 2 (attempt 1 failed, attempt 2 succeeded)", calls.Load())
 	}
 }

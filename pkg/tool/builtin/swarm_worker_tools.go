@@ -34,9 +34,9 @@ func configuredScratchOptions() scratch.Options {
 	cfg, err := config.Load()
 	if err == nil && cfg != nil {
 		opts.Disabled = !cfg.Scratch.IsEnabled()
-		opts.Embedder = cfg.Scratch.Embedder
+		opts.Embedder = cfg.Scratch.EffectiveEmbedder()
 		opts.EmbedderDim = cfg.Scratch.EmbedderDim
-		opts.ModelsDir = cfg.Scratch.ModelsDir
+		opts.ModelsDir = cfg.Scratch.EffectiveModelsDir()
 	}
 	return opts
 }

@@ -260,9 +260,9 @@ func ConfigureToolRegistry(ctx context.Context, registry *tool.Registry, opts Re
 	if !opts.SkipSemanticSearch && opts.DB != nil && (opts.Config == nil || opts.Config.Embeddings.IsEnabled()) {
 		localOpts := embeddings.LocalOptions{}
 		if opts.Config != nil {
-			localOpts.Model = opts.Config.Embeddings.Model
+			localOpts.Model = opts.Config.Embeddings.EffectiveModel()
 			localOpts.Dim = opts.Config.Embeddings.Dim
-			localOpts.ModelsDir = opts.Config.Embeddings.ModelsDir
+			localOpts.ModelsDir = opts.Config.Embeddings.EffectiveModelsDir()
 		}
 		searcher, prov, err := embeddings.NewLocalSearcher(opts.DB, localOpts)
 		if err != nil {

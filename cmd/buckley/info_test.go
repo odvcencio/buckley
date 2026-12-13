@@ -31,6 +31,12 @@ func TestRunInfoCommandJSON(t *testing.T) {
 	if snapshot.Config.ProjectTrust != "unknown" {
 		t.Fatalf("project trust = %q, want unknown", snapshot.Config.ProjectTrust)
 	}
+	if !snapshot.Config.ScratchEnabled || snapshot.Config.ScratchEmbedder != "omni-563k-refined (default)" {
+		t.Fatalf("scratch info = enabled:%v embedder:%q", snapshot.Config.ScratchEnabled, snapshot.Config.ScratchEmbedder)
+	}
+	if !snapshot.Config.EmbeddingsEnabled || snapshot.Config.EmbeddingsModel != "omni-563k-refined (default)" {
+		t.Fatalf("embeddings info = enabled:%v model:%q", snapshot.Config.EmbeddingsEnabled, snapshot.Config.EmbeddingsModel)
+	}
 	if !providerReady(snapshot.Providers, "openrouter") {
 		t.Fatalf("expected openrouter provider to be ready: %+v", snapshot.Providers)
 	}

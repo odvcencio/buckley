@@ -63,6 +63,11 @@ type infoConfig struct {
 	SandboxNetwork    bool   `json:"sandbox_network"`
 	IPCEnabled        bool   `json:"ipc_enabled"`
 	IPCBind           string `json:"ipc_bind"`
+	ScratchEnabled    bool   `json:"scratch_enabled"`
+	ScratchEmbedder   string `json:"scratch_embedder"`
+	EmbeddingsEnabled bool   `json:"embeddings_enabled"`
+	EmbeddingsModel   string `json:"embeddings_model"`
+	EmbeddingsDim     int    `json:"embeddings_dim,omitempty"`
 }
 
 type infoModels struct {
@@ -251,6 +256,11 @@ func buildInfoSnapshot() (infoSnapshot, error) {
 			SandboxNetwork:    cfg.Sandbox.AllowNetwork,
 			IPCEnabled:        cfg.IPC.Enabled,
 			IPCBind:           cfg.IPC.Bind,
+			ScratchEnabled:    cfg.Scratch.IsEnabled(),
+			ScratchEmbedder:   defaultDisplayEmbedder(cfg.Scratch.EffectiveEmbedder()),
+			EmbeddingsEnabled: cfg.Embeddings.IsEnabled(),
+			EmbeddingsModel:   defaultDisplayEmbedder(cfg.Embeddings.EffectiveModel()),
+			EmbeddingsDim:     cfg.Embeddings.Dim,
 		},
 		Models:      inspectModels(cfg),
 		Providers:   inspectProviders(cfg),
@@ -261,6 +271,13 @@ func buildInfoSnapshot() (infoSnapshot, error) {
 		Tools:       tools,
 		Diagnostics: diagnostics,
 	}, nil
+}
+
+func defaultDisplayEmbedder(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return "omni-563k-refined (default)"
+	}
+	return strings.TrimSpace(name)
 }
 
 func loadInfoConfig() (*config.Config, error) {

@@ -27,6 +27,22 @@ func (c ScratchConfig) IsEnabled() bool {
 	return true
 }
 
+// EffectiveEmbedder returns BUCKLEY_SCRATCH_EMBEDDER when set, otherwise c.Embedder.
+func (c ScratchConfig) EffectiveEmbedder() string {
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_SCRATCH_EMBEDDER")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.Embedder)
+}
+
+// EffectiveModelsDir returns BUCKLEY_SCRATCH_MODELS_DIR when set, otherwise c.ModelsDir.
+func (c ScratchConfig) EffectiveModelsDir() string {
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_SCRATCH_MODELS_DIR")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.ModelsDir)
+}
+
 func scratchEnvIsTruthy(value string) bool {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "1", "true", "yes", "on":

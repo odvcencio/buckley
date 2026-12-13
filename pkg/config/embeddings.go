@@ -1,6 +1,9 @@
 package config
 
-import "os"
+import (
+	"os"
+	"strings"
+)
 
 type EmbeddingsConfig struct {
 	Enabled   *bool  `yaml:"enabled,omitempty"`
@@ -20,4 +23,20 @@ func (c EmbeddingsConfig) IsEnabled() bool {
 		return false
 	}
 	return true
+}
+
+// EffectiveModel returns BUCKLEY_EMBEDDINGS_MODEL when set, otherwise c.Model.
+func (c EmbeddingsConfig) EffectiveModel() string {
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_EMBEDDINGS_MODEL")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.Model)
+}
+
+// EffectiveModelsDir returns BUCKLEY_EMBEDDINGS_MODELS_DIR when set, otherwise c.ModelsDir.
+func (c EmbeddingsConfig) EffectiveModelsDir() string {
+	if v := strings.TrimSpace(os.Getenv("BUCKLEY_EMBEDDINGS_MODELS_DIR")); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.ModelsDir)
 }

@@ -105,7 +105,11 @@ func runGoalWorker(args []string) error {
 		return fmt.Errorf("configure goal storage budget: %w", err)
 	}
 
-	registry, handles, err := buildGoalToolRegistry(context.Background(), cfg, workDir, "goal-worker")
+	registry, handles, err := buildGoalToolRegistry(context.Background(), cfg, workDir, "goal-worker", func(opts *runtime.RegistryOptions) {
+		if store != nil {
+			opts.DB = store.DB()
+		}
+	})
 	if err != nil {
 		return err
 	}
@@ -465,7 +469,11 @@ func runGoalRun(args []string) error {
 		if err := storage.ConfigureStorageBudget(ctx, stores.evidence.DB(), cfg.Resources.StorageBytes); err != nil {
 			return fmt.Errorf("configure goal storage budget: %w", err)
 		}
-		registry, handles, err := buildGoalToolRegistry(ctx, cfg, workDir, "goal-cli")
+		registry, handles, err := buildGoalToolRegistry(ctx, cfg, workDir, "goal-cli", func(opts *runtime.RegistryOptions) {
+			if store != nil {
+				opts.DB = store.DB()
+			}
+		})
 		if err != nil {
 			return err
 		}
@@ -1156,13 +1164,13 @@ func (p staticGoalPlanner) Decompose(context.Context, goalloop.Goal) ([]goalloop
 	return p.specs, nil
 }
 
-func buildGoalToolRegistry(ctx context.Context, cfg *config.Config, workDir, sessionID string) (*tool.Registry, *runtime.RegistryHandles, error) {
+func buildGoalToolRegistry(ctx context.Context, cfg *config.Config, workDir, sessionID string, configure ...func(*runtime.RegistryOptions)) (*tool.Registry, *runtime.RegistryHandles, error) {
 	registry := tool.NewRegistry()
 	var evaluator types.RuleEvaluator
 	if engine, err := rules.NewDefaultEngine(); err == nil {
 		evaluator = rules.NewEngineAdapter(engine)
 	}
-	handles, err := runtime.ConfigureToolRegistry(ctx, registry, runtime.RegistryOptions{
+	opts := runtime.RegistryOptions{
 		Config:    cfg,
 		WorkDir:   workDir,
 		SessionID: sessionID,
@@ -1170,7 +1178,13 @@ func buildGoalToolRegistry(ctx context.Context, cfg *config.Config, workDir, ses
 			WorkDir:   workDir,
 			Evaluator: evaluator,
 		},
-	})
+	}
+	for _, fn := range configure {
+		if fn != nil {
+			fn(&opts)
+		}
+	}
+	handles, err := runtime.ConfigureToolRegistry(ctx, registry, opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure goal tool registry: %w", err)
 	}

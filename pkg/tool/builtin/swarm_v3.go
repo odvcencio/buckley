@@ -1,9 +1,13 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -490,4 +494,177 @@ func mapsCloneOrNil(m map[string]string) map[string]string {
 		return nil
 	}
 	return maps.Clone(m)
+}
+
+func mergeOverlayChanges(base, extra []overlay.FileChange) []overlay.FileChange {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	merged := cloneOverlayChanges(base)
+	indexByPath := make(map[string]int, len(merged))
+	for i, ch := range merged {
+		indexByPath[ch.RelPath] = i
+	}
+	for _, ch := range cloneOverlayChanges(extra) {
+		if idx, exists := indexByPath[ch.RelPath]; exists {
+			prev := merged[idx]
+			ch.Base = prev.Base
+			ch.BaseExists = prev.BaseExists
+			ch.BaseMode = prev.BaseMode
+			merged[idx] = ch
+			continue
+		}
+		indexByPath[ch.RelPath] = len(merged)
+		merged = append(merged, ch)
+	}
+	out := make([]overlay.FileChange, 0, len(merged))
+	for _, ch := range merged {
+		if !ch.BaseExists && ch.Deleted {
+			continue
+		}
+		if ch.BaseExists && !ch.Deleted && bytes.Equal(ch.Base, ch.After) && (ch.AfterMode == 0 || ch.BaseMode.Perm() == ch.AfterMode.Perm()) {
+			continue
+		}
+		out = append(out, ch)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func overlayChangePaths(changes []overlay.FileChange) []string {
+	if len(changes) == 0 {
+		return nil
+	}
+	paths := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		if strings.TrimSpace(ch.RelPath) != "" {
+			paths = append(paths, ch.RelPath)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	return paths
+}
+
+func buildResumedPartialBlock(changes []overlay.FileChange) string {
+	paths := overlayChangePaths(changes)
+	if len(paths) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Resumed Partial Overlay\n")
+	b.WriteString("Your workspace already contains partial edits preserved from the previous attempt:\n")
+	for _, p := range paths {
+		b.WriteString("- `")
+		b.WriteString(p)
+		b.WriteString("`\n")
+	}
+	b.WriteString("Continue from these edits rather than starting over, finish remaining work, and run verification.")
+	return b.String()
+}
+
+func persistPartialOverlay(controlDir, workerLabel string, changes []overlay.FileChange) {
+	if strings.TrimSpace(controlDir) == "" || len(changes) == 0 {
+		return
+	}
+	safeLabel := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		default:
+			return '_'
+		}
+	}, strings.TrimSpace(workerLabel))
+	if safeLabel == "" {
+		safeLabel = "worker"
+	}
+	dir := filepath.Join(controlDir, "partials")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(changes, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, safeLabel+".json"), data, 0o600)
+}
+
+func buildScratchHydrationBlock(ctx context.Context, store scratch.Store, swarmID, workerID, task string, resources []string, maxBytes int) string {
+	if store == nil {
+		return ""
+	}
+	if maxBytes <= 0 {
+		maxBytes = 4096
+	}
+	queryParts := make([]string, 0, len(resources)+1)
+	if trimmed := strings.TrimSpace(task); trimmed != "" {
+		queryParts = append(queryParts, trimmed)
+	}
+	for _, res := range resources {
+		if trimmed := strings.TrimSpace(res); trimmed != "" {
+			queryParts = append(queryParts, trimmed)
+		}
+	}
+	query := strings.Join(queryParts, " ")
+	if strings.TrimSpace(query) == "" {
+		return ""
+	}
+	if len(query) > 512 {
+		query = query[:512]
+	}
+	hits, err := store.Query(ctx, scratch.QueryOptions{
+		Query:   query,
+		SwarmID: swarmID,
+		Limit:   5,
+	})
+	if err != nil || len(hits) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Shared Swarm Scratchpad (Relevant Notes)\n")
+	if strings.TrimSpace(workerID) != "" {
+		fmt.Fprintf(&b, "Auto-retrieved before launch for `%s`:\n", workerID)
+	}
+	used := b.Len()
+	added := 0
+	for _, h := range hits {
+		var meta []string
+		if h.Entry.WorkerID != "" {
+			meta = append(meta, "worker="+h.Entry.WorkerID)
+		}
+		if h.Entry.Kind != "" {
+			meta = append(meta, "kind="+h.Entry.Kind)
+		}
+		if h.Entry.Symbol != "" {
+			meta = append(meta, "symbol="+h.Entry.Symbol)
+		}
+		if h.Entry.File != "" {
+			meta = append(meta, "file="+h.Entry.File)
+		}
+		text := strings.TrimSpace(h.Entry.Text)
+		if text == "" {
+			continue
+		}
+		if len(text) > 512 {
+			text = text[:512] + "..."
+		}
+		line := "- "
+		if len(meta) > 0 {
+			line += "[" + strings.Join(meta, ", ") + "] "
+		}
+		line += text + "\n"
+		if used+len(line) > maxBytes {
+			break
+		}
+		b.WriteString(line)
+		used += len(line)
+		added++
+	}
+	if added == 0 {
+		return ""
+	}
+	return strings.TrimRight(b.String(), "\n")
 }

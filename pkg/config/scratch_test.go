@@ -232,3 +232,39 @@ func TestEmbeddingsConfig_IsEnabledEnvOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestConfig_EffectiveEmbedderAndModelsDirEnvOverrides(t *testing.T) {
+	sc := ScratchConfig{Embedder: "mini-3l", ModelsDir: "/yaml/scratch"}
+	em := EmbeddingsConfig{Model: "pro-12l-q8@256", ModelsDir: "/yaml/emb"}
+
+	if got := sc.EffectiveEmbedder(); got != "mini-3l" {
+		t.Fatalf("Scratch.EffectiveEmbedder() = %q, want mini-3l", got)
+	}
+	if got := sc.EffectiveModelsDir(); got != "/yaml/scratch" {
+		t.Fatalf("Scratch.EffectiveModelsDir() = %q, want /yaml/scratch", got)
+	}
+	if got := em.EffectiveModel(); got != "pro-12l-q8@256" {
+		t.Fatalf("Embeddings.EffectiveModel() = %q, want pro-12l-q8@256", got)
+	}
+	if got := em.EffectiveModelsDir(); got != "/yaml/emb" {
+		t.Fatalf("Embeddings.EffectiveModelsDir() = %q, want /yaml/emb", got)
+	}
+
+	t.Setenv("BUCKLEY_SCRATCH_EMBEDDER", "  auto@256 ")
+	t.Setenv("BUCKLEY_SCRATCH_MODELS_DIR", " /env/scratch ")
+	t.Setenv("BUCKLEY_EMBEDDINGS_MODEL", " default ")
+	t.Setenv("BUCKLEY_EMBEDDINGS_MODELS_DIR", " /env/emb ")
+
+	if got := sc.EffectiveEmbedder(); got != "auto@256" {
+		t.Fatalf("Scratch.EffectiveEmbedder() env = %q, want auto@256", got)
+	}
+	if got := sc.EffectiveModelsDir(); got != "/env/scratch" {
+		t.Fatalf("Scratch.EffectiveModelsDir() env = %q, want /env/scratch", got)
+	}
+	if got := em.EffectiveModel(); got != "default" {
+		t.Fatalf("Embeddings.EffectiveModel() env = %q, want default", got)
+	}
+	if got := em.EffectiveModelsDir(); got != "/env/emb" {
+		t.Fatalf("Embeddings.EffectiveModelsDir() env = %q, want /env/emb", got)
+	}
+}
