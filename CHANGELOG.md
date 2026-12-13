@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-13
+
+### Added
+- Live swarm control plane over private Unix sockets (`swarmController` / `SwarmControlClient`) with 13 operator CLI subcommands (`buckley agent swarm list|status|watch|wait|steer|enrich|redirect|recall|pause|resume|add|abort|plan`), `--detach`, `--resume`, `--progress`, declarative `pause_before`/`pause_after` breakpoints, and matching `spawn_subagent` `swarm_*` actions.
+- Self-healing swarm execution: per-worker `max_retries` with `fallback_model` escalation and overlay discard, combined-overlay `auto_repair` on reconciliation conflicts or combined verification failures, and `commit_policy: "completed"` partial promotion.
+- Structured upstream worker handoffs (`handoff`), read-only `role: "review"` gate nodes (`VERDICT: APPROVE`/`REJECT`), cross-package Canopy local Go import and reverse-caller hydration, `verification_command: "auto"` test derivation, and Canopy `PlanSwarmDAG` dependency-wave planning.
+- Self-committing swarm workers (`auto_commit`, `--auto-commit`, `--commit-push`, `BUCKLEY_SWARM_AUTO_COMMIT=1`) invoking `buckley commit` with each worker's own model and scoped `--paths`.
+
 ## [0.12.0] - 2026-12-12
 
 ### Added
@@ -904,7 +912,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/odvcencio/buckley/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/odvcencio/buckley/compare/v0.11.9...v0.12.0
 [0.11.9]: https://github.com/odvcencio/buckley/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/odvcencio/buckley/compare/v0.11.7...v0.11.8
