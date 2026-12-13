@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -591,19 +592,37 @@ func TestAgyReadOnlyArgsGrantOnlyReads(t *testing.T) {
 	var settings struct {
 		Permissions struct {
 			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
 		} `json:"permissions"`
 	}
 	if err := json.Unmarshal([]byte(argAfter(args, "--settings")), &settings); err != nil {
 		t.Fatalf("settings not JSON: %v (%v)", err, args)
 	}
-	want := []string{"read_file(" + wd + ")", "read_file(" + wd + "/**)", "read_file(" + extra + ")", "read_file(" + extra + "/**)"}
+	want := []string{
+		"read_file(" + wd + ")", "read_file(" + wd + "/**)",
+		"read_file(" + extra + ")", "read_file(" + extra + "/**)",
+		"command(ls)", "command(rg)", "command(grep)",
+		"command(git grep)", "command(git --no-pager grep)",
+		"command(git ls-files)", "command(git --no-pager ls-files)",
+	}
 	if strings.Join(settings.Permissions.Allow, "|") != strings.Join(want, "|") {
 		t.Fatalf("allow = %v, want %v", settings.Permissions.Allow, want)
 	}
-	for _, rule := range settings.Permissions.Allow {
-		if !strings.HasPrefix(rule, "read_file(") {
-			t.Fatalf("non-read rule %q granted in read-only mode", rule)
+	if len(settings.Permissions.Deny) == 0 {
+		t.Fatal("deny rules missing in read-only mode")
+	}
+	for _, rule := range append(append([]string{}, settings.Permissions.Allow...), settings.Permissions.Deny...) {
+		if !(strings.HasPrefix(rule, "read_file(") || strings.HasPrefix(rule, "command(")) || !strings.HasSuffix(rule, ")") {
+			t.Fatalf("malformed rule %q granted in read-only mode", rule)
 		}
+	}
+	for _, rule := range settings.Permissions.Deny {
+		if rule == "write_file(*)" {
+			t.Fatalf("deny must not contain %q", rule)
+		}
+	}
+	if got := agyReadOnlyAllowRules("", nil); got != nil {
+		t.Fatalf("agyReadOnlyAllowRules empty = %v, want nil", got)
 	}
 	if containsArgs(args, "--dangerously-skip-permissions") || containsArgs(args, "--disable-slash-commands") {
 		t.Fatalf("unexpected flags in %v", args)
@@ -679,7 +698,10 @@ func TestAgyPlanModeFromConfigGetsReadGrant(t *testing.T) {
 				t.Fatalf("--disable-slash-commands must be off when a mode is set: %v", args)
 			}
 			settings := argAfter(args, "--settings")
-			if !strings.Contains(settings, "read_file(") || strings.Contains(settings, "write_file") || strings.Contains(settings, "command(") {
+			if !strings.Contains(settings, "read_file(") || !strings.Contains(settings, "command(git grep)") || !strings.Contains(settings, "\"deny\":") {
+				t.Fatalf("settings = %q", settings)
+			}
+			if strings.Contains(settings, "write_file") || strings.Contains(settings, "command(*)") {
 				t.Fatalf("settings = %q", settings)
 			}
 		})
@@ -687,5 +709,142 @@ func TestAgyPlanModeFromConfigGetsReadGrant(t *testing.T) {
 	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy", Mode: "accept-edits"}, config.SandboxConfig{}, config.ApprovalConfig{})
 	if containsArgs(p.buildExecArgs(ChatRequest{}, "hi", ""), "--settings") {
 		t.Fatal("accept-edits must not get a read grant")
+	}
+}
+
+func evalAgyCommandPermission(t *testing.T, allowRules, denyRules []string, rawCmd string) bool {
+	t.Helper()
+	for _, rule := range append(append([]string{}, allowRules...), denyRules...) {
+		if !strings.HasPrefix(rule, "command(regex:") {
+			continue
+		}
+		pattern := strings.TrimSuffix(strings.TrimPrefix(rule, "command(regex:"), ")")
+		if _, err := regexp.Compile(pattern); err != nil {
+			t.Fatalf("regex rule %q does not compile: %v", rule, err)
+		}
+		regexp.MustCompile(pattern)
+	}
+	exact := strings.ContainsAny(rawCmd, "><`$")
+	cmdTokens := strings.Fields(rawCmd)
+	normalized := cmdTokens
+	if len(cmdTokens) > 0 && cmdTokens[0] == "git" {
+		idx := 1
+		for idx < len(cmdTokens) && strings.HasPrefix(cmdTokens[idx], "-") {
+			flag := cmdTokens[idx]
+			idx++
+			if (flag == "-c" || flag == "-C") && idx < len(cmdTokens) {
+				idx++
+			}
+		}
+		normalized = append([]string{"git"}, cmdTokens[idx:]...)
+	}
+	prefixMatch := func(targetTokens, tokens []string) bool {
+		if len(targetTokens) == 0 || len(targetTokens) > len(tokens) {
+			return false
+		}
+		for i, tok := range targetTokens {
+			if tok != tokens[i] {
+				return false
+			}
+		}
+		return true
+	}
+	matches := func(rule string) bool {
+		if !strings.HasPrefix(rule, "command(") || !strings.HasSuffix(rule, ")") {
+			return false
+		}
+		target := strings.TrimSuffix(strings.TrimPrefix(rule, "command("), ")")
+		if strings.HasPrefix(target, "regex:") {
+			pattern := strings.TrimPrefix(target, "regex:")
+			if exact {
+				return regexp.MustCompile("^(?:" + pattern + ")$").MatchString(rawCmd)
+			}
+			patternTokens := strings.Fields(pattern)
+			if len(patternTokens) > len(cmdTokens) {
+				return false
+			}
+			for i, pt := range patternTokens {
+				if !regexp.MustCompile("^(?:" + pt + ")$").MatchString(cmdTokens[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		if exact {
+			return rawCmd == target
+		}
+		targetTokens := strings.Fields(target)
+		return prefixMatch(targetTokens, cmdTokens) || prefixMatch(targetTokens, normalized)
+	}
+	for _, rule := range denyRules {
+		if matches(rule) {
+			return false
+		}
+	}
+	for _, rule := range allowRules {
+		if matches(rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAgyReadOnlyPermissions_CommandEvaluation(t *testing.T) {
+	allowRules := agyReadOnlyAllowRules(t.TempDir(), nil)
+	denyRules := agyReadOnlyDenyRules()
+	tests := []struct {
+		name    string
+		rawCmd  string
+		allowed bool
+	}{
+		{"ls", "ls", true},
+		{"ls_args", "ls -la internal/query", true},
+		{"rg", "rg growTo internal/query", true},
+		{"rg_files", "rg --files internal/query", true},
+		{"rg_flags", "rg -n -i --dfa-size-limit=10M growTo internal/query", true},
+		{"grep", "grep -rn growTo internal/query", true},
+		{"git_grep", "git grep growTo internal/query", true},
+		{"git_no_pager_grep", "git --no-pager grep -n growTo internal/query", true},
+		{"git_ls_files", "git ls-files internal/query", true},
+		{"git_no_pager_ls_files", "git --no-pager ls-files", true},
+		{"rg_pre", "rg --pre sh growTo", false},
+		{"rg_pre_equals", "rg --pre=sh growTo", false},
+		{"rg_pre_after_flags", "rg -n -i -C 2 --pre=sh growTo internal/query", false},
+		{"rg_pre_glob", "rg --pre-glob *.go growTo", false},
+		{"rg_z", "rg -z growTo a.gz", false},
+		{"rg_nz", "rg -nz growTo a.gz", false},
+		{"rg_search_zip", "rg --search-zip growTo a.gz", false},
+		{"rg_too_many_args_pre", "rg -a -b -c -d -e -f -g -h -i -j -k -l --pre=sh x", false},
+		{"git_status", "git status", false},
+		{"git_diff", "git diff", false},
+		{"git_checkout", "git checkout .", false},
+		{"git_clean", "git clean -fd", false},
+		{"git_alias", "git my-alias", false},
+		{"git_c_config", "git -c core.pager=sh grep growTo", false},
+		{"git_config_env", "git --config-env=core.pager=X grep growTo", false},
+		{"git_exec_path", "git --exec-path=/tmp grep growTo", false},
+		{"git_p_flag", "git -p grep growTo", false},
+		{"git_paginate", "git --paginate grep growTo", false},
+		{"git_C_flag", "git -C /etc grep root", false},
+		{"git_grep_Osh", "git grep -Osh growTo", false},
+		{"git_grep_O", "git grep -n -O sh growTo", false},
+		{"git_open_files_in_pager", "git --no-pager grep -n -i --open-files-in-pager=sh growTo", false},
+		{"git_grep_textconv", "git grep --textconv growTo", false},
+		{"git_too_many_args_Osh", "git grep -a -b -c -d -e -f -g -h -i -j -k -l -m -Osh x", false},
+		{"find_delete", "find . -delete", false},
+		{"find_exec", "find . -exec sh -c id ;", false},
+		{"ls_redirect", "ls internal/query > out.txt", false},
+		{"rg_append_redirect", "rg growTo >> out.txt", false},
+		{"rg_dollar_subshell", "rg $(id) growTo", false},
+		{"rg_backtick", "rg `id` growTo", false},
+		{"rm_rf", "rm -rf .", false},
+		{"sh_c", "sh -c id", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evalAgyCommandPermission(t, allowRules, denyRules, tc.rawCmd); got != tc.allowed {
+				t.Fatalf("evalAgyCommandPermission(%q) = %v, want %v", tc.rawCmd, got, tc.allowed)
+			}
+		})
 	}
 }

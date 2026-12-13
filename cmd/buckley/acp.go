@@ -1215,6 +1215,7 @@ type acpLoopLimits struct {
 	ReadOnlyActionAt        int
 	MaxReadOnlyCalls        int
 	VerificationDepth       string
+	VerificationCommand     string
 	MaxVerificationAttempts int
 	MaxElapsedSeconds       int
 	MaxCostUSD              float64
@@ -1661,7 +1662,8 @@ func newACPLoopController(
 	})
 
 	dispatch := agentloop.ToolDispatcherFunc(func(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
-		if !state.requestHadToolSchemas {
+		isAutoVerify := strings.TrimSpace(limits.VerificationCommand) != "" && len(calls) == 1 && strings.HasPrefix(calls[0].ID, "auto-verify") && calls[0].Function.Name == "run_verification"
+		if !state.requestHadToolSchemas && !isAutoVerify {
 			outcomes := make([]agentloop.ToolOutcome, 0, len(calls))
 			for i, tc := range calls {
 				outcomes = append(outcomes, rejectACPUnexpectedToolCall(stream, tc, i+1, len(calls), state, workDir))
@@ -1754,6 +1756,7 @@ func acpCompletionContract(limits acpLoopLimits) *agentloop.CompletionContract {
 	}
 	contract := &agentloop.CompletionContract{
 		RequirePostChangeVerification: requireVerification,
+		AllowGraceVerification:        requireVerification,
 		RequireObservableChange:       requireChange,
 		MaxRepairAttempts:             attempts,
 		MaxContinuations:              limits.MaxContinuations,
@@ -1766,6 +1769,11 @@ func acpCompletionContract(limits acpLoopLimits) *agentloop.CompletionContract {
 		TaskIntent:                    limits.TaskIntent,
 		ValidateFinalResponse:         limits.ValidateFinalResponse,
 		SubmittedResponse:             limits.SubmittedResponse,
+	}
+	if requireVerification && strings.TrimSpace(limits.VerificationCommand) != "" {
+		if argsJSON, err := json.Marshal(map[string]any{"command": strings.TrimSpace(limits.VerificationCommand)}); err == nil {
+			contract.AutoVerificationCall = &model.ToolCall{ID: "auto-verify", Type: "function", Function: model.FunctionCall{Name: "run_verification", Arguments: string(argsJSON)}}
+		}
 	}
 	return contract
 }

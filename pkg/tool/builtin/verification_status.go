@@ -161,7 +161,7 @@ func verificationFamily(result *Result) string {
 	switch fields[0] {
 	case "go", "golangci-lint", "staticcheck":
 		return familyGo
-	case "npm":
+	case "npm", "node", "tsc", "npx":
 		return familyNpm
 	case "cargo":
 		return familyCargo
@@ -489,7 +489,7 @@ func packageJSONOffersCheck(path string) bool {
 	}
 	for name, raw := range manifest.Scripts {
 		switch name {
-		case "build", "lint":
+		case "build", "lint", "check", "typecheck":
 			return true
 		case "test":
 			var script string

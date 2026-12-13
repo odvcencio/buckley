@@ -259,7 +259,7 @@ func validatePeerWorkers(workers []swarmWorker, allowWrites bool) error {
 		hasEdit := false
 		for _, tool := range w.allowedTools {
 			switch tool {
-			case "read_file", "run_verification":
+			case "read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "run_verification":
 			case "edit_file":
 				if !allowWrites {
 					return fmt.Errorf("workers[%d].allowed_tools contains unsupported tool %q for peer dispatch", i, tool)
@@ -337,7 +337,7 @@ func PeerWritePaths(params map[string]any) ([]string, error) {
 	economy, _ := params["economy"].(bool)
 	workers := make([]swarmWorker, 0, len(rawWorkers))
 	for i, raw := range rawWorkers {
-		w, err := parseSwarmWorker(raw, i, defaultSwarmTimeoutSeconds, swarmDefaults{model: model})
+		w, err := parseSwarmWorker(raw, i, 0, swarmDefaults{model: model})
 		if err != nil {
 			return nil, err
 		}

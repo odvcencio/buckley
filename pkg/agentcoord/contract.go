@@ -52,34 +52,35 @@ type Budget struct {
 type TaskSpec struct {
 	// ID is the stable task identity; RunID, when supplied, requests a stable
 	// child-run identity for a retry or a durable scheduler.
-	ID              string            `json:"id,omitempty"`
-	SessionID       string            `json:"session_id,omitempty"`
-	RunID           string            `json:"run_id,omitempty"`
-	ParentRunID     string            `json:"parent_run_id,omitempty"`
-	ParentSessionID string            `json:"parent_session_id,omitempty"`
-	TurnID          string            `json:"turn_id,omitempty"`
-	AttemptID       string            `json:"attempt_id,omitempty"`
-	LeaseGeneration int64             `json:"lease_generation,omitempty"`
-	Dependencies    []string          `json:"dependencies,omitempty"`
-	Agent           string            `json:"agent,omitempty"`
-	Spec            string            `json:"spec,omitempty"`
-	Task            string            `json:"task"`
-	Persona         string            `json:"persona,omitempty"`
-	Model           string            `json:"model,omitempty"`
-	Tier            string            `json:"tier,omitempty"`
-	Effort          string            `json:"effort,omitempty"`
-	SystemPrompt    string            `json:"system_prompt,omitempty"`
-	AllowedTools    []string          `json:"allowed_tools,omitempty"`
-	SourceScope     *SourceScope      `json:"source_scope,omitempty"`
-	StepCap         int               `json:"step_cap,omitempty"`
-	TimeoutSeconds  int               `json:"timeout_seconds,omitempty"`
-	Budget          Budget            `json:"budget,omitempty"`
-	WorkspaceClaims []string          `json:"workspace_claims,omitempty"`
-	Isolation       string            `json:"isolation,omitempty"`
-	OutputSchema    string            `json:"output_schema,omitempty"`
-	ApprovalPosture string            `json:"approval_posture,omitempty"`
-	DelegationDepth int               `json:"delegation_depth,omitempty"`
-	Metadata        map[string]string `json:"metadata,omitempty"`
+	ID                  string            `json:"id,omitempty"`
+	SessionID           string            `json:"session_id,omitempty"`
+	RunID               string            `json:"run_id,omitempty"`
+	ParentRunID         string            `json:"parent_run_id,omitempty"`
+	ParentSessionID     string            `json:"parent_session_id,omitempty"`
+	TurnID              string            `json:"turn_id,omitempty"`
+	AttemptID           string            `json:"attempt_id,omitempty"`
+	LeaseGeneration     int64             `json:"lease_generation,omitempty"`
+	Dependencies        []string          `json:"dependencies,omitempty"`
+	Agent               string            `json:"agent,omitempty"`
+	Spec                string            `json:"spec,omitempty"`
+	Task                string            `json:"task"`
+	Persona             string            `json:"persona,omitempty"`
+	Model               string            `json:"model,omitempty"`
+	Tier                string            `json:"tier,omitempty"`
+	Effort              string            `json:"effort,omitempty"`
+	SystemPrompt        string            `json:"system_prompt,omitempty"`
+	AllowedTools        []string          `json:"allowed_tools,omitempty"`
+	SourceScope         *SourceScope      `json:"source_scope,omitempty"`
+	StepCap             int               `json:"step_cap,omitempty"`
+	TimeoutSeconds      int               `json:"timeout_seconds,omitempty"`
+	Budget              Budget            `json:"budget,omitempty"`
+	WorkspaceClaims     []string          `json:"workspace_claims,omitempty"`
+	Isolation           string            `json:"isolation,omitempty"`
+	OutputSchema        string            `json:"output_schema,omitempty"`
+	VerificationCommand string            `json:"verification_command,omitempty"`
+	ApprovalPosture     string            `json:"approval_posture,omitempty"`
+	DelegationDepth     int               `json:"delegation_depth,omitempty"`
+	Metadata            map[string]string `json:"metadata,omitempty"`
 }
 
 // WorkerUsage is structured token and request usage for one child attempt.

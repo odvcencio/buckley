@@ -127,6 +127,37 @@ func TestParseSwarmParams_RejectsSharedModelAndEffort(t *testing.T) {
 	}
 }
 
+func TestParseSwarmParams_VerificationCommand(t *testing.T) {
+	params, err := parseSwarmParams([]byte(`{"workers":[],"verification_command":"  go test ./...  "}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := params["verification_command"]; got != "go test ./..." {
+		t.Fatalf("verification_command = %#v, want %q", got, "go test ./...")
+	}
+	params, err = parseSwarmParams([]byte(`{"workers":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, present := params["verification_command"]; present {
+		t.Fatalf("absent verification_command must stay absent: %#v", params)
+	}
+	for name, input := range map[string]string{
+		"blank":     `{"workers":[],"verification_command":"   "}`,
+		"empty":     `{"workers":[],"verification_command":""}`,
+		"null":      `{"workers":[],"verification_command":null}`,
+		"number":    `{"workers":[],"verification_command":1}`,
+		"bool":      `{"workers":[],"verification_command":true}`,
+		"duplicate": `{"workers":[],"verification_command":"a","verification_command":"b"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseSwarmParams([]byte(input)); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
 func TestParseSwarmParams_Rejects(t *testing.T) {
 	for name, input := range map[string]string{
 		"trailing":               `{"workers":[]} {}`,

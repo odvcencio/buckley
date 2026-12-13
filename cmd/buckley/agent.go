@@ -1316,20 +1316,21 @@ func acpLoopLimitsFromChildContract(contract subagent.ChildContract) (acpLoopLim
 		return acpLoopLimits{}, fmt.Errorf("subagent child contract max_cost_usd must be finite and non-negative")
 	}
 	return acpLoopLimits{
-		StepCap:           contract.StepCap,
-		MaxToolCalls:      contract.Budget.MaxToolCalls,
-		MaxModelRequests:  contract.Budget.MaxModelRequests,
-		MaxElapsedSeconds: minPositiveLimit(contract.TimeoutSeconds, contract.Budget.MaxElapsedSecond),
-		MaxCostUSD:        contract.Budget.MaxCostUSD,
-		RunID:             strings.TrimSpace(contract.RunID),
-		ParentRunID:       strings.TrimSpace(contract.ParentRunID),
-		TaskID:            strings.TrimSpace(contract.TaskID),
-		ParentSessionID:   strings.TrimSpace(contract.ParentSessionID),
-		ChildContract:     true,
-		SourceScope:       agentcoord.CloneSourceScope(contract.SourceScope),
-		GraftAgentID:      strings.TrimSpace(contract.GraftAgentID),
-		GraftResources:    append([]string(nil), contract.GraftResources...),
-		AutoGraft:         contract.SchemaVersion == subagent.ChildContractAutoVersion,
+		StepCap:             contract.StepCap,
+		MaxToolCalls:        contract.Budget.MaxToolCalls,
+		MaxModelRequests:    contract.Budget.MaxModelRequests,
+		MaxElapsedSeconds:   minPositiveLimit(contract.TimeoutSeconds, contract.Budget.MaxElapsedSecond),
+		MaxCostUSD:          contract.Budget.MaxCostUSD,
+		VerificationCommand: strings.TrimSpace(contract.VerificationCommand),
+		RunID:               strings.TrimSpace(contract.RunID),
+		ParentRunID:         strings.TrimSpace(contract.ParentRunID),
+		TaskID:              strings.TrimSpace(contract.TaskID),
+		ParentSessionID:     strings.TrimSpace(contract.ParentSessionID),
+		ChildContract:       true,
+		SourceScope:         agentcoord.CloneSourceScope(contract.SourceScope),
+		GraftAgentID:        strings.TrimSpace(contract.GraftAgentID),
+		GraftResources:      append([]string(nil), contract.GraftResources...),
+		AutoGraft:           contract.SchemaVersion == subagent.ChildContractAutoVersion,
 	}, nil
 }
 

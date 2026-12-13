@@ -23,7 +23,7 @@ func configureGraftWorker(registry *tool.Registry, cwd string, limits acpLoopLim
 	}
 	for _, name := range allowed {
 		switch strings.TrimSpace(name) {
-		case "read_file", "edit_file", "graft_coord", "run_verification", "submit_artifact":
+		case "read_file", "edit_file", "graft_coord", "run_verification", "submit_artifact", "search_text", "find_files", "list_directory", "code_outline", "find_symbol":
 		default:
 			return fmt.Errorf("graft worker: tool %q is not allowed for a graft worker", name)
 		}

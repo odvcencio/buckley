@@ -79,11 +79,12 @@ type Request struct {
 	SourceScope  *agentcoord.SourceScope
 	// The remaining fields are adapter-neutral execution constraints supplied
 	// by a coordinator.
-	Effort          string
-	WorkspaceClaims []string
-	Isolation       string
-	OutputSchema    string
-	ApprovalPosture string
+	Effort              string
+	WorkspaceClaims     []string
+	Isolation           string
+	OutputSchema        string
+	VerificationCommand string
+	ApprovalPosture     string
 }
 
 type Runner interface {
@@ -186,19 +187,20 @@ type Snapshot struct {
 	rawError string
 	// Persona, Model, and Tier are empty unless the spawn resolved a
 	// persona via SpawnOptions.Persona; see Request for their meaning.
-	Persona         string                  `json:"persona,omitempty"`
-	Model           string                  `json:"model,omitempty"`
-	Tier            persona.Tier            `json:"tier,omitempty"`
-	StepCap         int                     `json:"step_cap,omitempty"`
-	AllowedTools    []string                `json:"allowed_tools,omitempty"`
-	SourceScope     *agentcoord.SourceScope `json:"source_scope,omitempty"`
-	Effort          string                  `json:"effort,omitempty"`
-	WorkspaceClaims []string                `json:"workspace_claims,omitempty"`
-	Isolation       string                  `json:"isolation,omitempty"`
-	OutputSchema    string                  `json:"output_schema,omitempty"`
-	ApprovalPosture string                  `json:"approval_posture,omitempty"`
-	TimeoutSeconds  int                     `json:"timeout_seconds,omitempty"`
-	Budget          agentcoord.Budget       `json:"budget,omitempty"`
+	Persona             string                  `json:"persona,omitempty"`
+	Model               string                  `json:"model,omitempty"`
+	Tier                persona.Tier            `json:"tier,omitempty"`
+	StepCap             int                     `json:"step_cap,omitempty"`
+	AllowedTools        []string                `json:"allowed_tools,omitempty"`
+	SourceScope         *agentcoord.SourceScope `json:"source_scope,omitempty"`
+	Effort              string                  `json:"effort,omitempty"`
+	WorkspaceClaims     []string                `json:"workspace_claims,omitempty"`
+	Isolation           string                  `json:"isolation,omitempty"`
+	OutputSchema        string                  `json:"output_schema,omitempty"`
+	VerificationCommand string                  `json:"verification_command,omitempty"`
+	ApprovalPosture     string                  `json:"approval_posture,omitempty"`
+	TimeoutSeconds      int                     `json:"timeout_seconds,omitempty"`
+	Budget              agentcoord.Budget       `json:"budget,omitempty"`
 }
 
 // LifecycleObserver receives a copy of a child snapshot whenever its PID or
@@ -376,17 +378,18 @@ type SpawnOptions struct {
 	// The remaining fields are already-resolved execution constraints. A
 	// persona may narrow or replace its model, tier, prompt, tool allowlist,
 	// and step cap; the local manager threads the final values to Runner.
-	Model           string
-	Tier            persona.Tier
-	SystemPrompt    string
-	AllowedTools    []string
-	SourceScope     *agentcoord.SourceScope
-	StepCap         int
-	Effort          string
-	WorkspaceClaims []string
-	Isolation       string
-	OutputSchema    string
-	ApprovalPosture string
+	Model               string
+	Tier                persona.Tier
+	SystemPrompt        string
+	AllowedTools        []string
+	SourceScope         *agentcoord.SourceScope
+	StepCap             int
+	Effort              string
+	WorkspaceClaims     []string
+	Isolation           string
+	OutputSchema        string
+	VerificationCommand string
+	ApprovalPosture     string
 }
 
 func (m *Manager) Spawn(agent, spec, task string, timeoutSeconds int) (Snapshot, error) {
@@ -488,32 +491,33 @@ func (m *Manager) SpawnWithOptions(opts SpawnOptions) (Snapshot, error) {
 	}
 	current := &run{
 		snapshot: Snapshot{
-			ID:              id,
-			SessionID:       firstNonEmpty(strings.TrimSpace(opts.SessionID), strings.TrimSpace(opts.ParentSessionID), m.parentSession),
-			ParentSessionID: firstNonEmpty(strings.TrimSpace(opts.ParentSessionID), m.parentSession),
-			ParentRunID:     strings.TrimSpace(opts.ParentRunID),
-			TaskID:          strings.TrimSpace(opts.TaskID),
-			TurnID:          strings.TrimSpace(opts.TurnID),
-			AttemptID:       strings.TrimSpace(opts.AttemptID),
-			LeaseGeneration: opts.LeaseGeneration,
-			Agent:           strings.TrimSpace(opts.Agent),
-			Spec:            strings.TrimSpace(opts.Spec),
-			Task:            boundedTask(task),
-			State:           StateRunning,
-			StartedAt:       time.Now(),
-			Persona:         personaName,
-			Model:           model,
-			Tier:            tier,
-			StepCap:         stepCap,
-			AllowedTools:    copyStrings(allowedTools),
-			SourceScope:     agentcoord.CloneSourceScope(opts.SourceScope),
-			Effort:          strings.TrimSpace(opts.Effort),
-			WorkspaceClaims: copyStrings(opts.WorkspaceClaims),
-			Isolation:       strings.TrimSpace(opts.Isolation),
-			OutputSchema:    strings.TrimSpace(opts.OutputSchema),
-			ApprovalPosture: strings.TrimSpace(opts.ApprovalPosture),
-			TimeoutSeconds:  opts.TimeoutSeconds,
-			Budget:          opts.Budget,
+			ID:                  id,
+			SessionID:           firstNonEmpty(strings.TrimSpace(opts.SessionID), strings.TrimSpace(opts.ParentSessionID), m.parentSession),
+			ParentSessionID:     firstNonEmpty(strings.TrimSpace(opts.ParentSessionID), m.parentSession),
+			ParentRunID:         strings.TrimSpace(opts.ParentRunID),
+			TaskID:              strings.TrimSpace(opts.TaskID),
+			TurnID:              strings.TrimSpace(opts.TurnID),
+			AttemptID:           strings.TrimSpace(opts.AttemptID),
+			LeaseGeneration:     opts.LeaseGeneration,
+			Agent:               strings.TrimSpace(opts.Agent),
+			Spec:                strings.TrimSpace(opts.Spec),
+			Task:                boundedTask(task),
+			State:               StateRunning,
+			StartedAt:           time.Now(),
+			Persona:             personaName,
+			Model:               model,
+			Tier:                tier,
+			StepCap:             stepCap,
+			AllowedTools:        copyStrings(allowedTools),
+			SourceScope:         agentcoord.CloneSourceScope(opts.SourceScope),
+			Effort:              strings.TrimSpace(opts.Effort),
+			WorkspaceClaims:     copyStrings(opts.WorkspaceClaims),
+			Isolation:           strings.TrimSpace(opts.Isolation),
+			OutputSchema:        strings.TrimSpace(opts.OutputSchema),
+			VerificationCommand: strings.TrimSpace(opts.VerificationCommand),
+			ApprovalPosture:     strings.TrimSpace(opts.ApprovalPosture),
+			TimeoutSeconds:      opts.TimeoutSeconds,
+			Budget:              opts.Budget,
 		},
 		ctx:      ctx,
 		cancel:   cancel,
@@ -528,31 +532,32 @@ func (m *Manager) SpawnWithOptions(opts SpawnOptions) (Snapshot, error) {
 
 	m.publish(telemetry.EventSubagentSpawned, snapshot, "")
 	go m.run(ctx, current, Request{
-		ID:              id,
-		SessionID:       snapshot.SessionID,
-		ParentSessionID: snapshot.ParentSessionID,
-		ParentRunID:     snapshot.ParentRunID,
-		TaskID:          snapshot.TaskID,
-		TurnID:          snapshot.TurnID,
-		AttemptID:       snapshot.AttemptID,
-		LeaseGeneration: snapshot.LeaseGeneration,
-		Agent:           snapshot.Agent,
-		Spec:            snapshot.Spec,
-		Task:            task,
-		TimeoutSeconds:  opts.TimeoutSeconds,
-		Budget:          opts.Budget,
-		Persona:         personaName,
-		Model:           model,
-		Tier:            tier,
-		SystemPrompt:    systemPrompt,
-		StepCap:         stepCap,
-		AllowedTools:    copyStrings(allowedTools),
-		SourceScope:     agentcoord.CloneSourceScope(opts.SourceScope),
-		Effort:          snapshot.Effort,
-		WorkspaceClaims: copyStrings(snapshot.WorkspaceClaims),
-		Isolation:       snapshot.Isolation,
-		OutputSchema:    snapshot.OutputSchema,
-		ApprovalPosture: snapshot.ApprovalPosture,
+		ID:                  id,
+		SessionID:           snapshot.SessionID,
+		ParentSessionID:     snapshot.ParentSessionID,
+		ParentRunID:         snapshot.ParentRunID,
+		TaskID:              snapshot.TaskID,
+		TurnID:              snapshot.TurnID,
+		AttemptID:           snapshot.AttemptID,
+		LeaseGeneration:     snapshot.LeaseGeneration,
+		Agent:               snapshot.Agent,
+		Spec:                snapshot.Spec,
+		Task:                task,
+		TimeoutSeconds:      opts.TimeoutSeconds,
+		Budget:              opts.Budget,
+		Persona:             personaName,
+		Model:               model,
+		Tier:                tier,
+		SystemPrompt:        systemPrompt,
+		StepCap:             stepCap,
+		AllowedTools:        copyStrings(allowedTools),
+		SourceScope:         agentcoord.CloneSourceScope(opts.SourceScope),
+		Effort:              snapshot.Effort,
+		WorkspaceClaims:     copyStrings(snapshot.WorkspaceClaims),
+		Isolation:           snapshot.Isolation,
+		OutputSchema:        snapshot.OutputSchema,
+		VerificationCommand: strings.TrimSpace(opts.VerificationCommand),
+		ApprovalPosture:     snapshot.ApprovalPosture,
 	})
 	return snapshot, nil
 }
@@ -998,6 +1003,9 @@ func (m *Manager) publish(eventType telemetry.EventType, snapshot Snapshot, errT
 	}
 	if snapshot.OutputSchema != "" {
 		data["output_schema"] = snapshot.OutputSchema
+	}
+	if snapshot.VerificationCommand != "" {
+		data["verification_command"] = snapshot.VerificationCommand
 	}
 	if snapshot.ApprovalPosture != "" {
 		data["approval_posture"] = snapshot.ApprovalPosture

@@ -36,25 +36,26 @@ const ChildContractAutoVersion = "buckley.subagent-contract/v4"
 // preserves the important nil-versus-empty distinction: an empty allowlist
 // means no tools, while an unconstrained task inherits the child profile.
 type ChildContract struct {
-	SchemaVersion    string                  `json:"schema_version"`
-	RunID            string                  `json:"run_id,omitempty"`
-	ParentRunID      string                  `json:"parent_run_id,omitempty"`
-	ParentSessionID  string                  `json:"parent_session_id,omitempty"`
-	TaskID           string                  `json:"task_id,omitempty"`
-	Model            string                  `json:"model,omitempty"`
-	Tier             string                  `json:"tier,omitempty"`
-	Effort           string                  `json:"effort,omitempty"`
-	SystemPrompt     string                  `json:"system_prompt,omitempty"`
-	AllowedTools     []string                `json:"allowed_tools,omitempty"`
-	SourceScope      *agentcoord.SourceScope `json:"source_scope,omitempty"`
-	ToolsConstrained bool                    `json:"tools_constrained,omitempty"`
-	StepCap          int                     `json:"step_cap,omitempty"`
-	TimeoutSeconds   int                     `json:"timeout_seconds,omitempty"`
-	Budget           agentcoord.Budget       `json:"budget,omitempty"`
-	ApprovalPosture  string                  `json:"approval_posture,omitempty"`
-	OutputSchema     string                  `json:"output_schema,omitempty"`
-	GraftAgentID     string                  `json:"graft_agent_id,omitempty"`
-	GraftResources   []string                `json:"graft_resources,omitempty"`
+	SchemaVersion       string                  `json:"schema_version"`
+	RunID               string                  `json:"run_id,omitempty"`
+	ParentRunID         string                  `json:"parent_run_id,omitempty"`
+	ParentSessionID     string                  `json:"parent_session_id,omitempty"`
+	TaskID              string                  `json:"task_id,omitempty"`
+	Model               string                  `json:"model,omitempty"`
+	Tier                string                  `json:"tier,omitempty"`
+	Effort              string                  `json:"effort,omitempty"`
+	SystemPrompt        string                  `json:"system_prompt,omitempty"`
+	AllowedTools        []string                `json:"allowed_tools,omitempty"`
+	SourceScope         *agentcoord.SourceScope `json:"source_scope,omitempty"`
+	ToolsConstrained    bool                    `json:"tools_constrained,omitempty"`
+	StepCap             int                     `json:"step_cap,omitempty"`
+	TimeoutSeconds      int                     `json:"timeout_seconds,omitempty"`
+	Budget              agentcoord.Budget       `json:"budget,omitempty"`
+	ApprovalPosture     string                  `json:"approval_posture,omitempty"`
+	OutputSchema        string                  `json:"output_schema,omitempty"`
+	VerificationCommand string                  `json:"verification_command,omitempty"`
+	GraftAgentID        string                  `json:"graft_agent_id,omitempty"`
+	GraftResources      []string                `json:"graft_resources,omitempty"`
 }
 
 // ChildContractFromRequest selects the resolved fields that must survive the
@@ -66,23 +67,24 @@ func ChildContractFromRequest(request Request) ChildContract {
 		version = childContractSourceScopeVersion
 	}
 	return ChildContract{
-		SchemaVersion:    version,
-		RunID:            strings.TrimSpace(request.ID),
-		ParentRunID:      strings.TrimSpace(request.ParentRunID),
-		ParentSessionID:  strings.TrimSpace(request.ParentSessionID),
-		TaskID:           strings.TrimSpace(request.TaskID),
-		Model:            strings.TrimSpace(request.Model),
-		Tier:             strings.TrimSpace(string(request.Tier)),
-		Effort:           strings.TrimSpace(request.Effort),
-		SystemPrompt:     strings.TrimSpace(request.SystemPrompt),
-		AllowedTools:     copyStrings(request.AllowedTools),
-		SourceScope:      agentcoord.CloneSourceScope(request.SourceScope),
-		ToolsConstrained: request.AllowedTools != nil,
-		StepCap:          request.StepCap,
-		TimeoutSeconds:   request.TimeoutSeconds,
-		Budget:           request.Budget,
-		ApprovalPosture:  strings.TrimSpace(request.ApprovalPosture),
-		OutputSchema:     strings.TrimSpace(request.OutputSchema),
+		SchemaVersion:       version,
+		RunID:               strings.TrimSpace(request.ID),
+		ParentRunID:         strings.TrimSpace(request.ParentRunID),
+		ParentSessionID:     strings.TrimSpace(request.ParentSessionID),
+		TaskID:              strings.TrimSpace(request.TaskID),
+		Model:               strings.TrimSpace(request.Model),
+		Tier:                strings.TrimSpace(string(request.Tier)),
+		Effort:              strings.TrimSpace(request.Effort),
+		SystemPrompt:        strings.TrimSpace(request.SystemPrompt),
+		AllowedTools:        copyStrings(request.AllowedTools),
+		SourceScope:         agentcoord.CloneSourceScope(request.SourceScope),
+		ToolsConstrained:    request.AllowedTools != nil,
+		StepCap:             request.StepCap,
+		TimeoutSeconds:      request.TimeoutSeconds,
+		Budget:              request.Budget,
+		ApprovalPosture:     strings.TrimSpace(request.ApprovalPosture),
+		OutputSchema:        strings.TrimSpace(request.OutputSchema),
+		VerificationCommand: strings.TrimSpace(request.VerificationCommand),
 	}
 }
 
@@ -201,9 +203,9 @@ func validateChildContract(contract ChildContract) error {
 		}
 		for _, t := range contract.AllowedTools {
 			switch strings.TrimSpace(t) {
-			case "graft_coord", "read_file", "run_verification", "edit_file":
+			case "graft_coord", "read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "run_verification", "edit_file":
 			default:
-				return fmt.Errorf("subagent child contract v3 allows only graft_coord, read_file, edit_file, and run_verification tools, got %q", t)
+				return fmt.Errorf("subagent child contract v3 allows only graft_coord, read_file, search_text, find_files, list_directory, code_outline, find_symbol, edit_file, and run_verification tools, got %q", t)
 			}
 		}
 	case ChildContractAutoVersion:
@@ -236,6 +238,9 @@ func validateChildContract(contract ChildContract) error {
 	}
 	if len(strings.TrimSpace(contract.OutputSchema)) > 256 {
 		return fmt.Errorf("subagent child contract output_schema exceeds 256 bytes")
+	}
+	if len(strings.TrimSpace(contract.VerificationCommand)) > 1024 {
+		return fmt.Errorf("subagent child contract verification_command exceeds 1024 bytes")
 	}
 	return nil
 }

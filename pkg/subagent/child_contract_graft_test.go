@@ -173,3 +173,32 @@ func TestChildContractFromRequest_ParentSetsGraftFields(t *testing.T) {
 		t.Fatalf("got=%+v err=%v", got, err)
 	}
 }
+
+func TestEncodeChildContract_GraftDiscoveryToolsAndVerificationCommand(t *testing.T) {
+	c := validGraftContract()
+	c.AllowedTools = append(c.AllowedTools, "search_text", "find_files", "list_directory", "code_outline", "find_symbol")
+	c.VerificationCommand = "go test ./pkg/subagent"
+	enc, err := EncodeChildContract(c)
+	if err != nil {
+		t.Fatalf("encode: %v", err)
+	}
+	got, present, err := DecodeChildContract(enc)
+	if err != nil || !present {
+		t.Fatalf("decode present=%v err=%v", present, err)
+	}
+	if got.SchemaVersion != ChildContractGraftVersion {
+		t.Fatalf("version=%q want %q", got.SchemaVersion, ChildContractGraftVersion)
+	}
+	if got.VerificationCommand != "go test ./pkg/subagent" {
+		t.Fatalf("verification_command=%q want %q", got.VerificationCommand, "go test ./pkg/subagent")
+	}
+	for _, want := range []string{"search_text", "find_files", "list_directory", "code_outline", "find_symbol"} {
+		if !strings.Contains(strings.Join(got.AllowedTools, ","), want) {
+			t.Fatalf("allowed_tools=%v missing %q", got.AllowedTools, want)
+		}
+	}
+	c.VerificationCommand = strings.Repeat("x", 1025)
+	if _, err := EncodeChildContract(c); err == nil || !strings.Contains(err.Error(), "verification_command") {
+		t.Fatalf("oversized verification_command err=%v want rejection", err)
+	}
+}

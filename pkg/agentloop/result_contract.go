@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"m31labs.dev/buckley/pkg/model"
 )
 
 // TaskIntent classifies a task by its execution model and expected outcomes.
@@ -227,6 +229,8 @@ func truncateIncompleteNoticeText(value string, limit int) string {
 // it retain the legacy shared-controller behavior.
 type CompletionContract struct {
 	RequirePostChangeVerification bool
+	AllowGraceVerification        bool
+	AutoVerificationCall          *model.ToolCall
 	RequireObservableChange       bool
 	MaxRepairAttempts             int
 	MaxContinuations              int
@@ -269,6 +273,11 @@ type CompletionContract struct {
 	// used as the final response, but it still requires the controller's
 	// progress and output gates.
 	SubmittedResponse func() (string, bool)
+}
+
+func isMissingPostChangeVerification(err error) bool {
+	var contractErr *CompletionContractError
+	return errors.As(err, &contractErr) && contractErr.Reason == CompletionMissingPostChangeVerification
 }
 
 // Normalize returns the contract with safe execution defaults applied.

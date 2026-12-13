@@ -42,7 +42,7 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort":
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -104,6 +104,13 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request effort: effort must be a nonempty string")
 		}
 		params["effort"] = effort
+	}
+	if v, present := envelope["verification_command"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("parse swarm request verification_command: verification_command must be a nonempty string")
+		}
+		params["verification_command"] = strings.TrimSpace(s)
 	}
 	return params, nil
 }
@@ -239,11 +246,11 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("Example: buckley agent swarm --entities pkg/example/example.go")
 			fmt.Println("Reads one JSON swarm request from PATH, or stdin when PATH is - or omitted.")
 			fmt.Println("Edits lock the changed declarations automatically. Other changes lock the file.")
-			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks.")
+			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks. Set top-level verification_command for a shared verification command.")
 			fmt.Println("Inspect running workers and locks with buckley agent coord status --json.")
 			fmt.Println("--tailnet [user@]node:/absolute/checkout may be repeated to run workers on tailnet peers.")
 			fmt.Println("Local and peer checkouts must be trusted, with matching HEAD and no tracked changes.")
-			fmt.Println("By default tailnet workers must use allowed_tools [] or only read_file / run_verification.")
+			fmt.Println("By default tailnet workers must use allowed_tools [] or only read_file / run_verification and read-only discovery tools search_text, find_files, list_directory, code_outline, find_symbol.")
 			fmt.Println("--tailnet cannot be combined with --entities.")
 			fmt.Println("--tailnet-write allows edit_file on declared, tracked resources. Review data.patches before applying.")
 			fmt.Println("--receive-writes=HEAD is an internal receiver flag and cannot be combined with --tailnet, --tailnet-write, or --entities.")

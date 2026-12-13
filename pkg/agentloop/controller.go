@@ -81,7 +81,8 @@ type Controller struct {
 	runAttempts            int
 	// reasoningRelief lowers reasoning effort after a reply spent its output
 	// allowance thinking, so the retry has room left for an answer.
-	reasoningRelief bool
+	reasoningRelief        bool
+	graceVerificationRound bool
 }
 
 // controllerTotals is the turn-lifetime accounting owned by one Controller.
@@ -104,6 +105,8 @@ type controllerTotals struct {
 	// noCheckConfirmations counts the times the model was asked whether its
 	// work is finished because the workspace has no check at all.
 	noCheckConfirmations int
+	graceModelRequests   int
+	autoVerificationRan  bool
 }
 
 // RequestBuilder returns the base chat request for one round. Its Messages
@@ -804,6 +807,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			result.Content = fmt.Sprintf("Buckley stopped after the %d-step persona limit.", c.cfg.StepCap)
 			result.Termination = Termination{Kind: "step_cap", Reason: result.Content}
 			c.recordDecision(ctx, "step_cap", result.Content)
+			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
+				return result, err
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 		if govDecision.Stop {
@@ -812,21 +818,34 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			result.Content = GuardStopMessage(govDecision.Reason)
 			result.Termination = Termination{Kind: govDecision.Kind, Reason: govDecision.Reason}
 			c.recordDecision(ctx, govDecision.Kind, govDecision.Reason)
+			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
+				return result, err
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
-		if c.cfg.FinalizeOnStop && c.cfg.MaxModelRequests > 0 && c.cfg.Governor.ToolCalls() > 0 && result.ModelRequests+1 >= c.cfg.MaxModelRequests {
-			reason := fmt.Sprintf("one of the %d explicit model requests remains and is reserved for final synthesis", c.cfg.MaxModelRequests)
-			result.FinishReason = FinishReasonLoopGuard
-			result.GuardDecision = Decision{Stop: true, Kind: "model_request_limit", Reason: reason}
-			result.Termination = Termination{Kind: "model_request_limit", Reason: reason}
-			c.recordDecision(ctx, "model_request_limit", reason)
-			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
+		if c.cfg.FinalizeOnStop && c.effectiveMaxModelRequests() > 0 && c.cfg.Governor.ToolCalls() > 0 && result.ModelRequests+1 >= c.effectiveMaxModelRequests() {
+			if contractEnabled && contract.AllowGraceVerification && contract.AutoVerificationCall == nil && c.totals.graceModelRequests == 0 && isMissingPostChangeVerification(contract.evaluate(progress.Snapshot())) && c.canRunGraceVerification(ctx, result, result.Rounds) {
+				c.totals.graceModelRequests = 1
+				c.graceVerificationRound = true
+			} else {
+				if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
+					return result, err
+				}
+				maxRequests := c.effectiveMaxModelRequests()
+				reason := fmt.Sprintf("one of the %d explicit model requests remains and is reserved for final synthesis", maxRequests)
+				result.FinishReason = FinishReasonLoopGuard
+				result.GuardDecision = Decision{Stop: true, Kind: "model_request_limit", Reason: reason}
+				result.Termination = Termination{Kind: "model_request_limit", Reason: reason}
+				c.recordDecision(ctx, "model_request_limit", reason)
+				return c.finalizeStoppedTurn(ctx, result, result.Rounds)
+			}
 		}
-		if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
+		if c.effectiveMaxModelRequests() > 0 && result.ModelRequests >= c.effectiveMaxModelRequests() {
 			return c.stopModelRequestLimit(ctx, result)
 		}
 
 		roundResult, contextWindow, roundErr := c.executeModelRound(ctx, result, result.Rounds)
+		c.graceVerificationRound = false
 		var accountingErr error
 		if roundResult != nil && roundResult.response != nil {
 			accountingErr = c.addUsageCost(result, roundResult.response.Usage, roundResult.chargedCostUSD, roundResult.costRecorded, roundResult.pricingError)
@@ -1140,6 +1159,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			result.Content = GuardStopMessage(reason)
 			result.Termination = Termination{Kind: "tool_call_limit", Reason: reason}
 			c.recordDecision(ctx, "tool_call_limit", reason)
+			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
+				return result, err
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 		if c.cfg.History != nil {
@@ -1212,6 +1234,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			result.Content = GuardStopMessage(stopDecision.Reason)
 			result.Termination = Termination{Kind: stopDecision.Kind, Reason: stopDecision.Reason}
 			c.recordDecision(ctx, stopDecision.Kind, stopDecision.Reason)
+			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds+1, &progress); err != nil {
+				return result, err
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 
@@ -1392,8 +1417,8 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 		c.cfg.OnStop(result.Termination)
 	}
 	c.recordDecision(ctx, "finalization_started", result.Termination.Reason)
-	if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
-		return c.failFinalization(ctx, result, fmt.Errorf("explicit %d-request child limit left no request for final synthesis", c.cfg.MaxModelRequests))
+	if c.effectiveMaxModelRequests() > 0 && result.ModelRequests >= c.effectiveMaxModelRequests() {
+		return c.failFinalization(ctx, result, fmt.Errorf("explicit %d-request child limit left no request for final synthesis", c.effectiveMaxModelRequests()))
 	}
 	if c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD {
 		result.Termination.finalizationBudgetExhausted = true
@@ -1408,7 +1433,7 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 		if c.cfg.RequestBudget != nil && c.cfg.RequestBudget.Remaining() <= 0 && attempt > 1 {
 			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (shared request budget exhausted before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
 		}
-		if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
+		if c.effectiveMaxModelRequests() > 0 && result.ModelRequests >= c.effectiveMaxModelRequests() {
 			return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w (request limit reached before a retry)", finalizationRetryCause(correctionCause, lastFailureCause)))
 		}
 		if c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD {
@@ -1881,6 +1906,75 @@ func requestToolNames(req model.ChatRequest) map[string]struct{} {
 	return names
 }
 
+func (c *Controller) effectiveMaxModelRequests() int {
+	if c == nil || c.cfg.MaxModelRequests <= 0 {
+		return 0
+	}
+	return c.cfg.MaxModelRequests + c.totals.graceModelRequests
+}
+
+func isVerificationToolSchemaName(name string) bool {
+	return name == "run_verification" || name == "run_tests"
+}
+
+func filterVerificationTools(tools []map[string]any) []map[string]any {
+	filtered := make([]map[string]any, 0, len(tools))
+	for _, schema := range tools {
+		function, _ := schema["function"].(map[string]any)
+		if name, _ := function["name"].(string); isVerificationToolSchemaName(name) {
+			filtered = append(filtered, schema)
+		}
+	}
+	return filtered
+}
+
+func (c *Controller) canRunGraceVerification(ctx context.Context, result *Result, round int) bool {
+	if c == nil || result == nil || c.cfg.BuildRequest == nil {
+		return false
+	}
+	if c.cfg.Governor != nil && c.cfg.Governor.RemainingToolCalls() <= 0 {
+		return false
+	}
+	if c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD {
+		return false
+	}
+	if c.cfg.RequestBudget != nil && c.cfg.RequestBudget.Remaining() < 2 {
+		return false
+	}
+	req, err := c.cfg.BuildRequest(ctx, round)
+	return err == nil && len(filterVerificationTools(req.Tools)) > 0
+}
+
+func (c *Controller) maybeRunAutoVerification(ctx context.Context, result *Result, stepRound int, progress *progressTracker) error {
+	if c == nil || result == nil || progress == nil {
+		return nil
+	}
+	contract, ok := c.completionContract()
+	if !ok || !contract.RequirePostChangeVerification || contract.AutoVerificationCall == nil || c.totals.autoVerificationRan || ctx.Err() != nil || (c.cfg.MaxCostUSD > 0 && result.CostUSD >= c.cfg.MaxCostUSD) || !isMissingPostChangeVerification(contract.evaluate(progress.Snapshot())) {
+		return nil
+	}
+	c.totals.autoVerificationRan = true
+	call := *contract.AutoVerificationCall
+	if call.ID == "" {
+		call.ID = fmt.Sprintf("auto-verify-%d", stepRound)
+	}
+	if call.Type == "" {
+		call.Type = "function"
+	}
+	if c.cfg.History != nil {
+		c.cfg.History.Append(model.Message{Role: "assistant", ToolCalls: []model.ToolCall{call}})
+	}
+	toolRound, _, toolErr := c.executeToolBatch(ctx, []model.ToolCall{call}, stepRound, false, progress)
+	if toolRound != nil {
+		result.ToolCalls += toolRound.knownOutcomeCount()
+	}
+	result.Progress = progress.Snapshot()
+	if toolErr != nil {
+		return c.markToolRoundInterrupted(result, toolErr)
+	}
+	return nil
+}
+
 func roundResultAllowsToolDispatch(roundResult *modelRoundResult, calls []model.ToolCall) bool {
 	if roundResult == nil || !roundResult.responseToolOfferKnown || !roundResult.responseToolsOffered {
 		return false
@@ -1943,8 +2037,9 @@ const reasoningTraceNotice = "The model stopped before giving a final answer. It
 
 func (c *Controller) stopModelRequestLimit(ctx context.Context, result *Result) (*Result, error) {
 	reason := "shared model request budget exhausted"
-	if c.cfg.MaxModelRequests > 0 && result.ModelRequests >= c.cfg.MaxModelRequests {
-		reason = fmt.Sprintf("model requests reached the explicit %d-request child limit", c.cfg.MaxModelRequests)
+	maxRequests := c.effectiveMaxModelRequests()
+	if maxRequests > 0 && result.ModelRequests >= maxRequests {
+		reason = fmt.Sprintf("model requests reached the explicit %d-request child limit", maxRequests)
 	}
 	result.FinishReason = FinishReasonLoopGuard
 	result.GuardDecision = Decision{Stop: true, Kind: "model_request_limit", Reason: reason}
@@ -1954,7 +2049,7 @@ func (c *Controller) stopModelRequestLimit(ctx context.Context, result *Result) 
 }
 
 func (c *Controller) hasModelRequestCapacity(result *Result) bool {
-	if c.cfg.MaxModelRequests > 0 && result != nil && result.ModelRequests >= c.cfg.MaxModelRequests {
+	if c.effectiveMaxModelRequests() > 0 && result != nil && result.ModelRequests >= c.effectiveMaxModelRequests() {
 		return false
 	}
 	if c.cfg.RequestBudget != nil && c.cfg.RequestBudget.Remaining() <= 0 {
@@ -2894,6 +2989,10 @@ func (c *Controller) projectedModelRequest(ctx context.Context, round int) (mode
 	providerID := ""
 	if useContinuation && c.cfg.ProviderID != nil {
 		providerID = c.cfg.ProviderID(req.Model)
+	}
+	if c.graceVerificationRound {
+		req.Tools = filterVerificationTools(req.Tools)
+		req.Messages = append(req.Messages, model.Message{Role: "user", Content: "Final verification window before synthesis: only verification tools remain available. Run verification on your latest workspace changes now."})
 	}
 	req = ProjectForContinuation(req, contextWindow, c.cfg.Continuation, providerID, useContinuation)
 	return req, contextWindow, useContinuation, nil

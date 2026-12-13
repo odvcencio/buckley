@@ -646,6 +646,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 				Type:        "boolean",
 				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
+			"verification_command": {Type: "string", Description: "Optional accepted verification command automatically executed before final synthesis when edits remain unverified."},
 			"workers": {
 				Type:        "array",
 				Description: "Supply 1 to 64 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 64 workers per minute at root and 10 when nested.",
@@ -655,15 +656,16 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 					AdditionalProperties: false,
 					Required:             []string{"initial_task"},
 					Properties: map[string]PropertySchema{
-						"initial_task":       {Type: "string"},
-						"model":              {Type: "string"},
-						"effort":             {Type: "string"},
-						"allowed_tools":      {Type: "array", Items: &PropertySchema{Type: "string"}},
-						"max_model_requests": {Type: "integer"},
-						"max_tool_calls":     {Type: "integer"},
-						"max_cost_usd":       {Type: "number"},
-						"timeout_seconds":    {Type: "integer"},
-						"resources":          {Type: "array", Description: "Workspace-relative paths to claim, or graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0. Claimed resources are automatically locked by the parent for regular workers (including workers with no tools); graft_coord remains available for explicit manual coordination (with read_file/edit_file), and a graft repository must exist in the workspace. Explicitly allow run_verification for verification after edits.", Items: &PropertySchema{Type: "string"}},
+						"initial_task":         {Type: "string"},
+						"model":                {Type: "string"},
+						"effort":               {Type: "string"},
+						"allowed_tools":        {Type: "array", Items: &PropertySchema{Type: "string"}},
+						"max_model_requests":   {Type: "integer"},
+						"max_tool_calls":       {Type: "integer"},
+						"max_cost_usd":         {Type: "number"},
+						"timeout_seconds":      {Type: "integer"},
+						"verification_command": {Type: "string", Description: "Optional accepted verification command automatically executed before final synthesis when edits remain unverified."},
+						"resources":            {Type: "array", Description: "Workspace-relative paths to claim, or graft entity keys such as pkg/example/example.go::decl:function_declaration::ExampleFunc:0. Claimed resources are automatically locked by the parent for regular workers (including workers with no tools); graft_coord remains available for explicit manual coordination (with read_file/edit_file), and a graft repository must exist in the workspace. Explicitly allow run_verification for verification after edits.", Items: &PropertySchema{Type: "string"}},
 					},
 				},
 			},
@@ -996,11 +998,12 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 			MaxElapsedSecond: parseInt(params["max_elapsed_seconds"], 0),
 			MaxCostUSD:       maxCostUSD,
 		},
-		WorkspaceClaims: delegateStringSliceParam(params, "resources"),
-		OutputSchema:    delegateStringParam(params, "output_schema"),
-		ApprovalPosture: delegateStringParam(params, "approval_posture"),
-		DelegationDepth: guard.GetCurrentDepth(),
-		Metadata:        metadata,
+		WorkspaceClaims:     delegateStringSliceParam(params, "resources"),
+		OutputSchema:        delegateStringParam(params, "output_schema"),
+		ApprovalPosture:     delegateStringParam(params, "approval_posture"),
+		VerificationCommand: delegateStringParam(params, "verification_command"),
+		DelegationDepth:     guard.GetCurrentDepth(),
+		Metadata:            metadata,
 	})
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
@@ -1174,7 +1177,7 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	}
 	if slices.Contains(request.AllowedTools, "graft_coord") {
 		for _, tool := range request.AllowedTools {
-			if tool != "graft_coord" && tool != "read_file" && tool != "edit_file" && tool != "run_verification" {
+			if tool != "graft_coord" && tool != "read_file" && tool != "search_text" && tool != "find_files" && tool != "list_directory" && tool != "code_outline" && tool != "find_symbol" && tool != "edit_file" && tool != "run_verification" {
 				return subagent.CapturedOutput{}, fmt.Errorf("graft_coord subagent allows only graft_coord, read_file, edit_file, and run_verification tools, got %q", tool)
 			}
 		}

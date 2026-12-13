@@ -638,31 +638,32 @@ func (c *Coordinator) setTaskSpec(spec agentcoord.AgentTaskSpec) {
 
 func spawnOptionsFromTask(spec agentcoord.AgentTaskSpec) SpawnOptions {
 	return SpawnOptions{
-		ID:              spec.RunID,
-		SessionID:       firstNonEmpty(spec.SessionID, spec.ParentSessionID),
-		ParentSessionID: spec.ParentSessionID,
-		ParentRunID:     spec.ParentRunID,
-		TaskID:          spec.ID,
-		TurnID:          spec.TurnID,
-		AttemptID:       spec.AttemptID,
-		LeaseGeneration: spec.LeaseGeneration,
-		Agent:           spec.Agent,
-		Spec:            spec.Spec,
-		Task:            spec.Task,
-		TimeoutSeconds:  spec.TimeoutSeconds,
-		Budget:          spec.Budget,
-		Persona:         spec.Persona,
-		Model:           spec.Model,
-		Tier:            persona.Tier(spec.Tier),
-		SystemPrompt:    spec.SystemPrompt,
-		AllowedTools:    copyStrings(spec.AllowedTools),
-		SourceScope:     agentcoord.CloneSourceScope(spec.SourceScope),
-		StepCap:         spec.StepCap,
-		Effort:          spec.Effort,
-		WorkspaceClaims: copyStrings(spec.WorkspaceClaims),
-		Isolation:       spec.Isolation,
-		OutputSchema:    spec.OutputSchema,
-		ApprovalPosture: spec.ApprovalPosture,
+		ID:                  spec.RunID,
+		SessionID:           firstNonEmpty(spec.SessionID, spec.ParentSessionID),
+		ParentSessionID:     spec.ParentSessionID,
+		ParentRunID:         spec.ParentRunID,
+		TaskID:              spec.ID,
+		TurnID:              spec.TurnID,
+		AttemptID:           spec.AttemptID,
+		LeaseGeneration:     spec.LeaseGeneration,
+		Agent:               spec.Agent,
+		Spec:                spec.Spec,
+		Task:                spec.Task,
+		TimeoutSeconds:      spec.TimeoutSeconds,
+		Budget:              spec.Budget,
+		Persona:             spec.Persona,
+		Model:               spec.Model,
+		Tier:                persona.Tier(spec.Tier),
+		SystemPrompt:        spec.SystemPrompt,
+		AllowedTools:        copyStrings(spec.AllowedTools),
+		SourceScope:         agentcoord.CloneSourceScope(spec.SourceScope),
+		StepCap:             spec.StepCap,
+		Effort:              spec.Effort,
+		WorkspaceClaims:     copyStrings(spec.WorkspaceClaims),
+		Isolation:           spec.Isolation,
+		OutputSchema:        spec.OutputSchema,
+		VerificationCommand: spec.VerificationCommand,
+		ApprovalPosture:     spec.ApprovalPosture,
 	}
 }
 
@@ -684,6 +685,7 @@ func normalizeTaskSpec(spec agentcoord.AgentTaskSpec) (agentcoord.AgentTaskSpec,
 	spec.SystemPrompt = strings.TrimSpace(spec.SystemPrompt)
 	spec.Isolation = strings.TrimSpace(spec.Isolation)
 	spec.OutputSchema = strings.TrimSpace(spec.OutputSchema)
+	spec.VerificationCommand = strings.TrimSpace(spec.VerificationCommand)
 	spec.ApprovalPosture = strings.TrimSpace(spec.ApprovalPosture)
 	if spec.SessionID == "" {
 		spec.SessionID = spec.ParentSessionID
@@ -706,7 +708,7 @@ func normalizeTaskSpec(spec agentcoord.AgentTaskSpec) (agentcoord.AgentTaskSpec,
 		}
 	}
 	for field, value := range map[string]string{
-		"spec": spec.Spec, "task": spec.Task, "system_prompt": spec.SystemPrompt, "output_schema": spec.OutputSchema,
+		"spec": spec.Spec, "task": spec.Task, "system_prompt": spec.SystemPrompt, "output_schema": spec.OutputSchema, "verification_command": spec.VerificationCommand,
 	} {
 		if len(value) > maxTaskTextBytes {
 			return agentcoord.AgentTaskSpec{}, fmt.Errorf("subagent %s exceeds %d bytes", field, maxTaskTextBytes)
@@ -2415,30 +2417,31 @@ func (c *Coordinator) agentRunFromLedger(durable runledger.AgentRun, spec agentc
 
 func taskSpecFromSnapshot(snapshot Snapshot) agentcoord.AgentTaskSpec {
 	return agentcoord.AgentTaskSpec{
-		ID:              snapshot.TaskID,
-		SessionID:       snapshot.SessionID,
-		RunID:           snapshot.ID,
-		ParentRunID:     snapshot.ParentRunID,
-		ParentSessionID: snapshot.ParentSessionID,
-		TurnID:          snapshot.TurnID,
-		AttemptID:       snapshot.AttemptID,
-		LeaseGeneration: snapshot.LeaseGeneration,
-		Agent:           snapshot.Agent,
-		Spec:            snapshot.Spec,
-		Task:            snapshot.Task,
-		Persona:         snapshot.Persona,
-		Model:           snapshot.Model,
-		Tier:            string(snapshot.Tier),
-		Effort:          snapshot.Effort,
-		AllowedTools:    copyStrings(snapshot.AllowedTools),
-		SourceScope:     agentcoord.CloneSourceScope(snapshot.SourceScope),
-		StepCap:         snapshot.StepCap,
-		TimeoutSeconds:  snapshot.TimeoutSeconds,
-		Budget:          snapshot.Budget,
-		WorkspaceClaims: copyStrings(snapshot.WorkspaceClaims),
-		Isolation:       snapshot.Isolation,
-		OutputSchema:    snapshot.OutputSchema,
-		ApprovalPosture: snapshot.ApprovalPosture,
+		ID:                  snapshot.TaskID,
+		SessionID:           snapshot.SessionID,
+		RunID:               snapshot.ID,
+		ParentRunID:         snapshot.ParentRunID,
+		ParentSessionID:     snapshot.ParentSessionID,
+		TurnID:              snapshot.TurnID,
+		AttemptID:           snapshot.AttemptID,
+		LeaseGeneration:     snapshot.LeaseGeneration,
+		Agent:               snapshot.Agent,
+		Spec:                snapshot.Spec,
+		Task:                snapshot.Task,
+		Persona:             snapshot.Persona,
+		Model:               snapshot.Model,
+		Tier:                string(snapshot.Tier),
+		Effort:              snapshot.Effort,
+		AllowedTools:        copyStrings(snapshot.AllowedTools),
+		SourceScope:         agentcoord.CloneSourceScope(snapshot.SourceScope),
+		StepCap:             snapshot.StepCap,
+		TimeoutSeconds:      snapshot.TimeoutSeconds,
+		Budget:              snapshot.Budget,
+		WorkspaceClaims:     copyStrings(snapshot.WorkspaceClaims),
+		Isolation:           snapshot.Isolation,
+		OutputSchema:        snapshot.OutputSchema,
+		VerificationCommand: snapshot.VerificationCommand,
+		ApprovalPosture:     snapshot.ApprovalPosture,
 	}
 }
 

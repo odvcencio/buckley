@@ -73,6 +73,21 @@ func TestConfigureGraftWorker_InvalidToolsFail(t *testing.T) {
 	}
 }
 
+func TestConfigureGraftWorker_AllowsReadOnlyDiscoveryTools(t *testing.T) {
+	root, _, limits := graftWorkerFixture(t)
+	registry := tool.NewRegistry()
+	defer registry.Close()
+	if err := configureGraftWorker(registry, root, limits, []string{"graft_coord", "read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}); err != nil {
+		t.Fatalf("configure graft worker: %v", err)
+	}
+	root, _, limits = graftWorkerFixture(t)
+	registry = tool.NewRegistry()
+	defer registry.Close()
+	if err := configureGraftWorker(registry, root, limits, []string{"graft_coord", "bash"}); err == nil {
+		t.Fatalf("expected bash to fail")
+	}
+}
+
 func TestConfigureGraftWorker_MissingGraftCoordFails(t *testing.T) {
 	root, _, limits := graftWorkerFixture(t)
 	registry := tool.NewRegistry()

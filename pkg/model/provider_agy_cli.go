@@ -1030,12 +1030,17 @@ func runAgyCLICommand(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResu
 	}, err
 }
 
+const (
+	agyMaxReadOnlyRgArgs    = 12
+	agyMaxReadOnlyGitTokens = 14
+)
+
 // agyReadOnlyAllowRules lists the permissions.allow rules that let a headless
-// read-only agy run read files. Headless agy gives the model no list-directory
-// or search tool (agy 1.5.25 exposes only read_file, write_file, edit_file and
-// run_command), so a read-only run can read known paths but cannot list or
-// search: those need run_command, which stays denied along with write_file and
-// edit_file. Prompts for read-only consults should name the files to read.
+// read-only agy run read and search files. Headless agy has no separate
+// list-directory or search tool, so read-only runs combine workspace/root
+// read_file grants with narrow ls, rg, grep, git grep, and git ls-files
+// command rules guarded by agyReadOnlyDenyRules (keeping writes, edits,
+// git hooks/aliases/config overrides, rg --pre, and redirects denied).
 // Reads are limited to workDir and the extra read roots.
 func agyReadOnlyAllowRules(workDir string, readRoots []string) []string {
 	var rules []string
@@ -1056,17 +1061,63 @@ func agyReadOnlyAllowRules(workDir string, readRoots []string) []string {
 	for _, root := range readRoots {
 		add(root)
 	}
+	if len(rules) == 0 {
+		return rules
+	}
+	rules = append(rules,
+		"command(ls)",
+		"command(rg)",
+		"command(grep)",
+		"command(git grep)",
+		"command(git --no-pager grep)",
+		"command(git ls-files)",
+		"command(git --no-pager ls-files)",
+	)
+	return rules
+}
+
+// agyReadOnlyDenyRules lists the permissions.deny rules that guard the
+// read-only command allows. It does not include write_file(*) because
+// --mode plan writes its plan artifact outside the workspace.
+func agyReadOnlyDenyRules() []string {
+	const (
+		rgBadFlag  = "(--pre|--pre=.*|--pre-glob|--pre-glob=.*|--search-zip|-[A-Za-z0-9]*z[A-Za-z0-9]*)"
+		gitBadFlag = "(--open-files-in-pager|--open-files-in-pager=.*|--textconv|--ext-diff|--output|--output=.*|-[A-Za-z0-9]*O.*)"
+	)
+	rules := []string{
+		"command(env)",
+		"command(command)",
+		"command(timeout)",
+		"command(nohup)",
+		"command(nice)",
+		"command(xargs)",
+		"command(regex:.*[><`$].*)",
+		"command(regex:.*--(pre|pre-glob|search-zip|open-files-in-pager|textconv|ext-diff|exec-path|config-env|git-dir|work-tree|output)([=\\s].*|$))",
+		"command(regex:git (-|-[^-].*|--|--([^n].*|n|n[^o].*|no|no[^-].*|no-|no-[^p].*|no-p|no-p[^a].*|no-pa|no-pa[^g].*|no-pag|no-pag[^e].*|no-page|no-page[^r].*|no-pager.+)))",
+	}
+	for k := 0; k < agyMaxReadOnlyRgArgs; k++ {
+		rules = append(rules, "command(regex:rg"+strings.Repeat(" .*", k)+" "+rgBadFlag+")")
+	}
+	rules = append(rules, "command(regex:rg"+strings.Repeat(" .*", agyMaxReadOnlyRgArgs+1)+")")
+	for k := 1; k <= agyMaxReadOnlyGitTokens-1; k++ {
+		rules = append(rules, "command(regex:git"+strings.Repeat(" .*", k)+" "+gitBadFlag+")")
+	}
+	rules = append(rules, "command(regex:git"+strings.Repeat(" .*", agyMaxReadOnlyGitTokens+1)+")")
 	return rules
 }
 
 // agyReadOnlySettings returns the inline --settings JSON for a read-only run.
 // agy applies it to this session only and never saves it.
 func agyReadOnlySettings(workDir string, readRoots []string) string {
-	rules := agyReadOnlyAllowRules(workDir, readRoots)
-	if rules == nil {
-		rules = []string{}
+	allow := agyReadOnlyAllowRules(workDir, readRoots)
+	if allow == nil {
+		allow = []string{}
 	}
-	data, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": rules}})
+	deny := agyReadOnlyDenyRules()
+	if deny == nil {
+		deny = []string{}
+	}
+	data, _ := json.Marshal(map[string]any{"permissions": map[string]any{"allow": allow, "deny": deny}})
 	return string(data)
 }
 

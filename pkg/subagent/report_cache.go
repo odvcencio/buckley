@@ -30,11 +30,11 @@ func (c *Coordinator) completedRunBytesLocked(snapshot Snapshot) int64 {
 		snapshot.TaskID, snapshot.TurnID, snapshot.AttemptID, snapshot.Agent, snapshot.Spec,
 		snapshot.Task, string(snapshot.State), snapshot.Output, snapshot.Error,
 		snapshot.Persona, snapshot.Model, string(snapshot.Tier), snapshot.Effort,
-		snapshot.Isolation, snapshot.OutputSchema, snapshot.ApprovalPosture,
+		snapshot.Isolation, snapshot.OutputSchema, snapshot.VerificationCommand, snapshot.ApprovalPosture,
 		spec.ID, spec.SessionID, spec.RunID, spec.ParentRunID, spec.ParentSessionID,
 		spec.TurnID, spec.AttemptID, spec.Agent, spec.Spec, spec.Task, spec.Persona,
 		spec.Model, spec.Tier, spec.Effort, spec.SystemPrompt, spec.Isolation,
-		spec.OutputSchema, spec.ApprovalPosture, c.durabilityError[snapshot.ID],
+		spec.OutputSchema, spec.VerificationCommand, spec.ApprovalPosture, c.durabilityError[snapshot.ID],
 	)
 	for _, values := range [][]string{snapshot.AllowedTools, snapshot.WorkspaceClaims,
 		spec.Dependencies, spec.AllowedTools, spec.WorkspaceClaims, c.evidenceByRun[snapshot.ID]} {

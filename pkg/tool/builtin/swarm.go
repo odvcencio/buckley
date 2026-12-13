@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,23 +19,24 @@ import (
 
 const (
 	defaultSwarmTimeoutSeconds = 120
-	maxSwarmTimeoutSeconds     = 600
+	maxSwarmTimeoutSeconds     = 3600
 	maxSwarmWorkers            = 64
 	defaultSwarmConcurrency    = 4
 	maxSwarmConcurrency        = 8
 )
 
 type swarmWorker struct {
-	index            int
-	task             string
-	model            string
-	effort           string
-	allowedTools     []string
-	maxModelRequests int
-	maxToolCalls     int
-	maxCostUSD       float64
-	timeoutSeconds   int
-	resources        []string
+	index               int
+	task                string
+	model               string
+	effort              string
+	allowedTools        []string
+	maxModelRequests    int
+	maxToolCalls        int
+	maxCostUSD          float64
+	timeoutSeconds      int
+	verificationCommand string
+	resources           []string
 }
 
 type swarmRecord struct {
@@ -87,7 +90,7 @@ var swarmWorkerFields = map[string]bool{
 	"initial_task": true, "model": true, "effort": true,
 	"allowed_tools": true, "max_model_requests": true,
 	"max_tool_calls": true, "max_cost_usd": true,
-	"timeout_seconds": true, "resources": true,
+	"timeout_seconds": true, "resources": true, "verification_command": true,
 }
 
 func swarmIntParam(value any, name string) (int, bool, error) {
@@ -137,8 +140,9 @@ func swarmStringSlice(value any, name string) ([]string, error) {
 }
 
 type swarmDefaults struct {
-	model  string
-	effort string
+	model               string
+	effort              string
+	verificationCommand string
 }
 
 func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
@@ -156,7 +160,12 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		sort.Strings(unknown)
 		return swarmWorker{}, fmt.Errorf("workers[%d]: unknown field %q", index, unknown[0])
 	}
-	w := swarmWorker{index: index, timeoutSeconds: groupTimeout}
+	w := swarmWorker{index: index}
+	if groupTimeout > 0 {
+		w.timeoutSeconds = groupTimeout
+	} else {
+		w.timeoutSeconds = defaultSwarmTimeoutSeconds
+	}
 	task, _ := m["initial_task"].(string)
 	if strings.TrimSpace(task) == "" {
 		return swarmWorker{}, fmt.Errorf("workers[%d].initial_task must be a non-empty string", index)
@@ -232,14 +241,28 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		if ierr != nil {
 			return swarmWorker{}, fmt.Errorf("workers[%d].timeout_seconds: %s", index, ierr.Error())
 		}
-		if n <= 0 {
-			return swarmWorker{}, fmt.Errorf("workers[%d].timeout_seconds must be positive", index)
+		if n <= 0 || n > maxSwarmTimeoutSeconds {
+			return swarmWorker{}, fmt.Errorf("workers[%d].timeout_seconds must be between 1 and %d", index, maxSwarmTimeoutSeconds)
 		}
 		w.timeoutSeconds = n
-		if w.timeoutSeconds > groupTimeout {
+		if groupTimeout > 0 && w.timeoutSeconds > groupTimeout {
 			w.timeoutSeconds = groupTimeout
 		}
 	}
+	verificationCommand := strings.TrimSpace(defaults.verificationCommand)
+	if v, present := m["verification_command"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].verification_command must be a non-empty string", index)
+		}
+		verificationCommand = strings.TrimSpace(s)
+	}
+	if verificationCommand != "" {
+		if reason := VerificationCommandRejection(verificationCommand); reason != "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].verification_command: %s", index, reason)
+		}
+	}
+	w.verificationCommand = verificationCommand
 	return w, nil
 }
 
@@ -255,9 +278,96 @@ func (w swarmWorker) params() map[string]any {
 		"resources":          w.resources,
 	}
 	if w.allowedTools != nil {
-		p["allowed_tools"] = w.allowedTools
+		tools := w.allowedTools
+		if w.verificationCommand != "" && !slices.Contains(tools, "run_verification") {
+			tools = append(append([]string(nil), tools...), "run_verification")
+		}
+		p["allowed_tools"] = tools
+	}
+	if w.verificationCommand != "" {
+		p["verification_command"] = w.verificationCommand
 	}
 	return p
+}
+
+func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
+	writable := !economy && (w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch"))
+	if !writable {
+		return nil, false
+	}
+	verifies = w.allowedTools == nil || slices.Contains(w.allowedTools, "run_verification") || w.verificationCommand != ""
+	seen := make(map[string]bool)
+	for _, r := range w.resources {
+		target := r
+		if idx := strings.Index(target, "::decl:"); idx >= 0 {
+			target = target[:idx]
+		}
+		target = strings.ReplaceAll(target, "\\", "/")
+		if !strings.HasSuffix(target, ".go") {
+			continue
+		}
+		pkg := path.Clean(path.Dir(target))
+		if !seen[pkg] {
+			seen[pkg] = true
+			pkgs = append(pkgs, pkg)
+		}
+	}
+	sort.Strings(pkgs)
+	return pkgs, verifies
+}
+
+func deriveSwarmTimeoutSeconds(workers []swarmWorker, concurrency int, economy bool) int {
+	maxWorker := 0
+	sumWorkers := 0
+	type pkgTimeout struct {
+		sum         int
+		count       int
+		anyVerifies bool
+	}
+	pkgTimeouts := make(map[string]*pkgTimeout)
+	for _, w := range workers {
+		if w.timeoutSeconds > maxWorker {
+			maxWorker = w.timeoutSeconds
+		}
+		sumWorkers += w.timeoutSeconds
+		pkgs, verifies := workerGoPackageConflicts(w, economy)
+		for _, pkg := range pkgs {
+			entry, ok := pkgTimeouts[pkg]
+			if !ok {
+				entry = &pkgTimeout{}
+				pkgTimeouts[pkg] = entry
+			}
+			entry.sum += w.timeoutSeconds
+			entry.count++
+			if verifies {
+				entry.anyVerifies = true
+			}
+		}
+	}
+	var derived int
+	if len(workers) <= concurrency {
+		derived = maxWorker
+	} else if concurrency <= 1 {
+		derived = sumWorkers
+	} else {
+		derived = maxWorker + (sumWorkers-maxWorker+concurrency-1)/concurrency
+	}
+	pkgTimeoutSum := 0
+	for _, entry := range pkgTimeouts {
+		if entry.count >= 2 && entry.anyVerifies && entry.sum > pkgTimeoutSum {
+			pkgTimeoutSum = entry.sum
+		}
+	}
+	if pkgTimeoutSum > derived {
+		derived = pkgTimeoutSum
+	}
+	if derived < 1 {
+		derived = 1
+	}
+	if derived > maxSwarmTimeoutSeconds {
+		derived = maxSwarmTimeoutSeconds
+	}
+	return derived
 }
 
 func (r *swarmRecord) applyRun(run agentcoord.Run) {
@@ -479,7 +589,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	groupTimeout := defaultSwarmTimeoutSeconds
+	explicitGroupTimeout := 0
 	if v, present := params["timeout_seconds"]; present {
 		n, _, err := swarmIntValue(v, "timeout_seconds")
 		if err != nil {
@@ -488,7 +598,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		if n <= 0 || n > maxSwarmTimeoutSeconds {
 			return swarmResult(nil, fmt.Sprintf("timeout_seconds must be between 1 and %d", maxSwarmTimeoutSeconds)), nil
 		}
-		groupTimeout = n
+		explicitGroupTimeout = n
 	}
 	concurrency := defaultSwarmConcurrency
 	if v, present := params["max_concurrency"]; present {
@@ -523,6 +633,17 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		defaults.effort = parsed
 	}
+	if v, present := params["verification_command"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "verification_command must be a non-empty string"), nil
+		}
+		trimmed := strings.TrimSpace(s)
+		if reason := VerificationCommandRejection(trimmed); reason != "" {
+			return swarmResult(nil, "verification_command: "+reason), nil
+		}
+		defaults.verificationCommand = trimmed
+	}
 	economy := false
 	if v, present := params["economy"]; present {
 		b, ok := v.(bool)
@@ -537,11 +658,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	workers := make([]swarmWorker, len(rawWorkers))
 	for i, raw := range rawWorkers {
-		w, err := parseSwarmWorker(raw, i, groupTimeout, defaults)
+		w, err := parseSwarmWorker(raw, i, explicitGroupTimeout, defaults)
 		if err != nil {
 			return swarmResult(nil, err.Error()), nil
 		}
 		if economy {
+			if w.verificationCommand != "" {
+				return swarmResult(nil, fmt.Sprintf("workers[%d].verification_command cannot be set when economy is true", i)), nil
+			}
 			if len(w.allowedTools) > 0 {
 				return swarmResult(nil, fmt.Sprintf("workers[%d].allowed_tools must be empty when economy is true", i)), nil
 			}
@@ -565,6 +689,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	concurrency = min(concurrency, len(workers))
+	groupTimeout := explicitGroupTimeout
+	if groupTimeout <= 0 {
+		groupTimeout = deriveSwarmTimeoutSeconds(workers, concurrency, economy)
+	}
 	if err := GetDelegationGuard().CheckAndRecordSwarm(len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
@@ -597,18 +725,61 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		err   error
 	}
 	completions := make(chan swarmCompletion, concurrency)
-	next := 0
+	workerPkgs := make([][]string, len(workers))
+	workerVerifies := make([]bool, len(workers))
+	for i, w := range workers {
+		pkgs, verifies := workerGoPackageConflicts(w, economy)
+		workerPkgs[i] = pkgs
+		workerVerifies[i] = verifies
+	}
+	pending := make([]int, len(workers))
+	for i := range workers {
+		pending[i] = i
+	}
+	type pkgLock struct{ writers, verifiers int }
+	activePkgs := make(map[string]pkgLock)
+	canLaunch := func(idx int) bool {
+		for _, pkg := range workerPkgs[idx] {
+			st := activePkgs[pkg]
+			if st.writers > 0 && (workerVerifies[idx] || st.verifiers > 0) {
+				return false
+			}
+		}
+		return true
+	}
+	acquirePkgs := func(idx int) {
+		for _, pkg := range workerPkgs[idx] {
+			st := activePkgs[pkg]
+			st.writers++
+			if workerVerifies[idx] {
+				st.verifiers++
+			}
+			activePkgs[pkg] = st
+		}
+	}
+	releasePkgs := func(idx int) {
+		for _, pkg := range workerPkgs[idx] {
+			st := activePkgs[pkg]
+			st.writers--
+			if workerVerifies[idx] {
+				st.verifiers--
+			}
+			if st.writers == 0 && st.verifiers == 0 {
+				delete(activePkgs, pkg)
+			} else {
+				activePkgs[pkg] = st
+			}
+		}
+	}
 	running := 0
 	var waitErr error
-	launchOne := func() {
-		i := next
-		next++
+	launchOne := func(i int) bool {
 		w := workers[i]
 		res, err := t.spawnAdmitted(waitCtx, coordinator, w.params(), userInitiated, true)
 		if err != nil {
 			records[i].Error = err.Error()
 			emitRecord(i)
-			return
+			return false
 		}
 		if res != nil {
 			if run, ok := res.Data["run"].(agentcoord.Run); ok && run.ID != "" {
@@ -624,28 +795,39 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				records[i].Error = "spawn failed"
 			}
 			emitRecord(i)
-			return
+			return false
 		}
 		if !launched[i] {
 			records[i].Error = "spawn did not return a run"
 			emitRecord(i)
-			return
+			return false
 		}
 		running++
 		go func(idx int, runID string) {
 			run, werr := coordinator.Wait(waitCtx, runID)
 			completions <- swarmCompletion{index: idx, run: run, err: werr}
 		}(i, records[i].RunID)
+		return true
 	}
-	for running > 0 || (next < len(workers) && waitCtx.Err() == nil) {
-		for running < concurrency && next < len(workers) && waitCtx.Err() == nil {
-			launchOne()
+	for running > 0 || (len(pending) > 0 && waitCtx.Err() == nil) {
+		for pos := 0; pos < len(pending) && running < concurrency && waitCtx.Err() == nil; {
+			idx := pending[pos]
+			if !canLaunch(idx) {
+				pos++
+				continue
+			}
+			pending = append(pending[:pos], pending[pos+1:]...)
+			acquirePkgs(idx)
+			if !launchOne(idx) {
+				releasePkgs(idx)
+			}
 		}
 		if running == 0 {
 			break
 		}
 		c := <-completions
 		running--
+		releasePkgs(c.index)
 		records[c.index].applyRun(c.run)
 		if c.run.State.Terminal() {
 			done[c.index] = true
@@ -667,7 +849,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			cancel()
 		}
 	}
-	for i := next; i < len(workers); i++ {
+	for _, i := range pending {
 		reason := "not started"
 		if waitErr != nil {
 			reason = waitErr.Error()

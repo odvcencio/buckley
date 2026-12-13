@@ -15,7 +15,8 @@ func IsVerificationCall(params map[string]any) bool {
 
 var verificationShellCommandPrefixes = []string{
 	"go build", "go vet", "go test", "golangci-lint run", "staticcheck",
-	"npm test", "npm run test", "npm run build", "npm run lint",
+	"npm test", "npm run test", "npm run build", "npm run lint", "npm run check", "npm run typecheck",
+	"node --test", "tsc", "npx --no-install tsc",
 	"cargo build", "cargo test", "cargo check", "cargo clippy",
 	"pytest", "python -m pytest", "python3 -m pytest",
 	"make test", "make check", "make build", "make vet", "make lint",
@@ -46,7 +47,8 @@ func VerificationCommandHelp() string {
 	return "Accepted commands start with " + strings.Join(verificationShellCommandPrefixes, ", ") +
 		". GOWORK=off, CGO_ENABLED=0 or 1, env, and nice -n N (0 to 19) may come first. " +
 		"GOOS=js or GOOS=wasip1 may be used only for go commands and must be paired with GOARCH=wasm, in either order. " +
-		"Give one command in plain words: no quotes, $, ;, &, |, <, >, backslash, absolute paths, or .. paths."
+		"Give one command in plain words: no double quotes, $, ;, &, |, <, >, backslash, absolute paths, or .. paths. " +
+		"Single-quoted test patterns such as 'A|B' are allowed after the accepted command, for example go test ./pkg -run 'TestA|TestB'."
 }
 
 // isWorkspaceRelativeArg reports whether arg names only paths inside the
@@ -74,6 +76,85 @@ func isVerificationCommandByte(b byte) bool {
 		return true
 	}
 	return strings.IndexByte(" -_./=:,@+%*", b) >= 0
+}
+
+// isVerificationQuotedPatternByte reports whether b may appear inside a
+// single-quoted test pattern. It extends the plain-word allowlist with the
+// punctuation test names use, but still excludes backslash, backtick, double
+// quote, and every shell control operator.
+func isVerificationQuotedPatternByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	}
+	return strings.IndexByte(" -_./=:,@+%*|()[]?^$", b) >= 0
+}
+
+// tokenizeVerificationCommand splits command on ASCII spaces outside
+// single quotes, recording the unquoted token bytes and whether each token
+// contained a quoted section. Bytes outside quotes must satisfy
+// isVerificationCommandByte and bytes inside quotes must satisfy
+// isVerificationQuotedPatternByte; the first offender is reported in
+// errReason. A shell substitution inside quotes is reported just like any
+// other shell syntax, even though its individual bytes are otherwise allowed.
+func tokenizeVerificationCommand(command string) (fields []string, hasQuote []bool, errReason string) {
+	trimmed := strings.Trim(command, " ")
+	var current strings.Builder
+	currentHasQuote := false
+	currentStarted := false
+	finish := func() {
+		if !currentStarted {
+			return
+		}
+		fields = append(fields, current.String())
+		hasQuote = append(hasQuote, currentHasQuote)
+		current.Reset()
+		currentHasQuote = false
+		currentStarted = false
+	}
+	inQuote := false
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if inQuote {
+			if b == '\'' {
+				inQuote = false
+				continue
+			}
+			if b == '$' && i+1 < len(trimmed) && trimmed[i+1] == '(' {
+				finish()
+				return fields, hasQuote, `it contains the character "$", which is shell syntax; use plain words or single-quoted test patterns`
+			}
+			if !isVerificationQuotedPatternByte(b) {
+				finish()
+				return fields, hasQuote, fmt.Sprintf("it contains the character %q, which is shell syntax; use plain words or single-quoted test patterns", string(b))
+			}
+			current.WriteByte(b)
+			currentStarted = true
+			continue
+		}
+		if b == '\'' {
+			inQuote = true
+			currentHasQuote = true
+			currentStarted = true
+			continue
+		}
+		if b == ' ' {
+			finish()
+			continue
+		}
+		if !isVerificationCommandByte(b) {
+			finish()
+			return fields, hasQuote, fmt.Sprintf("it contains the character %q, which is shell syntax; use plain words or single-quoted test patterns", string(b))
+		}
+		current.WriteByte(b)
+		currentStarted = true
+	}
+	if inQuote {
+		finish()
+		return fields, hasQuote, "it has an unclosed single quote; close the quote or use plain words"
+	}
+	finish()
+	return fields, hasQuote, ""
 }
 
 // isVerificationEnvAssignment reports whether field is one of the few
@@ -142,40 +223,56 @@ func IsVerificationCommand(command string) bool {
 // plain sentence that names the first rule the command breaks, so a caller can
 // tell the model what to change instead of only that the call failed.
 func VerificationCommandRejection(command string) string {
-	originalFields := strings.Fields(strings.TrimSpace(command))
-	fields := stripVerificationWrappers(originalFields)
-	if len(fields) == 0 {
+	fields, hasQuote, errReason := tokenizeVerificationCommand(command)
+	preliminary := fields
+	if errReason != "" || len(preliminary) == 0 {
+		preliminary = strings.Fields(strings.TrimSpace(command))
+	}
+	stripped := stripVerificationWrappers(preliminary)
+	if len(stripped) == 0 {
 		return "the command is empty"
 	}
-	if verificationNoOpCommands[fields[0]] {
-		return fmt.Sprintf("%s proves nothing, so it is not a check", fields[0])
+	if verificationNoOpCommands[stripped[0]] {
+		return fmt.Sprintf("%s proves nothing, so it is not a check", stripped[0])
 	}
-	trimmed := strings.Join(fields, " ")
+	trimmed := strings.Join(stripped, " ")
 	knownPrefix := false
+	prefixWords := 0
 	for _, prefix := range verificationShellCommandPrefixes {
 		if trimmed == prefix || strings.HasPrefix(trimmed, prefix+" ") {
 			knownPrefix = true
+			prefixWords = len(strings.Fields(prefix))
 			break
 		}
 	}
 	if !knownPrefix {
-		return unacceptedVerificationCommand(fields)
+		return unacceptedVerificationCommand(stripped)
 	}
-	if goos, goarch := verificationTargetAssignments(originalFields[:len(originalFields)-len(fields)]); goos > 0 || goarch > 0 {
+	if errReason != "" {
+		return errReason
+	}
+	wrapperWords := len(fields) - len(stripped)
+	if wrapperWords < 0 {
+		wrapperWords = 0
+	}
+	quotedLimit := wrapperWords + prefixWords
+	if quotedLimit > len(hasQuote) {
+		quotedLimit = len(hasQuote)
+	}
+	for i := 0; i < quotedLimit; i++ {
+		if hasQuote[i] {
+			return "single quotes are allowed only in arguments after the accepted command prefix"
+		}
+	}
+	if goos, goarch := verificationTargetAssignments(fields[:wrapperWords]); goos > 0 || goarch > 0 {
 		if goos != 1 || goarch != 1 {
 			return "GOOS=js or GOOS=wasip1 must be paired with exactly one GOARCH=wasm, and neither may be repeated"
 		}
-		if len(fields) == 0 || fields[0] != "go" {
+		if len(stripped) == 0 || stripped[0] != "go" {
 			return "GOOS and GOARCH may be used only for go commands"
 		}
 	}
-	// Only spaces are accepted below; inspect the original bytes before normalizing.
-	for i := 0; i < len(command); i++ {
-		if !isVerificationCommandByte(command[i]) {
-			return fmt.Sprintf("it contains the character %q, which is shell syntax; use plain words only", string(command[i]))
-		}
-	}
-	for _, field := range strings.Fields(trimmed) {
+	for _, field := range stripped {
 		name, value, hasValue := strings.Cut(strings.ToLower(field), "=")
 		for _, flag := range verificationCommandExecFlags {
 			if name == flag || name == "-"+flag {
@@ -194,22 +291,53 @@ func VerificationCommandRejection(command string) string {
 			return fmt.Sprintf("the flag %s carries a path outside the workspace", field)
 		}
 	}
-	for _, field := range fields[1:] {
+	if stripped[0] == "tsc" || (stripped[0] == "npx" && len(stripped) >= 3 && stripped[2] == "tsc") {
+		hasNoEmit := false
+		for _, field := range stripped {
+			if field == "--noEmit" {
+				hasNoEmit = true
+				break
+			}
+		}
+		if !hasNoEmit {
+			return "tsc must include --noEmit so verification does not write build output; use tsc --noEmit"
+		}
+		for _, field := range stripped {
+			name, _, _ := strings.Cut(strings.ToLower(field), "=")
+			switch name {
+			case "-b", "--build", "-w", "--watch", "--outdir", "--outfile", "--declarationdir", "--tsbuildinfofile", "--generatecpuprofile", "--generatetrace", "--init", "--showconfig":
+				return fmt.Sprintf("the tsc flag %s can write build output or run no type check; use tsc --noEmit", field)
+			}
+		}
+	}
+	if stripped[0] == "node" {
+		for _, field := range stripped {
+			name, _, _ := strings.Cut(strings.ToLower(field), "=")
+			switch name {
+			case "-e", "--eval", "-p", "--print", "-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file", "--env-file-if-exists", "--test-reporter-destination", "--watch", "--watch-path":
+				return fmt.Sprintf("the node flag %s can run another program or read outside the workspace; node verification is node --test", field)
+			}
+			if strings.HasPrefix(name, "--inspect") || strings.HasPrefix(name, "--cpu-prof") || strings.HasPrefix(name, "--heap-prof") || strings.HasPrefix(name, "--diagnostic-dir") {
+				return fmt.Sprintf("the node flag %s can run another program or read outside the workspace; node verification is node --test", field)
+			}
+		}
+	}
+	for _, field := range stripped[1:] {
 		if field == "-V" || field == "--co" {
 			return fmt.Sprintf("%s only prints information and runs no check", field)
 		}
-		if (fields[0] == "go" || fields[0] == "make") && field == "-n" {
+		if (stripped[0] == "go" || stripped[0] == "make") && field == "-n" {
 			return "-n is a dry run and runs no check"
 		}
-		if fields[0] == "npm" && field == "-v" {
+		if stripped[0] == "npm" && field == "-v" {
 			return "-v only prints the npm version and runs no check"
 		}
 	}
-	if fields[0] == "make" {
-		if len(fields) < 2 {
+	if stripped[0] == "make" {
+		if len(stripped) < 2 {
 			return "make needs a target: test, check, build, vet, or lint"
 		}
-		for _, field := range fields[2:] {
+		for _, field := range stripped[2:] {
 			if strings.Contains(field, "=") {
 				return fmt.Sprintf("the make variable %s can replace the recipe shell; run the target without variables", field)
 			}
@@ -236,7 +364,11 @@ func unacceptedVerificationCommand(fields []string) string {
 	case "go":
 		return "go needs one of build, vet, or test"
 	case "npm":
-		return "npm needs one of test, run test, run build, or run lint"
+		return "npm needs one of test, run test, run build, run lint, run check, or run typecheck"
+	case "node":
+		return "node needs --test; running scripts or inline code is not an accepted check"
+	case "npx":
+		return "npx may be used only as npx --no-install tsc --noEmit"
 	case "cargo":
 		return "cargo needs one of build, test, check, or clippy"
 	case "python", "python3":
