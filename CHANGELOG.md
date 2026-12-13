@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-13
+
+### Fixed
+- Windows cross-compilation for detached swarm launches via platform-specific `configureDetachedSwarmCmd` (`_unix.go`/`_windows.go`) instead of Unix-only `syscall.SysProcAttr.Setsid`.
+- Deadcode CI ratchet by removing 8 unreachable wrappers/test-only helpers from production builds and refreshing `scripts/deadcode-baseline.txt`.
+- Mid-spawn steer delivery race in `swarmController` so steers arriving while a worker is spawning are flushed to the live run immediately upon registration.
+- CI `Test (race)` Go setup aligned to `go-version-file: go.mod` (with updated CI workflow contract hash).
+
 ## [0.13.0] - 2026-12-13
 
 ### Added
@@ -912,7 +920,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/odvcencio/buckley/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/odvcencio/buckley/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/odvcencio/buckley/compare/v0.11.9...v0.12.0
 [0.11.9]: https://github.com/odvcencio/buckley/compare/v0.11.8...v0.11.9
