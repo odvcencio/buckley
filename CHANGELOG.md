@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-12
+
+### Added
+- Isolated per-worker swarm overlays (`pkg/overlay`) supporting `bwrap_dirs`, `fuse-overlayfs`, and `snapshot_dir` backends, with Canopy structural 3-way reconciliation, signature-change impact detection, and combined-tree verification (`--overlay`, `--no-overlay`, `--isolation`).
+- Swarm DAG scheduling (`id`, `depends_on`) with cycle/validation checks, critical-path envelope timeouts, upstream failure skip cascading, and stacked overlay seeding across dependent workers.
+- Canopy-powered auto-hydration (`hydrate` envelope/worker option and `--hydrate`/`--no-hydrate` CLI flags) injecting bounded AST outlines, target entity declarations, and upstream sibling symbols into worker prompts.
+- First-class verification wrappers (`--verification-wrapper`, `BUCKLEY_VERIFICATION_WRAPPER`, `local-heavy`, `LOCAL_HEAVY_CLASS`), `go -C` support, and polyglot post-edit diagnostics.
+- Support for the headless `agy` backend in `buckley buckbot` and review workflows (`--backend agy`).
+
 ## [0.11.9] - 2026-12-12
 
 ### Added
@@ -895,7 +904,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.11.9...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/odvcencio/buckley/compare/v0.11.9...v0.12.0
 [0.11.9]: https://github.com/odvcencio/buckley/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/odvcencio/buckley/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/odvcencio/buckley/compare/v0.11.6...v0.11.7
