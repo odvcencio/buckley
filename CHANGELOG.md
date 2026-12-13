@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-13
+
+### Fixed & Updated
+- **CUDA-Free Linux `cgo` Builds & `go install` (`go.mod`)**: Upgraded `m31labs.dev/corkscrewdb` to `v0.7.1`, gating `m31labs.dev/eos/runtime/backends/cuda` behind `//go:build linux && cgo && cuda` so plain Linux `CGO_ENABLED=1` builds, `-race` suites, `check-deadcode.sh`, and `go install` succeed without CUDA SDK headers.
+- **Documentation (`README.md`)**: Updated quick-start install target to `v0.15.1` and documented Swarm v4, declaration-level editing (`read_decl` / `edit_decl` / `edit_decls`), and embedded CorkScrewDB scratch + `buckley recall`.
+
 ## [0.15.0] - 2026-12-13
 
 ### Added
@@ -957,7 +963,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.15.1...HEAD
+[0.15.1]: https://github.com/odvcencio/buckley/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/odvcencio/buckley/compare/v0.14.2...v0.15.0
 [0.14.2]: https://github.com/odvcencio/buckley/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/odvcencio/buckley/compare/v0.14.0...v0.14.1
