@@ -55,7 +55,7 @@ func TestNewSessionState_RestoresSkillsIndependentlyOfTranscript(t *testing.T) {
 		// Empty history also models a retained working set that has evicted activation.
 		resumed.Conversation.Messages = nil
 		ctrl := &Controller{cfg: cfg.Config, workDir: workDir}
-		req, enabled := ctrl.buildToolLoopRequest(resumed, "gpt-4o", true, toolLoopAllowedTools(resumed))
+		req, enabled := buildToolLoopRequestForTest(ctrl, resumed, "gpt-4o", true, toolLoopAllowedTools(resumed))
 		if !enabled || !reflect.DeepEqual(skillDiscoveryToolNames(req.Tools), []string{"activate_skill", "list_directory"}) {
 			t.Fatal("resume request exposed tools outside the restored skill")
 		}

@@ -284,11 +284,6 @@ func filterOwnBuckbotLifecycleReviews(reviews []PRReview, viewerLogin string) []
 	return filtered
 }
 
-// AssemblePRContext gathers context for PR review using gh CLI.
-func AssemblePRContext(prRef string) (*PRContext, *transparency.ContextAudit, error) {
-	return AssemblePRContextWithOptions(prRef, DefaultPRContextOptions())
-}
-
 // AssemblePRContextWithOptions gathers PR context with explicit size limits.
 func AssemblePRContextWithOptions(prRef string, opts PRContextOptions) (*PRContext, *transparency.ContextAudit, error) {
 	return assemblePRContextWithOptions(prRef, prContextDependencies{
@@ -297,10 +292,6 @@ func AssemblePRContextWithOptions(prRef string, opts PRContextOptions) (*PRConte
 		},
 		collectCanopy: collectCanopyReviewEvidence,
 	}, opts)
-}
-
-func assemblePRContext(prRef string, deps prContextDependencies) (*PRContext, *transparency.ContextAudit, error) {
-	return assemblePRContextWithOptions(prRef, deps, DefaultPRContextOptions())
 }
 
 func assemblePRContextWithOptions(prRef string, deps prContextDependencies, opts PRContextOptions) (*PRContext, *transparency.ContextAudit, error) {
@@ -1396,14 +1387,6 @@ func fingerprintPRStrings(values []string) string {
 	return fmt.Sprintf("%x", hash.Sum(nil))
 }
 
-func getCIStatus(run prCommandRunner, target prReference) string {
-	checks, err := getPRChecks(run, target)
-	if err != nil {
-		return "unknown"
-	}
-	return summarizePRChecks(checks)
-}
-
 func summarizePRChecks(checks []PRCheck) string {
 	succeeded := 0
 	nonBlocking := 0
@@ -1689,10 +1672,6 @@ func getCommitStatuses(run prCommandRunner, host, repository, revision string) (
 		checks = append(checks, PRCheck{Name: "status: " + context, Status: status.State})
 	}
 	return checks, nil
-}
-
-func getPRDiff(run prCommandRunner, target prReference) (prDiff, error) {
-	return getPRDiffWithBudget(run, target, diffsignal.ReviewDiffBudget, prDiffFallbackContext{})
 }
 
 func getPRDiffWithBudgetAtRevisions(
@@ -2120,11 +2099,6 @@ const prTopLevelCommentsQuery = `query($owner: String!, $name: String!, $number:
   }
 }`
 
-func getPRComments(run prCommandRunner, target prReference) ([]PRComment, error) {
-	result, err := getPRCommentsWithViewer(run, target)
-	return result.Comments, err
-}
-
 func getPRCommentsWithViewer(run prCommandRunner, target prReference) (prCommentsResult, error) {
 	result, graphErr := getPRCommentsGraphQL(run, target)
 	if graphErr == nil {
@@ -2487,10 +2461,6 @@ const prReviewThreadsQuery = `query($owner: String!, $name: String!, $number: In
     }
   }
 }`
-
-func getPRInlineComments(run prCommandRunner, pr *PRInfo) (inlineCommentsResult, error) {
-	return getPRInlineCommentsForViewer(run, pr, "")
-}
 
 func getPRInlineCommentsForViewer(run prCommandRunner, pr *PRInfo, viewerLogin string) (inlineCommentsResult, error) {
 	owner, repo, err := splitPRRepository(pr.Repository)

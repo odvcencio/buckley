@@ -76,28 +76,6 @@ func TestAppendCodeModeRecoveryGuidance_RecommendsAfterRepeatedSuccessfulZeroYie
 	}
 }
 
-func TestAppendCodeModeFailureGuidance_AnnotatesEligibleFailure(t *testing.T) {
-	registry := NewEmptyRegistry()
-	registry.Register(&governedTestTool{name: "exec_program"})
-	evaluator := &codeModeRecoveryEvaluator{}
-
-	got := AppendCodeModeFailureGuidance(
-		`success: false\nerror: file not found`,
-		evaluator,
-		registry,
-		nil,
-		"read_file",
-		&builtin.Result{Success: false, Error: "file not found"},
-		nil,
-	)
-	if !strings.Contains(got, "CODE MODE RECOVERY") {
-		t.Fatalf("model output omitted recovery guidance: %q", got)
-	}
-	if evaluator.facts["tool.name"] != "read_file" || evaluator.facts["failure.kind"] != "tool_error" {
-		t.Fatalf("recovery facts = %#v", evaluator.facts)
-	}
-}
-
 func TestCodeModeRecoveryGuidance_ReturnsVisibleGuidanceOnce(t *testing.T) {
 	registry := NewEmptyRegistry()
 	registry.Register(&governedTestTool{name: "exec_program"})
@@ -118,62 +96,5 @@ func TestCodeModeRecoveryGuidance_ReturnsVisibleGuidanceOnce(t *testing.T) {
 	}
 	if again := CodeModeRecoveryGuidance(evaluator, registry, nil, "find_files", &builtin.Result{Success: false, Error: "transient tool error"}, nil, state); again != "" {
 		t.Fatalf("second guidance = %q, want one recommendation per episode", again)
-	}
-}
-
-func TestAppendCodeModeFailureGuidance_SkipsUnavailableDeniedAndSuccessfulCalls(t *testing.T) {
-	tests := []struct {
-		name         string
-		registerCode bool
-		allowed      []string
-		result       *builtin.Result
-		wantKind     string
-	}{
-		{
-			name:     "successful call",
-			result:   &builtin.Result{Success: true},
-			wantKind: "",
-		},
-		{
-			name:     "code mode unavailable",
-			result:   &builtin.Result{Success: false, Error: "missing"},
-			wantKind: "tool_error",
-		},
-		{
-			name:         "code mode filtered out",
-			registerCode: true,
-			allowed:      []string{"read_file"},
-			result:       &builtin.Result{Success: false, Error: "missing"},
-			wantKind:     "tool_error",
-		},
-		{
-			name:         "permission denied",
-			registerCode: true,
-			result:       &builtin.Result{Success: false, Error: "permission denied by user"},
-			wantKind:     "permission_denied",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			registry := NewEmptyRegistry()
-			if tt.registerCode {
-				registry.Register(&governedTestTool{name: "exec_program"})
-			}
-			evaluator := &codeModeRecoveryEvaluator{}
-			got := AppendCodeModeFailureGuidance("original", evaluator, registry, tt.allowed, "read_file", tt.result, nil)
-			if got != "original" {
-				t.Fatalf("model output = %q, want unchanged", got)
-			}
-			if tt.wantKind == "" {
-				if evaluator.facts != nil {
-					t.Fatalf("successful call evaluated recovery facts: %#v", evaluator.facts)
-				}
-				return
-			}
-			if evaluator.facts["failure.kind"] != tt.wantKind {
-				t.Fatalf("failure.kind = %v, want %q", evaluator.facts["failure.kind"], tt.wantKind)
-			}
-		})
 	}
 }

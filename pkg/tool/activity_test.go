@@ -1,7 +1,6 @@
 package tool
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -192,111 +191,6 @@ func TestReplacePlaceholders(t *testing.T) {
 				t.Errorf("replacePlaceholders() = %q, want %q", got, tt.want)
 			}
 		})
-	}
-}
-
-func TestFormatCategoryTitle(t *testing.T) {
-	tests := []struct {
-		category Category
-		want     string
-	}{
-		{CategoryFilesystem, "Filesystem Operations"},
-		{CategoryCodebase, "Codebase Operations"},
-		{CategoryGit, "Git Operations"},
-		{CategoryTesting, "Testing Operations"},
-	}
-
-	for _, tt := range tests {
-		t.Run(string(tt.category), func(t *testing.T) {
-			got := formatCategoryTitle(tt.category)
-			if got != tt.want {
-				t.Errorf("formatCategoryTitle(%s) = %q, want %q", tt.category, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestExtractKeyParams(t *testing.T) {
-	tests := []struct {
-		name   string
-		params map[string]any
-		want   string
-	}{
-		{
-			name:   "empty params",
-			params: map[string]any{},
-			want:   "",
-		},
-		{
-			name:   "file_path",
-			params: map[string]any{"file_path": "/usr/local/test.go"},
-			want:   ".../test.go",
-		},
-		{
-			name:   "pattern",
-			params: map[string]any{"pattern": "test.*"},
-			want:   "'test.*'",
-		},
-		{
-			name:   "command",
-			params: map[string]any{"command": "go test"},
-			want:   "go test",
-		},
-		{
-			name:   "long command",
-			params: map[string]any{"command": strings.Repeat("a", 60)},
-			want:   strings.Repeat("a", 47) + "...",
-		},
-		{
-			name:   "multiple params",
-			params: map[string]any{"file_path": "/test.go", "pattern": "foo"},
-			want:   "/test.go 'foo'",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractKeyParams(tt.params)
-			if got != tt.want {
-				t.Errorf("extractKeyParams() = %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestFormatActivityLog(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	t.Cleanup(ctrl.Finish)
-
-	mockTool := NewMockTool(ctrl)
-	mockTool.EXPECT().Name().Return("read_file").AnyTimes()
-
-	group := &ActivityGroup{
-		Category:  CategoryFilesystem,
-		StartTime: time.Date(2025, 11, 18, 10, 30, 0, 0, time.UTC),
-		EndTime:   time.Date(2025, 11, 18, 10, 30, 1, 0, time.UTC),
-		ToolCalls: []ToolCall{
-			{
-				Tool:   mockTool,
-				Params: map[string]any{"file_path": "/test.go"},
-			},
-		},
-		Summary: "Read test.go",
-	}
-
-	result := FormatActivityLog(group)
-
-	if !strings.Contains(result, "10:30:00") {
-		t.Error("expected result to contain timestamp")
-	}
-	if !strings.Contains(result, "Filesystem Operations") {
-		t.Error("expected result to contain category")
-	}
-	if !strings.Contains(result, "read_file") {
-		t.Error("expected result to contain tool name")
-	}
-	if !strings.Contains(result, "Read test.go") {
-		t.Error("expected result to contain summary")
 	}
 }
 

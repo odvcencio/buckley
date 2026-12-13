@@ -191,10 +191,21 @@ func validLaunchImageIdentity() dockersandbox.ImageIdentity {
 
 func newTestLaunchRegistry(t *testing.T, root string, sandbox SandboxExecutor) *LaunchRegistry {
 	t.Helper()
-	registry, err := newLaunchRegistryWithExecutor(root, sandbox, 0)
-	if err != nil {
-		t.Fatalf("newLaunchRegistryWithExecutor: %v", err)
+	if sandbox == nil {
+		t.Fatal("newTestLaunchRegistry: sandbox is nil")
 	}
+	maxFileBytes, err := normalizedLaunchFileLimit(0)
+	if err != nil {
+		_ = sandbox.Close()
+		t.Fatalf("newTestLaunchRegistry: %v", err)
+	}
+	rootHandle, err := os.OpenRoot(root)
+	if err != nil {
+		_ = sandbox.Close()
+		t.Fatalf("newTestLaunchRegistry: open workspace: %v", err)
+	}
+	registry := &LaunchRegistry{root: rootHandle, sandbox: sandbox}
+	initializeLaunchRegistry(registry, maxFileBytes)
 	t.Cleanup(func() { _ = registry.Close() })
 	return registry
 }
@@ -244,20 +255,9 @@ func TestNewLaunchRegistry_NoPublicationOnAdmissionFailure(t *testing.T) {
 	}{
 		{name: "missing workspace", opts: LaunchRegistryOptions{}},
 		{name: "missing image contract", opts: LaunchRegistryOptions{WorkspaceRoot: t.TempDir()}},
-		{name: "nil executor", opts: LaunchRegistryOptions{WorkspaceRoot: t.TempDir()}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if tt.name == "nil executor" {
-				registry, err := newLaunchRegistryWithExecutor(tt.opts.WorkspaceRoot, nil, 0)
-				if registry != nil {
-					t.Fatal("nil executor unexpectedly published a registry")
-				}
-				if !errors.Is(err, ErrLaunchSandboxUnavailable) {
-					t.Fatalf("nil executor error = %v, want ErrLaunchSandboxUnavailable", err)
-				}
-				return
-			}
 			registry, err := NewLaunchRegistry(context.Background(), tt.opts)
 			if registry != nil {
 				t.Fatal("admission failure unexpectedly published a registry")
@@ -560,18 +560,21 @@ func TestValidateLaunchUser_RejectsRootAndMalformedIdentity(t *testing.T) {
 	}
 }
 
-func TestNewLaunchRegistry_RejectsUnboundedFileLimitAndClosesSandbox(t *testing.T) {
-	root := t.TempDir()
-	sandbox := &launchTestSandbox{}
-	registry, err := newLaunchRegistryWithExecutor(root, sandbox, maxLaunchFileBytes+1)
+func TestNewLaunchRegistry_RejectsUnboundedFileLimit(t *testing.T) {
+	factoryCalled := false
+	registry, err := newLaunchRegistryWithFactory(context.Background(), LaunchRegistryOptions{
+		WorkspaceRoot: t.TempDir(),
+		MaxFileBytes:  maxLaunchFileBytes + 1,
+		WorkerImage:   validLaunchImageContract(),
+	}, func(config.DockerSandboxConfig, string) launchSandbox {
+		factoryCalled = true
+		return &launchTestSandbox{}
+	})
 	if registry != nil || !errors.Is(err, ErrLaunchSandboxPolicy) {
 		t.Fatalf("registry = %#v, error = %v", registry, err)
 	}
-	sandbox.mu.Lock()
-	closeCalls := sandbox.closeCalls
-	sandbox.mu.Unlock()
-	if closeCalls != 1 {
-		t.Fatalf("sandbox close calls = %d, want 1", closeCalls)
+	if factoryCalled {
+		t.Fatal("sandbox factory was called for an unbounded file limit")
 	}
 }
 

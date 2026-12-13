@@ -2,7 +2,6 @@ package tool
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -69,75 +68,6 @@ func Validation(cfg ValidationConfig, onError func(tool, param, msg string)) Mid
 			}
 			return next(ctx)
 		}
-	}
-}
-
-// ValidateNonEmpty ensures a parameter is non-empty.
-func ValidateNonEmpty() Validator {
-	return func(value any) error {
-		switch v := value.(type) {
-		case nil:
-			return fmt.Errorf("value required")
-		case string:
-			if strings.TrimSpace(v) == "" {
-				return fmt.Errorf("value required")
-			}
-		case []string:
-			if len(v) == 0 {
-				return fmt.Errorf("value required")
-			}
-		case []any:
-			if len(v) == 0 {
-				return fmt.Errorf("value required")
-			}
-		}
-		return nil
-	}
-}
-
-// ValidatePath ensures a path is non-empty and within baseDir (when provided).
-func ValidatePath(baseDir string) Validator {
-	base := strings.TrimSpace(baseDir)
-	if base != "" {
-		if abs, err := filepath.Abs(base); err == nil {
-			base = abs
-		}
-	}
-	return func(value any) error {
-		raw, ok := value.(string)
-		if !ok {
-			return fmt.Errorf("path must be a string")
-		}
-		pathValue := strings.TrimSpace(raw)
-		if pathValue == "" {
-			return fmt.Errorf("path required")
-		}
-		if strings.Contains(pathValue, "\x00") {
-			return fmt.Errorf("path contains null byte")
-		}
-		clean := filepath.Clean(pathValue)
-		if base == "" {
-			if strings.HasPrefix(clean, "..") {
-				return fmt.Errorf("path escapes base directory")
-			}
-			return nil
-		}
-		abs := clean
-		if !filepath.IsAbs(clean) {
-			abs = filepath.Join(base, clean)
-		}
-		abs, err := filepath.Abs(abs)
-		if err != nil {
-			return fmt.Errorf("resolve path: %w", err)
-		}
-		rel, err := filepath.Rel(base, abs)
-		if err != nil {
-			return fmt.Errorf("resolve path: %w", err)
-		}
-		if strings.HasPrefix(rel, "..") {
-			return fmt.Errorf("path outside base directory")
-		}
-		return nil
 	}
 }
 

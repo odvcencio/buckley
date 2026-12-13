@@ -73,15 +73,6 @@ func (r *tuiApprovalRouter) resolve(id string, approved, alwaysAllow bool) bool 
 	return broker != nil && broker.deliver(id, approved, alwaysAllow)
 }
 
-func (r *tuiApprovalRouter) routeCount() int {
-	if r == nil {
-		return 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.routes)
-}
-
 // tuiApprovalBroker is the session-local bridge between tool middleware and
 // the UI event queue. Tool workers wait on the broker; the UI goroutine only
 // renders the modal and invokes the callback, so approval never blocks input
@@ -197,13 +188,6 @@ func (b *tuiApprovalBroker) nextIDLocked(req tool.PermissionApprovalRequest) str
 	return "approval:v1:" + hex.EncodeToString(hash.Sum(nil))
 }
 
-func (b *tuiApprovalBroker) resolve(id string, approved, alwaysAllow bool) bool {
-	if b == nil || b.router == nil {
-		return false
-	}
-	return b.router.resolve(id, approved, alwaysAllow)
-}
-
 func (b *tuiApprovalBroker) deliver(id string, approved, alwaysAllow bool) bool {
 	if b == nil {
 		return false
@@ -292,15 +276,6 @@ func (b *tuiApprovalBroker) close() {
 		}
 		approval.pending.wait <- approvalWaitResult{err: fmt.Errorf("approval UI is shut down")}
 	}
-}
-
-func (b *tuiApprovalBroker) pendingCount() int {
-	if b == nil {
-		return 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return len(b.pending)
 }
 
 func approvalRequestMessage(id string, req tool.PermissionApprovalRequest) ApprovalRequestMsg {

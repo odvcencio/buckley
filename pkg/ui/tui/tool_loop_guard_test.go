@@ -7,27 +7,8 @@ import (
 
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
-	"m31labs.dev/buckley/pkg/model"
-	"m31labs.dev/buckley/pkg/tool/builtin"
 	"m31labs.dev/fluffyui/backend/sim"
 )
-
-func TestApplyToolLoopGuardWarnsThenStops(t *testing.T) {
-	state := &toolLoopState{governor: newInteractiveToolLoopGovernor(nil)}
-	call := model.ToolCall{Function: model.FunctionCall{Name: "read_file", Arguments: `{"path":"same.go"}`}}
-	result := &builtin.Result{Success: true}
-
-	if nudge := applyToolLoopGuard(state, call, result, nil, "same"); nudge != "" {
-		t.Fatalf("first nudge = %q", nudge)
-	}
-	if nudge := applyToolLoopGuard(state, call, result, nil, "same"); !strings.Contains(nudge, "exact action") {
-		t.Fatalf("second nudge = %q", nudge)
-	}
-	_ = applyToolLoopGuard(state, call, result, nil, "same")
-	if !strings.Contains(state.guardReason, "same action") {
-		t.Fatalf("guard reason = %q", state.guardReason)
-	}
-}
 
 func TestInteractiveToolLoopGovernorUsesConfiguredEmergencyFuse(t *testing.T) {
 	cfg := config.DefaultConfig()
@@ -118,46 +99,5 @@ func TestContextProjectionStatus(t *testing.T) {
 	if !strings.Contains(got, "120.0k→60.0k") || !strings.Contains(got, "compacted") ||
 		!strings.Contains(got, "pruned 3 tool result(s)") || !strings.Contains(got, "history folded") {
 		t.Fatalf("projection status = %q", got)
-	}
-}
-
-func TestCompletePendingToolResponsesFillsParallelSuffix(t *testing.T) {
-	messages := []model.Message{
-		{Role: "user", Content: "inspect both files"},
-		{
-			Role: "assistant",
-			ToolCalls: []model.ToolCall{
-				{ID: "call-1", Type: "function", Function: model.FunctionCall{Name: "read_file", Arguments: `{"path":"a.go"}`}},
-				{ID: "call-2", Type: "function", Function: model.FunctionCall{Name: "read_file", Arguments: `{"path":"b.go"}`}},
-			},
-		},
-		{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: "first result"},
-	}
-
-	completed := completePendingToolResponses(messages, "same action repeated")
-	if len(completed) != len(messages)+1 {
-		t.Fatalf("message count = %d, want %d", len(completed), len(messages)+1)
-	}
-	last := completed[len(completed)-1]
-	if last.Role != "tool" || last.ToolCallID != "call-2" || last.Name != "read_file" {
-		t.Fatalf("unexpected synthetic response: %+v", last)
-	}
-	content, _ := last.Content.(string)
-	if !strings.Contains(content, "loop guard") || !strings.Contains(content, "same action repeated") {
-		t.Fatalf("synthetic content = %q", content)
-	}
-	if len(messages) != 3 {
-		t.Fatal("input messages were mutated")
-	}
-}
-
-func TestCompletePendingToolResponsesLeavesCompleteBatchUntouched(t *testing.T) {
-	messages := []model.Message{
-		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "call-1", Function: model.FunctionCall{Name: "read_file"}}}},
-		{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: "done"},
-	}
-	completed := completePendingToolResponses(messages, "guarded")
-	if len(completed) != len(messages) {
-		t.Fatalf("message count = %d, want %d", len(completed), len(messages))
 	}
 }

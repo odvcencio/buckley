@@ -150,6 +150,18 @@ func waitApprovalMessage(app *WidgetApp) (Message, bool) {
 	return nil, false
 }
 
+func brokerPendingCount(broker *tuiApprovalBroker) int {
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	return len(broker.pending)
+}
+
+func routerRouteCount(router *tuiApprovalRouter) int {
+	router.mu.Lock()
+	defer router.mu.Unlock()
+	return len(router.routes)
+}
+
 func TestTUIApprovalBroker_RejectsClosedUI(t *testing.T) {
 	app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
 	if err != nil {
@@ -187,11 +199,11 @@ func TestTUIApprovalBroker_ContextCancelReleasesQueuedApprovalExactlyOnce(t *tes
 	}()
 
 	deadline := time.Now().Add(time.Second)
-	for (broker.pendingCount() != 1 || app.EventDeliverySnapshot().OutstandingApprovals != 1) && time.Now().Before(deadline) {
+	for (brokerPendingCount(broker) != 1 || app.EventDeliverySnapshot().OutstandingApprovals != 1) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	if broker.pendingCount() != 1 || app.EventDeliverySnapshot().OutstandingApprovals != 1 {
-		t.Fatalf("approval was not queued: broker=%d app=%+v", broker.pendingCount(), app.EventDeliverySnapshot())
+	if brokerPendingCount(broker) != 1 || app.EventDeliverySnapshot().OutstandingApprovals != 1 {
+		t.Fatalf("approval was not queued: broker=%d app=%+v", brokerPendingCount(broker), app.EventDeliverySnapshot())
 	}
 	cancel()
 	select {
@@ -204,8 +216,8 @@ func TestTUIApprovalBroker_ContextCancelReleasesQueuedApprovalExactlyOnce(t *tes
 	}
 
 	snapshot := app.EventDeliverySnapshot()
-	if broker.pendingCount() != 0 || router.routeCount() != 0 || snapshot.OutstandingApprovals != 0 || snapshot.ApprovalBytes != 0 || snapshot.ApprovalsCancelled != 1 {
-		t.Fatalf("cancel did not release approval exactly once: broker=%d routes=%d app=%+v", broker.pendingCount(), router.routeCount(), snapshot)
+	if brokerPendingCount(broker) != 0 || routerRouteCount(router) != 0 || snapshot.OutstandingApprovals != 0 || snapshot.ApprovalBytes != 0 || snapshot.ApprovalsCancelled != 1 {
+		t.Fatalf("cancel did not release approval exactly once: broker=%d routes=%d app=%+v", brokerPendingCount(broker), routerRouteCount(router), snapshot)
 	}
 	cancelMessage, ok := app.takeCriticalEvent()
 	if !ok {
@@ -314,9 +326,9 @@ func TestTUIApprovalBroker_ContextCancelRemovesExactDisplayedLayer(t *testing.T)
 			_, retainedLayer := app.approvalLayers[approval.ID]
 			app.approvalLayerMu.Unlock()
 			snapshot := app.EventDeliverySnapshot()
-			if retainedLayer || broker.pendingCount() != 0 || router.routeCount() != 0 ||
+			if retainedLayer || brokerPendingCount(broker) != 0 || routerRouteCount(router) != 0 ||
 				snapshot.OutstandingApprovals != 0 || snapshot.ApprovalBytes != 0 || snapshot.ApprovalsCancelled != 1 {
-				t.Fatalf("displayed cancellation retained state layer=%v broker=%d routes=%d snapshot=%+v", retainedLayer, broker.pendingCount(), router.routeCount(), snapshot)
+				t.Fatalf("displayed cancellation retained state layer=%v broker=%d routes=%d snapshot=%+v", retainedLayer, brokerPendingCount(broker), routerRouteCount(router), snapshot)
 			}
 			if app.resolveApproval(approval.ID, true, false) {
 				t.Fatal("stale response resolved a cancelled approval")
@@ -461,7 +473,7 @@ func TestTUIApprovalRouter_RoutesSameRequestIDToExactBroker(t *testing.T) {
 			t.Fatal("routed approval waiter did not unblock")
 		}
 	}
-	if approved != 1 || denied != 1 || router.routeCount() != 0 {
-		t.Fatalf("routed outcomes approved=%d denied=%d routes=%d", approved, denied, router.routeCount())
+	if approved != 1 || denied != 1 || routerRouteCount(router) != 0 {
+		t.Fatalf("routed outcomes approved=%d denied=%d routes=%d", approved, denied, routerRouteCount(router))
 	}
 }

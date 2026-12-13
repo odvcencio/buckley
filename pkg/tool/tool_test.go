@@ -36,37 +36,6 @@ func TestToOpenAIFunction(t *testing.T) {
 	}
 }
 
-func TestJSONRoundTrip(t *testing.T) {
-	SetResultEncoding(false)
-	t.Cleanup(func() { SetResultEncoding(true) })
-	result := &builtin.Result{Success: true, Data: map[string]any{"files": 2}}
-	jsonStr, err := ToJSON(result)
-	if err != nil {
-		t.Fatalf("ToJSON returned err: %v", err)
-	}
-	parsed, err := FromJSON(jsonStr)
-	if err != nil {
-		t.Fatalf("FromJSON returned err: %v", err)
-	}
-	if parsed.Success != result.Success {
-		t.Fatalf("parsed result mismatch: %+v", parsed)
-	}
-	if parsed.Data["files"].(float64) != 2 {
-		t.Fatalf("metadata not preserved: %+v", parsed.Data)
-	}
-}
-
-func TestToJSONUsesToonByDefault(t *testing.T) {
-	SetResultEncoding(true)
-	jsonStr, err := ToJSON(&builtin.Result{Success: true})
-	if err != nil {
-		t.Fatalf("ToJSON returned err: %v", err)
-	}
-	if strings.HasPrefix(jsonStr, "{") {
-		t.Fatalf("expected TOON payload, got %s", jsonStr)
-	}
-}
-
 func TestNewResultCodec_CapturesEncodingPreference(t *testing.T) {
 	SetResultEncoding(true)
 	t.Cleanup(func() { SetResultEncoding(true) })
@@ -179,8 +148,8 @@ func TestSearchModelOutput_PagesPreserveStructuredEvidence(t *testing.T) {
 						}
 						continue
 					}
-					decoded, err := FromJSON(encoded)
-					if err != nil || !decoded.Success {
+					var decoded builtin.Result
+					if err := json.Unmarshal([]byte(encoded), &decoded); err != nil || !decoded.Success {
 						t.Fatalf("model evidence could not be decoded: %v", err)
 					}
 					records, _ := decoded.Data["matches"].([]any)

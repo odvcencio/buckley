@@ -880,14 +880,6 @@ func nonNilReviewContext(ctx context.Context) context.Context {
 	return context.Background()
 }
 
-func compactCanopyStatus(value string, maxLen int) string {
-	value = strings.Join(strings.Fields(value), " ")
-	if maxLen <= 0 || len(value) <= maxLen {
-		return value
-	}
-	return value[:maxLen-3] + "..."
-}
-
 func findCanopyExecutable() (string, error) {
 	if configured := strings.TrimSpace(os.Getenv("CANOPY_BIN")); configured != "" {
 		return builtin.ResolveCanopyExecutable(configured)

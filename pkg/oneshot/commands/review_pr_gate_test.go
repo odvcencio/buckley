@@ -2,7 +2,6 @@ package commands
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -161,64 +160,5 @@ func TestBuildDeclineComment_ContainsRequiredContent(t *testing.T) {
 		if !strings.Contains(comment, want) {
 			t.Errorf("decline comment is missing %q:\n%s", want, comment)
 		}
-	}
-}
-
-// TestDeclineTracker_OncePerHeadCommit proves duplicate webhook events for
-// the same repository/PR/head-commit produce exactly one recorded decline,
-// while a new head commit (a new push) is free to decline again.
-//
-// Mutation: make RecordDecline a no-op (or AlreadyDeclined always return
-// false) and this test fails because the second event for the same head
-// commit would not be recognized as a duplicate.
-func TestDeclineTracker_OncePerHeadCommit(t *testing.T) {
-	tracker := NewInMemoryDeclineTracker()
-	repo, pr, head := "m31labs/gosx", 95, "abc123"
-
-	if tracker.AlreadyDeclined(repo, pr, head) {
-		t.Fatal("AlreadyDeclined = true before any RecordDecline call")
-	}
-
-	declineCount := 0
-	for i := 0; i < 5; i++ {
-		// Simulate 5 duplicate webhook deliveries for the same push.
-		if tracker.AlreadyDeclined(repo, pr, head) {
-			continue
-		}
-		declineCount++
-		tracker.RecordDecline(repo, pr, head)
-	}
-	if declineCount != 1 {
-		t.Errorf("declineCount = %d across 5 duplicate events, want exactly 1", declineCount)
-	}
-
-	// A new push (new head commit) is a distinct decision.
-	newHead := "def456"
-	if tracker.AlreadyDeclined(repo, pr, newHead) {
-		t.Error("AlreadyDeclined = true for a new head commit that was never declined")
-	}
-}
-
-func TestDeclineTracker_DistinguishesRepositoriesAndPRs(t *testing.T) {
-	tracker := NewInMemoryDeclineTracker()
-	tracker.RecordDecline("org/repo-a", 1, "sha1")
-
-	cases := []struct {
-		repo string
-		pr   int
-		sha  string
-		want bool
-	}{
-		{"org/repo-a", 1, "sha1", true},
-		{"org/repo-b", 1, "sha1", false},
-		{"org/repo-a", 2, "sha1", false},
-		{"org/repo-a", 1, "sha2", false},
-	}
-	for _, tc := range cases {
-		t.Run(fmt.Sprintf("%s#%d@%s", tc.repo, tc.pr, tc.sha), func(t *testing.T) {
-			if got := tracker.AlreadyDeclined(tc.repo, tc.pr, tc.sha); got != tc.want {
-				t.Errorf("AlreadyDeclined(%s, %d, %s) = %v, want %v", tc.repo, tc.pr, tc.sha, got, tc.want)
-			}
-		})
 	}
 }

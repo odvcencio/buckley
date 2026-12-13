@@ -203,29 +203,6 @@ func validateLaunchUser(current *user.User) error {
 	return nil
 }
 
-func newLaunchRegistryWithExecutor(rootPath string, sandbox SandboxExecutor, maxFileBytes int64) (*LaunchRegistry, error) {
-	return newLaunchRegistryWithBoundRoot(rootPath, nil, sandbox, maxFileBytes)
-}
-
-func newLaunchRegistryWithBoundRoot(rootPath string, binding *workspaceguard.RootBinding, sandbox SandboxExecutor, maxFileBytes int64) (*LaunchRegistry, error) {
-	if sandbox == nil {
-		return nil, fmt.Errorf("%w: executor missing", ErrLaunchSandboxUnavailable)
-	}
-	maxFileBytes, err := normalizedLaunchFileLimit(maxFileBytes)
-	if err != nil {
-		cleanupErr := sandbox.Close()
-		return nil, errors.Join(err, cleanupErr)
-	}
-	root, err := os.OpenRoot(rootPath)
-	if err != nil {
-		cleanupErr := sandbox.Close()
-		return nil, errors.Join(fmt.Errorf("%w: open workspace", ErrLaunchSandboxUnavailable), cleanupErr)
-	}
-	registry := &LaunchRegistry{root: root, sandbox: sandbox, binding: binding}
-	initializeLaunchRegistry(registry, maxFileBytes)
-	return registry, nil
-}
-
 func initializeLaunchRegistry(owner *LaunchRegistry, maxFileBytes int64) {
 	if owner == nil {
 		return

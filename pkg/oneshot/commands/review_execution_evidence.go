@@ -30,14 +30,9 @@ type reviewCommandEvidenceDetails struct {
 
 var cargoTestCountPattern = regexp.MustCompile(`(?m)\brunning\s+([0-9]+)\s+tests?\b`)
 
-// classifyReviewCommandEvidence recognizes only standalone, completed build
+// classifyReviewCommandEvidenceDetails recognizes only standalone, completed build
 // and test invocations. It deliberately does not infer success from prose or
 // from a command merely containing a familiar substring.
-func classifyReviewCommandEvidence(evidence model.CommandExecutionEvidence) (string, bool) {
-	details, ok := classifyReviewCommandEvidenceDetails(evidence)
-	return details.Kind, ok
-}
-
 func classifyReviewCommandEvidenceDetails(evidence model.CommandExecutionEvidence) (reviewCommandEvidenceDetails, bool) {
 	if !strings.EqualFold(strings.TrimSpace(evidence.Status), "completed") ||
 		evidence.ExitCode == nil || *evidence.ExitCode != 0 {

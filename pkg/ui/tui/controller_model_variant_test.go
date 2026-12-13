@@ -53,14 +53,14 @@ func TestModelControls_UsesTheSelectedProviderRoute(t *testing.T) {
 	t.Run("mandatory reasoning floor", func(t *testing.T) {
 		ctrl.cfg.Models.Reasoning = "off"
 		sess := ctrl.sessions[0]
-		req, _ := ctrl.buildToolLoopRequest(sess, ember, false, nil)
+		req, _ := buildToolLoopRequestForTest(ctrl, sess, ember, false, nil)
 		if req.Reasoning == nil || req.Reasoning.Effort != "minimal" || req.Reasoning.Enabled != nil || req.Reasoning.Exclude != nil {
 			t.Fatalf("Ember reasoning = %+v, want minimal without disabling or excluding reasoning", req.Reasoning)
 		}
 		if req.IncludeReasoning == nil || !*req.IncludeReasoning {
 			t.Fatalf("Ember include_reasoning = %v, want true", req.IncludeReasoning)
 		}
-		req, _ = ctrl.buildToolLoopRequest(sess, "openrouter/test/other", false, nil)
+		req, _ = buildToolLoopRequestForTest(ctrl, sess, "openrouter/test/other", false, nil)
 		if req.Reasoning == nil || req.Reasoning.Enabled == nil || *req.Reasoning.Enabled {
 			t.Fatalf("other model reasoning = %+v, want explicit off", req.Reasoning)
 		}

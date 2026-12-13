@@ -53,14 +53,6 @@ func TestToolKind_NilRegistry(t *testing.T) {
 	r.SetToolKind("anything", "read") // should not panic
 }
 
-func TestWithKind_Option(t *testing.T) {
-	r := NewRegistry(WithKind("read_file", "other"))
-
-	if got := r.ToolKind("read_file"); got != "other" {
-		t.Errorf("ToolKind(read_file) = %q, want other (override)", got)
-	}
-}
-
 func TestRemove_CleansKind(t *testing.T) {
 	r := NewRegistry()
 	if r.ToolKind("read_file") == "" {

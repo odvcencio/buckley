@@ -21,9 +21,9 @@ import (
 // agentloop.Controller-driven loop still consults the shared Governor every
 // round: a model that repeats the exact same tool call/result three times
 // trips the default ExactRepeatLimit, Controller reports
-// FinishReasonLoopGuard, and finishGuardedToolLoop's existing
-// recovery attempt (one more tools-off request) still produces the final
-// answer -- exactly as the pre-engine loop did.
+// FinishReasonLoopGuard, and the engine's recovery attempt (one more
+// tools-off request) still produces the final answer -- exactly as the
+// pre-engine loop did.
 func TestRunToolLoopControllerStopsOnExactRepeatAndSynthesizes(t *testing.T) {
 	var callCount int32
 
@@ -68,7 +68,7 @@ func TestRunToolLoopControllerStopsOnExactRepeatAndSynthesizes(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestRunToolLoopControllerRetriesWithoutToolsOnUnsupportedError(t *testing.T
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -215,7 +215,7 @@ func TestRunToolLoopControllerExhaustsContextRetriesThenFails(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	_, err = ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	_, err = runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err == nil {
 		t.Fatal("expected the third context-length error to be returned to the caller")
 	}

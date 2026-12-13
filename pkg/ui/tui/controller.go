@@ -1970,11 +1970,3 @@ func (c *Controller) getRecentCommits(n int) string {
 	}
 	return string(output)
 }
-
-// updateQueueIndicator updates the UI to show queued message count.
-func (c *Controller) updateQueueIndicator(sess *SessionState) {
-	count := len(sess.MessageQueue)
-	if count > 0 {
-		c.app.SetStatus(fmt.Sprintf("Streaming... [%d queued]", count))
-	}
-}

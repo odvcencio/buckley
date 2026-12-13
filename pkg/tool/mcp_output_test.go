@@ -11,6 +11,7 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"m31labs.dev/buckley/pkg/mcp"
+	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 func TestMCPTool_LargeWireResultsStayBounded(t *testing.T) {
@@ -42,8 +43,8 @@ func TestMCPTool_LargeWireResultsStayBounded(t *testing.T) {
 			if err != nil || len(raw) > 16<<10 {
 				t.Fatalf("retained result unbounded: bytes=%d err=%v", len(raw), err)
 			}
-			restored, err := FromJSON(string(raw))
-			if err != nil || restored.Success != result.Success {
+			var restored builtin.Result
+			if err := json.Unmarshal(raw, &restored); err != nil || restored.Success != result.Success {
 				t.Fatalf("recorded result did not round-trip: %v", err)
 			}
 			for _, useToon := range []bool{false, true} {
@@ -52,7 +53,7 @@ func TestMCPTool_LargeWireResultsStayBounded(t *testing.T) {
 				if err != nil || len(wire) > DefaultModelOutputBytes || !strings.Contains(wire, "FINAL_EVIDENCE: expected 37, got 36") {
 					t.Fatalf("model observation lost terminal evidence: bytes=%d err=%v", len(wire), err)
 				}
-				replayed, err := ToModelOutput(restored)
+				replayed, err := ToModelOutput(&restored)
 				if err != nil || replayed != wire {
 					t.Fatalf("recorded model observation changed: %v", err)
 				}

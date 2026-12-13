@@ -565,10 +565,6 @@ func requireReviewDepthVerification(depth string, execution *oneshot.AgentResult
 	return oneshot.RequireAgentExecutionEvidence(fmt.Errorf("%s review requires at least one model-directed run_verification attempt", strings.ToUpper(strings.TrimSpace(depth))))
 }
 
-func validateReviewExecutionEvidence(result any, execution *oneshot.AgentResult, changedFiles []string) error {
-	return validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false)
-}
-
 func validateReviewExecutionEvidenceWithCoverage(result any, execution *oneshot.AgentResult, changedFiles []string, requireCoverage bool) error {
 	review, ok := result.(*ReviewAgentResult)
 	if !ok || review.Parsed == nil {

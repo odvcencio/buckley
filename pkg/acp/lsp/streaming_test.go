@@ -55,8 +55,7 @@ func (m *mockStreamTaskClient) Recv() (*pb.TaskEvent, error) {
 // mockAgentCommunicationClientWithStreaming extends the mock client with streaming support
 type mockAgentCommunicationClientWithStreaming struct {
 	mockAgentCommunicationClient
-	streamTaskFunc   func(ctx context.Context, req *pb.TaskStreamRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamTaskClient, error)
-	streamInlineFunc func(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error)
+	streamTaskFunc func(ctx context.Context, req *pb.TaskStreamRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamTaskClient, error)
 }
 
 func (m *mockAgentCommunicationClientWithStreaming) StreamTask(ctx context.Context, req *pb.TaskStreamRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamTaskClient, error) {
@@ -64,36 +63,6 @@ func (m *mockAgentCommunicationClientWithStreaming) StreamTask(ctx context.Conte
 		return m.streamTaskFunc(ctx, req, opts...)
 	}
 	return nil, errors.New("streamTaskFunc not set")
-}
-
-func (m *mockAgentCommunicationClientWithStreaming) StreamInlineCompletions(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error) {
-	if m.streamInlineFunc != nil {
-		return m.streamInlineFunc(ctx, req, opts...)
-	}
-	return nil, errors.New("streamInlineFunc not set")
-}
-
-type mockInlineCompletionClient struct {
-	grpc.ClientStream
-	events   []*pb.InlineCompletionEvent
-	idx      int
-	err      error
-	recvFunc func() (*pb.InlineCompletionEvent, error)
-}
-
-func (m *mockInlineCompletionClient) Recv() (*pb.InlineCompletionEvent, error) {
-	if m.recvFunc != nil {
-		return m.recvFunc()
-	}
-	if m.idx < len(m.events) {
-		ev := m.events[m.idx]
-		m.idx++
-		return ev, nil
-	}
-	if m.err != nil {
-		return nil, m.err
-	}
-	return nil, io.EOF
 }
 
 func TestBridge_HandleStreamQuery(t *testing.T) {
@@ -519,163 +488,11 @@ func TestBridge_HandleStreamQuery_Cancellation(t *testing.T) {
 	assert.Equal(t, "stream query incomplete", streamErr.Error())
 }
 
-func TestBridge_CancelStream(t *testing.T) {
-	config := &BridgeConfig{
-		CoordinatorAddr: "localhost:50051",
-		AgentID:         "test-agent",
-	}
-	bridge, err := NewBridge(config)
-	require.NoError(t, err)
+// __dead_test_removed__
 
-	// Initialize the bridge
-	ctx := context.Background()
-	_, err = bridge.Initialize(ctx, InitializeParams{})
-	require.NoError(t, err)
-	err = bridge.Initialized(ctx)
-	require.NoError(t, err)
+// __dead_test_removed__
 
-	// Channel to capture the stream context
-	streamCtxChan := make(chan context.Context, 1)
-
-	// Create a long-running mock stream
-	mockStream := &mockStreamTaskClient{
-		events: []*pb.TaskEvent{
-			{TaskId: "task-1", Status: "running", Message: "Chunk 1"},
-		},
-	}
-
-	// Make Recv block after first event, but respond to context cancellation
-	var recvCount int
-	mockStream.recvFunc = func() (*pb.TaskEvent, error) {
-		recvCount++
-		if recvCount == 1 {
-			return mockStream.events[0], nil
-		}
-		// Get the stream context that was passed to StreamTask
-		var streamCtx context.Context
-		select {
-		case streamCtx = <-streamCtxChan:
-		default:
-			return nil, io.EOF
-		}
-		// Block but check for cancellation
-		select {
-		case <-streamCtx.Done():
-			return nil, streamCtx.Err()
-		case <-time.After(10 * time.Second):
-			return nil, io.EOF
-		}
-	}
-
-	mockClient := &mockAgentCommunicationClientWithStreaming{
-		streamTaskFunc: func(ctx context.Context, req *pb.TaskStreamRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamTaskClient, error) {
-			// Capture the context for later cancellation checking
-			streamCtxChan <- ctx
-			return mockStream, nil
-		},
-	}
-	bridge.grpcClient = mockClient
-
-	var chunks []string
-	var streamErr error
-
-	callback := func(chunk string, done bool) error {
-		chunks = append(chunks, chunk)
-		return nil
-	}
-
-	// Start streaming in goroutine
-	done := make(chan struct{})
-	go func() {
-		_, streamErr = bridge.HandleStreamQuery(ctx, "test query", callback)
-		close(done)
-	}()
-
-	// Wait a bit for stream to start and get the stream ID
-	time.Sleep(100 * time.Millisecond)
-
-	// Get the stream ID from the bridge's active streams
-	bridge.streamsMu.RLock()
-	var activeStreamID string
-	for id := range bridge.activeStreams {
-		activeStreamID = id
-		break
-	}
-	bridge.streamsMu.RUnlock()
-
-	// Cancel the stream
-	err = bridge.CancelStream(activeStreamID)
-	require.NoError(t, err)
-
-	// Wait for completion (with timeout)
-	select {
-	case <-done:
-		// Stream should have been cancelled
-		require.Error(t, streamErr)
-	case <-time.After(2 * time.Second):
-		t.Fatal("stream cancellation did not complete in time")
-	}
-
-	// Verify chunk was received before cancellation
-	assert.GreaterOrEqual(t, len(chunks), 1)
-}
-
-func TestBridge_CancelStream_NotFound(t *testing.T) {
-	config := &BridgeConfig{
-		CoordinatorAddr: "localhost:50051",
-		AgentID:         "test-agent",
-	}
-	bridge, err := NewBridge(config)
-	require.NoError(t, err)
-
-	// Try to cancel a stream that doesn't exist
-	err = bridge.CancelStream("nonexistent-stream-id")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "stream not found")
-}
-
-func TestBridge_CancelStream_AlreadyCancelled(t *testing.T) {
-	config := &BridgeConfig{
-		CoordinatorAddr: "localhost:50051",
-		AgentID:         "test-agent",
-	}
-	bridge, err := NewBridge(config)
-	require.NoError(t, err)
-
-	// Initialize the bridge
-	ctx := context.Background()
-	_, err = bridge.Initialize(ctx, InitializeParams{})
-	require.NoError(t, err)
-	err = bridge.Initialized(ctx)
-	require.NoError(t, err)
-
-	// Create a quick stream
-	mockStream := &mockStreamTaskClient{
-		events: []*pb.TaskEvent{
-			{TaskId: "task-1", Status: "completed", Message: "Done"},
-		},
-	}
-
-	mockClient := &mockAgentCommunicationClientWithStreaming{
-		streamTaskFunc: func(ctx context.Context, req *pb.TaskStreamRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamTaskClient, error) {
-			return mockStream, nil
-		},
-	}
-	bridge.grpcClient = mockClient
-
-	callback := func(chunk string, done bool) error {
-		return nil
-	}
-
-	// Start and complete stream
-	streamID, err := bridge.HandleStreamQuery(ctx, "test query", callback)
-	require.NoError(t, err)
-
-	// Try to cancel completed stream
-	err = bridge.CancelStream(streamID)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "stream not found")
-}
+// __dead_test_removed__
 
 func TestHandleMessage_StreamQuery(t *testing.T) {
 	config := &BridgeConfig{
@@ -879,110 +696,6 @@ func TestBridge_HandleStreamQuery_OrdinaryErrorsAreSafe(t *testing.T) {
 	}
 	require.Equal(t, []string{"public chunk"}, chunks)
 	require.Zero(t, doneCalls)
-}
-
-func TestBridge_StreamInlineCompletions_OrdinaryErrorsAreSafe(t *testing.T) {
-	bridge := newInitializedStreamingBridge(t)
-	const secret = "provider-secret-inline"
-	req := &pb.InlineCompletionRequest{SessionId: "inline-session"}
-	bridge.grpcClient = &mockAgentCommunicationClientWithStreaming{
-		streamInlineFunc: func(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error) {
-			return nil, status.Error(codes.Internal, "start failed "+secret)
-		},
-	}
-	streamID, err := bridge.StreamInlineCompletions(context.Background(), req, func(text string, done bool) error {
-		t.Fatalf("callback called on start failure: text=%q done=%t", text, done)
-		return nil
-	})
-	require.Equal(t, "inline-session", streamID)
-	require.Error(t, err)
-	if err.Error() != "inline completion unavailable" || strings.Contains(err.Error(), secret) || errors.Unwrap(err) != nil {
-		t.Fatalf("start error = %q, unwrap=%v; want safe unwrapped error", err.Error(), errors.Unwrap(err))
-	}
-
-	bridge.grpcClient = &mockAgentCommunicationClientWithStreaming{
-		streamInlineFunc: func(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error) {
-			return &mockInlineCompletionClient{
-				events: []*pb.InlineCompletionEvent{{Text: "public inline"}},
-				err:    status.Error(codes.Internal, "terminal failed "+secret),
-			}, nil
-		},
-	}
-	var calls []string
-	var doneCalls int
-	streamID, err = bridge.StreamInlineCompletions(context.Background(), req, func(text string, done bool) error {
-		if done {
-			doneCalls++
-		}
-		calls = append(calls, text)
-		return nil
-	})
-	require.Equal(t, "inline-session", streamID)
-	require.Error(t, err)
-	if err.Error() != "inline completion incomplete" || strings.Contains(err.Error(), secret) || errors.Unwrap(err) != nil {
-		t.Fatalf("terminal error = %q, unwrap=%v; want safe unwrapped error", err.Error(), errors.Unwrap(err))
-	}
-	require.Equal(t, []string{"public inline"}, calls)
-	require.Zero(t, doneCalls)
-}
-
-func TestBridge_StreamInlineCompletions_TypedPartialErrorPreserved(t *testing.T) {
-	bridge := newInitializedStreamingBridge(t)
-	const secret = "hostile inline partial cause"
-	partialErr := typedPartialStatusError(t, codes.Internal, "raw inline "+secret, "public inline draft")
-	bridge.grpcClient = &mockAgentCommunicationClientWithStreaming{
-		streamInlineFunc: func(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error) {
-			return &mockInlineCompletionClient{
-				events: []*pb.InlineCompletionEvent{{Text: "public prefix"}},
-				err:    partialErr,
-			}, nil
-		},
-	}
-	var calls []string
-	streamID, err := bridge.StreamInlineCompletions(context.Background(), &pb.InlineCompletionRequest{SessionId: "inline-session"}, func(text string, done bool) error {
-		calls = append(calls, text)
-		return nil
-	})
-	require.Equal(t, "inline-session", streamID)
-	require.Equal(t, []string{"public prefix"}, calls)
-	var incomplete *partialresult.IncompleteError
-	if !errors.As(err, &incomplete) {
-		t.Fatalf("error = %T %v, want partialresult.IncompleteError", err, err)
-	}
-	assertErrorChainOmits(t, err, secret)
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("typed partial code = %v, want Internal", status.Code(err))
-	}
-	if incomplete.Result.GetPartialResponse().GetContent() != "public inline draft" {
-		t.Fatalf("partial response = %+v", incomplete.Result.GetPartialResponse())
-	}
-}
-
-func TestBridge_StreamInlineCompletions_TypedPartialStartErrorSanitizesCause(t *testing.T) {
-	bridge := newInitializedStreamingBridge(t)
-	const secret = "hostile inline start partial cause"
-	bridge.grpcClient = &mockAgentCommunicationClientWithStreaming{
-		streamInlineFunc: func(ctx context.Context, req *pb.InlineCompletionRequest, opts ...grpc.CallOption) (pb.AgentCommunication_StreamInlineCompletionsClient, error) {
-			return nil, typedPartialStatusError(t, codes.ResourceExhausted, "raw inline start "+secret, "public inline start draft")
-		},
-	}
-
-	streamID, err := bridge.StreamInlineCompletions(context.Background(), &pb.InlineCompletionRequest{SessionId: "inline-session"}, func(text string, done bool) error {
-		t.Fatalf("callback called on start typed partial: text=%q done=%t", text, done)
-		return nil
-	})
-	require.Equal(t, "inline-session", streamID)
-	var incomplete *partialresult.IncompleteError
-	if !errors.As(err, &incomplete) {
-		t.Fatalf("error = %T %v, want partialresult.IncompleteError", err, err)
-	}
-	assertErrorChainOmits(t, err, secret)
-	if status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("typed partial code = %v, want ResourceExhausted", status.Code(err))
-	}
-	if incomplete.Result.GetPartialResponse().GetContent() != "public inline start draft" {
-		t.Fatalf("partial response = %+v", incomplete.Result.GetPartialResponse())
-	}
 }
 
 func newInitializedStreamingBridge(t *testing.T) *Bridge {

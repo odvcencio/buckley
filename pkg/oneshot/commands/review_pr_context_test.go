@@ -559,7 +559,7 @@ func TestAssemblePRContext_BuildPromptIncludesReviewEvidence(t *testing.T) {
 	opts.MaxDiffBytes = diffsignal.MaxFileDiffBytes
 	ctx, audit, err := assemblePRContextWithOptions("208", prContextDependencies{run: run}, opts)
 	if err != nil {
-		t.Fatalf("assemblePRContext: %v", err)
+		t.Fatalf("assemblePRContextWithOptions: %v", err)
 	}
 	prompt := BuildPRPrompt(ctx)
 
@@ -647,9 +647,9 @@ func TestAssemblePRContext_FallbackAndFetchFailuresAreVisible(t *testing.T) {
 		}
 	}
 
-	ctx, audit, err := assemblePRContext("208", prContextDependencies{run: run})
+	ctx, audit, err := assemblePRContextWithOptions("208", prContextDependencies{run: run}, DefaultPRContextOptions())
 	if err != nil {
-		t.Fatalf("assemblePRContext: %v", err)
+		t.Fatalf("assemblePRContextWithOptions: %v", err)
 	}
 	prompt := BuildPRPrompt(ctx)
 	for _, expected := range []string{
@@ -777,9 +777,9 @@ func TestAssemblePRContext_RESTThrottleKeepsImmutableEvidenceComplete(t *testing
 		}
 	}
 
-	ctx, audit, err := assemblePRContext("208", prContextDependencies{run: run})
+	ctx, audit, err := assemblePRContextWithOptions("208", prContextDependencies{run: run}, DefaultPRContextOptions())
 	if err != nil {
-		t.Fatalf("assemblePRContext: %v", err)
+		t.Fatalf("assemblePRContextWithOptions: %v", err)
 	}
 	if ctx.HasIncompleteContext() {
 		t.Fatalf("REST throttling made immutable context incomplete: %#v", ctx.ContextStatus)
@@ -979,9 +979,9 @@ func TestAssemblePRContext_MarksConcurrentHeadPushIncomplete(t *testing.T) {
 			return nil, fmt.Errorf("unexpected command: %s %s", name, joined)
 		}
 	}
-	ctx, audit, err := assemblePRContext("208", prContextDependencies{run: run})
+	ctx, audit, err := assemblePRContextWithOptions("208", prContextDependencies{run: run}, DefaultPRContextOptions())
 	if err != nil {
-		t.Fatalf("assemblePRContext: %v", err)
+		t.Fatalf("assemblePRContextWithOptions: %v", err)
 	}
 	if metadataCalls != 2 {
 		t.Fatalf("metadata calls = %d, want initial capture plus end-of-assembly revalidation", metadataCalls)
@@ -1397,7 +1397,7 @@ func TestRevalidatePRContext_ReviewDecisionChangeAndFetchFailureFailClosed(t *te
 	})
 }
 
-func TestGetCIStatus_AllSkippedOrNeutralIsNotPassing(t *testing.T) {
+func TestSummarizePRChecks_AllSkippedOrNeutralIsNotPassing(t *testing.T) {
 	tests := []struct {
 		name   string
 		checks string
@@ -1416,8 +1416,12 @@ func TestGetCIStatus_AllSkippedOrNeutralIsNotPassing(t *testing.T) {
 				}
 				return []byte(tt.checks), nil
 			}
-			if got := getCIStatus(run, prReference{Number: 208}); got != tt.want {
-				t.Fatalf("getCIStatus() = %q, want %q", got, tt.want)
+			checks, err := getPRChecks(run, prReference{Number: 208})
+			if err != nil {
+				t.Fatalf("getPRChecks() error = %v", err)
+			}
+			if got := summarizePRChecks(checks); got != tt.want {
+				t.Fatalf("summarizePRChecks() = %q, want %q", got, tt.want)
 			}
 		})
 	}
@@ -1438,7 +1442,8 @@ func TestPaginatedPRFeedbackReadsEveryRESTPage(t *testing.T) {
 			return nil, fmt.Errorf("unexpected endpoint: %s", strings.Join(args, " "))
 		}
 	}
-	comments, err := getPRComments(run, target)
+	commentsResult, err := getPRCommentsWithViewer(run, target)
+	comments := commentsResult.Comments
 	if err != nil || len(comments) != 2 || comments[0].ID != "1" || comments[1].ID != "2" {
 		t.Fatalf("paginated comments = %#v, err=%v", comments, err)
 	}
@@ -1511,9 +1516,10 @@ func TestPRCommentsExcludeBuckbotOperationalNotices(t *testing.T) {
 			`]}}}}}`), nil
 	}
 
-	comments, err := getPRComments(run, target)
+	commentsResult, err := getPRCommentsWithViewer(run, target)
+	comments := commentsResult.Comments
 	if err != nil {
-		t.Fatalf("getPRComments() error = %v", err)
+		t.Fatalf("getPRCommentsWithViewer() error = %v", err)
 	}
 	if len(comments) != 3 || comments[0].ID != "forged" ||
 		comments[1].ID != "quoted" || comments[2].ID != "actionable" {
@@ -1573,9 +1579,10 @@ func TestPRCommentsRESTFallbackDoesNotTrustOperationalMarker(t *testing.T) {
 		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
 
-	comments, err := getPRComments(run, target)
+	commentsResult, err := getPRCommentsWithViewer(run, target)
+	comments := commentsResult.Comments
 	if err != nil {
-		t.Fatalf("getPRComments() error = %v", err)
+		t.Fatalf("getPRCommentsWithViewer() error = %v", err)
 	}
 	if len(comments) != 1 || comments[0].ID != "1" {
 		t.Fatalf("REST fallback comments = %#v, want untrusted marker preserved", comments)
@@ -1594,7 +1601,7 @@ func TestPRCommentsReportGraphQLAndRESTFailures(t *testing.T) {
 		return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 	}
 
-	_, err := getPRComments(run, target)
+	_, err := getPRCommentsWithViewer(run, target)
 	if err == nil || !strings.Contains(err.Error(), "GraphQL denied") || !strings.Contains(err.Error(), "REST throttled") {
 		t.Fatalf("error = %v, want both read failures", err)
 	}
@@ -1775,20 +1782,20 @@ func TestEnterprisePRURLTargetsEveryGitHubOperation(t *testing.T) {
 	if pr.Host != enterpriseHost || pr.Repository != "m31labs/buckley" {
 		t.Fatalf("PR target = %s/%s, want target preserved from input URL", pr.Host, pr.Repository)
 	}
-	if _, err := getPRDiff(run, target); err != nil {
-		t.Fatalf("getPRDiff: %v", err)
+	if _, err := getPRDiffWithBudget(run, target, diffsignal.ReviewDiffBudget, prDiffFallbackContext{}); err != nil {
+		t.Fatalf("getPRDiffWithBudget: %v", err)
 	}
 	if _, err := getPRChecks(run, target); err != nil {
 		t.Fatalf("getPRChecks: %v", err)
 	}
-	if _, err := getPRComments(run, target); err != nil {
-		t.Fatalf("getPRComments: %v", err)
+	if _, err := getPRCommentsWithViewer(run, target); err != nil {
+		t.Fatalf("getPRCommentsWithViewer: %v", err)
 	}
 	if _, err := getPRReviews(run, target); err != nil {
 		t.Fatalf("getPRReviews: %v", err)
 	}
-	if _, err := getPRInlineComments(run, pr); err != nil {
-		t.Fatalf("getPRInlineComments: %v", err)
+	if _, err := getPRInlineCommentsForViewer(run, pr, ""); err != nil {
+		t.Fatalf("getPRInlineCommentsForViewer: %v", err)
 	}
 	if _, err := getPRFiles(run, pr); err != nil {
 		t.Fatalf("getPRFiles: %v", err)
@@ -2208,9 +2215,9 @@ func TestAssemblePRContext_RejectsChangedFileCardinalityMismatch(t *testing.T) {
 			return nil, fmt.Errorf("unexpected command: %s %s", name, strings.Join(args, " "))
 		}
 	}
-	_, _, err := assemblePRContext("208", prContextDependencies{run: run})
+	_, _, err := assemblePRContextWithOptions("208", prContextDependencies{run: run}, DefaultPRContextOptions())
 	if err == nil || !strings.Contains(err.Error(), "unified diff manifest has 1 files; metadata reports 3") {
-		t.Fatalf("assemblePRContext() error = %v, want cardinality mismatch", err)
+		t.Fatalf("assemblePRContextWithOptions() error = %v, want cardinality mismatch", err)
 	}
 }
 

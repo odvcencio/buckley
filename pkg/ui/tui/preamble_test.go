@@ -84,7 +84,7 @@ func TestRunToolLoopPreservesPreambleAcrossToolCallAndWireHistory(t *testing.T) 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 	app.bindPresentationSession(sess.ID)
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}

@@ -268,13 +268,3 @@ func WithBuiltinFilter(filter func(Tool) bool) RegistryOption {
 		opts.builtinFilter = filter
 	}
 }
-
-// WithKind sets the ACP tool_call kind for a tool during registry construction.
-func WithKind(toolName, kind string) RegistryOption {
-	return func(opts *registryOptions) {
-		if opts.kindOverrides == nil {
-			opts.kindOverrides = make(map[string]string)
-		}
-		opts.kindOverrides[toolName] = kind
-	}
-}

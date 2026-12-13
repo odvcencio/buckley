@@ -42,18 +42,13 @@ type Bridge struct {
 	activeStreams map[string]context.CancelFunc
 }
 
-// InlineCompletionCallback receives streamed inline completion text.
-type InlineCompletionCallback func(text string, done bool) error
-
 type safeStreamError string
 
 func (e safeStreamError) Error() string { return string(e) }
 
 const (
-	errStreamQueryUnavailable      safeStreamError = "stream query unavailable"
-	errStreamQueryIncomplete       safeStreamError = "stream query incomplete"
-	errInlineCompletionUnavailable safeStreamError = "inline completion unavailable"
-	errInlineCompletionIncomplete  safeStreamError = "inline completion incomplete"
+	errStreamQueryUnavailable safeStreamError = "stream query unavailable"
+	errStreamQueryIncomplete  safeStreamError = "stream query incomplete"
 )
 
 type safeBridgeError string
@@ -577,159 +572,4 @@ func (b *Bridge) HandleStreamQuery(ctx context.Context, query string, callback S
 	}
 
 	return streamID, nil
-}
-
-// CancelStream cancels an active stream by ID
-func (b *Bridge) CancelStream(streamID string) error {
-	b.streamsMu.Lock()
-	defer b.streamsMu.Unlock()
-
-	cancel, exists := b.activeStreams[streamID]
-	if !exists {
-		return fmt.Errorf("stream not found: %s", streamID)
-	}
-
-	cancel()
-	delete(b.activeStreams, streamID)
-
-	return nil
-}
-
-// StreamInlineCompletions streams inline completions to the callback.
-func (b *Bridge) StreamInlineCompletions(ctx context.Context, req *pb.InlineCompletionRequest, cb InlineCompletionCallback) (string, error) {
-	if req == nil {
-		return "", fmt.Errorf("request cannot be nil")
-	}
-
-	b.mu.RLock()
-	if !b.initialized {
-		b.mu.RUnlock()
-		return "", fmt.Errorf("bridge not initialized")
-	}
-	client := b.grpcClient
-	b.mu.RUnlock()
-
-	if client == nil {
-		return "", fmt.Errorf("not connected to coordinator")
-	}
-
-	streamID := req.GetSessionId()
-	if strings.TrimSpace(streamID) == "" {
-		streamID = ulid.Make().String()
-	}
-	req.SessionId = streamID
-
-	stream, err := client.StreamInlineCompletions(ctx, req)
-	if err != nil {
-		if incomplete, ok := bridgePartialError(err, string(errInlineCompletionUnavailable)); ok {
-			return streamID, incomplete
-		}
-		return streamID, errInlineCompletionUnavailable
-	}
-
-	for {
-		ev, err := stream.Recv()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			if incomplete, ok := bridgePartialError(err, string(errInlineCompletionIncomplete)); ok {
-				return streamID, incomplete
-			}
-			return streamID, errInlineCompletionIncomplete
-		}
-		if cb != nil {
-			if err := cb(ev.Text, ev.GetIsFinal()); err != nil {
-				return streamID, err
-			}
-		}
-		if ev.GetIsFinal() {
-			break
-		}
-	}
-	return streamID, nil
-}
-
-// ProposeEdits calls the ACP propose edits RPC.
-func (b *Bridge) ProposeEdits(ctx context.Context, req *pb.ProposeEditsRequest) (*pb.ProposeEditsResponse, error) {
-	if req == nil {
-		return nil, fmt.Errorf("request cannot be nil")
-	}
-
-	b.mu.RLock()
-	client := b.grpcClient
-	initialized := b.initialized
-	b.mu.RUnlock()
-
-	if !initialized {
-		return nil, fmt.Errorf("bridge not initialized")
-	}
-	if client == nil {
-		return nil, fmt.Errorf("not connected to coordinator")
-	}
-
-	response, err := client.ProposeEdits(ctx, req)
-	if err != nil {
-		return nil, bridgeSafeRPCError(err, "propose edits failed")
-	}
-	if response == nil {
-		return nil, safeBridgeError("propose edits unavailable")
-	}
-	return response, nil
-}
-
-// ApplyEdits forwards apply edits to ACP.
-func (b *Bridge) ApplyEdits(ctx context.Context, req *pb.ApplyEditsRequest) (*pb.ApplyEditsResponse, error) {
-	if req == nil {
-		return nil, fmt.Errorf("request cannot be nil")
-	}
-
-	b.mu.RLock()
-	client := b.grpcClient
-	initialized := b.initialized
-	b.mu.RUnlock()
-
-	if !initialized {
-		return nil, fmt.Errorf("bridge not initialized")
-	}
-	if client == nil {
-		return nil, fmt.Errorf("not connected to coordinator")
-	}
-
-	response, err := client.ApplyEdits(ctx, req)
-	if err != nil {
-		return nil, bridgeSafeRPCError(err, "apply edits failed")
-	}
-	if response == nil {
-		return nil, safeBridgeError("apply edits unavailable")
-	}
-	return response, nil
-}
-
-// UpdateEditorState retrieves editor state snapshot (plan/TODO/approvals).
-func (b *Bridge) UpdateEditorState(ctx context.Context, req *pb.UpdateEditorStateRequest) (*pb.UpdateEditorStateResponse, error) {
-	if req == nil {
-		return nil, fmt.Errorf("request cannot be nil")
-	}
-
-	b.mu.RLock()
-	client := b.grpcClient
-	initialized := b.initialized
-	b.mu.RUnlock()
-
-	if !initialized {
-		return nil, fmt.Errorf("bridge not initialized")
-	}
-	if client == nil {
-		return nil, fmt.Errorf("not connected to coordinator")
-	}
-
-	response, err := client.UpdateEditorState(ctx, req)
-	if err != nil {
-		return nil, bridgeSafeRPCError(err, "update editor state failed")
-	}
-	if response == nil {
-		return nil, safeBridgeError("update editor state unavailable")
-	}
-	return response, nil
 }

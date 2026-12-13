@@ -158,26 +158,6 @@ func TestReviewDepthRequiresModelVerificationEvidence(t *testing.T) {
 	assert.NotContains(t, spot.AllowedTools(), "run_verification")
 }
 
-func TestDiffStats_TotalChanges(t *testing.T) {
-	tests := []struct {
-		name     string
-		stats    DiffStats
-		expected int
-	}{
-		{"empty", DiffStats{}, 0},
-		{"insertions only", DiffStats{Insertions: 10}, 10},
-		{"deletions only", DiffStats{Deletions: 5}, 5},
-		{"both", DiffStats{Insertions: 10, Deletions: 5}, 15},
-		{"with files", DiffStats{Files: 3, Insertions: 100, Deletions: 50}, 150},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.expected, tt.stats.TotalChanges())
-		})
-	}
-}
-
 func TestParseNameStatus(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -514,7 +494,7 @@ func TestBranchContext_Fields(t *testing.T) {
 	assert.Len(t, ctx.HeadCommit, 40)
 	assert.Len(t, ctx.BaseCommit, 40)
 	assert.Len(t, ctx.Files, 1)
-	assert.Equal(t, 15, ctx.Stats.TotalChanges())
+	assert.Equal(t, 15, ctx.Stats.Insertions+ctx.Stats.Deletions)
 	assert.NotEmpty(t, ctx.Diff)
 	assert.NotEmpty(t, ctx.Unstaged)
 	assert.NotEmpty(t, ctx.RecentLog)
@@ -565,14 +545,14 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 	}}
 	execution := &oneshot.AgentResult{ProviderID: "openai"}
 	changedFiles := []string{"pkg/oneshot/commands/review.go"}
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "does not cover")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "does not cover")
 
 	execution.ToolCalls = []oneshot.AgentToolCall{
 		{Name: "run_verification", Success: true, Data: map[string]any{
 			"kind": "test", "language": "go", "path": "pkg/oneshot/commands", "pattern": "", "status": "PASS", "exit_code": 0,
 		}},
 	}
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 
 	execution.ToolCalls = []oneshot.AgentToolCall{
 		{Name: "run_verification", Success: true, Data: map[string]any{
@@ -580,7 +560,7 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 			"no_test_files": true, "proves": []string{"build", "test"},
 		}},
 	}
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "test:pkg/oneshot/commands/review.go")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "test:pkg/oneshot/commands/review.go")
 
 	execution.ToolCalls = []oneshot.AgentToolCall{
 		{Name: "run_verification", Success: true, Data: map[string]any{
@@ -590,23 +570,23 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 			"kind": "test", "language": "go", "path": "pkg/oneshot/commands", "pattern": "", "status": "FAIL", "exit_code": 1,
 		}},
 	}
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "does not cover")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "does not cover")
 
 	execution.ToolCalls[1].Success = true
 	execution.ToolCalls[1].Data["status"] = "PASS"
 	execution.ToolCalls[1].Data["exit_code"] = 0
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 
 	execution.ToolCalls[1].Data["pattern"] = "NoSuchTest"
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "does not cover")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "does not cover")
 	execution.ToolCalls[1].Data["pattern"] = "TestFocused"
 	execution.ToolCalls[1].Data["stdout"] = "=== RUN   TestFocused\n--- PASS: TestFocused (0.00s)\nPASS"
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 	execution.ToolCalls[1].Data["pattern"] = ""
 
 	execution.ProviderID = "codex"
 	execution.ToolCalls = nil
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "does not cover")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "does not cover")
 
 	execution.ToolCalls = []oneshot.AgentToolCall{{
 		ID:      "host-evidence-1",
@@ -616,11 +596,11 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 			"kind": "test", "language": "go", "path": "pkg/oneshot/commands", "pattern": "", "status": "PASS", "exit_code": 0,
 		},
 	}}
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 	execution.ToolCalls = nil
 
 	execution.ProviderID = "agy"
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "native Agy approval requires harness-collected snapshot run_verification evidence")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false), "native Agy approval requires harness-collected snapshot run_verification evidence")
 	execution.ToolCalls = []oneshot.AgentToolCall{{
 		ID:      "host-evidence-1",
 		Name:    "run_verification",
@@ -629,7 +609,7 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 			"kind": "test", "language": "go", "path": "pkg/oneshot/commands", "pattern": "", "status": "PASS", "exit_code": 0,
 		},
 	}}
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 	execution.ToolCalls = nil
 	execution.ProviderID = "codex"
 
@@ -651,11 +631,11 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 			RepositoryRoot:   "/snapshot",
 		},
 	}
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 
 	result.Parsed.Approved = false
 	execution.ProviderID = "openai"
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false))
 }
 
 func TestRequireReviewDepthVerification_NativeAgyAndCodex(t *testing.T) {
@@ -730,11 +710,11 @@ func TestReviewExecutionRejectsTimeoutAsProvedFindingEvidence(t *testing.T) {
 			},
 		}},
 	}
-	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, []string{"language.go"}), "inconclusive")
+	assert.ErrorContains(t, validateReviewExecutionEvidenceWithCoverage(result, execution, []string{"language.go"}, false), "inconclusive")
 
 	result.Parsed.Falsification = "Source tracing proves the changed decoder skips exported fields.\n- **Conclusion**: PROVED"
 	result.Parsed.Findings[0].Evidence = "The decoder returns before it visits the changed exported field."
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, []string{"language.go"}))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, []string{"language.go"}, false))
 }
 
 func TestReviewExecutionKeepsTimeoutNeutralForGradeAndFindings(t *testing.T) {
@@ -765,15 +745,15 @@ func TestReviewExecutionKeepsTimeoutNeutralForGradeAndFindings(t *testing.T) {
 			},
 		}},
 	}
-	err := validateReviewExecutionEvidence(result, execution, []string{"parser.go"})
+	err := validateReviewExecutionEvidenceWithCoverage(result, execution, []string{"parser.go"}, false)
 	assert.ErrorContains(t, err, "cannot be reported as FAIL")
 
 	result.Parsed.TestVerification = VerificationUnavailable
-	err = validateReviewExecutionEvidence(result, execution, []string{"parser.go"})
+	err = validateReviewExecutionEvidenceWithCoverage(result, execution, []string{"parser.go"}, false)
 	assert.ErrorContains(t, err, "product defect")
 
 	result.Parsed.Findings = nil
-	assert.NoError(t, validateReviewExecutionEvidence(result, execution, []string{"parser.go"}))
+	assert.NoError(t, validateReviewExecutionEvidenceWithCoverage(result, execution, []string{"parser.go"}, false))
 }
 
 func TestReviewExecutionAllowsConfirmedTestFailure(t *testing.T) {
@@ -957,7 +937,7 @@ func TestPlannedNodeEvidenceAcceptsOnlyBuildPlusTypedNoTestPolicy(t *testing.T) 
 	}
 
 	execution.ToolCalls = []oneshot.AgentToolCall{noTestGate}
-	if err := validateReviewExecutionEvidence(result, execution, changedFiles); err == nil || !strings.Contains(err.Error(), "build:docs/.vitepress/config.ts") {
+	if err := validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false); err == nil || !strings.Contains(err.Error(), "build:docs/.vitepress/config.ts") {
 		t.Fatalf("no-test policy without build error = %v", err)
 	}
 
@@ -968,7 +948,7 @@ func TestPlannedNodeEvidenceAcceptsOnlyBuildPlusTypedNoTestPolicy(t *testing.T) 
 	}
 	malformed.Data["evidence"] = "CONFIRMED_PASS"
 	execution.ToolCalls = []oneshot.AgentToolCall{build, malformed}
-	if err := validateReviewExecutionEvidence(result, execution, changedFiles); err == nil {
+	if err := validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false); err == nil {
 		t.Fatal("untyped no-test claim satisfied approval")
 	}
 
@@ -981,7 +961,7 @@ func TestPlannedNodeEvidenceAcceptsOnlyBuildPlusTypedNoTestPolicy(t *testing.T) 
 	}
 	result.Parsed.TestVerification = VerificationFail
 	execution.ToolCalls = []oneshot.AgentToolCall{build, failedTest}
-	if err := validateReviewExecutionEvidence(result, execution, changedFiles); err == nil {
+	if err := validateReviewExecutionEvidenceWithCoverage(result, execution, changedFiles, false); err == nil {
 		t.Fatal("declared failing Node test satisfied approval")
 	}
 }

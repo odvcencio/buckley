@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
@@ -24,6 +25,18 @@ func newContinuationTestConfig(baseURL string) *config.Config {
 	return cfg
 }
 
+// runToolLoopForTest drives a turn with UnknownIntent, mirroring the
+// removed runToolLoop wrapper.
+func runToolLoopForTest(ctrl *Controller, ctx context.Context, sess *SessionState, modelID string) (toolLoopResult, error) {
+	return ctrl.runToolLoopWithIntent(ctx, sess, modelID, agentloop.UnknownIntent)
+}
+
+// buildToolLoopRequestForTest builds a request with no tool-loop state,
+// mirroring the removed buildToolLoopRequest wrapper.
+func buildToolLoopRequestForTest(ctrl *Controller, sess *SessionState, modelID string, useTools bool, allowedTools []string) (model.ChatRequest, bool) {
+	return ctrl.buildToolLoopRequestWithState(sess, modelID, useTools, allowedTools, nil)
+}
+
 func TestContinuationEligible_RequiresFlagAndProviderSupport(t *testing.T) {
 	cfg := newContinuationTestConfig("")
 	mgr, err := model.NewManager(cfg)
@@ -32,15 +45,22 @@ func TestContinuationEligible_RequiresFlagAndProviderSupport(t *testing.T) {
 	}
 	ctrl := &Controller{cfg: cfg, modelMgr: mgr}
 
-	if ctrl.continuationEligible("gpt-6.2-sol") {
+	routeFor := func(modelID string) model.ModelRoute {
+		route, err := mgr.ResolveModelRoute(modelID)
+		if err != nil {
+			t.Fatalf("ResolveModelRoute(%q): %v", modelID, err)
+		}
+		return route
+	}
+	if ctrl.continuationEligibleForRoute(routeFor("gpt-6.2-sol")) {
 		t.Fatal("expected continuation to require the opt-in flag")
 	}
 
 	cfg.Models.ProviderContinuation = true
-	if !ctrl.continuationEligible("gpt-6.2-sol") {
+	if !ctrl.continuationEligibleForRoute(routeFor("gpt-6.2-sol")) {
 		t.Fatal("expected a continuation-capable model to be eligible once the flag is on")
 	}
-	if ctrl.continuationEligible("gpt-4o") {
+	if ctrl.continuationEligibleForRoute(routeFor("gpt-4o")) {
 		t.Fatal("expected a non-reasoning model to remain ineligible")
 	}
 }

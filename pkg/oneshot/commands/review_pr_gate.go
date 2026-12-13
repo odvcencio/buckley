@@ -3,7 +3,6 @@ package commands
 import (
 	"fmt"
 	"strings"
-	"sync"
 
 	"m31labs.dev/buckley/pkg/diffsignal"
 	"m31labs.dev/buckley/pkg/prompts"
@@ -121,47 +120,4 @@ func EvaluatePostingGate(cfg PostingGateConfig, willPost bool, shards diffsignal
 // BuildDeclineComment states why automated review declined and what to do next.
 func BuildDeclineComment(decision PostingGateDecision, threshold int) string {
 	return fmt.Sprintf(prompts.DeclineCommentTemplate, decision.HighSignalBytes, decision.HighSignalFiles, threshold)
-}
-
-// DeclineTracker records which pull request head commits already received a
-// decline comment, so repeated webhook events for the same push do not spam
-// the pull request with duplicate comments.
-type DeclineTracker interface {
-	// AlreadyDeclined reports whether a decline was already recorded for
-	// this repository, PR number, and head commit.
-	AlreadyDeclined(repository string, prNumber int, headSHA string) bool
-
-	// RecordDecline marks a decline as posted for this repository, PR
-	// number, and head commit. It is idempotent.
-	RecordDecline(repository string, prNumber int, headSHA string)
-}
-
-// InMemoryDeclineTracker is a process-local DeclineTracker. It is safe for
-// concurrent use.
-type InMemoryDeclineTracker struct {
-	mu       sync.Mutex
-	declined map[string]bool
-}
-
-// NewInMemoryDeclineTracker returns an empty tracker.
-func NewInMemoryDeclineTracker() *InMemoryDeclineTracker {
-	return &InMemoryDeclineTracker{declined: make(map[string]bool)}
-}
-
-func declineTrackerKey(repository string, prNumber int, headSHA string) string {
-	return fmt.Sprintf("%s#%d@%s", repository, prNumber, headSHA)
-}
-
-// AlreadyDeclined implements DeclineTracker.
-func (t *InMemoryDeclineTracker) AlreadyDeclined(repository string, prNumber int, headSHA string) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.declined[declineTrackerKey(repository, prNumber, headSHA)]
-}
-
-// RecordDecline implements DeclineTracker.
-func (t *InMemoryDeclineTracker) RecordDecline(repository string, prNumber int, headSHA string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.declined[declineTrackerKey(repository, prNumber, headSHA)] = true
 }

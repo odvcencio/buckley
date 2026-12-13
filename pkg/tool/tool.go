@@ -1,7 +1,6 @@
 package tool
 
 import (
-	"encoding/json"
 	"fmt"
 	"maps"
 	"strings"
@@ -47,11 +46,6 @@ func ToOpenAIFunction(t Tool) map[string]any {
 			"parameters":  t.Parameters(),
 		},
 	}
-}
-
-// ToJSON encodes a full result in the configured JSON or TOON format.
-func ToJSON(r *builtin.Result) (string, error) {
-	return NewResultCodec().MarshalString(r)
 }
 
 // ToModelOutput encodes only fields that help the model decide its next step.
@@ -264,15 +258,6 @@ func modelOutputSuffix(value string, bytes int) string {
 		start++
 	}
 	return value[start:]
-}
-
-// FromJSON parses a result from JSON
-func FromJSON(jsonStr string) (*builtin.Result, error) {
-	var result builtin.Result
-	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
-		return nil, err
-	}
-	return &result, nil
 }
 
 func copyStreamEvidence(compact, data map[string]any) {

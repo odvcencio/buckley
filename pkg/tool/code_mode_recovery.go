@@ -134,22 +134,6 @@ func AppendCodeModeRecoveryGuidance(
 	return modelOutput + "\n\n" + guidance
 }
 
-// AppendCodeModeFailureGuidance is retained for callers that only have one
-// isolated tool result. New turn-loop integrations should pass a
-// CodeModeRecoveryState to AppendCodeModeRecoveryGuidance so successful
-// zero-yield exploration can be governed too.
-func AppendCodeModeFailureGuidance(
-	modelOutput string,
-	evaluator types.RuleEvaluator,
-	registry *Registry,
-	allowedTools []string,
-	toolName string,
-	result *builtin.Result,
-	execErr error,
-) string {
-	return AppendCodeModeRecoveryGuidance(modelOutput, evaluator, registry, allowedTools, toolName, result, execErr, nil)
-}
-
 func codeModeFailureKind(result *builtin.Result, execErr error) string {
 	if errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded) {
 		return "cancelled"

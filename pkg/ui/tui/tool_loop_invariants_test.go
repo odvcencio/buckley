@@ -86,7 +86,7 @@ func TestRunToolLoop_SecondRequestCarriesToolCallAndResult(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	if _, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o"); err != nil {
+	if _, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o"); err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
 	if len(bodies) != 2 {
@@ -168,7 +168,7 @@ func TestRunToolLoop_ToolOfferPolicyRejectsSurpriseCallsForRouteSelectedKnownToo
 	sess := &SessionState{ID: "session-toolless", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "alias-tool-less-model")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "alias-tool-less-model")
 	var incomplete *agentloop.IncompleteTurnError
 	if !errors.As(err, &incomplete) {
 		t.Fatalf("runToolLoop error = %T %v, want *agentloop.IncompleteTurnError", err, err)
@@ -270,7 +270,7 @@ func TestRunToolLoop_ContextRetryAfterToolUsesLatestCumulativeUsage(t *testing.T
 	sess := &SessionState{ID: "session-1", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -364,7 +364,7 @@ func TestRunToolLoop_ReloadedTranscriptMatchesInMemory(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, store: store, workDir: t.TempDir()}
 
-	if _, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o"); err != nil {
+	if _, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o"); err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
 
@@ -482,7 +482,7 @@ func TestRunToolLoop_CompletionContractRepairsPrematureFinalAfterMutation(t *tes
 	sess := &SessionState{ID: "session-1", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: root}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -586,7 +586,7 @@ func TestRunToolLoop_CompletionContractExhaustionMarksIncompleteDraft(t *testing
 	sess := &SessionState{ID: "session-1", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: root}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	var incomplete *agentloop.IncompleteTurnError
 	if !errors.As(err, &incomplete) || !strings.Contains(err.Error(), "missing successful verification after the latest workspace change") {
 		t.Fatalf("runToolLoop error = %v, want completion-contract incomplete", err)
@@ -831,7 +831,7 @@ func TestRunToolLoop_ReadOnlyAnswerRemainsSmooth(t *testing.T) {
 	sess := &SessionState{ID: "session-1", Conversation: conv}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -905,7 +905,7 @@ func TestRunToolLoop_MalformedVerificationCallDoesNotClearCompletionDebt(t *test
 	sess := &SessionState{ID: "session-1", Conversation: conv, ToolRegistry: registry}
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: root}
 
-	_, err = ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	_, err = runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	var incomplete *agentloop.IncompleteTurnError
 	if !errors.As(err, &incomplete) || !strings.Contains(err.Error(), "latest verification after the final workspace change did not pass") {
 		t.Fatalf("runToolLoop error = %v, want failed-verification incomplete", err)

@@ -131,7 +131,7 @@ func TestBuildToolLoopRequestOmitsUnadvertisedParallelToolControl(t *testing.T) 
 		})),
 	}
 
-	req, useTools := ctrl.buildToolLoopRequest(sess, "qwen/qwen3.6-flash", true, nil)
+	req, useTools := buildToolLoopRequestForTest(ctrl, sess, "qwen/qwen3.6-flash", true, nil)
 	if !useTools || len(req.Tools) != 1 {
 		t.Fatalf("expected one enabled tool, got useTools=%t tools=%d", useTools, len(req.Tools))
 	}
@@ -182,7 +182,7 @@ func TestCodeModeRecoveryProgressMakesRecommendedActionProminent(t *testing.T) {
 	}
 }
 
-func TestExecuteToolLoopCallStreamsShellOutputIntoInspector(t *testing.T) {
+func TestToolLoopExecuteOneStreamsShellOutputIntoInspector(t *testing.T) {
 	app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
 	if err != nil {
 		t.Fatalf("NewWidgetApp: %v", err)
@@ -205,7 +205,7 @@ func TestExecuteToolLoopCallStreamsShellOutputIntoInspector(t *testing.T) {
 			Arguments: `{"command":"printf 'stream test output'"}`,
 		},
 	}
-	ctrl.executeToolLoopCall(context.Background(), sess, tc, 1, 1, nil, &toolLoopState{})
+	ctrl.toolLoopExecuteOne(context.Background(), sess, tc, 1, 1, nil, &toolLoopState{})
 
 	record, ok := bridge.activities["call-1"]
 	if !ok || !strings.Contains(record.Detail, "stream test output") {

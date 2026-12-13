@@ -99,11 +99,6 @@ type DiffStats struct {
 	Deletions  int
 }
 
-// TotalChanges returns total lines changed.
-func (ds DiffStats) TotalChanges() int {
-	return ds.Insertions + ds.Deletions
-}
-
 // BranchContextOptions configures branch context assembly.
 type BranchContextOptions struct {
 	Context         context.Context

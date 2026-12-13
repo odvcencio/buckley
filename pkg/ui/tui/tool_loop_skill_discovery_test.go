@@ -48,7 +48,7 @@ func TestBuildToolLoopRequest_SkillDiscoveryWorkingSet(t *testing.T) {
 			state.SetToolCeiling(tc.ceiling)
 			sess := &SessionState{ID: "working-set", Conversation: conversation.New("working-set"), ToolRegistry: registry, SkillState: state}
 			ctrl := &Controller{}
-			req, enabled := ctrl.buildToolLoopRequest(sess, "gpt-4o", tc.useTools, toolLoopAllowedTools(sess))
+			req, enabled := buildToolLoopRequestForTest(ctrl, sess, "gpt-4o", tc.useTools, toolLoopAllowedTools(sess))
 			names := skillDiscoveryToolNames(req.Tools)
 			if !reflect.DeepEqual(names, tc.want) || enabled != (len(tc.want) > 0) {
 				t.Fatalf("tools=%v enabled=%t, want %v", names, enabled, tc.want)

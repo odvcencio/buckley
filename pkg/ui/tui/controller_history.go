@@ -8,13 +8,6 @@ import (
 	"m31labs.dev/buckley/pkg/model"
 )
 
-func renderConversationHistory(app *WidgetApp, messages []conversation.Message) {
-	if app == nil {
-		return
-	}
-	renderConversationHistoryWith(app.AddMessage, messages)
-}
-
 func renderConversationHistoryImmediately(app *WidgetApp, messages []conversation.Message) {
 	if app == nil {
 		return

@@ -2,7 +2,8 @@ package tool
 
 import (
 	"context"
-	"path/filepath"
+	"errors"
+	"strings"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -12,7 +13,7 @@ func TestValidationMiddleware_AllowsValid(t *testing.T) {
 	called := false
 	mw := Validation(ValidationConfig{
 		Rules: []ValidationRule{
-			{Tool: "echo", Param: "path", Validate: ValidateNonEmpty()},
+			{Tool: "echo", Param: "path", Validate: nonEmptyTestValidator},
 		},
 	}, nil)
 
@@ -43,7 +44,7 @@ func TestValidationMiddleware_BlocksInvalid(t *testing.T) {
 	var gotTool, gotParam, gotMsg string
 	mw := Validation(ValidationConfig{
 		Rules: []ValidationRule{
-			{Tool: "write_file", Param: "path", Validate: ValidateNonEmpty()},
+			{Tool: "write_file", Param: "path", Validate: nonEmptyTestValidator},
 		},
 	}, func(tool, param, msg string) {
 		gotTool = tool
@@ -76,43 +77,22 @@ func TestValidationMiddleware_BlocksInvalid(t *testing.T) {
 	}
 }
 
-func TestValidateNonEmpty(t *testing.T) {
-	validator := ValidateNonEmpty()
-	if err := validator(""); err == nil {
-		t.Fatal("expected error for empty string")
-	}
-	if err := validator("ok"); err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if err := validator([]string{}); err == nil {
-		t.Fatal("expected error for empty slice")
-	}
-}
-
-func TestValidatePath(t *testing.T) {
-	baseDir := t.TempDir()
-	validator := ValidatePath(baseDir)
-
-	tests := []struct {
-		name    string
-		value   any
-		wantErr bool
-	}{
-		{name: "relative", value: "file.txt", wantErr: false},
-		{name: "absolute within", value: filepath.Join(baseDir, "nested", "file.txt"), wantErr: false},
-		{name: "relative escape", value: "../outside.txt", wantErr: true},
-		{name: "absolute outside", value: filepath.Dir(baseDir), wantErr: true},
-		{name: "empty", value: "", wantErr: true},
-		{name: "non-string", value: 42, wantErr: true},
-	}
-
-	for _, tt := range tests {
-		err := validator(tt.value)
-		if tt.wantErr && err == nil {
-			t.Fatalf("%s: expected error", tt.name)
+func nonEmptyTestValidator(value any) error {
+	switch v := value.(type) {
+	case nil:
+		return errors.New("value required")
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return errors.New("value required")
 		}
-		if !tt.wantErr && err != nil {
-			t.Fatalf("%s: unexpected error: %v", tt.name, err)
+	case []string:
+		if len(v) == 0 {
+			return errors.New("value required")
+		}
+	case []any:
+		if len(v) == 0 {
+			return errors.New("value required")
 		}
 	}
+	return nil
 }

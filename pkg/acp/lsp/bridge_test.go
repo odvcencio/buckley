@@ -327,65 +327,6 @@ func TestLSPBridge_ServeStdio(t *testing.T) {
 	}
 }
 
-func TestLSPBridge_InlineCompletion_NotConnected(t *testing.T) {
-	config := &BridgeConfig{
-		CoordinatorAddr: "localhost:50051",
-		AgentID:         "test-agent",
-	}
-
-	bridge, err := NewBridge(config)
-	if err != nil {
-		t.Fatalf("NewBridge() error = %v", err)
-	}
-
-	ctx := context.Background()
-	_, err = bridge.StreamInlineCompletions(ctx, &pb.InlineCompletionRequest{
-		AgentId: "test-agent",
-		Context: &pb.EditorContext{Document: &pb.DocumentSnapshot{Uri: "file:///tmp/x", Content: "x"}},
-	}, nil)
-	if err == nil {
-		t.Fatal("StreamInlineCompletions expected error when not initialized")
-	}
-}
-
-func TestLSPBridge_ProposeApply_NotConnected(t *testing.T) {
-	config := &BridgeConfig{
-		CoordinatorAddr: "localhost:50051",
-		AgentID:         "test-agent",
-	}
-
-	bridge, err := NewBridge(config)
-	if err != nil {
-		t.Fatalf("NewBridge() error = %v", err)
-	}
-
-	ctx := context.Background()
-	if _, err := bridge.ProposeEdits(ctx, &pb.ProposeEditsRequest{
-		AgentId:     "a",
-		SessionId:   "s",
-		Instruction: "x",
-		Context:     &pb.EditorContext{Document: &pb.DocumentSnapshot{Uri: "file:///tmp/x", Content: "x"}},
-	}); err == nil {
-		t.Fatal("ProposeEdits expected error when not initialized")
-	}
-
-	if _, err := bridge.ApplyEdits(ctx, &pb.ApplyEditsRequest{
-		AgentId:   "a",
-		SessionId: "s",
-		Edits:     []*pb.TextEdit{{Uri: "file:///tmp/x", NewText: "y"}},
-	}); err == nil {
-		t.Fatal("ApplyEdits expected error when not initialized")
-	}
-
-	if _, err := bridge.UpdateEditorState(ctx, &pb.UpdateEditorStateRequest{
-		AgentId:   "a",
-		SessionId: "s",
-		Context:   &pb.EditorContext{Document: &pb.DocumentSnapshot{Uri: "file:///tmp/x", Content: "x"}},
-	}); err == nil {
-		t.Fatal("UpdateEditorState expected error when not initialized")
-	}
-}
-
 func TestBridge_HandleTextQuery_OrdinaryErrorAndNilResponseAreSafe(t *testing.T) {
 	bridge := newInitializedBridgeForBoundaryTest(t)
 	const secret = "hostile text-query secret"
@@ -447,75 +388,6 @@ func TestBridge_HandleTextQuery_TypedPartialSanitizesCause(t *testing.T) {
 	}
 }
 
-func TestBridge_EditorUnaryErrorsAreSafeAndFailClosed(t *testing.T) {
-	bridge := newInitializedBridgeForBoundaryTest(t)
-	const secret = "hostile editor secret"
-	client := &mockEditorBridgeClient{
-		proposeFunc: func(context.Context, *pb.ProposeEditsRequest, ...grpc.CallOption) (*pb.ProposeEditsResponse, error) {
-			return &pb.ProposeEditsResponse{Summary: "must not be accepted"}, status.Error(codes.PermissionDenied, "raw propose "+secret)
-		},
-		applyFunc: func(context.Context, *pb.ApplyEditsRequest, ...grpc.CallOption) (*pb.ApplyEditsResponse, error) {
-			return &pb.ApplyEditsResponse{Applied: true, Message: "must not be accepted"}, status.Error(codes.Internal, "raw apply "+secret)
-		},
-		updateFunc: func(context.Context, *pb.UpdateEditorStateRequest, ...grpc.CallOption) (*pb.UpdateEditorStateResponse, error) {
-			return &pb.UpdateEditorStateResponse{PlanState: "must not be accepted"}, errors.New("raw update " + secret)
-		},
-	}
-	bridge.grpcClient = client
-
-	proposed, err := bridge.ProposeEdits(context.Background(), &pb.ProposeEditsRequest{Instruction: "x"})
-	if proposed != nil || err == nil || err.Error() != "propose edits failed" {
-		t.Fatalf("ProposeEdits response=%+v error=%v, want nil safe failure", proposed, err)
-	}
-	if status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("ProposeEdits code = %v, want PermissionDenied", status.Code(err))
-	}
-	assertErrorChainOmits(t, err, secret)
-
-	applied, err := bridge.ApplyEdits(context.Background(), &pb.ApplyEditsRequest{Edits: []*pb.TextEdit{{Uri: "file:///tmp/x", NewText: "x"}}})
-	if applied != nil || err == nil || err.Error() != "apply edits failed" {
-		t.Fatalf("ApplyEdits response=%+v error=%v, want nil safe failure", applied, err)
-	}
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("ApplyEdits code = %v, want Internal", status.Code(err))
-	}
-	assertErrorChainOmits(t, err, secret)
-
-	state, err := bridge.UpdateEditorState(context.Background(), &pb.UpdateEditorStateRequest{})
-	if state != nil || err == nil || err.Error() != "update editor state failed" {
-		t.Fatalf("UpdateEditorState response=%+v error=%v, want nil safe failure", state, err)
-	}
-	if errors.Unwrap(err) != nil {
-		t.Fatalf("UpdateEditorState unwrap = %v, want nil", errors.Unwrap(err))
-	}
-	assertErrorChainOmits(t, err, secret)
-}
-
-func TestBridge_EditorUnaryNilSuccessResponsesAreSafe(t *testing.T) {
-	bridge := newInitializedBridgeForBoundaryTest(t)
-	bridge.grpcClient = &mockEditorBridgeClient{
-		proposeFunc: func(context.Context, *pb.ProposeEditsRequest, ...grpc.CallOption) (*pb.ProposeEditsResponse, error) {
-			return nil, nil
-		},
-		applyFunc: func(context.Context, *pb.ApplyEditsRequest, ...grpc.CallOption) (*pb.ApplyEditsResponse, error) {
-			return nil, nil
-		},
-		updateFunc: func(context.Context, *pb.UpdateEditorStateRequest, ...grpc.CallOption) (*pb.UpdateEditorStateResponse, error) {
-			return nil, nil
-		},
-	}
-
-	if response, err := bridge.ProposeEdits(context.Background(), &pb.ProposeEditsRequest{Instruction: "x"}); response != nil || err == nil || err.Error() != "propose edits unavailable" {
-		t.Fatalf("ProposeEdits nil success response=%+v error=%v", response, err)
-	}
-	if response, err := bridge.ApplyEdits(context.Background(), &pb.ApplyEditsRequest{}); response != nil || err == nil || err.Error() != "apply edits unavailable" {
-		t.Fatalf("ApplyEdits nil success response=%+v error=%v", response, err)
-	}
-	if response, err := bridge.UpdateEditorState(context.Background(), &pb.UpdateEditorStateRequest{}); response != nil || err == nil || err.Error() != "update editor state unavailable" {
-		t.Fatalf("UpdateEditorState nil success response=%+v error=%v", response, err)
-	}
-}
-
 func newInitializedBridgeForBoundaryTest(t *testing.T) *Bridge {
 	t.Helper()
 	bridge, err := NewBridge(&BridgeConfig{CoordinatorAddr: "localhost:50051", AgentID: "test-agent"})
@@ -529,34 +401,6 @@ func newInitializedBridgeForBoundaryTest(t *testing.T) *Bridge {
 		t.Fatalf("Initialized: %v", err)
 	}
 	return bridge
-}
-
-type mockEditorBridgeClient struct {
-	pb.AgentCommunicationClient
-	proposeFunc func(context.Context, *pb.ProposeEditsRequest, ...grpc.CallOption) (*pb.ProposeEditsResponse, error)
-	applyFunc   func(context.Context, *pb.ApplyEditsRequest, ...grpc.CallOption) (*pb.ApplyEditsResponse, error)
-	updateFunc  func(context.Context, *pb.UpdateEditorStateRequest, ...grpc.CallOption) (*pb.UpdateEditorStateResponse, error)
-}
-
-func (m *mockEditorBridgeClient) ProposeEdits(ctx context.Context, req *pb.ProposeEditsRequest, opts ...grpc.CallOption) (*pb.ProposeEditsResponse, error) {
-	if m.proposeFunc != nil {
-		return m.proposeFunc(ctx, req, opts...)
-	}
-	return nil, errors.New("proposeFunc not set")
-}
-
-func (m *mockEditorBridgeClient) ApplyEdits(ctx context.Context, req *pb.ApplyEditsRequest, opts ...grpc.CallOption) (*pb.ApplyEditsResponse, error) {
-	if m.applyFunc != nil {
-		return m.applyFunc(ctx, req, opts...)
-	}
-	return nil, errors.New("applyFunc not set")
-}
-
-func (m *mockEditorBridgeClient) UpdateEditorState(ctx context.Context, req *pb.UpdateEditorStateRequest, opts ...grpc.CallOption) (*pb.UpdateEditorStateResponse, error) {
-	if m.updateFunc != nil {
-		return m.updateFunc(ctx, req, opts...)
-	}
-	return nil, errors.New("updateFunc not set")
 }
 
 func assertErrorChainOmits(t *testing.T, err error, secret string) {

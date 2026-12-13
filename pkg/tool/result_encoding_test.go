@@ -19,7 +19,7 @@ func TestSetResultEncoding_ConcurrentChangesPreserveCompletePayloads(t *testing.
 		encode func() (string, error)
 		want   map[string]bool
 	}{
-		{"full result", func() (string, error) { return ToJSON(result) }, map[string]bool{}},
+		{"full result", func() (string, error) { return NewResultCodec().MarshalString(result) }, map[string]bool{}},
 		{"model result", func() (string, error) { return ToModelOutputWithLimit(result, 0) }, map[string]bool{}},
 		{"bounded model result", func() (string, error) { return ToModelOutputWithLimit(result, 2048) }, map[string]bool{}},
 	}

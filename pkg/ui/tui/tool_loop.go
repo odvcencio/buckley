@@ -101,18 +101,15 @@ type toolLoopProgress struct {
 	roundRenderedText string
 }
 
-// runToolLoop drives one interactive assistant turn through the shared turn
+// runToolLoopWithIntent drives one interactive assistant turn through the shared turn
 // engine (pkg/agentloop.Controller): it owns the round loop, the round
 // ceiling, tool-call ID backfill, and Governor consultation that this
 // package used to hand-roll, while the TUI-specific pieces --
-// projection/continuation (buildToolLoopRequestWithState), the streaming
+// projection/continuation (buildToolLoopRequestWithStateForRoute), the streaming
 // model call (callToolLoopTurn), tool execution and progress rendering
 // (toolLoopExecuteOne), and conversation persistence (recordToolLoopCalls,
 // AddToolResponseMessage) -- stay exactly as they were, wired in as
 // Controller hooks. See newToolLoopController.
-func (c *Controller) runToolLoop(ctx context.Context, sess *SessionState, modelID string) (toolLoopResult, error) {
-	return c.runToolLoopWithIntent(ctx, sess, modelID, agentloop.UnknownIntent)
-}
 
 func (c *Controller) runToolLoopWithIntent(ctx context.Context, sess *SessionState, modelID string, taskIntent agentloop.TaskIntent) (out toolLoopResult, runErr error) {
 	if err := c.validateToolLoopInputs(sess); err != nil {
@@ -252,15 +249,9 @@ func (c *Controller) continuationCoordinatorForSession(sess *SessionState) *mode
 	return sess.continuation
 }
 
-// continuationEligible reports whether this turn should attempt provider
-// continuation: the opt-in flag is on, the resolved provider implements
-// ContinuationClient, and it advertises support for modelID.
-func (c *Controller) continuationEligible(modelID string) bool {
-	if c == nil || c.cfg == nil || !c.cfg.Models.ProviderContinuation || c.modelMgr == nil {
-		return false
-	}
-	return c.modelMgr.SupportsContinuation(modelID)
-}
+// continuationEligibleForRoute reports whether this turn should attempt
+// provider continuation for route: the opt-in flag is on and the resolved
+// provider advertises continuation support for the route.
 
 func (c *Controller) continuationEligibleForRoute(route model.ModelRoute) bool {
 	if c == nil || c.cfg == nil || !c.cfg.Models.ProviderContinuation || c.modelMgr == nil {
@@ -284,8 +275,8 @@ func (c *Controller) continuationEligibleForRoute(route model.ModelRoute) bool {
 //     names (normalizeToolLoopCalls) are applied here, before Controller
 //     ever sees the response, so the corrected name is what gets persisted
 //     to history and dispatched -- matching the pre-engine order exactly.
-//   - DispatchTools executes each call via toolLoopExecuteOne, the same
-//     execution/progress/formatting core executeToolLoopCall uses.
+//   - DispatchTools executes each call via toolLoopExecuteOne, the
+//     execution/progress/formatting core.
 //   - History persists exactly what recordToolLoopCalls and
 //     AddToolResponseMessage always did; Controller calls it once per
 //     assistant tool-call message and once per tool result, never for the
@@ -293,8 +284,7 @@ func (c *Controller) continuationEligibleForRoute(route model.ModelRoute) bool {
 //     double-appends).
 //   - Governor is state.governor directly, so Controller's round ceiling and
 //     per-call Observe() consultation share the one instance this turn's
-//     other guard-adjacent code (contextScale retries, finishGuardedToolLoop)
-//     already references.
+//     other guard-adjacent code (contextScale retries) already references.
 func (c *Controller) newToolLoopController(sess *SessionState, modelID string, state *toolLoopState, taskIntent agentloop.TaskIntent) (*agentloop.Controller, error) {
 	currentRound := 0
 	var allowedTools []string
@@ -590,10 +580,6 @@ func toolLoopAllowedTools(sess *SessionState) []string {
 		return nil
 	}
 	return sess.SkillState.ToolFilter()
-}
-
-func (c *Controller) buildToolLoopRequest(sess *SessionState, modelID string, useTools bool, allowedTools []string) (model.ChatRequest, bool) {
-	return c.buildToolLoopRequestWithState(sess, modelID, useTools, allowedTools, nil)
 }
 
 func (c *Controller) buildToolLoopRequestWithState(sess *SessionState, modelID string, useTools bool, allowedTools []string, state *toolLoopState) (model.ChatRequest, bool) {
@@ -1099,8 +1085,7 @@ func (c *Controller) recordToolLoopCalls(sess *SessionState, calls []model.ToolC
 // appendToolResultProgress), and model-facing result formatting -- and
 // reports the formatted content plus the raw result/error so a caller can
 // derive success and apply its own guard/history handling. This is the core
-// both executeToolLoopCall (kept for direct callers and its own tests) and
-// the agentloop.Controller-driven Dispatcher (newToolLoopController) share;
+// the agentloop.Controller-driven Dispatcher (newToolLoopController) calls;
 // neither the loop guard nor conversation persistence happens here.
 func (c *Controller) toolLoopExecuteOne(ctx context.Context, sess *SessionState, tc model.ToolCall, index, total int, allowedTools []string, state *toolLoopState) (string, *builtin.Result, error) {
 	c.appendToolCallProgress(state, tc)
@@ -1176,18 +1161,6 @@ func unexpectedToolLoopCallMessage(name string) string {
 	return "Tool execution rejected: Buckley did not offer tool schemas for this model request, so no local tool was run for " + name + "."
 }
 
-// executeToolLoopCall runs one tool call and applies the loop guard and
-// history persistence directly, matching the pre-engine behavior exactly.
-// The agentloop.Controller-driven turn loop no longer calls this -- its
-// Dispatcher hook calls toolLoopExecuteOne and lets Controller apply the
-// Governor and History itself -- but this stays as the single-call entry
-// point its own tests exercise.
-func (c *Controller) executeToolLoopCall(ctx context.Context, sess *SessionState, tc model.ToolCall, index, total int, allowedTools []string, state *toolLoopState) {
-	modelResult, result, execErr := c.toolLoopExecuteOne(ctx, sess, tc, index, total, allowedTools, state)
-	modelResult += applyToolLoopGuard(state, tc, result, execErr, modelResult)
-	c.addToolLoopResponse(sess, tc, modelResult)
-}
-
 // withShellOutputStreaming attaches a shell output sink for run_shell calls
 // so a long-running command's stdout/stderr streams live into the
 // inspector's activity Detail instead of only appearing once the command
@@ -1202,11 +1175,6 @@ func (c *Controller) withShellOutputStreaming(ctx context.Context, tc model.Tool
 	return builtin.WithShellOutputSink(ctx, func(_ string, text string) {
 		c.telemetryBridge.AppendActivityOutput(taskID, text)
 	})
-}
-
-func (c *Controller) addToolLoopResponse(sess *SessionState, tc model.ToolCall, text string) {
-	sess.Conversation.AddToolResponseMessage(tc.ID, tc.Function.Name, text)
-	c.saveLatestConversationMessage(sess)
 }
 
 func (c *Controller) appendToolCallProgress(state *toolLoopState, tc model.ToolCall) {

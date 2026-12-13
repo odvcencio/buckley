@@ -51,7 +51,7 @@ func newUndoTestController(t *testing.T, workDir string) (*Controller, *WidgetAp
 
 // simulateTurn runs a fake assistant turn: it begins the undo boundary,
 // mutates the conversation and the file at relPath, and closes out the
-// turn snapshot, mirroring what streamResponse does around runToolLoop.
+// turn snapshot, mirroring what streamResponse does around runToolLoopWithIntent.
 func simulateTurn(t *testing.T, ctrl *Controller, sess *SessionState, mutate func()) {
 	t.Helper()
 	boundary := ctrl.beginTurnUndo(sess)

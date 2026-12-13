@@ -76,7 +76,7 @@ func TestRunToolLoopStreamsAssistantTextLiveWithoutDoubleRender(t *testing.T) {
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 	app.bindPresentationSession(sess.ID)
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-4o")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-4o")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}
@@ -186,7 +186,7 @@ func TestRunToolLoopContinuationDoesNotStream(t *testing.T) {
 
 	ctrl := &Controller{app: app, cfg: cfg, modelMgr: mgr, workDir: t.TempDir()}
 
-	result, err := ctrl.runToolLoop(context.Background(), sess, "gpt-6.2-sol")
+	result, err := runToolLoopForTest(ctrl, context.Background(), sess, "gpt-6.2-sol")
 	if err != nil {
 		t.Fatalf("runToolLoop error: %v", err)
 	}

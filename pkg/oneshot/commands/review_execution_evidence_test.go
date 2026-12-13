@@ -6,7 +6,7 @@ import (
 	"m31labs.dev/buckley/pkg/model"
 )
 
-func TestClassifyReviewCommandEvidence(t *testing.T) {
+func TestClassifyReviewCommandEvidenceDetails(t *testing.T) {
 	zero := 0
 	one := 1
 	base := model.CommandExecutionEvidence{
@@ -84,7 +84,8 @@ func TestClassifyReviewCommandEvidence(t *testing.T) {
 			if test.mutate != nil {
 				test.mutate(&evidence)
 			}
-			got, ok := classifyReviewCommandEvidence(evidence)
+			details, ok := classifyReviewCommandEvidenceDetails(evidence)
+			got := details.Kind
 			if test.want == "" {
 				if ok || got != "" {
 					t.Fatalf("classified unsafe evidence as %q", got)
