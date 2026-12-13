@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-13
+
+### Added
+- **Entity-Level Editing & Locked Swarm Planning (`pkg/overlay`, `pkg/tool`)**: Added `DeleteDecl`, atomic `BatchEditDecls`, `ListFileDecls`, `edit_decl` `delete=true`, listing mode on `read_decl`, atomic `edit_decls` tool with Graft `EditGuard` lock/validate rollback, and Canopy `PlanEntitySlices` generating `path::decl:Symbol` locks in topological package waves (`buckley agent swarm --plan` / `plan`).
+- **Persistent CorkScrewDB Repo Memory & Shared gRPC Scratch (`pkg/scratch`, `pkg/tool/builtin`, `cmd/buckley`)**: Added `.buckley/repo.csdb` (`RepoMemory`), `repo_recall` tool, `buckley recall` CLI (`--put-gotcha`, `--json`), automatic `[repo-gotchas]` hydration before worker launches, and gRPC scratch sharing (`GRPCServer`, `OpenRemote`, `BUCKLEY_SCRATCH_GRPC_ADDR`).
+- **Swarm v4 Orchestration, Quality Gates & Bisect Recovery (`pkg/overlay`, `pkg/tool/builtin`, `cmd/buckley`)**: Added declarative `quality_gates` (`EvaluateQualityGatesInSession`), `CommitWithBisect` (`bisect_on_verify_failure`) binary-search culprit isolation, adaptive cooldown-aware `swarmModelPool`, speculative `race_models`, cross-process `--resume` partial overlay restoration, `allow_self_spawn`, `--plan --execute`, and `buckley agent swarm dashboard`.
+
+### Fixed
+- **Module Metadata Drift (`go.mod`)**: Tidied `github.com/fsnotify/fsnotify`, `go.opentelemetry.io/otel`, and `go.opentelemetry.io/otel/trace` indirect markers so `go mod tidy` leaves a clean working tree.
+
 ## [0.14.2] - 2026-12-13
 
 ### Added
@@ -947,7 +957,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/odvcencio/buckley/compare/v0.14.2...v0.15.0
 [0.14.2]: https://github.com/odvcencio/buckley/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/odvcencio/buckley/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/odvcencio/buckley/compare/v0.13.1...v0.14.0
