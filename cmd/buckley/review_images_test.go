@@ -152,7 +152,7 @@ func TestRejectImagesForTextOnlyProviders(t *testing.T) {
 func TestRejectImagesForTextOnlyProviders_AllTextOnlyTransports(t *testing.T) {
 	images := []model.ContentPart{{Type: "image_url", ImageURL: &model.ImageURL{URL: "data:image/png;base64,AAAA"}}}
 	providerOf := func(id string) string { return strings.SplitN(id, "/", 2)[0] }
-	for _, provider := range []string{"codex", "anthropic", "google", "ollama"} {
+	for _, provider := range []string{"codex", "agy", "anthropic", "google", "ollama"} {
 		id := provider + "/some-model"
 		if err := rejectImagesForTextOnlyProviders(images, providerOf, false, id, ""); err == nil || !strings.Contains(err.Error(), provider+" provider") {
 			t.Errorf("primary on %s: %v", provider, err)

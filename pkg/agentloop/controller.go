@@ -3227,13 +3227,7 @@ func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatR
 	// Native agents may have performed effects inside the provider call.
 	// Only retry API responses whose incomplete tools have not been dispatched.
 	// An adapter that records its own attempts retains retry ownership.
-	partialRetryable := ctx.Err() == nil && transientPartialResponseError(callErr) && len(response.ExecutionEvidence) == 0 && len(response.AttemptEvidence) == 0 && req.Model != "codex" && !strings.HasPrefix(req.Model, "codex/")
-	if c.cfg.ProviderID != nil && c.cfg.ProviderID(req.Model) == "codex" {
-		partialRetryable = false
-	}
-	if response.ExecutionIdentity != nil && response.ExecutionIdentity.ProviderID == "codex" {
-		partialRetryable = false
-	}
+	partialRetryable := ctx.Err() == nil && transientPartialResponseError(callErr) && len(response.ExecutionEvidence) == 0 && len(response.AttemptEvidence) == 0 && !isNativeCLIProvider(req.Model, c.cfg.ProviderID, response.ExecutionIdentity)
 	responseEnvelope := modelResponseEvidenceEnvelope{
 		Version:              modelResponseEvidenceVersion,
 		Response:             response,
@@ -3339,6 +3333,27 @@ func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatR
 	}
 	c.recordEventWithEvidence(ctx, eventType, completed, evidenceIDs(responseEvidenceID))
 	return roundResult, callErr
+}
+
+func isNativeCLIProvider(modelID string, providerLookup func(string) string, identity *model.ExecutionIdentity) bool {
+	for _, provider := range []string{"codex", "agy"} {
+		if modelID == provider || strings.HasPrefix(modelID, provider+"/") {
+			return true
+		}
+	}
+	if providerLookup != nil {
+		switch providerLookup(modelID) {
+		case "codex", "agy":
+			return true
+		}
+	}
+	if identity != nil {
+		switch identity.ProviderID {
+		case "codex", "agy":
+			return true
+		}
+	}
+	return false
 }
 
 func responseExecutionIdentity(response *model.ChatResponse) *model.ExecutionIdentity {

@@ -2136,6 +2136,30 @@ func applyStartupModelOverride(cfg *config.Config, modelID string) {
 		}
 	} else if strings.HasPrefix(modelID, "agy/") {
 		cfg.Providers.Agy.Enabled = true
+		if strings.TrimSpace(cfg.Providers.Agy.Command) == "" {
+			agyCommand := strings.TrimSpace(os.Getenv(envAgyCommand))
+			if agyCommand == "" {
+				agyCommand = strings.TrimSpace(os.Getenv(envAntigravityCommand))
+			}
+			cfg.Providers.Agy.Command = agyCommand
+		}
+		if cfg.Providers.ModelRouting == nil {
+			cfg.Providers.ModelRouting = make(map[string]string)
+		}
+		cfg.Providers.ModelRouting["agy/"] = "agy"
+		baseModel, _ := config.SplitReasoningSuffix(modelID)
+		if baseModel != "" && baseModel != "agy/default" {
+			agyModelConfigured := false
+			for _, configured := range cfg.Providers.Agy.Models {
+				if strings.TrimSpace(configured) == baseModel {
+					agyModelConfigured = true
+					break
+				}
+			}
+			if !agyModelConfigured {
+				cfg.Providers.Agy.Models = append(cfg.Providers.Agy.Models, baseModel)
+			}
+		}
 		cfg.Models.DefaultProvider = "agy"
 		if strings.TrimSpace(cfg.Models.Reasoning) == "" {
 			cfg.Models.Reasoning = "high"

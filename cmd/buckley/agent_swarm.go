@@ -42,7 +42,7 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command":
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "verification_wrapper":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -112,6 +112,55 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		}
 		params["verification_command"] = strings.TrimSpace(s)
 	}
+	if v, present := envelope["overlay"]; present {
+		switch ov := v.(type) {
+		case bool:
+			params["overlay"] = ov
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(ov), "auto") {
+				return nil, fmt.Errorf("parse swarm request overlay: overlay must be a boolean or \"auto\"")
+			}
+			params["overlay"] = "auto"
+		default:
+			return nil, fmt.Errorf("parse swarm request overlay: overlay must be a boolean or \"auto\"")
+		}
+	}
+	if v, present := envelope["hydrate"]; present {
+		switch hv := v.(type) {
+		case bool:
+			params["hydrate"] = hv
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(hv), "auto") {
+				return nil, fmt.Errorf("parse swarm request hydrate: hydrate must be a boolean or \"auto\"")
+			}
+			params["hydrate"] = "auto"
+		default:
+			return nil, fmt.Errorf("parse swarm request hydrate: hydrate must be a boolean or \"auto\"")
+		}
+	}
+	if v, present := envelope["isolation"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", or \"overlay\"")
+		}
+		trimmed := strings.TrimSpace(s)
+		switch trimmed {
+		case "none", "shared", "overlay":
+			params["isolation"] = trimmed
+		default:
+			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", or \"overlay\"")
+		}
+	}
+	if v, present := envelope["verification_wrapper"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request verification_wrapper: verification_wrapper must be a string")
+		}
+		if err := builtin.ValidateVerificationWrapper(s); err != nil {
+			return nil, fmt.Errorf("parse swarm request verification_wrapper: %w", err)
+		}
+		params["verification_wrapper"] = strings.TrimSpace(s)
+	}
 	return params, nil
 }
 
@@ -151,6 +200,14 @@ func runAgentSwarm(args []string) error {
 	recordSet := false
 	recoverSwarm := ""
 	recoverSet := false
+	overlaySet := false
+	noOverlaySet := false
+	hydrateTrue := false
+	hydrateFalse := false
+	isolation := ""
+	isolationSet := false
+	verificationWrapper := ""
+	verificationWrapperSet := false
 
 	receiveHead := ""
 	receiveSet := false
@@ -238,6 +295,58 @@ func runAgentSwarm(args []string) error {
 			}
 			receiveSet = true
 			receiveHead = strings.TrimPrefix(args[i], "--receive-writes=")
+		case args[i] == "--overlay":
+			overlaySet = true
+		case args[i] == "--no-overlay":
+			noOverlaySet = true
+		case args[i] == "--hydrate":
+			hydrateTrue = true
+		case args[i] == "--no-hydrate":
+			hydrateFalse = true
+		case args[i] == "--isolation":
+			if isolationSet {
+				return fmt.Errorf("duplicate --isolation flag")
+			}
+			if i+1 >= len(args) || args[i+1] == "" {
+				return fmt.Errorf("usage: buckley agent swarm --isolation MODE")
+			}
+			isolationSet = true
+			i++
+			isolation = strings.TrimSpace(args[i])
+			if isolation != "none" && isolation != "shared" && isolation != "overlay" {
+				return fmt.Errorf("invalid --isolation %q: must be none, shared, or overlay", args[i])
+			}
+		case strings.HasPrefix(args[i], "--isolation="):
+			if isolationSet {
+				return fmt.Errorf("duplicate --isolation flag")
+			}
+			isolationSet = true
+			isolation = strings.TrimSpace(strings.TrimPrefix(args[i], "--isolation="))
+			if isolation != "none" && isolation != "shared" && isolation != "overlay" {
+				return fmt.Errorf("invalid --isolation %q: must be none, shared, or overlay", isolation)
+			}
+		case args[i] == "--verification-wrapper":
+			if verificationWrapperSet {
+				return fmt.Errorf("duplicate --verification-wrapper flag")
+			}
+			if i+1 >= len(args) || args[i+1] == "" {
+				return fmt.Errorf("usage: buckley agent swarm --verification-wrapper WRAPPER")
+			}
+			verificationWrapperSet = true
+			i++
+			verificationWrapper = args[i]
+			if err := builtin.ValidateVerificationWrapper(verificationWrapper); err != nil {
+				return fmt.Errorf("invalid --verification-wrapper %q: %w", verificationWrapper, err)
+			}
+		case strings.HasPrefix(args[i], "--verification-wrapper="):
+			if verificationWrapperSet {
+				return fmt.Errorf("duplicate --verification-wrapper flag")
+			}
+			verificationWrapperSet = true
+			verificationWrapper = strings.TrimPrefix(args[i], "--verification-wrapper=")
+			if err := builtin.ValidateVerificationWrapper(verificationWrapper); err != nil {
+				return fmt.Errorf("invalid --verification-wrapper %q: %w", verificationWrapper, err)
+			}
 		case args[i] == "--compact":
 			compact = true
 		case args[i] == "-h" || args[i] == "--help":
@@ -258,13 +367,34 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--tailnet-receipts requires --tailnet and streams worker receipts.")
 			fmt.Println("--record-swarm=ID is an internal flag requiring stdin, no --tailnet peers, and no --compact.")
 			fmt.Println("--recover-swarm=ID is a standalone internal flag; it does not execute a swarm.")
+			fmt.Println("--overlay enables an overlay workspace for swarm workers.")
+			fmt.Println("--no-overlay disables the overlay workspace for swarm workers.")
+			fmt.Println("--hydrate enables hydration for swarm workers, or set hydrate to true, false, or \"auto\" in the swarm request.")
+			fmt.Println("--no-hydrate disables hydration for swarm workers.")
+			fmt.Println("Workers may set id and depends_on to declare dependencies on other workers.")
+			fmt.Println("--isolation MODE selects worker isolation: none, shared, or overlay. Use --isolation=MODE or --isolation MODE.")
+			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
+			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
+			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")
 		}
 	}
+	if overlaySet && noOverlaySet {
+		return fmt.Errorf("--overlay and --no-overlay cannot be combined")
+	}
+	if hydrateTrue && hydrateFalse {
+		return fmt.Errorf("--hydrate and --no-hydrate cannot be combined")
+	}
+	if (hydrateTrue || hydrateFalse) && entitiesSet {
+		return fmt.Errorf("--hydrate and --no-hydrate cannot be combined with --entities")
+	}
+	if (overlaySet || noOverlaySet || isolationSet || verificationWrapperSet) && entitiesSet {
+		return fmt.Errorf("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --entities")
+	}
 	if recoverSet {
-		if compact || entitiesSet || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet {
+		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -337,6 +467,23 @@ func runAgentSwarm(args []string) error {
 	params, err := parseSwarmParams(data)
 	if err != nil {
 		return err
+	}
+	if hydrateTrue {
+		params["hydrate"] = true
+	} else if hydrateFalse {
+		params["hydrate"] = false
+	}
+	if overlaySet {
+		params["overlay"] = true
+	}
+	if noOverlaySet {
+		params["overlay"] = false
+	}
+	if isolationSet {
+		params["isolation"] = isolation
+	}
+	if verificationWrapperSet {
+		params["verification_wrapper"] = verificationWrapper
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

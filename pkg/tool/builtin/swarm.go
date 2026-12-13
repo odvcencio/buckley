@@ -6,15 +6,22 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/config"
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 const (
@@ -37,6 +44,10 @@ type swarmWorker struct {
 	timeoutSeconds      int
 	verificationCommand string
 	resources           []string
+	isolation           string
+	id                  string
+	dependsOn           []string
+	hydrate             *bool
 }
 
 type swarmRecord struct {
@@ -44,12 +55,16 @@ type swarmRecord struct {
 	Model        string                  `json:"model"`
 	Peer         string                  `json:"peer,omitempty"`
 	RunID        string                  `json:"run_id,omitempty"`
+	ID           string                  `json:"id,omitempty"`
+	DependsOn    []string                `json:"depends_on,omitempty"`
 	State        string                  `json:"state,omitempty"`
 	Answer       string                  `json:"answer,omitempty"`
 	Summary      string                  `json:"summary,omitempty"`
 	Error        string                  `json:"error,omitempty"`
+	Skipped      bool                    `json:"skipped,omitempty"`
 	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
 	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
+	Overlay      *overlay.OverlayReceipt `json:"overlay,omitempty"`
 }
 
 type swarmReceiptContextKey struct{}
@@ -91,7 +106,10 @@ var swarmWorkerFields = map[string]bool{
 	"allowed_tools": true, "max_model_requests": true,
 	"max_tool_calls": true, "max_cost_usd": true,
 	"timeout_seconds": true, "resources": true, "verification_command": true,
+	"isolation": true, "id": true, "depends_on": true, "hydrate": true,
 }
+
+var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
 
 func swarmIntParam(value any, name string) (int, bool, error) {
 	if value == nil {
@@ -171,6 +189,39 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		return swarmWorker{}, fmt.Errorf("workers[%d].initial_task must be a non-empty string", index)
 	}
 	w.task = task
+	if v, present := m["id"]; present {
+		s, ok := v.(string)
+		if !ok || !swarmWorkerIDRegexp.MatchString(s) {
+			return swarmWorker{}, fmt.Errorf("workers[%d].id must be 1..64 chars of [A-Za-z0-9._-]", index)
+		}
+		w.id = s
+	}
+	if v, present := m["depends_on"]; present && v == nil {
+		return swarmWorker{}, fmt.Errorf("workers[%d].depends_on must not be null", index)
+	}
+	deps, derr := swarmStringSlice(m["depends_on"], fmt.Sprintf("workers[%d].depends_on", index))
+	if derr != nil {
+		return swarmWorker{}, derr
+	}
+	seenDeps := make(map[string]bool, len(deps))
+	for _, dep := range deps {
+		if strings.TrimSpace(dep) == "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].depends_on must not contain empty entries", index)
+		}
+		if seenDeps[dep] {
+			return swarmWorker{}, fmt.Errorf("workers[%d].depends_on contains duplicate %q", index, dep)
+		}
+		seenDeps[dep] = true
+	}
+	w.dependsOn = deps
+	if v, present := m["hydrate"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].hydrate must be a bool", index)
+		}
+		ptr := b
+		w.hydrate = &ptr
+	}
 	if v, present := m["model"]; present {
 		s, ok := v.(string)
 		if !ok || strings.TrimSpace(s) == "" {
@@ -258,11 +309,23 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		verificationCommand = strings.TrimSpace(s)
 	}
 	if verificationCommand != "" {
-		if reason := VerificationCommandRejection(verificationCommand); reason != "" {
+		if reason := CoordinatorVerificationCommandRejection(verificationCommand); reason != "" {
 			return swarmWorker{}, fmt.Errorf("workers[%d].verification_command: %s", index, reason)
 		}
 	}
 	w.verificationCommand = verificationCommand
+	if v, present := m["isolation"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, or overlay", index)
+		}
+		switch strings.TrimSpace(s) {
+		case "", overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay:
+			w.isolation = strings.TrimSpace(s)
+		default:
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, or overlay", index)
+		}
+	}
 	return w, nil
 }
 
@@ -287,11 +350,18 @@ func (w swarmWorker) params() map[string]any {
 	if w.verificationCommand != "" {
 		p["verification_command"] = w.verificationCommand
 	}
+	if w.isolation != "" {
+		p["isolation"] = w.isolation
+	}
 	return p
 }
 
+func workerIsWritable(w swarmWorker, economy bool) bool {
+	return !economy && (w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch"))
+}
+
 func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
-	writable := !economy && (w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch"))
+	writable := workerIsWritable(w, economy)
 	if !writable {
 		return nil, false
 	}
@@ -316,7 +386,75 @@ func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verif
 	return pkgs, verifies
 }
 
+func validateSwarmDAG(workers []swarmWorker) (depIndices [][]int, hasDAG bool, err error) {
+	depIndices = make([][]int, len(workers))
+	idToIdx := make(map[string]int, len(workers))
+	for i, w := range workers {
+		if w.id == "" {
+			continue
+		}
+		if _, dup := idToIdx[w.id]; dup {
+			return nil, false, fmt.Errorf("workers[%d].id %q is duplicated", i, w.id)
+		}
+		idToIdx[w.id] = i
+	}
+	for i, w := range workers {
+		for _, depID := range w.dependsOn {
+			hasDAG = true
+			depIdx, ok := idToIdx[depID]
+			if !ok {
+				return nil, hasDAG, fmt.Errorf("workers[%d].depends_on references unknown worker id %q", i, depID)
+			}
+			if depID == w.id {
+				return nil, hasDAG, fmt.Errorf("workers[%d].depends_on must not depend on itself (self-dependency)", i)
+			}
+			depIndices[i] = append(depIndices[i], depIdx)
+		}
+	}
+	if !hasDAG {
+		return depIndices, false, nil
+	}
+	indegree := make([]int, len(workers))
+	dependents := make([][]int, len(workers))
+	for i, deps := range depIndices {
+		indegree[i] = len(deps)
+		for _, depIdx := range deps {
+			dependents[depIdx] = append(dependents[depIdx], i)
+		}
+	}
+	queue := make([]int, 0, len(workers))
+	for i, degree := range indegree {
+		if degree == 0 {
+			queue = append(queue, i)
+		}
+	}
+	visited := 0
+	for len(queue) > 0 {
+		n := queue[0]
+		queue = queue[1:]
+		visited++
+		for _, m := range dependents[n] {
+			indegree[m]--
+			if indegree[m] == 0 {
+				queue = append(queue, m)
+			}
+		}
+	}
+	if visited != len(workers) {
+		return nil, hasDAG, fmt.Errorf("workers dependency cycle detected")
+	}
+	return depIndices, true, nil
+}
+
 func deriveSwarmTimeoutSeconds(workers []swarmWorker, concurrency int, economy bool) int {
+	return deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, false, nil)
+}
+
+func deriveSwarmTimeoutSecondsWithOverlay(workers []swarmWorker, concurrency int, economy bool, overlayEnabled bool) int {
+	return deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, nil)
+}
+
+func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, economy bool, overlayEnabled bool, depIndices [][]int) int {
 	maxWorker := 0
 	sumWorkers := 0
 	type pkgTimeout struct {
@@ -330,17 +468,19 @@ func deriveSwarmTimeoutSeconds(workers []swarmWorker, concurrency int, economy b
 			maxWorker = w.timeoutSeconds
 		}
 		sumWorkers += w.timeoutSeconds
-		pkgs, verifies := workerGoPackageConflicts(w, economy)
-		for _, pkg := range pkgs {
-			entry, ok := pkgTimeouts[pkg]
-			if !ok {
-				entry = &pkgTimeout{}
-				pkgTimeouts[pkg] = entry
-			}
-			entry.sum += w.timeoutSeconds
-			entry.count++
-			if verifies {
-				entry.anyVerifies = true
+		if !overlayEnabled {
+			pkgs, verifies := workerGoPackageConflicts(w, economy)
+			for _, pkg := range pkgs {
+				entry, ok := pkgTimeouts[pkg]
+				if !ok {
+					entry = &pkgTimeout{}
+					pkgTimeouts[pkg] = entry
+				}
+				entry.sum += w.timeoutSeconds
+				entry.count++
+				if verifies {
+					entry.anyVerifies = true
+				}
 			}
 		}
 	}
@@ -360,6 +500,41 @@ func deriveSwarmTimeoutSeconds(workers []swarmWorker, concurrency int, economy b
 	}
 	if pkgTimeoutSum > derived {
 		derived = pkgTimeoutSum
+	}
+	if len(depIndices) == len(workers) {
+		memo := make([]int, len(workers))
+		state := make([]int, len(workers))
+		var longest func(int) int
+		longest = func(i int) int {
+			if state[i] == 2 {
+				return memo[i]
+			}
+			if state[i] == 1 {
+				return 0
+			}
+			state[i] = 1
+			best := 0
+			for _, depIdx := range depIndices[i] {
+				if depIdx < 0 || depIdx >= len(workers) {
+					continue
+				}
+				if v := longest(depIdx); v > best {
+					best = v
+				}
+			}
+			memo[i] = workers[i].timeoutSeconds + best
+			state[i] = 2
+			return memo[i]
+		}
+		criticalPath := 0
+		for i := range workers {
+			if v := longest(i); v > criticalPath {
+				criticalPath = v
+			}
+		}
+		if criticalPath > derived {
+			derived = criticalPath
+		}
 	}
 	if derived < 1 {
 		derived = 1
@@ -639,10 +814,64 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			return swarmResult(nil, "verification_command must be a non-empty string"), nil
 		}
 		trimmed := strings.TrimSpace(s)
-		if reason := VerificationCommandRejection(trimmed); reason != "" {
+		if reason := CoordinatorVerificationCommandRejection(trimmed); reason != "" {
 			return swarmResult(nil, "verification_command: "+reason), nil
 		}
 		defaults.verificationCommand = trimmed
+	}
+	verificationWrapper := ""
+	if v, present := params["verification_wrapper"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "verification_wrapper must be a string"), nil
+		}
+		trimmed := strings.TrimSpace(s)
+		if err := ValidateVerificationWrapper(trimmed); err != nil {
+			return swarmResult(nil, fmt.Sprintf("verification_wrapper: %v", err)), nil
+		}
+		verificationWrapper = trimmed
+	} else {
+		envVW := strings.TrimSpace(os.Getenv("BUCKLEY_VERIFICATION_WRAPPER"))
+		if envVW != "" && ValidateVerificationWrapper(envVW) == nil {
+			verificationWrapper = envVW
+		}
+	}
+	topIsolation := ""
+	if v, present := params["isolation"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "isolation must be none, shared, or overlay"), nil
+		}
+		switch strings.TrimSpace(s) {
+		case overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay:
+			topIsolation = strings.TrimSpace(s)
+		default:
+			return swarmResult(nil, "isolation must be none, shared, or overlay"), nil
+		}
+	}
+	overlayExplicitTrue := false
+	overlayExplicitFalse := false
+	if v, present := params["overlay"]; present {
+		switch val := v.(type) {
+		case bool:
+			if val {
+				overlayExplicitTrue = true
+			} else {
+				overlayExplicitFalse = true
+			}
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(val), "auto") {
+				return swarmResult(nil, "overlay must be a bool or \"auto\""), nil
+			}
+		default:
+			return swarmResult(nil, "overlay must be a bool or \"auto\""), nil
+		}
+	}
+	if overlayExplicitTrue && (topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared) {
+		return swarmResult(nil, fmt.Sprintf("overlay: true conflicts with isolation: %s", topIsolation)), nil
+	}
+	if overlayExplicitFalse && topIsolation == overlay.ModeOverlay {
+		return swarmResult(nil, fmt.Sprintf("overlay: false conflicts with isolation: %s", topIsolation)), nil
 	}
 	economy := false
 	if v, present := params["economy"]; present {
@@ -651,6 +880,24 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			return swarmResult(nil, "economy must be a bool"), nil
 		}
 		economy = b
+	}
+	hydrateExplicitTrue := false
+	hydrateExplicitFalse := false
+	if v, present := params["hydrate"]; present {
+		switch val := v.(type) {
+		case bool:
+			if val {
+				hydrateExplicitTrue = true
+			} else {
+				hydrateExplicitFalse = true
+			}
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(val), "auto") {
+				return swarmResult(nil, "hydrate must be a bool or \"auto\""), nil
+			}
+		default:
+			return swarmResult(nil, "hydrate must be a bool or \"auto\""), nil
+		}
 	}
 	rawWorkers, ok := params["workers"].([]any)
 	if !ok || len(rawWorkers) == 0 || len(rawWorkers) > maxSwarmWorkers {
@@ -680,18 +927,67 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		workers[i] = w
 	}
+	depIndices, hasDAG, err := validateSwarmDAG(workers)
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
+	}
+	if hasDAG && send != nil {
+		return swarmResult(nil, "depends_on is not supported with peer swarms"), nil
+	}
 	t.mu.Lock()
+	runner := t.runner
+	workDir := t.workDir
 	mgr := t.manager
 	t.mu.Unlock()
+	hydrateDefault := !economy && send == nil && strings.TrimSpace(workDir) != ""
+	if hydrateExplicitTrue {
+		hydrateDefault = true
+	} else if hydrateExplicitFalse {
+		hydrateDefault = false
+	}
 	if mgr != nil {
 		if capVal := mgr.MaxConcurrent(); capVal > 0 {
 			concurrency = min(concurrency, capVal)
 		}
 	}
 	concurrency = min(concurrency, len(workers))
+	overlayCapable := runner != nil && runner.OverlaySupported()
+	if !overlayCapable && coordinator != nil {
+		if oc, ok := coordinator.(OverlayCapable); ok {
+			overlayCapable = oc.OverlaySupported()
+		}
+	}
+	var overlayEnabled bool
+	if overlayExplicitTrue || topIsolation == overlay.ModeOverlay {
+		overlayEnabled = !economy && send == nil
+	} else if overlayExplicitFalse || topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared {
+		overlayEnabled = false
+	} else {
+		writableClaimed := 0
+		for _, w := range workers {
+			if workerIsWritable(w, economy) && len(w.resources) > 0 {
+				writableClaimed++
+			}
+		}
+		overlayEnabled = !economy && send == nil && overlayCapable && overlay.DetectBwrap() && ((concurrency > 1 && writableClaimed >= 2) || (hasDAG && writableClaimed >= 1))
+	}
+	if overlayEnabled {
+		for i := range workers {
+			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
+				workers[i].isolation = overlay.ModeOverlay
+			}
+		}
+	}
+	if topIsolation != "" && topIsolation != overlay.ModeOverlay {
+		for i := range workers {
+			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
+				workers[i].isolation = topIsolation
+			}
+		}
+	}
 	groupTimeout := explicitGroupTimeout
 	if groupTimeout <= 0 {
-		groupTimeout = deriveSwarmTimeoutSeconds(workers, concurrency, economy)
+		groupTimeout = deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, depIndices)
 	}
 	if err := GetDelegationGuard().CheckAndRecordSwarm(len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
 		return swarmResult(nil, err.Error()), nil
@@ -701,9 +997,25 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if send != nil {
 		return dispatchPeerWorkers(waitCtx, params, workers, concurrency, peers, send, allowWrites), nil
 	}
+	var batch *swarmOverlayBatch
+	var batchOverlay *overlay.OverlayReceipt
+	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG) {
+		batch = &swarmOverlayBatch{verificationWrapper: verificationWrapper, workerReceipts: make(map[string]overlay.OverlayReceipt)}
+		if overlayEnabled && strings.TrimSpace(workDir) != "" {
+			rec, err := overlay.NewReconciler(workDir)
+			if err != nil {
+				return swarmResult(nil, err.Error()), nil
+			}
+			batch.reconciler = rec
+		}
+		runner.setBatch(batch)
+		defer runner.clearBatch(batch)
+	}
 	records := make([]swarmRecord, len(workers))
 	launched := make([]bool, len(workers))
 	done := make([]bool, len(workers))
+	succeeded := make([]bool, len(workers))
+	failed := make([]bool, len(workers))
 	receipt := swarmReceiptCallback(ctx)
 	var emitted []bool
 	if receipt != nil {
@@ -717,7 +1029,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		emitSwarmReceipt(receipt, records[i])
 	}
 	for i, w := range workers {
-		records[i] = swarmRecord{Index: w.index, Model: w.model}
+		records[i] = swarmRecord{Index: w.index, Model: w.model, ID: w.id, DependsOn: w.dependsOn}
 	}
 	type swarmCompletion struct {
 		index int
@@ -738,7 +1050,45 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	type pkgLock struct{ writers, verifiers int }
 	activePkgs := make(map[string]pkgLock)
+	cascadeSkipped := func() {
+		for {
+			changed := false
+			for pos := 0; pos < len(pending); {
+				idx := pending[pos]
+				failedDep := -1
+				for _, depIdx := range depIndices[idx] {
+					if failed[depIdx] {
+						failedDep = depIdx
+						break
+					}
+				}
+				if failedDep < 0 {
+					pos++
+					continue
+				}
+				pending = append(pending[:pos], pending[pos+1:]...)
+				done[idx] = true
+				failed[idx] = true
+				records[idx].State = "skipped"
+				records[idx].Skipped = true
+				records[idx].Error = fmt.Sprintf("skipped: dependency %q failed", workers[failedDep].id)
+				emitRecord(idx)
+				changed = true
+			}
+			if !changed {
+				break
+			}
+		}
+	}
 	canLaunch := func(idx int) bool {
+		for _, depIdx := range depIndices[idx] {
+			if !done[depIdx] || !succeeded[depIdx] {
+				return false
+			}
+		}
+		if overlayEnabled && workers[idx].isolation == overlay.ModeOverlay {
+			return true
+		}
 		for _, pkg := range workerPkgs[idx] {
 			st := activePkgs[pkg]
 			if st.writers > 0 && (workerVerifies[idx] || st.verifiers > 0) {
@@ -775,8 +1125,47 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	var waitErr error
 	launchOne := func(i int) bool {
 		w := workers[i]
-		res, err := t.spawnAdmitted(waitCtx, coordinator, w.params(), userInitiated, true)
+		launchParams := w.params()
+		var depRunIDs []string
+		for _, depIdx := range depIndices[i] {
+			if runID := records[depIdx].RunID; runID != "" {
+				depRunIDs = append(depRunIDs, runID)
+			}
+		}
+		var seedChanges []overlay.FileChange
+		if batch != nil && batch.reconciler != nil && len(depRunIDs) > 0 {
+			var sErr error
+			seedChanges, sErr = batch.reconciler.SeedChangesForWorkers(depRunIDs)
+			if sErr != nil {
+				failed[i] = true
+				done[i] = true
+				records[i].Error = sErr.Error()
+				emitRecord(i)
+				return false
+			}
+		}
+		wantHydrate := hydrateDefault
+		if w.hydrate != nil {
+			wantHydrate = *w.hydrate
+		}
+		if wantHydrate && strings.TrimSpace(workDir) != "" && len(w.resources) > 0 {
+			hydrated, _ := overlay.HydrateContext(workDir, w.resources, seedChanges, overlay.HydrateOptions{})
+			if hydrated != "" {
+				launchParams["initial_task"] = hydrated + "\n\n" + w.task
+			}
+		}
+		taskID := "swarm-" + uuid.NewString()
+		launchParams["task_id"] = taskID
+		if len(depRunIDs) > 0 {
+			launchParams["dependencies"] = depRunIDs
+		}
+		if batch != nil {
+			batch.registerWorkerLaunch(taskID, depRunIDs, seedChanges)
+		}
+		res, err := t.spawnAdmitted(waitCtx, coordinator, launchParams, userInitiated, true)
 		if err != nil {
+			failed[i] = true
+			done[i] = true
 			records[i].Error = err.Error()
 			emitRecord(i)
 			return false
@@ -794,11 +1183,15 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			if records[i].Error == "" && !launched[i] {
 				records[i].Error = "spawn failed"
 			}
+			failed[i] = true
+			done[i] = true
 			emitRecord(i)
 			return false
 		}
 		if !launched[i] {
 			records[i].Error = "spawn did not return a run"
+			failed[i] = true
+			done[i] = true
 			emitRecord(i)
 			return false
 		}
@@ -810,6 +1203,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		return true
 	}
 	for running > 0 || (len(pending) > 0 && waitCtx.Err() == nil) {
+		cascadeSkipped()
 		for pos := 0; pos < len(pending) && running < concurrency && waitCtx.Err() == nil; {
 			idx := pending[pos]
 			if !canLaunch(idx) {
@@ -822,6 +1216,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				releasePkgs(idx)
 			}
 		}
+		cascadeSkipped()
 		if running == 0 {
 			break
 		}
@@ -839,9 +1234,23 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		if werr != nil && records[c.index].Error == "" {
 			records[c.index].Error = werr.Error()
 		}
+		if batch != nil && c.run.ID != "" {
+			batch.mu.Lock()
+			if wr, ok := batch.workerReceipts[c.run.ID]; ok {
+				wrCopy := wr
+				records[c.index].Overlay = &wrCopy
+			}
+			batch.mu.Unlock()
+		}
 		if done[c.index] {
 			emitRecord(c.index)
 		}
+		if c.run.State == agentcoord.RunCompleted && werr == nil && records[c.index].Error == "" {
+			succeeded[c.index] = true
+		} else {
+			failed[c.index] = true
+		}
+		cascadeSkipped()
 		if werr != nil && !c.run.State.Terminal() {
 			if waitErr == nil {
 				waitErr = werr
@@ -905,6 +1314,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	if groupErr == "" {
 		for i := range records {
+			if records[i].Skipped {
+				continue
+			}
 			if records[i].Error != "" {
 				groupErr = records[i].Error
 				break
@@ -914,11 +1326,145 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				break
 			}
 		}
+		if groupErr == "" {
+			for i := range records {
+				if records[i].Skipped && records[i].Error != "" {
+					groupErr = records[i].Error
+					break
+				}
+			}
+		}
+	}
+	if batch != nil {
+		batch.mu.Lock()
+		for i := range records {
+			if records[i].Overlay == nil {
+				if wr, ok := batch.workerReceipts[records[i].RunID]; ok {
+					wrCopy := wr
+					records[i].Overlay = &wrCopy
+				}
+			}
+		}
+		batch.mu.Unlock()
+	}
+	if batch != nil && batch.reconciler != nil && groupErr == "" {
+		stagedCount := batch.reconciler.StagedWorkerCount()
+		if stagedCount > 0 {
+			receiptVal, commitErr := batch.reconciler.CommitBatch(waitCtx, func(vCtx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
+				var verifyBin string
+				var verifyArgs []string
+				var verifyDir string
+				var extraEnv []string
+				if defaults.verificationCommand != "" {
+					cmdStr := defaults.verificationCommand
+					if verificationWrapper != "" && !wrapperTokensAlreadyApplied(verificationWrapper, cmdStr) {
+						cmdStr = verificationWrapper + " " + cmdStr
+					}
+					verifyBin, verifyArgs, verifyDir = combined.WrapCommand("sh", []string{"-c", cmdStr})
+				} else if stagedCount > 1 {
+					if goModDir := findGoModDir(workDir); goModDir != "" {
+						seenPkgs := make(map[string]bool)
+						var goPkgs []string
+						allFiles := append(append([]string(nil), delta.ChangedFiles...), delta.ImpactedFiles...)
+						for _, f := range allFiles {
+							if !strings.HasSuffix(f, ".go") {
+								continue
+							}
+							absPath := filepath.Join(workDir, filepath.FromSlash(f))
+							rel, err := filepath.Rel(goModDir, absPath)
+							if err != nil {
+								continue
+							}
+							if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+								continue
+							}
+							dir := filepath.Dir(rel)
+							pkg := "."
+							if dir != "." {
+								pkg = "./" + filepath.ToSlash(dir)
+							}
+							if !seenPkgs[pkg] {
+								seenPkgs[pkg] = true
+								goPkgs = append(goPkgs, pkg)
+							}
+						}
+						sort.Strings(goPkgs)
+						if len(goPkgs) > 0 {
+							runFlag := "-run=^$"
+							if delta.SignatureChanged && delta.SuggestedRunRegex != "" {
+								runFlag = "-run=" + delta.SuggestedRunRegex
+							}
+							args := append([]string{"test", runFlag}, goPkgs...)
+							if verificationWrapper != "" {
+								wrapParts := strings.Fields(verificationWrapper)
+								idx := 0
+								for idx < len(wrapParts) && strings.Contains(wrapParts[idx], "=") {
+									k := wrapParts[idx][:strings.Index(wrapParts[idx], "=")]
+									if k == "" {
+										break
+									}
+									extraEnv = append(extraEnv, wrapParts[idx])
+									idx++
+								}
+								if idx < len(wrapParts) {
+									cmdArgs := append(append([]string(nil), wrapParts[idx+1:]...), append([]string{"go"}, args...)...)
+									verifyBin, verifyArgs, verifyDir = combined.WrapCommand(wrapParts[idx], cmdArgs)
+								} else {
+									verifyBin, verifyArgs, verifyDir = combined.WrapCommand("go", args)
+								}
+							} else {
+								verifyBin, verifyArgs, verifyDir = combined.WrapCommand("go", args)
+							}
+						}
+					}
+				}
+				if verifyBin != "" {
+					goTmpDir, tmpErr := os.MkdirTemp("", "buckley-combined-gotmp-")
+					if tmpErr != nil {
+						goTmpDir = ""
+					} else {
+						defer os.RemoveAll(goTmpDir)
+					}
+					cmd := exec.CommandContext(vCtx, verifyBin, verifyArgs...)
+					cmd.Dir = verifyDir
+					if goTmpDir != "" {
+						cmd.Env = replaceEnvironmentValue(os.Environ(), "GOTMPDIR", goTmpDir)
+					}
+					if len(extraEnv) > 0 {
+						if cmd.Env == nil {
+							cmd.Env = os.Environ()
+						}
+						for _, kv := range extraEnv {
+							if eq := strings.Index(kv, "="); eq > 0 {
+								cmd.Env = replaceEnvironmentValue(cmd.Env, kv[:eq], kv[eq+1:])
+							}
+						}
+					}
+					if out, err := cmd.CombinedOutput(); err != nil {
+						return fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(string(out)))
+					}
+				}
+				return nil
+			})
+			if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
+				batchOverlay = &receiptVal
+			}
+			if commitErr != nil {
+				groupErr = fmt.Sprintf("overlay reconcile failed: %v", commitErr)
+			}
+		}
 	}
 	if receipt != nil {
 		for i := range records {
 			emitRecord(i)
 		}
 	}
-	return swarmResult(records, groupErr), nil
+	res := swarmResult(records, groupErr)
+	if batchOverlay != nil {
+		if res.Data == nil {
+			res.Data = make(map[string]any)
+		}
+		res.Data["overlay"] = *batchOverlay
+	}
+	return res, nil
 }

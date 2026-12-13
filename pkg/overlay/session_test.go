@@ -1,0 +1,562 @@
+package overlay
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func mustWriteOverlayTestFile(t *testing.T, path string, data string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(data), mode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runWrappedOverlayCommand(t *testing.T, s *Session, script string) (string, error) {
+	t.Helper()
+	bin, args, cwd := s.WrapCommand("sh", []string{"-c", script})
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = cwd
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func findOverlayChange(t *testing.T, changes []FileChange, rel string) *FileChange {
+	t.Helper()
+	for i := range changes {
+		if changes[i].RelPath == rel {
+			return &changes[i]
+		}
+	}
+	t.Fatalf("change %q not found in %+v", rel, changes)
+	return nil
+}
+
+func readOverlayTestFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestDetectBwrap(t *testing.T) {
+	got := DetectBwrap()
+	if _, err := exec.LookPath("bwrap"); err != nil && got {
+		t.Fatalf("DetectBwrap returned true but bwrap is not in PATH")
+	}
+	if !Available() {
+		t.Fatal("Available should always report true (snapshot fallback)")
+	}
+	// Idempotent / cached.
+	if again := DetectBwrap(); again != got {
+		t.Fatalf("DetectBwrap not stable: %v then %v", got, again)
+	}
+}
+
+func TestDetectFuseOverlayFS(t *testing.T) {
+	got := DetectFuseOverlayFS()
+	if got {
+		if _, err := exec.LookPath("fuse-overlayfs"); err != nil {
+			t.Fatalf("DetectFuseOverlayFS returned true but fuse-overlayfs is not in PATH")
+		}
+		if _, err := exec.LookPath("fusermount3"); err != nil {
+			if _, err2 := exec.LookPath("fusermount"); err2 != nil {
+				t.Fatalf("DetectFuseOverlayFS returned true but no fusermount binary in PATH")
+			}
+		}
+	}
+}
+
+func TestValidateRelPath(t *testing.T) {
+	tests := []struct {
+		name    string
+		rel     string
+		wantErr bool
+	}{
+		{name: "root file", rel: "file.go"},
+		{name: "nested file", rel: "a/b/file.go"},
+		{name: "deep file", rel: "a/b/c/d.txt"},
+		{name: "hidden segment allowed", rel: "a/.hidden/file.txt"},
+		{name: "hidden file", rel: ".hidden"},
+		{name: "empty", rel: "", wantErr: true},
+		{name: "dot", rel: ".", wantErr: true},
+		{name: "dotdot alone", rel: "..", wantErr: true},
+		{name: "leading dotdot", rel: "../escape.txt", wantErr: true},
+		{name: "inner dotdot", rel: "a/../b.txt", wantErr: true},
+		{name: "trailing dotdot segment", rel: "a/b/../../c.txt", wantErr: true},
+		{name: "absolute", rel: "/abs/path.txt", wantErr: true},
+		{name: "absolute root", rel: "/", wantErr: true},
+		{name: "backslash", rel: `a\b.txt`, wantErr: true},
+		{name: "windows separator nested", rel: `a\b\c.txt`, wantErr: true},
+		{name: "git segment", rel: ".git/config", wantErr: true},
+		{name: "nested git segment", rel: "a/.git/config", wantErr: true},
+		{name: "graft segment", rel: ".graft/state", wantErr: true},
+		{name: "buckley segment", rel: ".buckley/cache/x", wantErr: true},
+		{name: "unclean leading dot slash", rel: "./a.txt", wantErr: true},
+		{name: "unclean double slash", rel: "a//b.txt", wantErr: true},
+		{name: "unclean dot segment", rel: "a/./b.txt", wantErr: true},
+		{name: "trailing slash", rel: "a/", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateRelPath(tt.rel)
+			if tt.wantErr && err == nil {
+				t.Fatalf("ValidateRelPath(%q) = nil, want error", tt.rel)
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("ValidateRelPath(%q) = %v, want nil", tt.rel, err)
+			}
+		})
+	}
+
+	t.Run("decl suffix stripped in PrepareSession", func(t *testing.T) {
+		root := t.TempDir()
+		mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "hello\n", 0o644)
+
+		s, err := PrepareSession(root, []string{"a.txt::decl:MyFunc", "a.txt", "a.txt::decl:Other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		if len(s.claimedFiles) != 1 || s.claimedFiles[0] != "a.txt" {
+			t.Fatalf("claimedFiles = %v, want [a.txt]", s.claimedFiles)
+		}
+	})
+
+	t.Run("decl suffix with invalid base rejected in PrepareSession", func(t *testing.T) {
+		root := t.TempDir()
+		if _, err := PrepareSession(root, []string{"../escape.txt::decl:Foo"}); err == nil {
+			t.Fatal("PrepareSession with ../ claim = nil error, want error")
+		}
+		if _, err := PrepareSession(root, []string{".git/config::decl:Foo"}); err == nil {
+			t.Fatal("PrepareSession with .git claim = nil error, want error")
+		}
+	})
+}
+
+func TestSession_BwrapIsolatesClaimedAndProtectsUnclaimed(t *testing.T) {
+	if !DetectBwrap() {
+		t.Skip("bwrap not available in this environment")
+	}
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "original a\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "b.txt"), "original b\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "c.txt"), "original c\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "d.txt"), "original d\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "other", "e.txt"), "original e\n", 0o644)
+
+	s, err := PrepareSession(root, []string{"a.txt", "sub/c.txt", "sub/new.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if s.Backend() != BackendBwrapDirs {
+		t.Fatalf("Backend() = %q, want %q", s.Backend(), BackendBwrapDirs)
+	}
+
+	// Reading unclaimed files through the sandbox works.
+	out, err := runWrappedOverlayCommand(t, s, "cat b.txt sub/d.txt other/e.txt")
+	if err != nil {
+		t.Fatalf("cat unclaimed via WrapCommand: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "original b") || !strings.Contains(out, "original d") || !strings.Contains(out, "original e") {
+		t.Fatalf("unexpected cat output: %q", out)
+	}
+
+	// O_TRUNC edit of a claimed root file.
+	out, err = runWrappedOverlayCommand(t, s, "printf 'edited a\\n' > a.txt && cat a.txt")
+	if err != nil {
+		t.Fatalf("O_TRUNC edit claimed a.txt: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "edited a") {
+		t.Fatalf("unexpected output after edit: %q", out)
+	}
+
+	// Atomic temp+rename edit of a claimed nested file.
+	out, err = runWrappedOverlayCommand(t, s, "printf 'atomic c\\n' > sub/.tmp-c.txt && mv sub/.tmp-c.txt sub/c.txt && cat sub/c.txt")
+	if err != nil {
+		t.Fatalf("atomic edit claimed sub/c.txt: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "atomic c") {
+		t.Fatalf("unexpected output after atomic edit: %q", out)
+	}
+
+	// Creating a new claimed file.
+	out, err = runWrappedOverlayCommand(t, s, "printf 'brand new\\n' > sub/new.txt && cat sub/new.txt")
+	if err != nil {
+		t.Fatalf("create claimed sub/new.txt: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "brand new") {
+		t.Fatalf("unexpected output after create: %q", out)
+	}
+
+	// Host tree stays untouched.
+	if got := readOverlayTestFile(t, filepath.Join(root, "a.txt")); got != "original a\n" {
+		t.Fatalf("host a.txt = %q, want original", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "sub", "c.txt")); got != "original c\n" {
+		t.Fatalf("host sub/c.txt = %q, want original", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "sub", "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("host sub/new.txt should not exist, stat err = %v", err)
+	}
+
+	// Writing to unclaimed siblings fails (EROFS) inside the sandbox.
+	for _, script := range []string{
+		"printf 'hacked\\n' > b.txt",
+		"printf 'hacked\\n' > sub/d.txt",
+		"printf 'hacked\\n' > other/e.txt",
+		"printf 'hacked\\n' > other/new.txt",
+	} {
+		out, err := runWrappedOverlayCommand(t, s, script)
+		if err == nil {
+			t.Fatalf("writing unclaimed path via %q succeeded, want failure\n%s", script, out)
+		}
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "b.txt")); got != "original b\n" {
+		t.Fatalf("host b.txt = %q, want original", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "sub", "d.txt")); got != "original d\n" {
+		t.Fatalf("host sub/d.txt = %q, want original", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "other", "e.txt")); got != "original e\n" {
+		t.Fatalf("host other/e.txt = %q, want original", got)
+	}
+
+	changes, err := s.Changes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 3 {
+		t.Fatalf("Changes() = %+v, want 3 changes", changes)
+	}
+	// Sorted by RelPath.
+	if changes[0].RelPath != "a.txt" || changes[1].RelPath != "sub/c.txt" || changes[2].RelPath != "sub/new.txt" {
+		t.Fatalf("Changes() order = %+v", changes)
+	}
+
+	aChange := findOverlayChange(t, changes, "a.txt")
+	if !aChange.BaseExists || string(aChange.Base) != "original a\n" || string(aChange.After) != "edited a\n" || aChange.Deleted {
+		t.Fatalf("a.txt change = %+v", aChange)
+	}
+	cChange := findOverlayChange(t, changes, "sub/c.txt")
+	if !cChange.BaseExists || string(cChange.Base) != "original c\n" || string(cChange.After) != "atomic c\n" {
+		t.Fatalf("sub/c.txt change = %+v", cChange)
+	}
+	newChange := findOverlayChange(t, changes, "sub/new.txt")
+	if newChange.BaseExists || string(newChange.After) != "brand new\n" || newChange.Deleted {
+		t.Fatalf("sub/new.txt change = %+v", newChange)
+	}
+}
+
+func TestSession_SnapshotFallback(t *testing.T) {
+	oldForce := forceBackend
+	forceBackend = BackendSnapshotDir
+	t.Cleanup(func() { forceBackend = oldForce })
+
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "original a\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "b.txt"), "original b\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "c.txt"), "original c\n", 0o644)
+
+	newSession := func() *Session {
+		s, err := PrepareSession(root, []string{"a.txt", "sub/c.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
+	}
+
+	t.Run("isolates edits and tracks changes", func(t *testing.T) {
+		s := newSession()
+		if s.Backend() != BackendSnapshotDir {
+			t.Fatalf("Backend() = %q, want %q", s.Backend(), BackendSnapshotDir)
+		}
+		if s.Root() != s.snapshotTree {
+			t.Fatalf("Root() = %q, want snapshot tree %q", s.Root(), s.snapshotTree)
+		}
+
+		bin, args, cwd := s.WrapCommand("sh", []string{"-c", "printf 'edited a\\n' > a.txt && cat a.txt && cat b.txt"})
+		if bin != "sh" || cwd != s.snapshotTree {
+			t.Fatalf("WrapCommand snapshot = (%q, %q), want (sh, %q)", bin, cwd, s.snapshotTree)
+		}
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = cwd
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("wrapped snapshot edit: %v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "edited a") || !strings.Contains(string(out), "original b") {
+			t.Fatalf("unexpected snapshot output: %q", out)
+		}
+
+		if got := readOverlayTestFile(t, filepath.Join(root, "a.txt")); got != "original a\n" {
+			t.Fatalf("host a.txt = %q, want original", got)
+		}
+
+		changes, err := s.Changes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(changes) != 1 {
+			t.Fatalf("Changes() = %+v, want 1 change", changes)
+		}
+		ch := findOverlayChange(t, changes, "a.txt")
+		if !ch.BaseExists || string(ch.Base) != "original a\n" || string(ch.After) != "edited a\n" {
+			t.Fatalf("a.txt change = %+v", ch)
+		}
+	})
+
+	t.Run("tracks claimed deletion", func(t *testing.T) {
+		s := newSession()
+		if err := os.Remove(filepath.Join(s.snapshotTree, "a.txt")); err != nil {
+			t.Fatal(err)
+		}
+		changes, err := s.Changes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := findOverlayChange(t, changes, "a.txt")
+		if !ch.Deleted || !ch.BaseExists || string(ch.Base) != "original a\n" {
+			t.Fatalf("deleted a.txt change = %+v", ch)
+		}
+		if got := readOverlayTestFile(t, filepath.Join(root, "a.txt")); got != "original a\n" {
+			t.Fatalf("host a.txt = %q, want original", got)
+		}
+	})
+
+	t.Run("fails closed on unclaimed edit", func(t *testing.T) {
+		s := newSession()
+		if err := os.WriteFile(filepath.Join(s.snapshotTree, "b.txt"), []byte("hacked\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.Changes()
+		if err == nil {
+			t.Fatal("Changes() with unclaimed edit = nil error, want fail-closed error")
+		}
+		if !strings.Contains(err.Error(), `overlay modified unclaimed path "b.txt"`) {
+			t.Fatalf("Changes() error = %v, want unclaimed path error for b.txt", err)
+		}
+	})
+
+	t.Run("fails closed on unclaimed creation", func(t *testing.T) {
+		s := newSession()
+		mustWriteOverlayTestFile(t, filepath.Join(s.snapshotTree, "sneaky.txt"), "sneaky\n", 0o644)
+		_, err := s.Changes()
+		if err == nil {
+			t.Fatal("Changes() with unclaimed creation = nil error, want fail-closed error")
+		}
+		if !strings.Contains(err.Error(), `overlay modified unclaimed path "sneaky.txt"`) {
+			t.Fatalf("Changes() error = %v, want unclaimed path error for sneaky.txt", err)
+		}
+	})
+
+	t.Run("close is idempotent", func(t *testing.T) {
+		s, err := PrepareSession(root, []string{"a.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatalf("second Close() = %v, want nil", err)
+		}
+		if _, err := os.Stat(s.scratchDir); !os.IsNotExist(err) {
+			t.Fatalf("scratch dir %q should be removed, stat err = %v", s.scratchDir, err)
+		}
+	})
+}
+
+func TestPrepareCombinedSession(t *testing.T) {
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "mod.txt"), "before\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "del.txt"), "gone\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "keep.txt"), "keep\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "inner.txt"), "inner\n", 0o644)
+
+	changes := []FileChange{
+		{RelPath: "mod.txt", After: []byte("after\n"), AfterMode: 0o644},
+		{RelPath: "new.txt", After: []byte("brand new\n"), AfterMode: 0o644},
+		{RelPath: "sub/deep/new2.txt", After: []byte("deep new\n"), AfterMode: 0o644},
+		{RelPath: "del.txt", Deleted: true},
+	}
+
+	s, err := PrepareCombinedSession(root, changes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// The combined (overlaid) view sees modified, new, and deleted
+	// files, while unclaimed files remain readable.
+	script := "cat mod.txt && cat new.txt && cat sub/deep/new2.txt && cat keep.txt && test ! -e del.txt"
+	out, err := runWrappedOverlayCommand(t, s, script)
+	if err != nil {
+		t.Fatalf("wrapped combined read: %v\n%s", err, out)
+	}
+	for _, want := range []string{"after\n", "brand new\n", "deep new\n", "keep\n"} {
+		if !strings.Contains(out, strings.TrimSpace(want)) {
+			t.Fatalf("combined output %q missing %q", out, want)
+		}
+	}
+	if strings.Contains(out, "gone") || strings.Contains(out, "before") {
+		t.Fatalf("combined output leaked host contents: %q", out)
+	}
+
+	// Host tree stays untouched.
+	if got := readOverlayTestFile(t, filepath.Join(root, "mod.txt")); got != "before\n" {
+		t.Fatalf("host mod.txt = %q, want before", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "del.txt")); got != "gone\n" {
+		t.Fatalf("host del.txt = %q, want gone (still present)", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("host new.txt should not exist, stat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "sub", "deep", "new2.txt")); !os.IsNotExist(err) {
+		t.Fatalf("host sub/deep/new2.txt should not exist, stat err = %v", err)
+	}
+
+	got, err := s.Changes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("Changes() = %+v, want 4 changes", got)
+	}
+
+	modChange := findOverlayChange(t, got, "mod.txt")
+	if !modChange.BaseExists || string(modChange.Base) != "before\n" || string(modChange.After) != "after\n" || modChange.Deleted {
+		t.Fatalf("mod.txt change = %+v", modChange)
+	}
+	newChange := findOverlayChange(t, got, "new.txt")
+	if newChange.BaseExists || string(newChange.After) != "brand new\n" {
+		t.Fatalf("new.txt change = %+v", newChange)
+	}
+	deepChange := findOverlayChange(t, got, "sub/deep/new2.txt")
+	if deepChange.BaseExists || string(deepChange.After) != "deep new\n" {
+		t.Fatalf("sub/deep/new2.txt change = %+v", deepChange)
+	}
+	delChange := findOverlayChange(t, got, "del.txt")
+	if !delChange.Deleted || !delChange.BaseExists || string(delChange.Base) != "gone\n" {
+		t.Fatalf("del.txt change = %+v", delChange)
+	}
+}
+
+func TestPrepareSessionWithSeed_BwrapAndSnapshot(t *testing.T) {
+	tests := []struct {
+		name  string
+		bwrap bool
+	}{
+		{name: "snapshot"},
+		{name: "bwrap", bwrap: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.bwrap {
+				if !DetectBwrap() {
+					t.Skip("bwrap not available")
+				}
+			} else {
+				prev := forceSnapshotBackend
+				forceSnapshotBackend = true
+				t.Cleanup(func() { forceSnapshotBackend = prev })
+			}
+
+			root := t.TempDir()
+			mustWriteOverlayTestFile(t, filepath.Join(root, "unclaimed_mod.txt"), "host old\n", 0o644)
+			mustWriteOverlayTestFile(t, filepath.Join(root, "gone.txt"), "delete me\n", 0o644)
+			mustWriteOverlayTestFile(t, filepath.Join(root, "target.txt"), "target base\n", 0o644)
+
+			seed := []FileChange{
+				{
+					RelPath:    "unclaimed_mod.txt",
+					Base:       []byte("host old\n"),
+					BaseExists: true,
+					After:      []byte("seeded upstream\n"),
+				},
+				{
+					RelPath:    "new_dir/created.txt",
+					BaseExists: false,
+					After:      []byte("brand new upstream\n"),
+				},
+				{
+					RelPath:    "gone.txt",
+					Base:       []byte("delete me\n"),
+					BaseExists: true,
+					Deleted:    true,
+				},
+				{
+					RelPath:    "target.txt",
+					Base:       []byte("target base\n"),
+					BaseExists: true,
+					After:      []byte("target v1\n"),
+				},
+			}
+
+			s, err := PrepareSessionWithSeed(root, []string{"target.txt"}, seed)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			script := `
+test "$(cat unclaimed_mod.txt)" = "seeded upstream" || { echo "unclaimed_mod.txt: got $(cat unclaimed_mod.txt 2>/dev/null)"; exit 1; }
+test "$(cat new_dir/created.txt)" = "brand new upstream" || { echo "new_dir/created.txt: got $(cat new_dir/created.txt 2>/dev/null)"; exit 1; }
+! test -e gone.txt || { echo "gone.txt should not exist"; exit 1; }
+`
+			if tc.bwrap {
+				script += `
+! (echo fail >> unclaimed_mod.txt 2>/dev/null) || { echo "write to unclaimed_mod.txt should fail under bwrap"; exit 1; }
+! (echo fail >> new_dir/created.txt 2>/dev/null) || { echo "write to new_dir/created.txt should fail under bwrap"; exit 1; }
+`
+			}
+			script += `printf "target v2\n" > target.txt` + "\n"
+
+			out, err := runWrappedOverlayCommand(t, s, script)
+			if err != nil {
+				t.Fatalf("wrapped command failed: %v\noutput:\n%s", err, out)
+			}
+
+			changes, err := s.Changes()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(changes) != 1 {
+				t.Fatalf("Changes() = %+v, want only 1 change (target.txt)", changes)
+			}
+			ch := findOverlayChange(t, changes, "target.txt")
+			if !ch.BaseExists || string(ch.Base) != "target v1\n" || string(ch.After) != "target v2\n" || ch.Deleted {
+				t.Fatalf("target.txt change = %+v, want BaseExists with Base %q and After %q", ch, "target v1\n", "target v2\n")
+			}
+
+			// Host tree stays completely untouched.
+			if got := readOverlayTestFile(t, filepath.Join(root, "unclaimed_mod.txt")); got != "host old\n" {
+				t.Fatalf("host unclaimed_mod.txt = %q, want %q", got, "host old\n")
+			}
+			if got := readOverlayTestFile(t, filepath.Join(root, "gone.txt")); got != "delete me\n" {
+				t.Fatalf("host gone.txt = %q, want %q", got, "delete me\n")
+			}
+			if _, err := os.Stat(filepath.Join(root, "new_dir", "created.txt")); !os.IsNotExist(err) {
+				t.Fatalf("host new_dir/created.txt should not exist, stat err = %v", err)
+			}
+			if got := readOverlayTestFile(t, filepath.Join(root, "target.txt")); got != "target base\n" {
+				t.Fatalf("host target.txt = %q, want %q", got, "target base\n")
+			}
+		})
+	}
+}

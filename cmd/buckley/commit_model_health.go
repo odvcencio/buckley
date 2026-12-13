@@ -110,7 +110,7 @@ func configuredOpenRouterCommitFallbackModel(cfg *config.Config) string {
 	// anthropic/, and google/ remain valid OpenRouter model IDs.
 	prefix, _, _ := strings.Cut(candidate, "/")
 	switch strings.ToLower(prefix) {
-	case "litellm", "openai_compatible", "ollama", "codex":
+	case "litellm", "openai_compatible", "ollama", "codex", "agy":
 		return config.DefaultCommitModel
 	case "openai", "anthropic", "google":
 		return candidate

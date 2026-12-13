@@ -149,6 +149,10 @@ func TestController_PartialNativeOrAdapterRecoveryDoesNotRetry(t *testing.T) {
 		{name: "native model alias", model: "codex/gpt-6", response: textResponse("native draft", model.Usage{})},
 		{name: "routed native provider", model: "alias", provider: func(string) string { return "codex" }, response: textResponse("native draft", model.Usage{})},
 		{name: "observed native provider", model: "alias", response: &model.ChatResponse{ExecutionIdentity: &model.ExecutionIdentity{ProviderID: "codex"}}},
+		{name: "native agy model", model: "agy", response: textResponse("native draft", model.Usage{})},
+		{name: "native agy model alias", model: "agy/gemini-4-neon-high", response: textResponse("native draft", model.Usage{})},
+		{name: "routed native agy provider", model: "alias", provider: func(string) string { return "agy" }, response: textResponse("native draft", model.Usage{})},
+		{name: "observed native agy provider", model: "alias", response: &model.ChatResponse{ExecutionIdentity: &model.ExecutionIdentity{ProviderID: "agy"}}},
 		{name: "provider execution evidence", model: "test-model", response: &model.ChatResponse{ExecutionEvidence: []model.CommandExecutionEvidence{{Command: "write completed", Status: "completed"}}}},
 		{name: "adapter attempt evidence", model: "test-model", response: &model.ChatResponse{AttemptEvidence: []model.ModelAttemptEvidence{{}}}},
 	} {

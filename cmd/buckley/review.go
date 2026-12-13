@@ -36,6 +36,7 @@ type reviewCommandOptions struct {
 	verbose             bool
 	showCost            bool
 	model               string
+	backend             string
 	effort              string
 	criticModel         string
 	timeout             time.Duration
@@ -136,6 +137,7 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	verbose := fs.Bool("verbose", false, "show full context and reasoning")
 	showCost := fs.Bool("cost", true, "show token/cost breakdown")
 	modelFlag := fs.String("model", "", "model to use; codex/auto scales Luna to Terra to Sol")
+	backendFlag := fs.String("backend", "", "review backend: api, codex, or antigravity/agy (default: BUCKLEY_REVIEW_BACKEND, BUCKLEY_ONESHOT_BACKEND, or api)")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, xhigh, or max (default: BUCKLEY_EFFORT_REVIEW, BUCKLEY_ONESHOT_EFFORT, or config)")
 	criticModel := fs.String("critic-model", "", "opt-in approval critic model for large or business-critical reviews")
 	timeout := fs.Duration("timeout", reviewTimeoutDefault(), "total review timeout (project reviews default to 20m)")
@@ -159,6 +161,10 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	inDepth := fs.Bool("in-depth", false, "alias for --depth in-depth")
 
 	if err := fs.Parse(args); err != nil {
+		return reviewCommandOptions{}, err
+	}
+	backend, err := resolveReviewBackend(*backendFlag)
+	if err != nil {
 		return reviewCommandOptions{}, err
 	}
 	effort, err := resolveOneshotEffort("review", *effortFlag)
@@ -221,6 +227,7 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 		verbose:             *verbose,
 		showCost:            *showCost,
 		model:               *modelFlag,
+		backend:             backend,
 		effort:              effort,
 		criticModel:         *criticModel,
 		timeout:             *timeout,
@@ -249,6 +256,33 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	return opts, nil
 }
 
+func resolveReviewBackendModelOverride(backend, explicitModel string) string {
+	explicitModel = strings.TrimSpace(explicitModel)
+	switch backend {
+	case oneshot.CLIBackendAntigravity:
+		if explicitModel == "" {
+			return "agy/default"
+		}
+		if strings.HasPrefix(explicitModel, "agy/") {
+			return explicitModel
+		}
+		explicitModel = strings.TrimPrefix(explicitModel, "antigravity/")
+		explicitModel = strings.TrimPrefix(explicitModel, "google/")
+		return "agy/" + explicitModel
+	case oneshot.CLIBackendCodex:
+		if explicitModel == "" {
+			return "codex/auto"
+		}
+		if strings.HasPrefix(explicitModel, "codex/") {
+			return explicitModel
+		}
+		explicitModel = strings.TrimPrefix(explicitModel, "openai/")
+		return "codex/" + explicitModel
+	default:
+		return explicitModel
+	}
+}
+
 // runReviewCommand performs code review on a branch or project.
 func runReviewCommand(args []string) (returnErr error) {
 	started := time.Now()
@@ -269,6 +303,7 @@ func runReviewCommand(args []string) (returnErr error) {
 	if primaryModelOverride == "" {
 		primaryModelOverride = strings.TrimSpace(os.Getenv("BUCKLEY_MODEL_REVIEW"))
 	}
+	primaryModelOverride = resolveReviewBackendModelOverride(opts.backend, primaryModelOverride)
 	restoreModelOverride := applyCommandModelOverride(primaryModelOverride)
 	defer restoreModelOverride()
 
@@ -483,6 +518,9 @@ func applyReviewCriticModelOverride(cfg *config.Config, modelID string) {
 		cfg.Providers.Codex.Models = append(cfg.Providers.Codex.Models, normalized)
 	case strings.HasPrefix(normalized, "agy/"):
 		cfg.Providers.Agy.Enabled = true
+		if strings.TrimSpace(cfg.Providers.Agy.Command) == "" {
+			cfg.Providers.Agy.Command = cliCommandForBackend(oneshot.CLIBackendAntigravity)
+		}
 		if cfg.Providers.ModelRouting == nil {
 			cfg.Providers.ModelRouting = make(map[string]string)
 		}
@@ -632,7 +670,8 @@ func resolveReviewCriticRuntime(ctx context.Context, cfg *config.Config, checker
 }
 
 func (r *reviewCommandRuntime) preflightApprovalCritic(policy automatedReviewOptions) error {
-	if !policy.approvalCritic || policy.maxCostUSD <= 0 || r.criticModel == "" || r.mgr.ProviderIDForModel(r.criticModel) == "codex" {
+	providerID := r.mgr.ProviderIDForModel(r.criticModel)
+	if !policy.approvalCritic || policy.maxCostUSD <= 0 || r.criticModel == "" || providerID == "codex" || providerID == "agy" {
 		return nil
 	}
 	if _, err := r.mgr.GetModelInfo(r.criticModel); err != nil {

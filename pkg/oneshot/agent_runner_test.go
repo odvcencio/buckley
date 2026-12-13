@@ -87,19 +87,52 @@ func TestAgentRunnerRunWithAuditPreservesResultErrorAndAudit(t *testing.T) {
 }
 
 func TestNativeCodexReviewRunsWithoutCatalogPricing(t *testing.T) {
-	if got := effectiveAgentMaxCostUSD("codex", 0.15); got != 0 {
-		t.Fatalf("Codex cost budget = %v, want zero", got)
+	pricing := transparency.ModelPricing{InputPerMillion: 1, OutputPerMillion: 2}
+	tokens := transparency.TokenUsage{Input: 1_000_000, Output: 1_000_000}
+	for _, providerID := range []string{"codex", "agy"} {
+		if got := effectiveAgentMaxCostUSD(providerID, 0.15); got != 0 {
+			t.Fatalf("%s cost budget = %v, want zero", providerID, got)
+		}
+		if got := effectiveAgentInvocationCost(providerID, pricing, tokens); got != 0 {
+			t.Fatalf("%s invocation cost = %v, want zero", providerID, got)
+		}
+		cost, known, estimated := agentRunnerInvocationCostDetail(nil, providerID, providerID+"/model", tokens)
+		if cost != 0 || known || estimated {
+			t.Fatalf("%s invocation cost detail = (%v, %v, %v), want (0, false, false)", providerID, cost, known, estimated)
+		}
 	}
 	if got := effectiveAgentMaxCostUSD("openrouter", 0.15); got != 0.15 {
 		t.Fatalf("OpenRouter cost budget = %v, want 0.15", got)
 	}
-	pricing := transparency.ModelPricing{InputPerMillion: 1, OutputPerMillion: 2}
-	tokens := transparency.TokenUsage{Input: 1_000_000, Output: 1_000_000}
-	if got := effectiveAgentInvocationCost("codex", pricing, tokens); got != 0 {
-		t.Fatalf("Codex invocation cost = %v, want zero", got)
-	}
 	if got := effectiveAgentInvocationCost("openrouter", pricing, tokens); got != 3 {
 		t.Fatalf("OpenRouter invocation cost = %v, want 3", got)
+	}
+	cost, known, estimated := agentRunnerInvocationCostDetail(nil, "openrouter", "openrouter/foo", tokens)
+	if cost != 0 || !known || estimated {
+		t.Fatalf("OpenRouter invocation cost detail = (%v, %v, %v), want (0, true, false)", cost, known, estimated)
+	}
+}
+
+func TestNativeCLIReviewProviderIdentification(t *testing.T) {
+	tests := []struct {
+		name       string
+		providerID string
+		modelID    string
+		want       bool
+	}{
+		{name: "codex provider", providerID: "codex", want: true},
+		{name: "agy provider", providerID: "agy", want: true},
+		{name: "agy model", providerID: "agy", modelID: "agy/gemini-4-neon-high", want: true},
+		{name: "codex model", modelID: "codex/gpt-5-codex", want: true},
+		{name: "openrouter model", providerID: "openrouter", modelID: "openrouter/foo", want: false},
+		{name: "openrouter provider", providerID: "openrouter", modelID: "foo", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isNativeCLIReviewProvider(tt.providerID, tt.modelID); got != tt.want {
+				t.Fatalf("isNativeCLIReviewProvider(%q, %q) = %v, want %v", tt.providerID, tt.modelID, got, tt.want)
+			}
+		})
 	}
 }
 

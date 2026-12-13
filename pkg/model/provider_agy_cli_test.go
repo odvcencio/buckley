@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -787,6 +788,172 @@ func evalAgyCommandPermission(t *testing.T, allowRules, denyRules []string, rawC
 		}
 	}
 	return false
+}
+
+func TestAgyCLIProvider_ReviewSnapshotIsolatesWorkspaceAndVerifies(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "yolo"})
+	sourceRoot := t.TempDir()
+	extraRoot := t.TempDir()
+	snapshot, err := NewReviewSnapshot(ReviewSnapshotHead, sourceRoot, sourceRoot, "1111111111111111111111111111111111111111", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedRoot := t.TempDir()
+	runCodexProviderGit(t, isolatedRoot, "init")
+	isolatedDir := filepath.Join(isolatedRoot, "pkg", "nested")
+	if err := os.MkdirAll(isolatedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var got AgyCLICommand
+	cleaned := false
+	verified := false
+	var verifiedDir string
+	p.reviewWorkspace = func(_ context.Context, gotSnapshot *ReviewSnapshot) (string, func(), error) {
+		if gotSnapshot != snapshot {
+			t.Fatalf("snapshot pointer changed before provider: got %p want %p", gotSnapshot, snapshot)
+		}
+		return isolatedDir, func() { cleaned = true }, nil
+	}
+	p.reviewVerifier = func(_ context.Context, workDir string, gotSnapshot *ReviewSnapshot) error {
+		if gotSnapshot != snapshot {
+			t.Fatalf("verifier snapshot changed: got %p want %p", gotSnapshot, snapshot)
+		}
+		verified = true
+		verifiedDir = workDir
+		return nil
+	}
+	p.runner = func(_ context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+		got = cmd
+		line := `{"event":"result","result":{"status":"SUCCESS","response":"review ok"}}`
+		return AgyCLICommandResult{Stdout: []byte(line)}, nil
+	}
+	req := ChatRequest{
+		Model:          "agy/gemini-4-neon-high",
+		Messages:       []Message{{Role: "user", Content: "## Repository Information\n\n- **Root**: " + sourceRoot + "\n\nreview this change"}},
+		Metadata:       map[string]string{RequestMetadataReadOnly: "true", RequestMetadataReadRoots: extraRoot},
+		ReviewSnapshot: snapshot,
+	}
+	resp, err := p.ChatCompletion(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	if resp == nil || len(resp.Choices) != 1 || resp.Choices[0].Message.Content != "review ok" {
+		t.Fatalf("response = %+v", resp)
+	}
+	if got.Dir != isolatedRoot {
+		t.Fatalf("cmd.Dir = %q, want isolated snapshot root %q", got.Dir, isolatedRoot)
+	}
+	if !containsSubsequence(got.Args, []string{"--mode", "plan"}) {
+		t.Fatalf("missing --mode plan: %v", got.Args)
+	}
+	settings := argAfter(got.Args, "--settings")
+	if settings == "" {
+		t.Fatalf("missing --settings: %v", got.Args)
+	}
+	if !strings.Contains(settings, "read_file("+isolatedRoot+")") || !strings.Contains(settings, "read_file("+isolatedRoot+"/**)") {
+		t.Fatalf("settings = %q, want isolated root grant", settings)
+	}
+	if strings.Contains(settings, sourceRoot) || strings.Contains(settings, extraRoot) {
+		t.Fatalf("settings = %q leaks live host root", settings)
+	}
+	promptArg := argAfter(got.Args, "--print")
+	for _, want := range []string{"Authoritative review repository root: " + isolatedRoot, "Authoritative review working directory: " + isolatedDir, "- **Root**: " + isolatedRoot + " (isolated immutable snapshot)"} {
+		if !strings.Contains(promptArg, want) {
+			t.Fatalf("prompt missing %q:\n%s", want, promptArg)
+		}
+	}
+	if strings.Contains(promptArg, "- **Root**: "+sourceRoot) {
+		t.Fatalf("prompt exposed live checkout root:\n%s", promptArg)
+	}
+	if !verified || verifiedDir != isolatedRoot {
+		t.Fatalf("reviewVerifier called=%v dir=%q, want %q", verified, verifiedDir, isolatedRoot)
+	}
+	if !cleaned {
+		t.Fatal("disposable review workspace was not cleaned")
+	}
+	p.reviewVerifier = func(_ context.Context, workDir string, gotSnapshot *ReviewSnapshot) error {
+		return errors.New("tracked source changed")
+	}
+	if _, err := p.ChatCompletion(context.Background(), req); err == nil || !strings.Contains(err.Error(), "agy review changed the captured source snapshot") || !strings.Contains(err.Error(), "tracked source changed") {
+		t.Fatalf("verifier error: err = %v, want wrapped agy verifier failure", err)
+	}
+}
+
+func TestAgyCLIProvider_LargePromptUsesStreamJSONStdin(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{})
+	var got AgyCLICommand
+	p.runner = func(_ context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+		got = cmd
+		line := `{"event":"result","result":{"status":"SUCCESS","response":"ok"}}`
+		return AgyCLICommandResult{Stdout: []byte(line)}, nil
+	}
+	large := strings.Repeat("x", 32*1024)
+	if _, err := p.ChatCompletion(context.Background(), ChatRequest{Messages: []Message{{Role: "user", Content: large}}}); err != nil {
+		t.Fatalf("ChatCompletion: %v", err)
+	}
+	if containsArgs(got.Args, "--print") {
+		t.Fatalf("large prompt still passed via --print: %v", got.Args)
+	}
+	if !containsSubsequence(got.Args, []string{"--input-format", "stream-json", "--output-format", "stream-json"}) {
+		t.Fatalf("missing stream-json input args: %v", got.Args)
+	}
+	if !strings.HasSuffix(got.Stdin, "\n") {
+		t.Fatal("stdin missing trailing newline")
+	}
+	var event struct {
+		Event   string `json:"event"`
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(got.Stdin)), &event); err != nil {
+		t.Fatalf("stdin not NDJSON: %v", err)
+	}
+	if event.Event != "user" {
+		t.Fatalf("event = %q, want user", event.Event)
+	}
+	if len(event.Message.Content) < 32*1024 || !strings.Contains(event.Message.Content, large) {
+		t.Fatalf("stdin content does not carry large prompt (len=%d)", len(event.Message.Content))
+	}
+	exact := strings.Repeat("a", 32*1024)
+	args, stdin := p.buildExecArgsWithStdin(ChatRequest{}, exact, "", "")
+	if containsArgs(args, "--print") {
+		t.Fatalf("exact 32KiB prompt used --print: %v", args)
+	}
+	var exactEvent struct {
+		Event   string `json:"event"`
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(stdin)), &exactEvent); err != nil {
+		t.Fatalf("exact threshold stdin not NDJSON: %v", err)
+	}
+	if exactEvent.Message.Content != exact {
+		t.Fatalf("exact threshold stdin content mismatch len=%d", len(exactEvent.Message.Content))
+	}
+}
+
+func TestAgyModelsFromConfig_IncludesBuckbotModels(t *testing.T) {
+	models := config.ModelConfig{DefaultProvider: "agy", Planning: "agy/planning-model"}
+	got := agyModelsFromConfig(models, "agy/buckbot-model", "agy/buckbot-critic:high", "codex/not-agy", "buckbot-plain")
+	for _, want := range []string{"agy/buckbot-model", "agy/buckbot-critic", "agy/buckbot-plain"} {
+		found := false
+		for _, modelID := range got {
+			if modelID == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("agyModelsFromConfig = %v, missing %q", got, want)
+		}
+	}
+	for _, modelID := range got {
+		if modelID == "codex/not-agy" || strings.HasSuffix(modelID, ":high") {
+			t.Fatalf("agyModelsFromConfig = %v leaked %q", got, modelID)
+		}
+	}
 }
 
 func TestAgyReadOnlyPermissions_CommandEvaluation(t *testing.T) {

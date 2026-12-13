@@ -40,6 +40,7 @@ type reviewPRCommandOptions struct {
 	showCost             bool
 	post                 bool
 	model                string
+	backend              string
 	effort               string
 	criticModel          string
 	timeout              time.Duration
@@ -72,6 +73,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	showCost := fs.Bool("cost", true, "show token/cost breakdown")
 	post := fs.Bool("post", false, "post the completed review to GitHub (default: dry run)")
 	modelFlag := fs.String("model", "", "model to use; codex/auto scales Luna to Terra to Sol")
+	backendFlag := fs.String("backend", "", "review backend: api, codex, or antigravity/agy (default: BUCKLEY_REVIEW_BACKEND, BUCKLEY_ONESHOT_BACKEND, or api)")
 	effortFlag := fs.String("effort", "", "reasoning effort: low, medium, high, xhigh, or max (default: BUCKLEY_EFFORT_REVIEW, BUCKLEY_ONESHOT_EFFORT, or config)")
 	criticModel := fs.String("critic-model", "", "opt-in approval critic model for large or business-critical reviews")
 	timeout := fs.Duration("timeout", reviewTimeoutDefault(), "total review timeout")
@@ -109,6 +111,10 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		return reviewPRCommandOptions{}, err
 	}
 	effort, err := resolveOneshotEffort("review", *effortFlag)
+	if err != nil {
+		return reviewPRCommandOptions{}, err
+	}
+	backend, err := resolveReviewBackend(*backendFlag)
 	if err != nil {
 		return reviewPRCommandOptions{}, err
 	}
@@ -158,6 +164,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		showCost:             *showCost,
 		post:                 *post,
 		model:                *modelFlag,
+		backend:              backend,
 		effort:               effort,
 		criticModel:          *criticModel,
 		timeout:              *timeout,
@@ -305,6 +312,7 @@ func runReviewPRCommand(args []string) (returnErr error) {
 	if primaryModelOverride == "" {
 		primaryModelOverride = strings.TrimSpace(os.Getenv("BUCKLEY_MODEL_REVIEW"))
 	}
+	primaryModelOverride = resolveReviewBackendModelOverride(opts.backend, primaryModelOverride)
 	restoreModelOverride := applyCommandModelOverride(primaryModelOverride)
 	defer restoreModelOverride()
 
@@ -1340,12 +1348,12 @@ func printPRReview(reviewText string, prInfo *commands.PRInfo) {
 	fmt.Println(reviewText)
 }
 
-// textOnlyReviewProviders cannot carry image attachments yet: the Codex CLI,
+// textOnlyReviewProviders cannot carry image attachments yet: the Codex CLI, the Agy CLI,
 // native Anthropic, Google and Ollama transports turn each message into text
 // (messageContentToText) and drop image parts, so a review would run without
 // the pixels while the caller believes it saw them. Remove a provider from this
 // list when its image conversion exists.
-var textOnlyReviewProviders = map[string]bool{"codex": true, "anthropic": true, "google": true, "ollama": true}
+var textOnlyReviewProviders = map[string]bool{"codex": true, "agy": true, "anthropic": true, "google": true, "ollama": true}
 
 // rejectImagesForTextOnlyProviders refuses --image when the primary or the
 // critic model runs on a provider that cannot carry images, and names it.

@@ -134,6 +134,16 @@ func (c *Config) applyProviderModelDefaults(providerID string) {
 	c.replaceModelIfDefault(&c.Models.Utility.TodoPlan, defaults.UtilityTodoPlan)
 }
 
+func configuredModelUsesProvider(models []string, providerPrefix, exactName string) bool {
+	for _, modelID := range models {
+		trimmed := strings.TrimSpace(modelID)
+		if strings.EqualFold(trimmed, exactName) || strings.HasPrefix(trimmed, providerPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Config) usesCodexProvider() bool {
 	if c == nil {
 		return false
@@ -141,7 +151,7 @@ func (c *Config) usesCodexProvider() bool {
 	if strings.EqualFold(strings.TrimSpace(c.Models.DefaultProvider), "codex") {
 		return true
 	}
-	for _, modelID := range []string{
+	return configuredModelUsesProvider([]string{
 		c.Models.Planning,
 		c.Models.Execution,
 		c.Models.Review,
@@ -149,12 +159,9 @@ func (c *Config) usesCodexProvider() bool {
 		c.Models.Utility.PR,
 		c.Models.Utility.Compaction,
 		c.Models.Utility.TodoPlan,
-	} {
-		if strings.HasPrefix(strings.TrimSpace(modelID), "codex/") {
-			return true
-		}
-	}
-	return false
+		c.Buckbot.Model,
+		c.Buckbot.CriticModel,
+	}, "codex/", "codex")
 }
 
 func (c *Config) usesAgyProvider() bool {
@@ -164,7 +171,7 @@ func (c *Config) usesAgyProvider() bool {
 	if strings.EqualFold(strings.TrimSpace(c.Models.DefaultProvider), "agy") {
 		return true
 	}
-	for _, modelID := range []string{
+	return configuredModelUsesProvider([]string{
 		c.Models.Planning,
 		c.Models.Execution,
 		c.Models.Review,
@@ -172,10 +179,7 @@ func (c *Config) usesAgyProvider() bool {
 		c.Models.Utility.PR,
 		c.Models.Utility.Compaction,
 		c.Models.Utility.TodoPlan,
-	} {
-		if strings.HasPrefix(strings.TrimSpace(modelID), "agy/") {
-			return true
-		}
-	}
-	return false
+		c.Buckbot.Model,
+		c.Buckbot.CriticModel,
+	}, "agy/", "agy")
 }

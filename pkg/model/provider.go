@@ -87,12 +87,21 @@ func providerFactory(cfg *config.Config) (map[string]Provider, error) {
 	if cfg.Providers.Codex.Enabled {
 		codexCfg := cfg.Providers.Codex
 		codexCfg.Models = append(codexCfg.Models, codexModelsFromConfig(cfg.Models)...)
+		for _, extraModel := range []string{cfg.Buckbot.Model, cfg.Buckbot.CriticModel} {
+			modelID := catalogModelWithoutReasoningSuffix(extraModel)
+			switch {
+			case strings.HasPrefix(modelID, "codex/"):
+				codexCfg.Models = appendCodexCatalogModel(codexCfg.Models, modelID)
+			case cfg.Models.DefaultProvider == codexProviderID && modelID != "" && !strings.Contains(modelID, "/"):
+				codexCfg.Models = appendCodexCatalogModel(codexCfg.Models, codexModelID(modelID))
+			}
+		}
 		providers["codex"] = NewCodexCLIProvider(codexCfg, cfg.Sandbox, cfg.Approval)
 	}
 
 	if cfg.Providers.Agy.Enabled {
 		agyCfg := cfg.Providers.Agy
-		agyCfg.Models = append(agyCfg.Models, agyModelsFromConfig(cfg.Models)...)
+		agyCfg.Models = append(agyCfg.Models, agyModelsFromConfig(cfg.Models, cfg.Buckbot.Model, cfg.Buckbot.CriticModel)...)
 		providers["agy"] = NewAgyCLIProvider(agyCfg, cfg.Sandbox, cfg.Approval)
 	}
 
@@ -102,6 +111,15 @@ func providerFactory(cfg *config.Config) (map[string]Provider, error) {
 
 	applyEnvProviderRateLimits(providers)
 	return providers, nil
+}
+
+func appendCodexCatalogModel(models []string, modelID string) []string {
+	for _, existing := range models {
+		if existing == modelID {
+			return models
+		}
+	}
+	return append(models, modelID)
 }
 
 func applyEnvProviderRateLimits(providers map[string]Provider) {

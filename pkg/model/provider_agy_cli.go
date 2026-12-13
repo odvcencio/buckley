@@ -59,6 +59,8 @@ type AgyCLIProvider struct {
 	sandbox          config.SandboxConfig
 	approval         config.ApprovalConfig
 	runner           AgyCLICommandRunner
+	reviewWorkspace  codexReviewWorkspacePreparer
+	reviewVerifier   codexReviewWorkspaceVerifier
 	catalogTTL       time.Duration
 	now              func() time.Time
 	cachedCatalog    []ModelInfo
@@ -82,6 +84,8 @@ func NewAgyCLIProvider(cfg config.AgyConfig, sandboxCfg config.SandboxConfig, ap
 		sandbox:          sandboxCfg,
 		approval:         approvalCfg,
 		runner:           runAgyCLICommand,
+		reviewWorkspace:  prepareCodexReviewWorkspace,
+		reviewVerifier:   verifyCodexReviewWorkspace,
 		catalogTTL:       defaultAgyCatalogTTL,
 		now:              time.Now,
 		sessionThreads:   make(map[string]string),
@@ -427,7 +431,29 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 		return nil, fmt.Errorf("agy CLI runner is unavailable")
 	}
 
-	workDir, _ := os.Getwd()
+	execDir, _ := os.Getwd()
+	reviewWorkingDirectory := ""
+	if req.ReviewSnapshot != nil {
+		if p.reviewWorkspace == nil {
+			return nil, fmt.Errorf("agy review snapshot materializer is unavailable")
+		}
+		isolatedDir, cleanup, prepErr := p.reviewWorkspace(ctx, req.ReviewSnapshot)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if prepErr != nil {
+			return nil, fmt.Errorf("reproduce agy review snapshot %s: %w", req.ReviewSnapshot.ID(), prepErr)
+		}
+		if strings.TrimSpace(isolatedDir) == "" {
+			return nil, fmt.Errorf("reproduce agy review snapshot %s: empty workspace", req.ReviewSnapshot.ID())
+		}
+		workspaceRoot, rootErr := ReviewWorkspaceRepositoryRoot(ctx, isolatedDir)
+		if rootErr != nil {
+			return nil, fmt.Errorf("resolve agy review workspace root: %w", rootErr)
+		}
+		reviewWorkingDirectory = isolatedDir
+		execDir = workspaceRoot
+	}
 	durableChat := strings.TrimSpace(req.SessionID) != "" && req.ReviewSnapshot == nil
 	threadID := ""
 	if durableChat {
@@ -447,12 +473,16 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 		} else {
 			prompt = buildAgyResumePrompt(req.Messages)
 		}
-		args := p.buildExecArgs(req, prompt, resumeThread)
+		if req.ReviewSnapshot != nil {
+			prompt = rewriteCodexReviewPromptRoot(prompt, req.ReviewSnapshot.RepositoryRoot(), execDir, reviewWorkingDirectory)
+		}
+		args, stdin := p.buildExecArgsWithStdin(req, prompt, resumeThread, execDir)
 		state := &agyTurnState{}
 		res, err := p.runner(ctx, AgyCLICommand{
-			Name: p.command,
-			Args: args,
-			Dir:  workDir,
+			Name:  p.command,
+			Args:  args,
+			Stdin: stdin,
+			Dir:   execDir,
 			OnStdoutLine: func(line []byte) {
 				state.sawCallbackLine = true
 				state.consumeLine(line, fallbackID, responseModel, durableChat, req.SessionID, onThread, emitChunk)
@@ -482,6 +512,16 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 	}
 	if state.isFailedStatus() {
 		return nil, formatAgyStatusError(state, result)
+	}
+	if req.ReviewSnapshot != nil {
+		if p.reviewVerifier == nil {
+			return nil, fmt.Errorf("agy review snapshot verifier is unavailable")
+		}
+		verifyCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := p.reviewVerifier(verifyCtx, execDir, req.ReviewSnapshot); err != nil {
+			return nil, fmt.Errorf("agy review changed the captured source snapshot: %w", err)
+		}
 	}
 
 	finalThreadID := defaultIfBlank(state.conversationID, threadID)
@@ -525,9 +565,24 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 }
 
 func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread string) []string {
-	args := []string{
-		"--print", prompt,
-		"--output-format", "stream-json",
+	args, _ := p.buildExecArgsWithStdin(req, prompt, resumeThread, "")
+	return args
+}
+
+func (p *AgyCLIProvider) buildExecArgsWithStdin(req ChatRequest, prompt, resumeThread, execDir string) ([]string, string) {
+	workDir := strings.TrimSpace(execDir)
+	if workDir == "" {
+		workDir, _ = os.Getwd()
+	}
+	stdin := ""
+	var args []string
+	if len(prompt) >= 32*1024 {
+		if encoded, encErr := json.Marshal(map[string]any{"event": "user", "message": map[string]any{"content": prompt}}); encErr == nil {
+			stdin = string(encoded) + "\n"
+		}
+		args = []string{"--input-format", "stream-json", "--output-format", "stream-json"}
+	} else {
+		args = []string{"--print", prompt, "--output-format", "stream-json"}
 	}
 	if modelArg := agyCLIModelArg(req.Model); modelArg != "" {
 		args = append(args, "--model", modelArg)
@@ -550,8 +605,11 @@ func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread str
 	// BUCKLEY_AGY_MODE/agy.mode, or a read-only sandbox mode), and headless plan
 	// runs auto-deny reads without a grant.
 	if readOnly || strings.EqualFold(mode, "plan") {
-		workDir, _ := os.Getwd()
-		args = append(args, "--settings", agyReadOnlySettings(workDir, splitAgyReadRoots(req.Metadata[RequestMetadataReadRoots])))
+		var readRoots []string
+		if req.ReviewSnapshot == nil {
+			readRoots = splitAgyReadRoots(req.Metadata[RequestMetadataReadRoots])
+		}
+		args = append(args, "--settings", agyReadOnlySettings(workDir, readRoots))
 	}
 	if p.agySandbox {
 		args = append(args, "--sandbox")
@@ -565,7 +623,7 @@ func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread str
 	if schema := agyJSONSchemaArg(req.ResponseFormat); schema != "" {
 		args = append(args, "--json-schema", schema)
 	}
-	return args
+	return args, stdin
 }
 
 func (p *AgyCLIProvider) resolveMode(readOnly bool) string {
@@ -775,7 +833,18 @@ func newAgyModelInfo(id, name string) ModelInfo {
 	}
 }
 
-func agyModelsFromConfig(models config.ModelConfig) []string {
+func catalogModelWithoutReasoningSuffix(modelID string) string {
+	modelID, _ = config.SplitReasoningSuffix(strings.TrimSpace(modelID))
+	if idx := strings.LastIndexAny(modelID, ":@#"); idx > 0 {
+		suffix := strings.ToLower(strings.TrimSpace(modelID[idx+1:]))
+		if suffix != "" && !strings.ContainsAny(suffix, "/. \t") {
+			return strings.TrimSpace(modelID[:idx])
+		}
+	}
+	return modelID
+}
+
+func agyModelsFromConfig(models config.ModelConfig, extra ...string) []string {
 	candidates := []string{
 		models.Planning,
 		models.Execution,
@@ -785,9 +854,10 @@ func agyModelsFromConfig(models config.ModelConfig) []string {
 		models.Utility.Compaction,
 		models.Utility.TodoPlan,
 	}
+	candidates = append(candidates, extra...)
 	out := make([]string, 0, len(candidates))
 	for _, modelID := range candidates {
-		modelID = strings.TrimSpace(modelID)
+		modelID = catalogModelWithoutReasoningSuffix(modelID)
 		switch {
 		case strings.HasPrefix(modelID, "agy/"):
 			out = append(out, modelID)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
@@ -519,12 +520,14 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		return t.mutationPreview(absPath, before, content, exists)
 	}
 
+	var unlockOnce func()
 	if t.editGuard != nil {
 		unlock, err := t.editGuard.LockEdit(absPath)
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
-		defer func() { _ = unlock() }()
+		unlockOnce = sync.OnceFunc(func() { _ = unlock() })
+		defer unlockOnce()
 		if err := t.editGuard.ValidateEdit(absPath, "", ""); err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
@@ -581,6 +584,9 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		"is_new":  isNew,
 	}
 
+	if unlockOnce != nil {
+		unlockOnce()
+	}
 	attachPostEditDiagnostics(result, absPath)
 	return result, nil
 }

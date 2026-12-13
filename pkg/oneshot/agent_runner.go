@@ -157,9 +157,10 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 	maxOutputTokens := effectiveAgentOutputTokenLimit(r.models, modelToUse, requestedOutputTokens)
 	lastRequestOnly := opts.MaxIterations == 1 || (opts.RequestBudget != nil && opts.RequestBudget.Remaining() <= 1) || opts.TokenBudget.ShouldSynthesize(maxOutputTokens)
 	if opts.ReviewSnapshot != nil {
-		if providerID == "codex" || strings.HasPrefix(modelToUse, "codex/") {
-			// Codex uses its native shell in a separately materialized workspace;
-			// never expose the live API-tool registry alongside it.
+		if isNativeCLIReviewProvider(providerID, modelToUse) {
+			// Native CLI providers (Codex, agy) use their native shell in a
+			// separately materialized workspace; never expose the live
+			// API-tool registry alongside it.
 			agentRegistry = tool.NewEmptyRegistry()
 		} else if lastRequestOnly {
 			// A single turn is final synthesis: no API tools can run.
@@ -661,9 +662,18 @@ func clampAgentOutputTokenLimit(configured, providerMax int) int {
 	return min(configured, providerMax)
 }
 
+// isNativeCLIReviewProvider reports whether the provider or model identifies
+// a native CLI subscription provider (Codex or agy) that runs its own
+// shell/workspace and has no per-token API price Buckley can enforce.
+func isNativeCLIReviewProvider(providerID, modelID string) bool {
+	providerID = strings.ToLower(strings.TrimSpace(providerID))
+	modelID = strings.ToLower(strings.TrimSpace(modelID))
+	return providerID == "codex" || providerID == "agy" || strings.HasPrefix(modelID, "codex/") || strings.HasPrefix(modelID, "agy/")
+}
+
 func effectiveAgentMaxCostUSD(providerID string, configured float64) float64 {
-	if providerID == "codex" {
-		// Native Codex execution has no per-token API price that Buckley can
+	if isNativeCLIReviewProvider(providerID, "") {
+		// Native CLI execution has no per-token API price that Buckley can
 		// enforce. Keep its turn, tool, and elapsed-time budgets authoritative.
 		return 0
 	}
@@ -671,7 +681,7 @@ func effectiveAgentMaxCostUSD(providerID string, configured float64) float64 {
 }
 
 func effectiveAgentInvocationCost(providerID string, pricing transparency.ModelPricing, tokens transparency.TokenUsage) float64 {
-	if providerID == "codex" {
+	if isNativeCLIReviewProvider(providerID, "") {
 		return 0
 	}
 	return pricing.Calculate(tokens)
@@ -682,7 +692,7 @@ func effectiveAgentInvocationCost(providerID string, pricing transparency.ModelP
 // used when the provider reports no cost (for example a BYOK route) and the
 // strict catalog price check cannot vouch for the price.
 func agentRunnerInvocationCostDetail(models *model.Manager, providerID, modelID string, tokens transparency.TokenUsage) (float64, bool, bool) {
-	if providerID == "codex" {
+	if isNativeCLIReviewProvider(providerID, modelID) {
 		return 0, false, false
 	}
 	if tokens.ProviderCostKnown && tokens.UsageEvidenceMissing {

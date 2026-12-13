@@ -20,6 +20,7 @@ const (
 	envOneshotBackend     = "BUCKLEY_ONESHOT_BACKEND"
 	envCommitBackend      = "BUCKLEY_COMMIT_BACKEND"
 	envPRBackend          = "BUCKLEY_PR_BACKEND"
+	envReviewBackend      = "BUCKLEY_REVIEW_BACKEND"
 	envCodexCommand       = "BUCKLEY_CODEX_COMMAND"
 	envClaudeCommand      = "BUCKLEY_CLAUDE_COMMAND"
 	envAgyCommand         = "BUCKLEY_AGY_COMMAND"
@@ -34,6 +35,8 @@ func resolveOneshotBackend(commandName, flagValue string) (string, error) {
 			value = strings.TrimSpace(os.Getenv(envCommitBackend))
 		case "pr":
 			value = strings.TrimSpace(os.Getenv(envPRBackend))
+		case "review", "review-pr", "buckbot":
+			value = strings.TrimSpace(os.Getenv(envReviewBackend))
 		}
 	}
 	if value == "" {
@@ -53,6 +56,19 @@ func resolveOneshotBackend(commandName, flagValue string) (string, error) {
 		return value, nil
 	default:
 		return "", fmt.Errorf("unsupported backend %q (use api, codex, claude, or antigravity/agy)", value)
+	}
+}
+
+func resolveReviewBackend(flagValue string) (string, error) {
+	backend, err := resolveOneshotBackend("review", flagValue)
+	if err != nil {
+		return "", err
+	}
+	switch backend {
+	case oneshotBackendAPI, oneshot.CLIBackendCodex, oneshot.CLIBackendAntigravity:
+		return backend, nil
+	default:
+		return "", fmt.Errorf("unsupported review backend %q (use api, codex, or antigravity/agy)", backend)
 	}
 }
 
@@ -128,6 +144,9 @@ func newOneshotToolInvoker(backend, commandName, modelID string, cfg *config.Con
 		if route.ProviderID == "codex" {
 			return newCodexRouteToolInvoker(route, modelID, cfg)
 		}
+		if route.ProviderID == "agy" {
+			return newAgyRouteToolInvoker(route, modelID, cfg)
+		}
 		providerID := route.ProviderID
 		pricing, pricingUnknown := resolveOneshotToolPricing(route, mgr)
 		requestProfile, diagnostic := resolveOneshotRequestProfileWithDiagnostic(commandName, cfg, routeReasoningChecker{manager: mgr, route: route}, route.SelectedModel)
@@ -193,8 +212,37 @@ func newCodexRouteToolInvoker(route model.ModelRoute, requestedModel string, cfg
 	})
 }
 
+// newAgyRouteToolInvoker serves an agy-provider route with the Antigravity CLI
+// invoker in plan mode, mirroring newCodexRouteToolInvoker for codex routes.
+func newAgyRouteToolInvoker(route model.ModelRoute, requestedModel string, cfg *config.Config) (oneshot.ToolInvoker, error) {
+	selected := route.SelectedModel
+	if strings.TrimSpace(selected) == "" {
+		selected = requestedModel
+	}
+	cliModel := normalizeCLIModelID(selected, oneshot.CLIBackendAntigravity)
+	if cliModel == "default" {
+		cliModel = ""
+	}
+
+	command := ""
+	if cfg != nil {
+		command = strings.TrimSpace(cfg.Providers.Agy.Command)
+	}
+	if command == "" {
+		command = cliCommandForBackend(oneshot.CLIBackendAntigravity)
+	}
+
+	return oneshot.NewCLIInvoker(oneshot.CLIInvokerConfig{
+		Backend:         oneshot.CLIBackendAntigravity,
+		Command:         command,
+		Model:           cliModel,
+		ReasoningEffort: cliReasoningEffort(cfg, oneshot.CLIBackendAntigravity),
+		ExtraArgs:       []string{"--mode", "plan"},
+	})
+}
+
 func resolveOneshotToolPricing(route model.ModelRoute, mgr *model.Manager) (transparency.ModelPricing, bool) {
-	if route.ProviderID == "codex" {
+	if route.ProviderID == "codex" || route.ProviderID == "agy" {
 		return transparency.ModelPricing{}, false
 	}
 	if mgr == nil {

@@ -37,6 +37,7 @@ require (
 	k8s.io/apimachinery v0.30.3
 	k8s.io/client-go v0.30.3
 	m31labs.dev/arbiter v1.9.0
+	m31labs.dev/canopy v0.19.0
 	m31labs.dev/fluffyui v0.6.3
 	m31labs.dev/gosx v0.37.1
 	m31labs.dev/mdpp v0.5.0
@@ -44,10 +45,7 @@ require (
 	nhooyr.io/websocket v1.8.17
 )
 
-require (
-	github.com/cloudflare/circl v1.6.5 // indirect
-	m31labs.dev/canopy v0.19.0 // indirect
-)
+require github.com/cloudflare/circl v1.6.5 // indirect
 
 require (
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect

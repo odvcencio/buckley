@@ -3158,7 +3158,7 @@ func acpToolRiskImpact(registry *tool.Registry, name string, params map[string]a
 		return tool.ImpactDestructive
 	}
 	impact := tool.GetMetadata(t).Impact
-	if impact == tool.ImpactDestructive && isWorkspaceVerificationToolCall(name, params) {
+	if impact == tool.ImpactDestructive && isWorkspaceVerificationToolCallForRegistry(registry, name, params) {
 		return tool.ImpactModifying
 	}
 	return impact
@@ -3170,6 +3170,25 @@ func isWorkspaceVerificationToolCall(name string, params map[string]any) bool {
 	}
 	command, _ := params["command"].(string)
 	return isWorkspaceVerificationCommand(command)
+}
+
+func isWorkspaceVerificationToolCallForRegistry(registry *tool.Registry, name string, params map[string]any) bool {
+	if isWorkspaceVerificationToolCall(name, params) {
+		return true
+	}
+	if name != "run_verification" || registry == nil {
+		return false
+	}
+	t, ok := registry.Get("run_verification")
+	if !ok {
+		return false
+	}
+	vt, ok := t.(*builtin.WorkspaceVerificationTool)
+	if !ok {
+		return false
+	}
+	command, _ := params["command"].(string)
+	return vt.AcceptsCommand(command)
 }
 
 func isWorkspaceVerificationCommand(command string) bool {

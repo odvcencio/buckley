@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 const (
@@ -21,12 +24,13 @@ const (
 	postEditDiagnosticsMaxBytes = 2 * 1024
 )
 
-// attachPostEditDiagnostics runs a fast `go build` probe against the
-// package containing absPath after a successful edit_file/write_file
-// write, and appends any compile errors to the Result as a bounded
-// "diagnostics" field. It is a no-op for non-Go files, when no go.mod
-// covers the file, when the go toolchain is unavailable, or when
-// BUCKLEY_EDIT_DIAGNOSTICS=off.
+// attachPostEditDiagnostics runs a fast probe after a successful
+// edit_file/write_file write — `go build` (or `go test -c` for test
+// files) against the package containing a Go absPath, or tree-sitter
+// syntax diagnostics for other files — and appends any errors to the
+// Result as a bounded "diagnostics" field. For Go files it is a no-op
+// when no go.mod covers the file or the go toolchain is unavailable.
+// It is a no-op for all files when BUCKLEY_EDIT_DIAGNOSTICS=off.
 func attachPostEditDiagnostics(result *Result, absPath string) {
 	if result == nil || !result.Success {
 		return
@@ -46,15 +50,27 @@ func attachPostEditDiagnostics(result *Result, absPath string) {
 	result.ShouldAbridge = true
 }
 
-// postEditDiagnostics returns bounded `go build` failure output for the
-// package containing absPath, or "" when the build is clean or the probe
-// does not apply.
+// postEditDiagnostics returns bounded failure output for absPath —
+// `go build`/`go test -c` for Go files, tree-sitter syntax diagnostics
+// for other files — or "" when clean or the probe does not apply.
 func postEditDiagnostics(parent context.Context, absPath string) string {
 	if strings.EqualFold(strings.TrimSpace(os.Getenv(postEditDiagnosticsEnv)), "off") {
 		return ""
 	}
 	if filepath.Ext(absPath) != ".go" {
-		return ""
+		info, err := os.Stat(absPath)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1<<20 {
+			return ""
+		}
+		data, err := os.ReadFile(absPath)
+		if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
+			return ""
+		}
+		diag := overlay.SyntaxDiagnostics(filepath.Base(absPath), data)
+		if diag == "" {
+			return ""
+		}
+		return boundDiagnostics(diag, int64(len(diag)))
 	}
 	packageDir := filepath.Dir(absPath)
 	if findGoModDir(packageDir) == "" {
@@ -78,7 +94,12 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 		return boundDiagnostics(text, int64(len(text)))
 	}
 
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", os.DevNull, ".")
+	var cmd *exec.Cmd
+	if strings.HasSuffix(absPath, "_test.go") {
+		cmd = exec.CommandContext(ctx, "go", "test", "-c", "-o", os.DevNull, ".")
+	} else {
+		cmd = exec.CommandContext(ctx, "go", "build", "-o", os.DevNull, ".")
+	}
 	cmd.Dir = packageDir
 	cmd.Env = mergeEnv(nil, map[string]string{"GOTMPDIR": scratch, "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
 	configureCommandCancellation(cmd)

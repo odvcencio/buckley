@@ -21,6 +21,7 @@ import (
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/graft"
+	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/persona"
 	"m31labs.dev/buckley/pkg/runledger"
 	"m31labs.dev/buckley/pkg/subagent"
@@ -500,6 +501,10 @@ func (t *BuckleyTool) ExecuteWithContext(ctx context.Context, params map[string]
 	}, nil
 }
 
+type OverlayCapable interface {
+	OverlaySupported() bool
+}
+
 // SubagentTool manages asynchronous Buckley child-agent runs.
 type SubagentTool struct {
 	mu          sync.Mutex
@@ -515,6 +520,7 @@ type SubagentTool struct {
 	maxChild    int
 	ledger      runledger.Store
 	evidence    evidence.Store
+	runner      *buckleySubagentRunner
 }
 
 func (t *SubagentTool) Name() string {
@@ -647,6 +653,10 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
 			"verification_command": {Type: "string", Description: "Optional accepted verification command automatically executed before final synthesis when edits remain unverified."},
+			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, or overlay.", Enum: []string{"none", "shared", "overlay"}},
+			"overlay":              {Type: "boolean", Description: "Run writable swarm workers inside copy-on-write filesystem overlays and reconcile changes atomically."},
+			"hydrate":              {Type: "boolean", Description: "Auto-hydrate worker prompts with Canopy structural outlines and claimed declarations."},
+			"verification_wrapper": {Type: "string", Description: "Optional wrapper prepended to worker run_verification commands (for example, local-heavy)."},
 			"workers": {
 				Type:        "array",
 				Description: "Supply 1 to 64 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 64 workers per minute at root and 10 when nested.",
@@ -656,6 +666,10 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 					AdditionalProperties: false,
 					Required:             []string{"initial_task"},
 					Properties: map[string]PropertySchema{
+						"id":                   {Type: "string"},
+						"depends_on":           {Type: "array", Items: &PropertySchema{Type: "string"}},
+						"hydrate":              {Type: "boolean"},
+						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay"}},
 						"initial_task":         {Type: "string"},
 						"model":                {Type: "string"},
 						"effort":               {Type: "string"},
@@ -784,6 +798,9 @@ func (t *SubagentTool) executeWithContext(ctx context.Context, params map[string
 func (t *SubagentTool) SetWorkDir(workDir string) {
 	t.mu.Lock()
 	t.workDir = strings.TrimSpace(workDir)
+	if t.runner != nil {
+		t.runner.setWorkDir(workDir)
+	}
 	t.mu.Unlock()
 }
 
@@ -874,7 +891,8 @@ func (t *SubagentTool) getCoordinator() agentcoord.Coordinator {
 		if maxChild <= 0 {
 			maxChild = subagent.DefaultMaxConcurrent
 		}
-		t.manager = subagent.NewManager(&buckleySubagentRunner{command: t.command, workDir: t.workDir}, maxChild)
+		t.runner = &buckleySubagentRunner{command: t.command, workDir: t.workDir}
+		t.manager = subagent.NewManager(t.runner, maxChild)
 		t.manager.SetTelemetry(t.hub, t.session)
 		createdManager = true
 	}
@@ -951,6 +969,15 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 	if err != nil {
 		return &Result{Success: false, Error: "max_cost_usd " + err.Error()}, nil
 	}
+	iso := delegateStringParam(params, "isolation")
+	if iso != "" && iso != "none" && iso != "shared" && iso != "overlay" {
+		return &Result{Success: false, Error: fmt.Sprintf("invalid isolation %q (must be none, shared, or overlay)", iso)}, nil
+	}
+	if vw := delegateStringParam(params, "verification_wrapper"); vw != "" {
+		if err := ValidateVerificationWrapper(vw); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+	}
 	var sourceScope *agentcoord.SourceScope
 	if value, present := params["source_scope"]; present {
 		if value == nil {
@@ -982,6 +1009,7 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 	run, err := coordinator.Spawn(ctx, agentcoord.TaskSpec{
 		ParentSessionID: session,
 		ParentRunID:     parentRunID,
+		ID:              delegateStringParam(params, "task_id"),
 		Agent:           delegateStringParam(params, "agent"),
 		Spec:            delegateStringParam(params, "spec"),
 		Task:            task,
@@ -999,9 +1027,11 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 			MaxCostUSD:       maxCostUSD,
 		},
 		WorkspaceClaims:     delegateStringSliceParam(params, "resources"),
+		Dependencies:        delegateStringSliceParam(params, "dependencies"),
 		OutputSchema:        delegateStringParam(params, "output_schema"),
 		ApprovalPosture:     delegateStringParam(params, "approval_posture"),
 		VerificationCommand: delegateStringParam(params, "verification_command"),
+		Isolation:           iso,
 		DelegationDepth:     guard.GetCurrentDepth(),
 		Metadata:            metadata,
 	})
@@ -1099,10 +1129,118 @@ func delegateStringSliceParam(params map[string]any, key string) []string {
 	return out
 }
 
+type swarmWorkerLaunch struct {
+	depRunIDs   []string
+	seedChanges []overlay.FileChange
+}
+
+type swarmOverlayBatch struct {
+	reconciler          *overlay.Reconciler
+	verificationWrapper string
+	mu                  sync.Mutex
+	workerReceipts      map[string]overlay.OverlayReceipt
+	launches            map[string]swarmWorkerLaunch
+}
+
+func (b *swarmOverlayBatch) registerWorkerLaunch(taskID string, depRunIDs []string, seedChanges []overlay.FileChange) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.launches == nil {
+		b.launches = make(map[string]swarmWorkerLaunch)
+	}
+	var clonedDeps []string
+	if depRunIDs != nil {
+		clonedDeps = append(depRunIDs[:0:0], depRunIDs...)
+	}
+	var clonedSeed []overlay.FileChange
+	if seedChanges != nil {
+		clonedSeed = append(seedChanges[:0:0], seedChanges...)
+		for i := range clonedSeed {
+			if seedChanges[i].Base != nil {
+				clonedSeed[i].Base = append(seedChanges[i].Base[:0:0], seedChanges[i].Base...)
+			}
+			if seedChanges[i].After != nil {
+				clonedSeed[i].After = append(seedChanges[i].After[:0:0], seedChanges[i].After...)
+			}
+		}
+	}
+	b.launches[taskID] = swarmWorkerLaunch{depRunIDs: clonedDeps, seedChanges: clonedSeed}
+}
+
+func (b *swarmOverlayBatch) takeWorkerLaunch(taskID string) ([]string, []overlay.FileChange) {
+	if b == nil || strings.TrimSpace(taskID) == "" {
+		return nil, nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	entry, ok := b.launches[taskID]
+	if !ok {
+		return nil, nil
+	}
+	delete(b.launches, taskID)
+	return entry.depRunIDs, entry.seedChanges
+}
+
 type buckleySubagentRunner struct {
 	command          string
 	workDir          string
 	outputSpoolLimit int64
+	mu               sync.Mutex
+	activeBatch      *swarmOverlayBatch
+}
+
+func (r *buckleySubagentRunner) OverlaySupported() bool {
+	return r != nil && strings.TrimSpace(r.getWorkDir()) != "" && overlay.Available()
+}
+
+func (r *buckleySubagentRunner) getWorkDir() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.workDir
+}
+
+func (r *buckleySubagentRunner) setWorkDir(workDir string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workDir = strings.TrimSpace(workDir)
+}
+
+func (r *buckleySubagentRunner) setBatch(batch *swarmOverlayBatch) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.activeBatch = batch
+}
+
+func (r *buckleySubagentRunner) clearBatch(batch *swarmOverlayBatch) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.activeBatch == batch {
+		r.activeBatch = nil
+	}
+}
+
+func (r *buckleySubagentRunner) currentBatch() *swarmOverlayBatch {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.activeBatch
 }
 
 func (r *buckleySubagentRunner) Run(ctx context.Context, request subagent.Request, started func(pid int)) (string, error) {
@@ -1188,7 +1326,14 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	} else {
 		resolved.SchemaVersion = subagent.ChildContractAutoVersion
 	}
-	worker, err := graft.BeginWorker(r.workDir, resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
+	batch := r.currentBatch()
+	var depRunIDs []string
+	var seedChanges []overlay.FileChange
+	if batch != nil && strings.TrimSpace(request.TaskID) != "" {
+		depRunIDs, seedChanges = batch.takeWorkerLaunch(request.TaskID)
+	}
+	workDir := r.getWorkDir()
+	worker, err := graft.BeginWorker(workDir, resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
 	if err != nil {
 		return subagent.CapturedOutput{}, fmt.Errorf("begin graft worker: %w", err)
 	}
@@ -1201,6 +1346,34 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 			}
 		}
 	}()
+	useOverlay := strings.EqualFold(strings.TrimSpace(request.Isolation), overlay.ModeOverlay) && strings.TrimSpace(workDir) != ""
+	var sess *overlay.Session
+	var snapshotWorker *graft.Worker
+	if useOverlay {
+		sess, err = overlay.PrepareSessionWithSeed(workDir, request.WorkspaceClaims, seedChanges)
+		if err != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("prepare overlay session: %w", err)
+		}
+		defer func() {
+			if sess != nil {
+				_ = sess.Close()
+			}
+		}()
+		if sess.Backend() == overlay.BackendSnapshotDir {
+			snapshotWorker, err = graft.BeginWorker(sess.Root(), resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
+			if err != nil {
+				return subagent.CapturedOutput{}, fmt.Errorf("begin snapshot graft worker: %w", err)
+			}
+			resolved.GraftAgentID = snapshotWorker.ID()
+			defer func() {
+				if snapshotWorker != nil {
+					if cerr := snapshotWorker.Close(); cerr != nil {
+						err = errors.Join(err, fmt.Errorf("close snapshot graft worker: %w", cerr))
+					}
+				}
+			}()
+		}
+	}
 	contract, err := subagent.EncodeChildContract(resolved)
 	if err != nil {
 		return subagent.CapturedOutput{}, err
@@ -1223,11 +1396,32 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 			}
 		}
 	}
-	cmd := exec.CommandContext(ctx, command, args...)
+	execBin, execArgs, execDir := command, args, workDir
+	if sess != nil {
+		execBin, execArgs, execDir = sess.WrapCommand(command, args)
+	}
+	goTmpDir := ""
+	if sess != nil {
+		goTmpDir, err = os.MkdirTemp("", "buckley-overlay-gotmp-")
+		if err != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("create overlay GOTMPDIR: %w", err)
+		}
+		defer os.RemoveAll(goTmpDir)
+	}
+	cmd := exec.CommandContext(ctx, execBin, execArgs...)
 	cleanupProcess := configureSubagentCancellation(cmd)
 	defer cleanupProcess()
-	cmd.Dir = r.workDir
+	cmd.Dir = execDir
 	cmd.Env = replaceEnvironmentValue(GetDelegationGuard().PrepareChildEnv(), subagent.ChildContractEnv, contract)
+	if os.Getenv("GRAFT_LOCK_WAIT_MS") == "" {
+		cmd.Env = replaceEnvironmentValue(cmd.Env, "GRAFT_LOCK_WAIT_MS", "15000")
+	}
+	if goTmpDir != "" {
+		cmd.Env = replaceEnvironmentValue(cmd.Env, "GOTMPDIR", goTmpDir)
+	}
+	if batch != nil && batch.verificationWrapper != "" {
+		cmd.Env = replaceEnvironmentValue(cmd.Env, "BUCKLEY_VERIFICATION_WRAPPER", batch.verificationWrapper)
+	}
 	if taskStdin != nil {
 		cmd.Stdin = taskStdin
 		cmd.Env = replaceEnvironmentValue(cmd.Env, subagent.ChildTaskStdinEnv, subagent.ChildTaskStdinMarker)
@@ -1283,6 +1477,41 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	}
 	if answerTruncated && !capture.Truncated {
 		return capture, fmt.Errorf("buckley subagent answer exceeded its %d-byte preview limit; result is incomplete", subagentOutputPreviewLimit)
+	}
+	if snapshotWorker != nil {
+		if cerr := snapshotWorker.Close(); cerr != nil {
+			return capture, fmt.Errorf("close snapshot graft worker: %w", cerr)
+		}
+		snapshotWorker = nil
+	}
+	if sess != nil {
+		if batch != nil && batch.reconciler != nil {
+			changes, chErr := sess.Changes()
+			if chErr != nil {
+				return capture, fmt.Errorf("overlay changes: %w", chErr)
+			}
+			if err := batch.reconciler.StageWithDeps(request.ID, depRunIDs, sess.Backend(), changes); err != nil {
+				return capture, fmt.Errorf("stage overlay changes: %w", err)
+			}
+			relPaths := make([]string, 0, len(changes))
+			for _, change := range changes {
+				relPaths = append(relPaths, change.RelPath)
+			}
+			batch.mu.Lock()
+			if batch.workerReceipts == nil {
+				batch.workerReceipts = make(map[string]overlay.OverlayReceipt)
+			}
+			batch.workerReceipts[request.ID] = overlay.OverlayReceipt{Backend: string(sess.Backend()), PromotedFiles: relPaths}
+			batch.mu.Unlock()
+		} else {
+			rec, rErr := overlay.NewReconciler(workDir)
+			if rErr != nil {
+				return capture, fmt.Errorf("create overlay reconciler: %w", rErr)
+			}
+			if _, rErr := rec.PromoteSingle(request.ID, sess); rErr != nil {
+				return capture, fmt.Errorf("promote overlay changes: %w", rErr)
+			}
+		}
 	}
 	return capture, nil
 }

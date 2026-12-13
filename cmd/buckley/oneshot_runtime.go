@@ -254,7 +254,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 		removeImplicitSubagentDelegation(registry, opts.AgentProfile, opts.AllowedTools)
 	}
 	if limits.TaskIntent == agentloop.MutationIntent && !limits.ChildContract && limits.SourceScope == nil {
-		registerOneShotVerification(registry)
+		registerOneShotVerification(registry, limits.VerificationCommand)
 	}
 	if limits.AutoGraft && limits.ChildContract && limits.SourceScope == nil && !noToolsChild && (slices.Contains(opts.AllowedTools, "run_verification") || strings.TrimSpace(limits.VerificationCommand) != "") {
 		denied := false
@@ -265,7 +265,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			}
 		}
 		if !denied {
-			registerOneShotVerification(registry)
+			registerOneShotVerification(registry, limits.VerificationCommand)
 			if !opts.AllowShell && !slices.Contains(opts.AllowedTools, "run_shell") {
 				registry.Remove("run_shell")
 			}
@@ -330,7 +330,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 					return 1
 				}
 			}
-			registerOneShotVerification(registry)
+			registerOneShotVerification(registry, limits.VerificationCommand)
 			registry.Remove("run_shell")
 		}
 		if err := configureGraftWorker(registry, cwd, limits, opts.AllowedTools); err != nil {

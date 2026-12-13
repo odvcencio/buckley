@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -45,7 +46,7 @@ var verificationCommandExecFlags = []string{
 // model learns the contract from the tool instead of by trial and error.
 func VerificationCommandHelp() string {
 	return "Accepted commands start with " + strings.Join(verificationShellCommandPrefixes, ", ") +
-		". GOWORK=off, CGO_ENABLED=0 or 1, env, and nice -n N (0 to 19) may come first. " +
+		". GOWORK=off, CGO_ENABLED=0 or 1, LOCAL_HEAVY_CLASS=<name> (with local-heavy), env, nice -n N (0 to 19), and local-heavy may come first, and go commands may start with go -C <dir>. " +
 		"GOOS=js or GOOS=wasip1 may be used only for go commands and must be paired with GOARCH=wasm, in either order. " +
 		"Give one command in plain words: no double quotes, $, ;, &, |, <, >, backslash, absolute paths, or .. paths. " +
 		"Single-quoted test patterns such as 'A|B' are allowed after the accepted command, for example go test ./pkg -run 'TestA|TestB'."
@@ -157,11 +158,33 @@ func tokenizeVerificationCommand(command string) (fields []string, hasQuote []bo
 	return fields, hasQuote, ""
 }
 
+// isLocalHeavyClassAssignment reports whether field is a LOCAL_HEAVY_CLASS
+// assignment carrying a short plain class name.
+func isLocalHeavyClassAssignment(field string) bool {
+	if !strings.HasPrefix(field, "LOCAL_HEAVY_CLASS=") {
+		return false
+	}
+	value := strings.TrimPrefix(field, "LOCAL_HEAVY_CLASS=")
+	if len(value) == 0 || len(value) > 32 {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		b := value[i]
+		switch {
+		case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9', b == '_', b == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // isVerificationEnvAssignment reports whether field is one of the few
 // environment assignments a verification command may start with.
 func isVerificationEnvAssignment(field string) bool {
 	return field == "GOWORK=off" || field == "CGO_ENABLED=0" || field == "CGO_ENABLED=1" ||
-		field == "GOOS=js" || field == "GOOS=wasip1" || field == "GOARCH=wasm"
+		field == "GOOS=js" || field == "GOOS=wasip1" || field == "GOARCH=wasm" ||
+		isLocalHeavyClassAssignment(field)
 }
 
 // verificationTargetAssignments counts GOOS/GOARCH assignments in the prefix
@@ -201,11 +224,25 @@ func stripVerificationWrappers(fields []string) []string {
 		case fields[0] == "nice" && len(fields) > 2 && fields[1] == "-n" && isNiceLevel(fields[2]):
 			fields = fields[3:]
 			bareAssignment = false
+		case fields[0] == "local-heavy" && len(fields) > 1 && !strings.HasPrefix(fields[1], "-"):
+			fields = fields[1:]
+			bareAssignment = false
 		default:
 			return fields
 		}
 	}
 	return fields
+}
+
+// hasLocalHeavyWrapper reports whether the stripped leading wrapper words
+// include local-heavy.
+func hasLocalHeavyWrapper(wrapperSlice []string) bool {
+	for _, field := range wrapperSlice {
+		if field == "local-heavy" {
+			return true
+		}
+	}
+	return false
 }
 
 // IsVerificationCommand reports whether command is a known
@@ -232,10 +269,40 @@ func VerificationCommandRejection(command string) string {
 	if len(stripped) == 0 {
 		return "the command is empty"
 	}
+	wrapperSlice := preliminary[:len(preliminary)-len(stripped)]
+	for _, field := range wrapperSlice {
+		if isLocalHeavyClassAssignment(field) && !hasLocalHeavyWrapper(wrapperSlice) {
+			return "LOCAL_HEAVY_CLASS may be used only with local-heavy"
+		}
+	}
 	if verificationNoOpCommands[stripped[0]] {
 		return fmt.Sprintf("%s proves nothing, so it is not a check", stripped[0])
 	}
-	trimmed := strings.Join(stripped, " ")
+	effectiveStripped := stripped
+	extraPrefixWords := 0
+	switch {
+	case len(stripped) >= 3 && stripped[0] == "go" && stripped[1] == "-C":
+		dir := stripped[2]
+		if dir == "" || strings.HasPrefix(dir, "-") {
+			return "go -C requires a workspace-relative directory"
+		}
+		if !isWorkspaceRelativeArg(dir) {
+			return fmt.Sprintf("the path %s is absolute or leaves the workspace; use a path inside it", dir)
+		}
+		effectiveStripped = append([]string{"go"}, stripped[3:]...)
+		extraPrefixWords = 2
+	case len(stripped) >= 2 && stripped[0] == "go" && strings.HasPrefix(stripped[1], "-C="):
+		dir := strings.TrimPrefix(stripped[1], "-C=")
+		if dir == "" || strings.HasPrefix(dir, "-") {
+			return "go -C requires a workspace-relative directory"
+		}
+		if !isWorkspaceRelativeArg(dir) {
+			return fmt.Sprintf("the path %s is absolute or leaves the workspace; use a path inside it", dir)
+		}
+		effectiveStripped = append([]string{"go"}, stripped[2:]...)
+		extraPrefixWords = 1
+	}
+	trimmed := strings.Join(effectiveStripped, " ")
 	knownPrefix := false
 	prefixWords := 0
 	for _, prefix := range verificationShellCommandPrefixes {
@@ -246,7 +313,7 @@ func VerificationCommandRejection(command string) string {
 		}
 	}
 	if !knownPrefix {
-		return unacceptedVerificationCommand(stripped)
+		return unacceptedVerificationCommand(effectiveStripped)
 	}
 	if errReason != "" {
 		return errReason
@@ -255,7 +322,7 @@ func VerificationCommandRejection(command string) string {
 	if wrapperWords < 0 {
 		wrapperWords = 0
 	}
-	quotedLimit := wrapperWords + prefixWords
+	quotedLimit := wrapperWords + extraPrefixWords + prefixWords
 	if quotedLimit > len(hasQuote) {
 		quotedLimit = len(hasQuote)
 	}
@@ -268,11 +335,11 @@ func VerificationCommandRejection(command string) string {
 		if goos != 1 || goarch != 1 {
 			return "GOOS=js or GOOS=wasip1 must be paired with exactly one GOARCH=wasm, and neither may be repeated"
 		}
-		if len(stripped) == 0 || stripped[0] != "go" {
+		if len(effectiveStripped) == 0 || effectiveStripped[0] != "go" {
 			return "GOOS and GOARCH may be used only for go commands"
 		}
 	}
-	for _, field := range stripped {
+	for _, field := range effectiveStripped {
 		name, value, hasValue := strings.Cut(strings.ToLower(field), "=")
 		for _, flag := range verificationCommandExecFlags {
 			if name == flag || name == "-"+flag {
@@ -392,4 +459,79 @@ func plainVerificationWord(word string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateVerificationWrapper reports whether wrapper is an accepted
+// verification wrapper: empty, local-heavy, or a LOCAL_HEAVY_CLASS
+// assignment immediately followed by local-heavy with a single space.
+func ValidateVerificationWrapper(wrapper string) error {
+	trimmed := strings.TrimSpace(wrapper)
+	if trimmed == "" || trimmed == "local-heavy" {
+		return nil
+	}
+	parts := strings.Fields(trimmed)
+	if len(parts) == 2 && isLocalHeavyClassAssignment(parts[0]) && parts[1] == "local-heavy" && trimmed == parts[0]+" "+parts[1] {
+		return nil
+	}
+	return fmt.Errorf("unsupported verification wrapper %q (use local-heavy or 'LOCAL_HEAVY_CLASS=<name> local-heavy')", wrapper)
+}
+
+// isCoordinatorRelativeScript reports whether p names a script inside the
+// workspace under a conventional script directory.
+func isCoordinatorRelativeScript(p string) bool {
+	return !strings.HasPrefix(p, "-") && isWorkspaceRelativeArg(p) &&
+		(strings.HasPrefix(p, "./") || strings.HasPrefix(p, "scripts/") || strings.HasPrefix(p, "bin/") || strings.HasPrefix(p, "tools/")) &&
+		p != "./" && p != "scripts/" && p != "bin/" && p != "tools/"
+}
+
+// CoordinatorVerificationCommandRejection returns "" when command is an
+// accepted verification command or a coordinator-declared workspace script
+// command (a relative script, sh/bash running one, or a docker build/compose
+// command without --privileged). Otherwise it explains the rejection.
+func CoordinatorVerificationCommandRejection(command string) string {
+	if VerificationCommandRejection(command) == "" {
+		return ""
+	}
+	fields, hasQuote, errReason := tokenizeVerificationCommand(command)
+	if errReason != "" {
+		return errReason
+	}
+	stripped := stripVerificationWrappers(fields)
+	if len(stripped) == 0 {
+		return "the command is empty"
+	}
+	wrapperSlice := fields[:len(fields)-len(stripped)]
+	for _, field := range wrapperSlice {
+		if isLocalHeavyClassAssignment(field) && !hasLocalHeavyWrapper(wrapperSlice) {
+			return "LOCAL_HEAVY_CLASS may be used only with local-heavy"
+		}
+	}
+	if verificationNoOpCommands[stripped[0]] {
+		return fmt.Sprintf("%s proves nothing, so it is not a check", stripped[0])
+	}
+	if len(wrapperSlice) < len(hasQuote) && hasQuote[len(wrapperSlice)] {
+		return "single quotes are allowed only after the command name"
+	}
+	for _, field := range stripped {
+		name, value, hasValue := strings.Cut(strings.ToLower(field), "=")
+		if !strings.HasPrefix(field, "-") {
+			if !isWorkspaceRelativeArg(field) {
+				return fmt.Sprintf("the path %s is absolute or leaves the workspace; use a path inside it", field)
+			}
+			continue
+		}
+		if strings.Contains(name, "/") || (hasValue && !isWorkspaceRelativeArg(value)) {
+			return fmt.Sprintf("the flag %s carries a path outside the workspace", field)
+		}
+	}
+	if isCoordinatorRelativeScript(stripped[0]) {
+		return ""
+	}
+	if (stripped[0] == "sh" || stripped[0] == "bash") && len(stripped) >= 2 && isCoordinatorRelativeScript(stripped[1]) && !slices.Contains(stripped, "-c") && !slices.Contains(stripped, "-lc") {
+		return ""
+	}
+	if stripped[0] == "docker" && len(stripped) >= 2 && (stripped[1] == "build" || stripped[1] == "compose") && !slices.Contains(stripped, "--privileged") {
+		return ""
+	}
+	return VerificationCommandRejection(command)
 }

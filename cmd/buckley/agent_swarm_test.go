@@ -1,7 +1,12 @@
 package main
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"m31labs.dev/buckley/pkg/tool"
+	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 func TestParseSwarmParams_ExplicitEmptyListsPropagated(t *testing.T) {
@@ -191,6 +196,201 @@ func TestParseSwarmParams_Rejects(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if _, err := parseSwarmParams([]byte(input)); err == nil {
 				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
+	params, err := parseSwarmParams([]byte(`{"workers":[],"overlay":true,"isolation":" overlay ","verification_wrapper":"local-heavy"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params["overlay"] != true {
+		t.Fatalf("overlay = %#v, want true", params["overlay"])
+	}
+	if params["isolation"] != "overlay" {
+		t.Fatalf("isolation = %#v, want %q", params["isolation"], "overlay")
+	}
+	if params["verification_wrapper"] != "local-heavy" {
+		t.Fatalf("verification_wrapper = %#v, want %q", params["verification_wrapper"], "local-heavy")
+	}
+	for input, want := range map[string]any{
+		`{"workers":[],"overlay":false}`:    false,
+		`{"workers":[],"overlay":"auto"}`:   "auto",
+		`{"workers":[],"overlay":" AUTO "}`: "auto",
+		`{"workers":[],"overlay":"Auto"}`:   "auto",
+	} {
+		params, err := parseSwarmParams([]byte(input))
+		if err != nil {
+			t.Fatalf("%s: %v", input, err)
+		}
+		if params["overlay"] != want {
+			t.Fatalf("%s overlay = %#v, want %#v", input, params["overlay"], want)
+		}
+	}
+	for _, mode := range []string{"none", "shared", "overlay"} {
+		params, err := parseSwarmParams([]byte(`{"workers":[],"isolation":"` + mode + `"}`))
+		if err != nil {
+			t.Fatalf("isolation %q: %v", mode, err)
+		}
+		if params["isolation"] != mode {
+			t.Fatalf("isolation = %#v, want %q", params["isolation"], mode)
+		}
+	}
+	params, err = parseSwarmParams([]byte(`{"workers":[],"verification_wrapper":""}`))
+	if err != nil {
+		t.Fatalf("empty verification_wrapper (valid per ValidateVerificationWrapper): %v", err)
+	}
+	if got, present := params["verification_wrapper"]; !present || got != "" {
+		t.Fatalf("empty verification_wrapper = %#v present=%v, want present empty string", got, present)
+	}
+	params, err = parseSwarmParams([]byte(`{"workers":[]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"overlay", "isolation", "verification_wrapper"} {
+		if _, present := params[key]; present {
+			t.Fatalf("absent %s must stay absent: %#v", key, params)
+		}
+	}
+}
+
+func TestParseSwarmParams_RejectsOverlayIsolationVerificationWrapper(t *testing.T) {
+	for name, input := range map[string]string{
+		"overlay_string_yes":          `{"workers":[],"overlay":"yes"}`,
+		"overlay_string_true":         `{"workers":[],"overlay":"true"}`,
+		"overlay_string_empty":        `{"workers":[],"overlay":""}`,
+		"overlay_number":              `{"workers":[],"overlay":1}`,
+		"overlay_null":                `{"workers":[],"overlay":null}`,
+		"overlay_dup":                 `{"workers":[],"overlay":true,"overlay":false}`,
+		"isolation_empty":             `{"workers":[],"isolation":""}`,
+		"isolation_blank":             `{"workers":[],"isolation":"   "}`,
+		"isolation_bogus":             `{"workers":[],"isolation":"bogus"}`,
+		"isolation_number":            `{"workers":[],"isolation":1}`,
+		"isolation_null":              `{"workers":[],"isolation":null}`,
+		"isolation_bool":              `{"workers":[],"isolation":true}`,
+		"isolation_dup":               `{"workers":[],"isolation":"none","isolation":"shared"}`,
+		"verification_wrapper_bogus":  `{"workers":[],"verification_wrapper":"bogus-wrapper"}`,
+		"verification_wrapper_number": `{"workers":[],"verification_wrapper":1}`,
+		"verification_wrapper_null":   `{"workers":[],"verification_wrapper":null}`,
+		"verification_wrapper_bool":   `{"workers":[],"verification_wrapper":true}`,
+		"verification_wrapper_dup":    `{"workers":[],"verification_wrapper":"local-heavy","verification_wrapper":"local-heavy"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseSwarmParams([]byte(input)); err == nil {
+				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+func TestAgentSwarm_OverlayFlagConflicts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want []string
+	}{
+		"overlay_and_no_overlay":            {[]string{"--overlay", "--no-overlay"}, []string{"--overlay", "--no-overlay"}},
+		"no_overlay_and_overlay":            {[]string{"--no-overlay", "--overlay"}, []string{"--overlay", "--no-overlay"}},
+		"entities_and_overlay":              {[]string{"--entities", "pkg/example/example.go", "--overlay"}, []string{"--entities", "--overlay"}},
+		"entities_and_verification_wrapper": {[]string{"--verification-wrapper=local-heavy", "--entities", "pkg/example/example.go"}, []string{"--entities", "--verification-wrapper"}},
+		"entities_and_isolation":            {[]string{"--isolation", "overlay", "--entities", "pkg/example/example.go"}, []string{"--entities", "--isolation"}},
+		"recover_and_overlay":               {[]string{"--recover-swarm=abc", "--overlay"}, []string{"--recover-swarm"}},
+		"recover_and_verification_wrapper":  {[]string{"--verification-wrapper=local-heavy", "--recover-swarm=abc"}, []string{"--recover-swarm"}},
+		"isolation_invalid":                 {[]string{"--isolation", "bogus"}, []string{"--isolation"}},
+		"isolation_invalid_equals":          {[]string{"--isolation=bogus"}, []string{"--isolation"}},
+		"isolation_missing":                 {[]string{"--isolation"}, []string{"--isolation"}},
+		"verification_wrapper_invalid":      {[]string{"--verification-wrapper=bogus-wrapper"}, []string{"--verification-wrapper"}},
+		"verification_wrapper_missing":      {[]string{"--verification-wrapper"}, []string{"--verification-wrapper"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runAgentSwarm(tc.args)
+			if err == nil {
+				t.Fatalf("args %v: expected error", tc.args)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("args %v err = %q, want substring %q", tc.args, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentSwarm_VerificationWrapperFlagParsing(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.json")
+	for name, args := range map[string][]string{
+		"verification_wrapper_equals":   {"--verification-wrapper=local-heavy", "--file", missing},
+		"verification_wrapper_separate": {"--verification-wrapper", "local-heavy", "--file", missing},
+		"isolation_equals":              {"--isolation=overlay", "--file", missing},
+		"isolation_separate":            {"--isolation", "shared", "--file", missing},
+		"overlay":                       {"--overlay", "--file", missing},
+		"no_overlay":                    {"--no-overlay", "--file", missing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runAgentSwarm(args)
+			if err == nil || !strings.Contains(err.Error(), "read swarm request") {
+				t.Fatalf("args %v err = %v, want read swarm request error proving flags parsed", args, err)
+			}
+		})
+	}
+}
+
+func TestACPToolRisk_DeclaredVerificationCommand(t *testing.T) {
+	vt := builtin.NewWorkspaceVerificationTool(&builtin.ShellCommandTool{})
+	vt.SetDeclaredCommand("./scripts/test.sh")
+	reg := tool.NewRegistry()
+	reg.Register(vt)
+	if got := acpToolRiskImpact(reg, "run_verification", map[string]any{"command": "./scripts/test.sh"}); got != tool.ImpactModifying {
+		t.Fatalf("run_verification declared = %v, want %v", got, tool.ImpactModifying)
+	}
+	if got := acpToolRiskImpact(reg, "run_shell", map[string]any{"command": "./scripts/test.sh"}); got != tool.ImpactDestructive {
+		t.Fatalf("run_shell declared = %v, want %v", got, tool.ImpactDestructive)
+	}
+}
+
+func TestParseSwarmParams_Hydrate(t *testing.T) {
+	for name, tc := range map[string]struct {
+		input string
+		want  any
+	}{
+		"true":         {`{"workers":[],"hydrate":true}`, true},
+		"false":        {`{"workers":[],"hydrate":false}`, false},
+		"auto_upper":   {`{"workers":[],"hydrate":"AUTO"}`, "auto"},
+		"auto_trimmed": {`{"workers":[],"hydrate":" Auto "}`, "auto"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			params, err := parseSwarmParams([]byte(tc.input))
+			if err != nil {
+				t.Fatalf("parseSwarmParams(%s): %v", tc.input, err)
+			}
+			if params["hydrate"] != tc.want {
+				t.Fatalf("hydrate = %v, want %v", params["hydrate"], tc.want)
+			}
+		})
+	}
+	if _, err := parseSwarmParams([]byte(`{"workers":[],"hydrate":"yes"}`)); err == nil {
+		t.Fatal("expected error for hydrate \"yes\"")
+	}
+}
+
+func TestAgentSwarm_HydrateFlagConflicts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want []string
+	}{
+		"hydrate_and_no_hydrate": {[]string{"--hydrate", "--no-hydrate"}, []string{"--hydrate", "--no-hydrate"}},
+		"entities_and_hydrate":   {[]string{"--entities", "foo.go", "--hydrate"}, []string{"--entities", "--hydrate"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runAgentSwarm(tc.args)
+			if err == nil {
+				t.Fatalf("args %v: expected error", tc.args)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("args %v err = %q, want substring %q", tc.args, err, want)
+				}
 			}
 		})
 	}

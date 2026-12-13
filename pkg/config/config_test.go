@@ -719,6 +719,81 @@ models:
 	}
 }
 
+func TestLoadEnablesAgyFromBuckbotConfig(t *testing.T) {
+	cases := []struct {
+		name             string
+		projectCfg       string
+		wantAgyEnabled   bool
+		wantCodexEnabled bool
+		wantAgyRouting   bool
+	}{
+		{
+			name: "buckbot model enables agy",
+			projectCfg: `
+buckbot:
+  model: agy/gemini-4-neon-high
+`,
+			wantAgyEnabled: true,
+			wantAgyRouting: true,
+		},
+		{
+			name: "buckbot critic model enables agy",
+			projectCfg: `
+buckbot:
+  critic_model: agy/claude-opus-5-5-high
+`,
+			wantAgyEnabled: true,
+		},
+		{
+			name: "buckbot model enables codex",
+			projectCfg: `
+buckbot:
+  model: codex/gpt-5.6-sol
+`,
+			wantCodexEnabled: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			project := t.TempDir()
+
+			t.Setenv("HOME", home)
+			t.Setenv("OPENROUTER_API_KEY", "")
+			t.Setenv("OPENAI_API_KEY", "")
+			t.Setenv("ANTHROPIC_API_KEY", "")
+			t.Setenv("GOOGLE_API_KEY", "")
+			t.Setenv("GEMINI_API_KEY", "")
+
+			projectCfgDir := filepath.Join(project, ".buckley")
+			if err := os.MkdirAll(projectCfgDir, 0o755); err != nil {
+				t.Fatalf("mkdir project config: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(projectCfgDir, "config.yaml"), []byte(tc.projectCfg), 0o644); err != nil {
+				t.Fatalf("write project config: %v", err)
+			}
+
+			t.Chdir(project)
+
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatalf("config.Load returned error: %v", err)
+			}
+
+			if tc.wantAgyEnabled && !cfg.Providers.Agy.Enabled {
+				t.Fatalf("agy provider should be enabled from buckbot config")
+			}
+			if tc.wantCodexEnabled && !cfg.Providers.Codex.Enabled {
+				t.Fatalf("codex provider should be enabled from buckbot config")
+			}
+			if tc.wantAgyRouting && cfg.Providers.ModelRouting["agy/"] != "agy" {
+				t.Fatalf("model routing for agy/ = %q want agy", cfg.Providers.ModelRouting["agy/"])
+			}
+		})
+	}
+}
+
 func TestLoadProjectConfigCanDisableNetworkLogs(t *testing.T) {
 	home := t.TempDir()
 	project := t.TempDir()

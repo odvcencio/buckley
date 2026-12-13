@@ -1,16 +1,91 @@
 package builtin
 
-import "context"
+import (
+	"context"
+	"maps"
+	"os"
+	"strings"
+	"sync"
+)
 
 // WorkspaceVerificationTool runs foreground checks through the session's
 // configured shell, including its sandbox, work directory, and time limits.
 // The check runs in the live workspace, so it sees every edit made so far.
 type WorkspaceVerificationTool struct {
 	*ShellCommandTool
+	mu              sync.RWMutex
+	declaredCommand string
+	wrapper         string
 }
 
 func NewWorkspaceVerificationTool(shell *ShellCommandTool) *WorkspaceVerificationTool {
-	return &WorkspaceVerificationTool{ShellCommandTool: shell}
+	tool := &WorkspaceVerificationTool{ShellCommandTool: shell}
+	envWrapper := strings.TrimSpace(os.Getenv("BUCKLEY_VERIFICATION_WRAPPER"))
+	if envWrapper != "" && ValidateVerificationWrapper(envWrapper) == nil {
+		tool.wrapper = envWrapper
+	}
+	return tool
+}
+
+// SetDeclaredCommand records the coordinator-declared workspace command
+// (for example a scripts/ check) that this tool additionally accepts when
+// it also passes CoordinatorVerificationCommandRejection.
+func (t *WorkspaceVerificationTool) SetDeclaredCommand(cmd string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.declaredCommand = strings.TrimSpace(cmd)
+}
+
+// SetWrapper sets the verification wrapper (see ValidateVerificationWrapper)
+// prepended to accepted commands that do not already carry it. An empty
+// wrapper clears it.
+func (t *WorkspaceVerificationTool) SetWrapper(wrapper string) error {
+	if err := ValidateVerificationWrapper(wrapper); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.wrapper = strings.TrimSpace(wrapper)
+	return nil
+}
+
+// AcceptsCommand reports whether command is an accepted verification
+// command or exactly the declared coordinator command.
+func (t *WorkspaceVerificationTool) AcceptsCommand(command string) bool {
+	if VerificationCommandRejection(command) == "" {
+		return true
+	}
+	t.mu.RLock()
+	declared := t.declaredCommand
+	t.mu.RUnlock()
+	return declared != "" && strings.TrimSpace(command) == declared && CoordinatorVerificationCommandRejection(command) == ""
+}
+
+// wrapperTokensAlreadyApplied reports whether command's leading fields
+// already carry wrapper, or a local-heavy wrapper of their own.
+func wrapperTokensAlreadyApplied(wrapper, command string) bool {
+	wrapperFields := strings.Fields(wrapper)
+	if len(wrapperFields) == 0 {
+		return false
+	}
+	fields := strings.Fields(command)
+	if len(fields) >= len(wrapperFields) {
+		matches := true
+		for i := range wrapperFields {
+			if fields[i] != wrapperFields[i] {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return true
+		}
+	}
+	stripped := stripVerificationWrappers(fields)
+	if len(stripped) == 0 {
+		return false
+	}
+	return hasLocalHeavyWrapper(fields[:len(fields)-len(stripped)])
 }
 
 func (t *WorkspaceVerificationTool) Name() string { return "run_verification" }
@@ -28,6 +103,20 @@ func (t *WorkspaceVerificationTool) Parameters() ParameterSchema {
 	schema.Properties["command"] = command
 	return schema
 }
+
+// wrappedCommand prepends the configured wrapper to command unless it is
+// unset or already applied; otherwise it returns the trimmed command.
+func (t *WorkspaceVerificationTool) wrappedCommand(command string) string {
+	t.mu.RLock()
+	wrapper := t.wrapper
+	t.mu.RUnlock()
+	trimmed := strings.TrimSpace(command)
+	if wrapper != "" && !wrapperTokensAlreadyApplied(wrapper, trimmed) {
+		return wrapper + " " + trimmed
+	}
+	return trimmed
+}
+
 func (t *WorkspaceVerificationTool) Execute(params map[string]any) (*Result, error) {
 	return t.ExecuteWithContext(context.Background(), params)
 }
@@ -36,8 +125,21 @@ func (t *WorkspaceVerificationTool) ExecuteWithContext(ctx context.Context, para
 	if parseBoolParam(params["interactive"], false) {
 		return rejectedVerification("an interactive terminal is not a foreground check"), nil
 	}
-	if reason := VerificationCommandRejection(command); reason != "" {
+	if !t.AcceptsCommand(command) {
+		reason := VerificationCommandRejection(command)
+		if reason == "" {
+			reason = "unrecognized verification command"
+		}
 		return rejectedVerification(reason), nil
+	}
+	rewritten := t.wrappedCommand(command)
+	if rewritten != command && rewritten != strings.TrimSpace(command) {
+		paramsCopy := maps.Clone(params)
+		if paramsCopy == nil {
+			paramsCopy = map[string]any{}
+		}
+		paramsCopy["command"] = rewritten
+		return t.ShellCommandTool.ExecuteWithContext(ctx, paramsCopy)
 	}
 	return t.ShellCommandTool.ExecuteWithContext(ctx, params)
 }

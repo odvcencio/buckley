@@ -53,6 +53,93 @@ func TestResolveOneshotBackendRejectsInvalid(t *testing.T) {
 	}
 }
 
+func TestResolveOneshotBackendReviewEnvAgy(t *testing.T) {
+	t.Setenv(envOneshotBackend, "codex")
+	t.Setenv(envReviewBackend, "agy")
+
+	for _, command := range []string{"review", "review-pr", "buckbot"} {
+		got, err := resolveOneshotBackend(command, "")
+		if err != nil {
+			t.Fatalf("resolveOneshotBackend(%q): %v", command, err)
+		}
+		if got != oneshot.CLIBackendAntigravity {
+			t.Fatalf("resolveOneshotBackend(%q) = %q, want %q", command, got, oneshot.CLIBackendAntigravity)
+		}
+	}
+
+	got, err := resolveReviewBackend("")
+	if err != nil {
+		t.Fatalf("resolveReviewBackend: %v", err)
+	}
+	if got != oneshot.CLIBackendAntigravity {
+		t.Fatalf("resolveReviewBackend = %q, want %q", got, oneshot.CLIBackendAntigravity)
+	}
+}
+
+func TestResolveOneshotReviewBackendAllowlist(t *testing.T) {
+	t.Setenv(envReviewBackend, "")
+	t.Setenv(envOneshotBackend, "")
+
+	for _, tc := range []struct{ in, want string }{
+		{in: "api", want: oneshotBackendAPI},
+		{in: "codex", want: oneshot.CLIBackendCodex},
+		{in: "agy", want: oneshot.CLIBackendAntigravity},
+		{in: "antigravity", want: oneshot.CLIBackendAntigravity},
+	} {
+		got, err := resolveReviewBackend(tc.in)
+		if err != nil {
+			t.Fatalf("resolveReviewBackend(%q): %v", tc.in, err)
+		}
+		if got != tc.want {
+			t.Fatalf("resolveReviewBackend(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	if _, err := resolveReviewBackend("claude"); err == nil {
+		t.Fatal("resolveReviewBackend(claude): expected error")
+	}
+}
+
+func TestResolveOneshotToolPricingAgyRoute(t *testing.T) {
+	pricing, pricingUnknown := resolveOneshotToolPricing(model.ModelRoute{ProviderID: "agy", SelectedModel: "agy/gemini-test"}, nil)
+	if pricingUnknown {
+		t.Fatal("agy route pricingUnknown = true, want false")
+	}
+	if pricing.InputPerMillion != 0 || pricing.OutputPerMillion != 0 || pricing.CachedInputPerMillion != 0 || pricing.CacheWritePerMillion != 0 {
+		t.Fatalf("agy route pricing = %+v, want zero", pricing)
+	}
+}
+
+func TestNewAgyRouteToolInvoker(t *testing.T) {
+	t.Setenv(envAgyCommand, "")
+	t.Setenv(envAntigravityCommand, "")
+
+	cfg := config.DefaultConfig()
+	inv, err := newAgyRouteToolInvoker(model.ModelRoute{ProviderID: "agy", SelectedModel: "agy/gemini-4-hydrogen-medium"}, "gemini-fallback", cfg)
+	if err != nil {
+		t.Fatalf("newAgyRouteToolInvoker: %v", err)
+	}
+	if _, ok := inv.(*oneshot.CLIInvoker); !ok {
+		t.Fatalf("newAgyRouteToolInvoker = %T, want *oneshot.CLIInvoker", inv)
+	}
+
+	inv, err = newAgyRouteToolInvoker(model.ModelRoute{ProviderID: "agy"}, "agy/gemini-4-hydrogen-medium", nil)
+	if err != nil {
+		t.Fatalf("newAgyRouteToolInvoker fallback: %v", err)
+	}
+	if _, ok := inv.(*oneshot.CLIInvoker); !ok {
+		t.Fatalf("newAgyRouteToolInvoker fallback = %T, want *oneshot.CLIInvoker", inv)
+	}
+
+	inv, err = newAgyRouteToolInvoker(model.ModelRoute{ProviderID: "agy", SelectedModel: "default"}, "", nil)
+	if err != nil {
+		t.Fatalf("newAgyRouteToolInvoker default model: %v", err)
+	}
+	if _, ok := inv.(*oneshot.CLIInvoker); !ok {
+		t.Fatalf("newAgyRouteToolInvoker default model = %T, want *oneshot.CLIInvoker", inv)
+	}
+}
+
 func TestResolveCommitModelIDUsesUtilityOnlyForAPI(t *testing.T) {
 	t.Setenv("BUCKLEY_MODEL_COMMIT", "")
 	cfg := config.DefaultConfig()

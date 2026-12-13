@@ -455,6 +455,8 @@ func TestResolveReviewModelDefaultsToBuckbot(t *testing.T) {
 	modelOverrideFlag = ""
 	t.Cleanup(func() { modelOverrideFlag = previous })
 	t.Setenv("BUCKLEY_MODEL_REVIEW", "")
+	t.Setenv("BUCKLEY_REVIEW_BACKEND", "")
+	t.Setenv("BUCKLEY_ONESHOT_BACKEND", "")
 
 	cfg := config.DefaultConfig()
 	cfg.Buckbot.Model = "buckbot/reviewer"
@@ -467,6 +469,8 @@ func TestResolveReviewModelDefaultsToBuckbot(t *testing.T) {
 }
 
 func TestResolveReviewModelAppliesCommandReasoningSuffix(t *testing.T) {
+	t.Setenv("BUCKLEY_REVIEW_BACKEND", "")
+	t.Setenv("BUCKLEY_ONESHOT_BACKEND", "")
 	previous := modelOverrideFlag
 	modelOverrideFlag = "codex/gpt-5.6-terra-high"
 	t.Cleanup(func() { modelOverrideFlag = previous })
@@ -485,6 +489,8 @@ func TestResolveReviewModelAppliesCommandReasoningSuffix(t *testing.T) {
 }
 
 func TestResolveReviewModelUsesCodexAdaptiveBaseline(t *testing.T) {
+	t.Setenv("BUCKLEY_REVIEW_BACKEND", "")
+	t.Setenv("BUCKLEY_ONESHOT_BACKEND", "")
 	previous := modelOverrideFlag
 	modelOverrideFlag = "codex/auto"
 	t.Cleanup(func() { modelOverrideFlag = previous })
@@ -494,6 +500,77 @@ func TestResolveReviewModelUsesCodexAdaptiveBaseline(t *testing.T) {
 	}
 	if !isAdaptiveCodexReviewSelector(resolveReviewModelSelector(config.DefaultConfig())) {
 		t.Fatal("codex/auto did not enable adaptive model selection")
+	}
+}
+
+func TestResolveReviewBackendModelOverride_AgyAndCodex(t *testing.T) {
+	t.Setenv("BUCKLEY_REVIEW_BACKEND", "")
+	t.Setenv("BUCKLEY_ONESHOT_BACKEND", "")
+
+	tests := []struct {
+		name         string
+		backend      string
+		override     string
+		want         string
+		wantNonEmpty bool
+	}{
+		{name: "agy default", backend: "antigravity", override: "", wantNonEmpty: true},
+		{name: "codex default", backend: "codex", override: "", wantNonEmpty: true},
+		{name: "agy preserves explicit", backend: "antigravity", override: "agy/custom-model", want: "agy/custom-model"},
+		{name: "codex preserves explicit", backend: "codex", override: "codex/custom-model", want: "codex/custom-model"},
+		{name: "api default empty", backend: "api", override: "", want: ""},
+		{name: "api preserves explicit", backend: "api", override: "custom/model", want: "custom/model"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := resolveReviewBackendModelOverride(tt.backend, tt.override)
+			if tt.wantNonEmpty {
+				if got == "" {
+					t.Fatalf("resolveReviewBackendModelOverride(%q, %q) = %q, want non-empty", tt.backend, tt.override, got)
+				}
+				return
+			}
+			if got != tt.want {
+				t.Fatalf("resolveReviewBackendModelOverride(%q, %q) = %q, want %q", tt.backend, tt.override, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseReviewCommandOptions_BackendFlag(t *testing.T) {
+	tests := []struct {
+		name           string
+		args           []string
+		reviewBackend  string
+		oneshotBackend string
+		want           string
+		wantErr        bool
+	}{
+		{name: "flag agy", args: []string{"--backend", "agy", "123"}, want: "antigravity"},
+		{name: "flag antigravity", args: []string{"--backend", "antigravity", "123"}, want: "antigravity"},
+		{name: "review env agy", args: []string{"123"}, reviewBackend: "agy", want: "antigravity"},
+		{name: "oneshot env agy", args: []string{"123"}, oneshotBackend: "agy", want: "antigravity"},
+		{name: "flag claude rejected", args: []string{"--backend", "claude", "123"}, wantErr: true},
+		{name: "default api", args: []string{"123"}, want: "api"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("BUCKLEY_REVIEW_BACKEND", tt.reviewBackend)
+			t.Setenv("BUCKLEY_ONESHOT_BACKEND", tt.oneshotBackend)
+			opts, err := parseReviewPRCommandOptions(tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("parseReviewPRCommandOptions(%v) backend = %q, want error", tt.args, opts.backend)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseReviewPRCommandOptions(%v) error = %v, want backend %q", tt.args, err, tt.want)
+			}
+			if opts.backend != tt.want {
+				t.Fatalf("parseReviewPRCommandOptions(%v) backend = %q, want %q", tt.args, opts.backend, tt.want)
+			}
+		})
 	}
 }
 

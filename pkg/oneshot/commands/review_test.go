@@ -619,6 +619,20 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
 	execution.ToolCalls = nil
 
+	execution.ProviderID = "agy"
+	assert.ErrorContains(t, validateReviewExecutionEvidence(result, execution, changedFiles), "native Agy approval requires harness-collected snapshot run_verification evidence")
+	execution.ToolCalls = []oneshot.AgentToolCall{{
+		ID:      "host-evidence-1",
+		Name:    "run_verification",
+		Success: true,
+		Data: map[string]any{
+			"kind": "test", "language": "go", "path": "pkg/oneshot/commands", "pattern": "", "status": "PASS", "exit_code": 0,
+		},
+	}}
+	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+	execution.ToolCalls = nil
+	execution.ProviderID = "codex"
+
 	exitZero := 0
 	execution.ExecutionEvidence = []model.CommandExecutionEvidence{
 		{
@@ -642,6 +656,55 @@ func TestApprovedAPIReviewRequiresSuccessfulVerificationToolEvidence(t *testing.
 	result.Parsed.Approved = false
 	execution.ProviderID = "openai"
 	assert.NoError(t, validateReviewExecutionEvidence(result, execution, changedFiles))
+}
+
+func TestRequireReviewDepthVerification_NativeAgyAndCodex(t *testing.T) {
+	assert.True(t, isNativeCLIExecutionProvider("agy"))
+	assert.True(t, isNativeCLIExecutionProvider(" Codex "))
+	assert.False(t, isNativeCLIExecutionProvider("openai"))
+	assert.False(t, isNativeCLIExecutionProvider(""))
+
+	hostEvidenceCall := oneshot.AgentToolCall{
+		ID:   "host-evidence-1",
+		Name: "run_verification",
+	}
+
+	for _, providerID := range []string{"agy", "codex"} {
+		execution := &oneshot.AgentResult{
+			ProviderID: providerID,
+			ToolCalls:  []oneshot.AgentToolCall{hostEvidenceCall},
+		}
+		assert.NoError(t, requireReviewDepthVerification("balanced", execution), providerID)
+		assert.NoError(t, requireReviewDepthVerification("in-depth", execution), providerID)
+
+		executionWithEvidence := &oneshot.AgentResult{
+			ProviderID:        providerID,
+			ExecutionEvidence: []model.CommandExecutionEvidence{{Command: "go test ./pkg/oneshot/commands"}},
+		}
+		assert.NoError(t, requireReviewDepthVerification("balanced", executionWithEvidence), providerID)
+		assert.NoError(t, requireReviewDepthVerification("in-depth", executionWithEvidence), providerID)
+
+		assert.ErrorContains(t, requireReviewDepthVerification("balanced", &oneshot.AgentResult{ProviderID: providerID}), "BALANCED review requires at least one model-directed run_verification attempt")
+		assert.ErrorContains(t, requireReviewDepthVerification("in-depth", &oneshot.AgentResult{ProviderID: providerID}), "IN-DEPTH review requires at least one model-directed run_verification attempt")
+	}
+
+	assert.NoError(t, requireReviewDepthVerification("balanced", &oneshot.AgentResult{
+		ProviderID: " Agy ",
+		ToolCalls:  []oneshot.AgentToolCall{hostEvidenceCall},
+	}))
+
+	// API providers keep the existing rule: host-evidence alone does not
+	// count, but a model-directed run_verification does.
+	assert.ErrorContains(t, requireReviewDepthVerification("balanced", &oneshot.AgentResult{
+		ProviderID: "openai",
+		ToolCalls:  []oneshot.AgentToolCall{hostEvidenceCall},
+	}), "BALANCED review requires at least one model-directed run_verification attempt")
+	assert.NoError(t, requireReviewDepthVerification("balanced", &oneshot.AgentResult{
+		ProviderID: "openai",
+		ToolCalls:  []oneshot.AgentToolCall{{ID: "call-1", Name: "run_verification"}},
+	}))
+
+	assert.Error(t, requireReviewDepthVerification("balanced", nil))
 }
 
 func TestReviewExecutionRejectsTimeoutAsProvedFindingEvidence(t *testing.T) {

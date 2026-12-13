@@ -542,13 +542,22 @@ func validateReviewDepthOutput(review, depth string, project bool) error {
 	return nil
 }
 
+func isNativeCLIExecutionProvider(providerID string) bool {
+	return strings.EqualFold(strings.TrimSpace(providerID), "codex") ||
+		strings.EqualFold(strings.TrimSpace(providerID), "agy")
+}
+
 func requireReviewDepthVerification(depth string, execution *oneshot.AgentResult) error {
 	if !reviewDepthNeedsVerification(depth) {
 		return nil
 	}
 	if execution != nil {
+		nativeCLI := isNativeCLIExecutionProvider(execution.ProviderID)
+		if nativeCLI && len(execution.ExecutionEvidence) > 0 {
+			return nil
+		}
 		for _, call := range execution.ToolCalls {
-			if call.Name == "run_verification" && !strings.HasPrefix(strings.TrimSpace(call.ID), "host-evidence-") {
+			if call.Name == "run_verification" && (nativeCLI || !strings.HasPrefix(strings.TrimSpace(call.ID), "host-evidence-")) {
 				return nil
 			}
 		}
@@ -646,6 +655,9 @@ func validateReviewExecutionEvidenceWithCoverage(result any, execution *oneshot.
 	if err := validateReviewEvidenceCoverage(changedFiles, trusted); err != nil {
 		if strings.EqualFold(strings.TrimSpace(execution.ProviderID), "codex") {
 			return fmt.Errorf("native Codex approval requires classifiable snapshot-root or harness-collected evidence: %w", err)
+		}
+		if strings.EqualFold(strings.TrimSpace(execution.ProviderID), "agy") {
+			return fmt.Errorf("native Agy approval requires harness-collected snapshot run_verification evidence: %w", err)
 		}
 		return fmt.Errorf("API-backed approval requires successful snapshot-bound run_verification evidence: %w; for Go, call kind=test because kind=build does not execute tests", err)
 	}

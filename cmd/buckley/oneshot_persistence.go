@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentloop"
@@ -44,10 +45,14 @@ func applyOneShotPersistence(cfg *config.Config, limits acpLoopLimits, stderr io
 	return limits
 }
 
-func registerOneShotVerification(registry *tool.Registry) {
+func registerOneShotVerification(registry *tool.Registry, declaredCommand string) {
 	if shell, ok := registry.Get("run_shell"); ok {
 		if shell, ok := shell.(*builtin.ShellCommandTool); ok {
-			registry.Register(builtin.NewWorkspaceVerificationTool(shell))
+			vt := builtin.NewWorkspaceVerificationTool(shell)
+			if trimmed := strings.TrimSpace(declaredCommand); trimmed != "" {
+				vt.SetDeclaredCommand(trimmed)
+			}
+			registry.Register(vt)
 		}
 	}
 }

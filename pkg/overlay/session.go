@@ -1,0 +1,1582 @@
+package overlay
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+)
+
+var (
+	bwrapOnce              sync.Once
+	bwrapAvailable         bool
+	bwrapResolvedPath      string
+	fuseOnce               sync.Once
+	fuseAvailable          bool
+	fuseResolvedPath       string
+	fusermountResolvedPath string
+)
+
+// Test seams: when set, PrepareSession honours the forced backend if it
+// can be built (falling back to a snapshot otherwise). Tests in this
+// package use these to exercise the pure-Go snapshot path on hosts where
+// bwrap is available.
+var (
+	forceBackend         BackendKind
+	forcedBackend        BackendKind
+	forceSnapshotBackend bool
+)
+
+func effectiveForceBackend() BackendKind {
+	if forceSnapshotBackend {
+		return BackendSnapshotDir
+	}
+	if forceBackend != "" {
+		return forceBackend
+	}
+	return forcedBackend
+}
+
+func resetDetectCache() {
+	bwrapOnce = sync.Once{}
+	bwrapAvailable = false
+	bwrapResolvedPath = ""
+	fuseOnce = sync.Once{}
+	fuseAvailable = false
+	fuseResolvedPath = ""
+	fusermountResolvedPath = ""
+}
+
+// DetectBwrap probes for a working bubblewrap once and caches the result
+// together with the resolved binary path.
+func DetectBwrap() bool {
+	bwrapOnce.Do(func() {
+		p, err := exec.LookPath("bwrap")
+		if err != nil {
+			return
+		}
+		tmp, err := os.MkdirTemp("", "buckley-bwrap-probe-*")
+		if err != nil {
+			return
+		}
+		defer os.RemoveAll(tmp)
+		cmd := exec.Command(p, "--dev-bind", "/", "/", "--proc", "/proc", "--die-with-parent", "--ro-bind", tmp, tmp, "true")
+		if err := cmd.Run(); err != nil {
+			return
+		}
+		bwrapResolvedPath = p
+		bwrapAvailable = true
+	})
+	return bwrapAvailable
+}
+
+func getBwrapPath() string {
+	if DetectBwrap() && bwrapResolvedPath != "" {
+		return bwrapResolvedPath
+	}
+	if p, err := exec.LookPath("bwrap"); err == nil {
+		return p
+	}
+	return "bwrap"
+}
+
+func findFusermount() (string, bool) {
+	if p, err := exec.LookPath("fusermount3"); err == nil {
+		return p, true
+	}
+	if p, err := exec.LookPath("fusermount"); err == nil {
+		return p, true
+	}
+	return "", false
+}
+
+func unmountFuse(merged string) error {
+	var candidates []string
+	if p, err := exec.LookPath("fusermount3"); err == nil {
+		candidates = append(candidates, p)
+	}
+	if p, err := exec.LookPath("fusermount"); err == nil {
+		candidates = append(candidates, p)
+	}
+	if len(candidates) == 0 && fusermountResolvedPath != "" {
+		candidates = append(candidates, fusermountResolvedPath)
+	}
+	if len(candidates) == 0 {
+		return fmt.Errorf("overlay: fusermount not found")
+	}
+	var lastErr error
+	for _, p := range candidates {
+		if err := exec.Command(p, "-u", "-z", merged).Run(); err != nil {
+			lastErr = err
+			continue
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// DetectFuseOverlayFS probes for fuse-overlayfs once, verifying that a
+// temp lower/upper/work/merged mount+unmount succeeds.
+func DetectFuseOverlayFS() bool {
+	fuseOnce.Do(func() {
+		fusePath, err := exec.LookPath("fuse-overlayfs")
+		if err != nil {
+			return
+		}
+		fusermountPath, ok := findFusermount()
+		if !ok {
+			return
+		}
+		tmp, err := os.MkdirTemp("", "buckley-fuse-probe-*")
+		if err != nil {
+			return
+		}
+		defer os.RemoveAll(tmp)
+		lower := filepath.Join(tmp, "lower")
+		upper := filepath.Join(tmp, "upper")
+		work := filepath.Join(tmp, "work")
+		merged := filepath.Join(tmp, "merged")
+		for _, d := range []string{lower, upper, work, merged} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				return
+			}
+		}
+		if err := os.WriteFile(filepath.Join(lower, "probe.txt"), []byte("probe\n"), 0o644); err != nil {
+			return
+		}
+		cmd := exec.Command(fusePath, "-o", fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, work), merged)
+		if err := cmd.Run(); err != nil {
+			return
+		}
+		defer func() {
+			_ = exec.Command(fusermountPath, "-u", "-z", merged).Run()
+		}()
+		if _, err := os.Stat(filepath.Join(merged, "probe.txt")); err != nil {
+			return
+		}
+		fuseResolvedPath = fusePath
+		fusermountResolvedPath = fusermountPath
+		fuseAvailable = true
+	})
+	return fuseAvailable
+}
+
+// Available reports whether an overlay backend can be used. bwrap is
+// preferred when probing succeeds; the pure-Go snapshot backend is
+// always available as a fallback.
+func Available() bool {
+	return true
+}
+
+// ValidateRelPath rejects paths that could escape the workspace root or
+// reach internal metadata directories. Callers strip any "::decl:..."
+// suffix before calling.
+func ValidateRelPath(rel string) error {
+	if rel == "" {
+		return fmt.Errorf("overlay: empty relative path")
+	}
+	if strings.Contains(rel, "\\") {
+		return fmt.Errorf("overlay: relative path %q contains backslash", rel)
+	}
+	if rel == "." || filepath.IsAbs(rel) || path.IsAbs(rel) {
+		return fmt.Errorf("overlay: relative path %q is not a relative file path", rel)
+	}
+	if path.Clean(rel) != rel {
+		return fmt.Errorf("overlay: relative path %q is not clean", rel)
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return fmt.Errorf("overlay: relative path %q contains %q segment", rel, "..")
+		}
+		if seg == ".git" || seg == ".graft" || seg == ".buckley" {
+			return fmt.Errorf("overlay: relative path %q contains internal segment %q", rel, seg)
+		}
+	}
+	return nil
+}
+
+func stripDeclSuffix(s string) string {
+	if i := strings.Index(s, "::decl:"); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
+func stripDecl(s string) string {
+	return stripDeclSuffix(s)
+}
+
+func joinRel(root, rel string) string {
+	if rel == "." || rel == "" {
+		return root
+	}
+	return filepath.Join(root, filepath.FromSlash(rel))
+}
+
+func dirKey(relDir string) string {
+	if relDir == "." || relDir == "" {
+		return "_root"
+	}
+	key := strings.ReplaceAll(relDir, "/", "__")
+	key = strings.ReplaceAll(key, string(filepath.Separator), "__")
+	return key
+}
+
+func relPathDepth(rel string) int {
+	if rel == "." || rel == "" {
+		return 0
+	}
+	return strings.Count(rel, "/") + 1
+}
+
+func shouldIgnoreRel(rel string) bool {
+	if rel == "." || rel == "" {
+		return false
+	}
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".git" || seg == ".graft" || seg == ".buckley" {
+			return true
+		}
+		if strings.HasPrefix(seg, ".fuse_hidden") {
+			return true
+		}
+	}
+	return false
+}
+
+type baseFileSnapshot struct {
+	exists bool
+	data   []byte
+	mode   os.FileMode
+}
+
+type roBindSpec struct {
+	src string
+	dst string
+	rw  bool
+}
+
+type shadowDirSpec struct {
+	relDir    string
+	hostDir   string
+	shadowDir string
+	binds     []roBindSpec
+}
+
+type Session struct {
+	absRoot           string
+	scratchDir        string
+	backend           BackendKind
+	bwrapPath         string
+	claimedFiles      []string
+	claimedSet        map[string]bool
+	baseSnapshots     map[string]baseFileSnapshot
+	seedByRel         map[string]FileChange
+	seededReadOnlySet map[string]bool
+	shadowDirs        []shadowDirSpec
+	fuseUpper         string
+	fuseWork          string
+	fuseMerged        string
+	fuseMounted       bool
+	snapshotTree      string
+	snapshotHashes    map[string][32]byte
+	snapshotModes     map[string]os.FileMode
+	mu                sync.Mutex
+	closed            bool
+}
+
+// PrepareSession creates an isolated copy-on-write session rooted at
+// workDir with the given claimed files writable.
+func PrepareSession(workDir string, claims []string) (*Session, error) {
+	return prepareSession(workDir, claims, effectiveForceBackend())
+}
+
+func PrepareSessionWithSeed(workDir string, claims []string, seed []FileChange) (*Session, error) {
+	return prepareSessionWithSeed(workDir, claims, seed, effectiveForceBackend())
+}
+
+func prepareSession(workDir string, claims []string, force BackendKind) (*Session, error) {
+	return prepareSessionWithSeed(workDir, claims, nil, force)
+}
+
+func prepareSessionWithSeed(workDir string, claims []string, seed []FileChange, force BackendKind) (*Session, error) {
+	absRoot, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return nil, err
+	}
+
+	claimedSet := make(map[string]bool)
+	var claimedFiles []string
+	for _, raw := range claims {
+		rel := stripDeclSuffix(raw)
+		if err := ValidateRelPath(rel); err != nil {
+			return nil, fmt.Errorf("overlay: invalid claimed path %q: %w", raw, err)
+		}
+		if !claimedSet[rel] {
+			claimedSet[rel] = true
+			claimedFiles = append(claimedFiles, rel)
+		}
+	}
+	sort.Strings(claimedFiles)
+
+	seedByRel := make(map[string]FileChange, len(seed))
+	for _, ch := range seed {
+		rel := stripDeclSuffix(ch.RelPath)
+		if err := ValidateRelPath(rel); err != nil {
+			return nil, fmt.Errorf("overlay: invalid seeded path %q: %w", ch.RelPath, err)
+		}
+		cp := ch
+		cp.RelPath = rel
+		cp.Base = slices.Clone(ch.Base)
+		cp.After = slices.Clone(ch.After)
+		if !ch.Deleted && ch.AfterMode == 0 {
+			cp.AfterMode = 0o644
+		}
+		seedByRel[rel] = cp
+	}
+
+	baseSnapshots := make(map[string]baseFileSnapshot, len(claimedFiles))
+	for _, rel := range claimedFiles {
+		if sc, ok := seedByRel[rel]; ok {
+			baseSnapshots[rel] = baseFileSnapshot{exists: !sc.Deleted, data: slices.Clone(sc.After), mode: sc.AfterMode}
+		} else {
+			baseSnapshots[rel] = captureBase(absRoot, rel)
+		}
+	}
+
+	scratchDir, err := os.MkdirTemp("", "buckley-overlay-*")
+	if err != nil {
+		return nil, fmt.Errorf("overlay: create scratch dir: %w", err)
+	}
+
+	s := &Session{
+		absRoot:           absRoot,
+		scratchDir:        scratchDir,
+		claimedFiles:      claimedFiles,
+		claimedSet:        claimedSet,
+		baseSnapshots:     baseSnapshots,
+		seedByRel:         seedByRel,
+		seededReadOnlySet: make(map[string]bool),
+	}
+	fail := func(err error) (*Session, error) {
+		_ = os.RemoveAll(scratchDir)
+		return nil, err
+	}
+	useSnapshot := func() (*Session, error) {
+		if err := s.buildSnapshot(); err != nil {
+			return fail(err)
+		}
+		s.backend = BackendSnapshotDir
+		return s, nil
+	}
+	useBwrapDirs := func() (*Session, error) {
+		s.bwrapPath = getBwrapPath()
+		if err := s.buildBwrapDirs(); err != nil {
+			return fail(err)
+		}
+		s.backend = BackendBwrapDirs
+		return s, nil
+	}
+	useFuse := func() bool {
+		s.bwrapPath = getBwrapPath()
+		if s.tryFuseMount() {
+			s.backend = BackendFuseBwrap
+			return true
+		}
+		return false
+	}
+
+	if len(seedByRel) > 0 {
+		if force == BackendSnapshotDir || len(claimedFiles) == 0 {
+			return useSnapshot()
+		}
+		if len(claimedFiles) > 0 && DetectBwrap() && (force == "" || force == BackendBwrapDirs) {
+			return useBwrapDirs()
+		}
+	}
+
+	switch force {
+	case BackendSnapshotDir:
+		return useSnapshot()
+	case BackendBwrapDirs:
+		if DetectBwrap() {
+			return useBwrapDirs()
+		}
+		return useSnapshot()
+	case BackendFuseBwrap:
+		if DetectBwrap() && DetectFuseOverlayFS() && useFuse() {
+			return s, nil
+		}
+		return useSnapshot()
+	}
+
+	if len(claimedFiles) > 0 && DetectBwrap() {
+		return useBwrapDirs()
+	}
+	if len(claimedFiles) == 0 && DetectBwrap() && DetectFuseOverlayFS() {
+		if useFuse() {
+			return s, nil
+		}
+		// Fall through cleanly to the snapshot backend.
+	}
+	return useSnapshot()
+}
+
+func canonicalWorkDir(workDir string) (string, error) {
+	abs, err := filepath.Abs(workDir)
+	if err != nil {
+		return "", fmt.Errorf("overlay: resolve workdir %q: %w", workDir, err)
+	}
+	eval, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("overlay: resolve workdir %q: %w", workDir, err)
+	}
+	abs = filepath.Clean(eval)
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("overlay: stat workdir %q: %w", workDir, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("overlay: workdir %q is not a directory", workDir)
+	}
+	return abs, nil
+}
+
+func captureBase(absRoot, rel string) baseFileSnapshot {
+	p := joinRel(absRoot, rel)
+	info, err := os.Lstat(p)
+	if err != nil {
+		return baseFileSnapshot{}
+	}
+	if info.IsDir() {
+		return baseFileSnapshot{exists: true, mode: info.Mode()}
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(p)
+		if err != nil {
+			return baseFileSnapshot{exists: true, mode: info.Mode()}
+		}
+		return baseFileSnapshot{exists: true, data: []byte(target), mode: info.Mode()}
+	}
+	if !info.Mode().IsRegular() {
+		return baseFileSnapshot{exists: true, mode: info.Mode()}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return baseFileSnapshot{exists: true, mode: info.Mode()}
+	}
+	return baseFileSnapshot{exists: true, data: data, mode: info.Mode()}
+}
+
+func (s *Session) buildBwrapDirs() error {
+	if s.seededReadOnlySet == nil {
+		s.seededReadOnlySet = make(map[string]bool)
+	}
+	seededRels := make([]string, 0, len(s.seedByRel))
+	for rel := range s.seedByRel {
+		seededRels = append(seededRels, rel)
+	}
+	slices.Sort(seededRels)
+	shadowSet := make(map[string]bool)
+	for _, rel := range append(slices.Clone(s.claimedFiles), seededRels...) {
+		dir := path.Dir(rel)
+		deepest := dir
+		for {
+			if info, err := os.Stat(joinRel(s.absRoot, deepest)); err == nil && info.IsDir() {
+				break
+			}
+			if deepest == "." {
+				break
+			}
+			deepest = path.Dir(deepest)
+		}
+		var chain []string
+		for cur := deepest; ; cur = path.Dir(cur) {
+			chain = append([]string{cur}, chain...)
+			if cur == "." {
+				break
+			}
+		}
+		for _, c := range chain {
+			shadowSet[c] = true
+		}
+	}
+
+	dirs := make([]string, 0, len(shadowSet))
+	for d := range shadowSet {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		di, dj := relPathDepth(dirs[i]), relPathDepth(dirs[j])
+		if di != dj {
+			return di < dj
+		}
+		return dirs[i] < dirs[j]
+	})
+
+	for _, sd := range dirs {
+		hostDir := joinRel(s.absRoot, sd)
+		shadowDir := filepath.Join(s.scratchDir, "dirs", dirKey(sd))
+		if err := os.MkdirAll(shadowDir, 0o755); err != nil {
+			return fmt.Errorf("overlay: create shadow dir %q: %w", sd, err)
+		}
+		spec := shadowDirSpec{relDir: sd, hostDir: hostDir, shadowDir: shadowDir}
+
+		entries, err := os.ReadDir(hostDir)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("overlay: read host dir %q: %w", sd, err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			hostChild := filepath.Join(hostDir, name)
+			shadowChild := filepath.Join(shadowDir, name)
+
+			if sd == "." && (name == ".git" || name == ".graft" || name == ".buckley") {
+				if err := os.MkdirAll(shadowChild, 0o755); err != nil {
+					return fmt.Errorf("overlay: create stub dir %q: %w", name, err)
+				}
+				spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: name != ".git"})
+				continue
+			}
+
+			childRel := path.Join(sd, name)
+
+			if sc, seeded := s.seedByRel[childRel]; seeded {
+				if sc.Deleted {
+					continue
+				}
+				mode := sc.AfterMode.Perm()
+				if mode == 0 {
+					mode = 0o644
+				}
+				if s.claimedSet[childRel] {
+					if err := os.WriteFile(shadowChild, sc.After, mode); err != nil {
+						return fmt.Errorf("overlay: write seeded claimed %q: %w", childRel, err)
+					}
+					if err := os.Chmod(shadowChild, mode); err != nil {
+						return fmt.Errorf("overlay: chmod seeded claimed %q: %w", childRel, err)
+					}
+					continue
+				}
+				seedDir := filepath.Join(s.scratchDir, "seeds")
+				if err := os.MkdirAll(seedDir, 0o755); err != nil {
+					return fmt.Errorf("overlay: create seed dir: %w", err)
+				}
+				seedFile := filepath.Join(seedDir, dirKey(childRel))
+				if err := os.WriteFile(seedFile, sc.After, mode); err != nil {
+					return fmt.Errorf("overlay: write seed %q: %w", childRel, err)
+				}
+				if err := os.Chmod(seedFile, mode); err != nil {
+					return fmt.Errorf("overlay: chmod seed %q: %w", childRel, err)
+				}
+				if err := os.WriteFile(shadowChild, nil, 0o644); err != nil {
+					return fmt.Errorf("overlay: stub seeded %q: %w", childRel, err)
+				}
+				spec.binds = append(spec.binds, roBindSpec{src: seedFile, dst: hostChild, rw: false})
+				s.seededReadOnlySet[childRel] = true
+				continue
+			}
+
+			if s.claimedSet[childRel] {
+				info, err := os.Lstat(hostChild)
+				if err != nil {
+					return fmt.Errorf("overlay: stat claimed %q: %w", childRel, err)
+				}
+				switch {
+				case info.Mode().IsRegular():
+					data, err := os.ReadFile(hostChild)
+					if err != nil {
+						return fmt.Errorf("overlay: read claimed %q: %w", childRel, err)
+					}
+					mode := info.Mode().Perm()
+					if mode == 0 {
+						mode = 0o644
+					}
+					if err := os.WriteFile(shadowChild, data, mode); err != nil {
+						return fmt.Errorf("overlay: copy claimed %q: %w", childRel, err)
+					}
+					if err := os.Chmod(shadowChild, mode); err != nil {
+						return fmt.Errorf("overlay: chmod claimed copy %q: %w", childRel, err)
+					}
+				case info.IsDir():
+					if err := os.MkdirAll(shadowChild, 0o755); err != nil {
+						return fmt.Errorf("overlay: create claimed dir %q: %w", childRel, err)
+					}
+				case info.Mode()&os.ModeSymlink != 0:
+					target, err := os.Readlink(hostChild)
+					if err != nil {
+						return fmt.Errorf("overlay: readlink claimed %q: %w", childRel, err)
+					}
+					if err := os.Symlink(target, shadowChild); err != nil {
+						return fmt.Errorf("overlay: recreate claimed symlink %q: %w", childRel, err)
+					}
+				default:
+					if err := os.WriteFile(shadowChild, nil, 0o644); err != nil {
+						return fmt.Errorf("overlay: stub claimed %q: %w", childRel, err)
+					}
+				}
+				continue
+			}
+
+			if shadowSet[childRel] {
+				if err := os.MkdirAll(shadowChild, 0o755); err != nil {
+					return fmt.Errorf("overlay: create shadow stub %q: %w", childRel, err)
+				}
+				continue
+			}
+
+			info, err := os.Lstat(hostChild)
+			if err != nil {
+				return fmt.Errorf("overlay: stat %q: %w", childRel, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, err := os.Readlink(hostChild)
+				if err != nil {
+					return fmt.Errorf("overlay: readlink %q: %w", childRel, err)
+				}
+				if err := os.Symlink(target, shadowChild); err != nil {
+					return fmt.Errorf("overlay: recreate symlink %q: %w", childRel, err)
+				}
+				continue
+			}
+			if info.IsDir() {
+				if err := os.MkdirAll(shadowChild, 0o755); err != nil {
+					return fmt.Errorf("overlay: create dir stub %q: %w", childRel, err)
+				}
+				spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: false})
+				continue
+			}
+			// Regular (or other) sibling: 0-byte stub shadowed by a
+			// read-only bind so writes fail with EROFS in the sandbox.
+			if err := os.WriteFile(shadowChild, nil, 0o644); err != nil {
+				return fmt.Errorf("overlay: create stub file %q: %w", childRel, err)
+			}
+			spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: false})
+		}
+		s.shadowDirs = append(s.shadowDirs, spec)
+	}
+
+	// Ensure parent dirs inside the deepest applicable shadow exist for
+	// claimed files whose parent subdirs do not yet exist on the host.
+	for _, rel := range s.claimedFiles {
+		parent := path.Dir(rel)
+		bestIdx := -1
+		bestLen := -1
+		for i, sd := range s.shadowDirs {
+			if sd.relDir == "." || parent == sd.relDir || strings.HasPrefix(parent, sd.relDir+"/") {
+				if len(sd.relDir) > bestLen {
+					bestLen = len(sd.relDir)
+					bestIdx = i
+				}
+			}
+		}
+		if bestIdx < 0 {
+			continue
+		}
+		sd := s.shadowDirs[bestIdx]
+		var sub string
+		switch {
+		case sd.relDir == ".":
+			sub = parent
+		case parent == sd.relDir:
+			sub = "."
+		default:
+			sub = strings.TrimPrefix(parent, sd.relDir+"/")
+		}
+		if sub == "." || sub == "" {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(sd.shadowDir, filepath.FromSlash(sub)), 0o755); err != nil {
+			return fmt.Errorf("overlay: create parent dirs for %q: %w", rel, err)
+		}
+	}
+
+	// Seeded files that do not exist on the host are not handled by the
+	// entries loop above; create them in the applicable shadow.
+	seededKeys := make([]string, 0, len(s.seedByRel))
+	for rel := range s.seedByRel {
+		seededKeys = append(seededKeys, rel)
+	}
+	slices.Sort(seededKeys)
+	for _, rel := range seededKeys {
+		sc := s.seedByRel[rel]
+		if sc.Deleted {
+			continue
+		}
+		if _, lerr := os.Lstat(joinRel(s.absRoot, rel)); !os.IsNotExist(lerr) {
+			continue
+		}
+		parent := path.Dir(rel)
+		bestIdx := -1
+		bestLen := -1
+		for i, sd := range s.shadowDirs {
+			if sd.relDir == "." || parent == sd.relDir || strings.HasPrefix(parent, sd.relDir+"/") {
+				if len(sd.relDir) > bestLen {
+					bestLen = len(sd.relDir)
+					bestIdx = i
+				}
+			}
+		}
+		if bestIdx < 0 {
+			continue
+		}
+		sd := s.shadowDirs[bestIdx]
+		var sub string
+		switch {
+		case sd.relDir == ".":
+			sub = parent
+		case parent == sd.relDir:
+			sub = "."
+		default:
+			sub = strings.TrimPrefix(parent, sd.relDir+"/")
+		}
+		if sub != "." && sub != "" {
+			if err := os.MkdirAll(filepath.Join(sd.shadowDir, filepath.FromSlash(sub)), 0o755); err != nil {
+				return fmt.Errorf("overlay: create parent dirs for %q: %w", rel, err)
+			}
+		}
+		subFile := rel
+		if sd.relDir != "." {
+			subFile = strings.TrimPrefix(rel, sd.relDir+"/")
+		}
+		p := filepath.Join(sd.shadowDir, filepath.FromSlash(subFile))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return fmt.Errorf("overlay: create parent dirs for %q: %w", rel, err)
+		}
+		mode := sc.AfterMode.Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if s.claimedSet[rel] {
+			if err := os.WriteFile(p, sc.After, mode); err != nil {
+				return fmt.Errorf("overlay: write seeded claimed %q: %w", rel, err)
+			}
+			if err := os.Chmod(p, mode); err != nil {
+				return fmt.Errorf("overlay: chmod seeded claimed %q: %w", rel, err)
+			}
+			continue
+		}
+		seedDir := filepath.Join(s.scratchDir, "seeds")
+		if err := os.MkdirAll(seedDir, 0o755); err != nil {
+			return fmt.Errorf("overlay: create seed dir: %w", err)
+		}
+		seedFile := filepath.Join(seedDir, dirKey(rel))
+		if err := os.WriteFile(seedFile, sc.After, mode); err != nil {
+			return fmt.Errorf("overlay: write seed %q: %w", rel, err)
+		}
+		if err := os.Chmod(seedFile, mode); err != nil {
+			return fmt.Errorf("overlay: chmod seed %q: %w", rel, err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			return fmt.Errorf("overlay: stub seeded %q: %w", rel, err)
+		}
+		s.shadowDirs[bestIdx].binds = append(s.shadowDirs[bestIdx].binds, roBindSpec{src: seedFile, dst: joinRel(s.absRoot, rel), rw: false})
+		s.seededReadOnlySet[rel] = true
+	}
+	return nil
+}
+
+func (s *Session) tryFuseMount() bool {
+	upper := filepath.Join(s.scratchDir, "upper")
+	work := filepath.Join(s.scratchDir, "work")
+	merged := filepath.Join(s.scratchDir, "merged")
+	for _, d := range []string{upper, work, merged} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return false
+		}
+	}
+	fusePath := fuseResolvedPath
+	if fusePath == "" {
+		p, err := exec.LookPath("fuse-overlayfs")
+		if err != nil {
+			_ = os.RemoveAll(upper)
+			_ = os.RemoveAll(work)
+			_ = os.RemoveAll(merged)
+			return false
+		}
+		fusePath = p
+	}
+	cmd := exec.Command(fusePath, "-o", fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", s.absRoot, upper, work), merged)
+	if err := cmd.Run(); err != nil {
+		_ = os.RemoveAll(upper)
+		_ = os.RemoveAll(work)
+		_ = os.RemoveAll(merged)
+		return false
+	}
+	s.fuseUpper = upper
+	s.fuseWork = work
+	s.fuseMerged = merged
+	s.fuseMounted = true
+	return true
+}
+
+func (s *Session) buildSnapshot() error {
+	tree := filepath.Join(s.scratchDir, "tree")
+	if err := os.MkdirAll(tree, 0o755); err != nil {
+		return fmt.Errorf("overlay: create snapshot tree: %w", err)
+	}
+	s.snapshotTree = tree
+	s.snapshotHashes = make(map[string][32]byte)
+	s.snapshotModes = make(map[string]os.FileMode)
+
+	err := filepath.WalkDir(s.absRoot, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(s.absRoot, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+
+		// Symlink .git and node_modules dirs instead of copying them.
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
+			dest := joinRel(tree, relSlash)
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return fmt.Errorf("overlay: snapshot parent for %q: %w", relSlash, err)
+			}
+			if err := os.Symlink(p, dest); err != nil {
+				return fmt.Errorf("overlay: symlink snapshot %q: %w", relSlash, err)
+			}
+			return filepath.SkipDir
+		}
+
+		if shouldIgnoreRel(relSlash) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		dest := joinRel(tree, relSlash)
+		if d.IsDir() {
+			mode := os.FileMode(0o755)
+			if info, err := d.Info(); err == nil && info.Mode().Perm() != 0 {
+				mode = info.Mode().Perm()
+			}
+			return os.MkdirAll(dest, mode)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return fmt.Errorf("overlay: snapshot stat %q: %w", relSlash, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return fmt.Errorf("overlay: snapshot readlink %q: %w", relSlash, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			return os.Symlink(target, dest)
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("overlay: snapshot read %q: %w", relSlash, err)
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		// dest is a freshly created copy (never a hardlink to the host
+		// file), so chmod here cannot affect the host inode.
+		if err := os.WriteFile(dest, data, mode); err != nil {
+			return fmt.Errorf("overlay: snapshot write %q: %w", relSlash, err)
+		}
+		if err := os.Chmod(dest, mode); err != nil {
+			return fmt.Errorf("overlay: snapshot chmod %q: %w", relSlash, err)
+		}
+		s.snapshotHashes[relSlash] = sha256.Sum256(data)
+		s.snapshotModes[relSlash] = info.Mode()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("overlay: build snapshot: %w", err)
+	}
+
+	seededKeys := make([]string, 0, len(s.seedByRel))
+	for rel := range s.seedByRel {
+		seededKeys = append(seededKeys, rel)
+	}
+	slices.Sort(seededKeys)
+	for _, rel := range seededKeys {
+		sc := s.seedByRel[rel]
+		dest := joinRel(s.snapshotTree, rel)
+		if sc.Deleted {
+			_ = os.Remove(dest)
+			delete(s.snapshotHashes, rel)
+			delete(s.snapshotModes, rel)
+			continue
+		}
+		mode := sc.AfterMode.Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return fmt.Errorf("overlay: snapshot write %q: %w", rel, err)
+		}
+		if err := os.WriteFile(dest, sc.After, mode); err != nil {
+			return fmt.Errorf("overlay: snapshot write %q: %w", rel, err)
+		}
+		if err := os.Chmod(dest, mode); err != nil {
+			return fmt.Errorf("overlay: snapshot chmod %q: %w", rel, err)
+		}
+		s.snapshotHashes[rel] = sha256.Sum256(sc.After)
+		s.snapshotModes[rel] = mode
+	}
+	return nil
+}
+
+// PrepareCombinedSession prepares a session claiming every path in
+// changes and applies each change to the writable layer.
+func PrepareCombinedSession(workDir string, changes []FileChange) (*Session, error) {
+	seen := make(map[string]bool)
+	var claims []string
+	for _, ch := range changes {
+		rel := stripDeclSuffix(ch.RelPath)
+		if !seen[rel] {
+			seen[rel] = true
+			claims = append(claims, rel)
+		}
+	}
+	s, err := PrepareSession(workDir, claims)
+	if err != nil {
+		return nil, err
+	}
+	for _, ch := range changes {
+		rel := stripDeclSuffix(ch.RelPath)
+		if err := ValidateRelPath(rel); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("overlay: invalid combined path %q: %w", ch.RelPath, err)
+		}
+		p := s.writablePathFor(rel)
+		if ch.Deleted {
+			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				_ = s.Close()
+				return nil, fmt.Errorf("overlay: delete combined %q: %w", rel, err)
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("overlay: combined parent %q: %w", rel, err)
+		}
+		mode := ch.AfterMode.Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := os.WriteFile(p, ch.After, mode); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("overlay: apply combined %q: %w", rel, err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("overlay: chmod combined %q: %w", rel, err)
+		}
+	}
+	return s, nil
+}
+
+func (s *Session) writablePathFor(rel string) string {
+	rel = stripDeclSuffix(rel)
+	switch s.backend {
+	case BackendFuseBwrap:
+		return joinRel(s.fuseMerged, rel)
+	case BackendBwrapDirs:
+		bestIdx := -1
+		bestLen := -1
+		for i, sd := range s.shadowDirs {
+			if sd.relDir == "." || rel == sd.relDir || strings.HasPrefix(rel, sd.relDir+"/") {
+				if len(sd.relDir) > bestLen {
+					bestLen = len(sd.relDir)
+					bestIdx = i
+				}
+			}
+		}
+		if bestIdx < 0 {
+			if len(s.shadowDirs) > 0 {
+				return filepath.Join(s.shadowDirs[0].shadowDir, filepath.FromSlash(rel))
+			}
+			return joinRel(s.scratchDir, rel)
+		}
+		sd := s.shadowDirs[bestIdx]
+		var sub string
+		switch {
+		case sd.relDir == ".":
+			sub = rel
+		case rel == sd.relDir:
+			sub = "."
+		default:
+			sub = strings.TrimPrefix(rel, sd.relDir+"/")
+		}
+		if sub == "." || sub == "" {
+			return sd.shadowDir
+		}
+		return filepath.Join(sd.shadowDir, filepath.FromSlash(sub))
+	default:
+		if s.snapshotTree != "" {
+			return joinRel(s.snapshotTree, rel)
+		}
+		return joinRel(s.absRoot, rel)
+	}
+}
+
+// Backend returns the session backend kind.
+func (s *Session) Backend() BackendKind {
+	if s == nil {
+		return ""
+	}
+	return s.backend
+}
+
+// Root returns the effective workspace root for the session: the
+// snapshot tree for the snapshot backend, otherwise the canonical
+// host workdir (bind-mounted over the writable layer under bwrap).
+func (s *Session) Root() string {
+	if s == nil {
+		return ""
+	}
+	if s.backend == BackendSnapshotDir && s.snapshotTree != "" {
+		return s.snapshotTree
+	}
+	return s.absRoot
+}
+
+func (s *Session) bwrapBaseArgs() []string {
+	return []string{"--dev-bind", "/", "/", "--proc", "/proc", "--die-with-parent"}
+}
+
+func (s *Session) credentialMaskArgs() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	var out []string
+	for _, sub := range []string{".ssh", ".aws", ".gnupg"} {
+		p := filepath.Join(home, sub)
+		if s.absRoot == p || strings.HasPrefix(s.absRoot, p+string(filepath.Separator)) {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			out = append(out, "--tmpfs", p)
+		}
+	}
+	return out
+}
+
+func dirExists(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+// WrapCommand wraps command for execution inside the session overlay.
+// It returns the binary to run, its arguments, and the working
+// directory to run it in.
+func (s *Session) WrapCommand(command string, args []string) (string, []string, string) {
+	if s == nil {
+		return command, args, ""
+	}
+	switch s.backend {
+	case BackendBwrapDirs:
+		bin := s.bwrapPath
+		if bin == "" {
+			bin = getBwrapPath()
+		}
+		out := s.bwrapBaseArgs()
+		out = append(out, s.credentialMaskArgs()...)
+		out = append(out, "--ro-bind", s.absRoot, s.absRoot)
+		for _, sd := range s.shadowDirs {
+			out = append(out, "--bind", sd.shadowDir, sd.hostDir)
+			for _, b := range sd.binds {
+				flag := "--ro-bind"
+				if b.rw {
+					flag = "--bind"
+				}
+				out = append(out, flag, b.src, b.dst)
+			}
+		}
+		for _, name := range []string{".graft", ".buckley"} {
+			p := joinRel(s.absRoot, name)
+			if dirExists(p) {
+				out = append(out, "--bind", p, p)
+			}
+		}
+		out = append(out, "--chdir", s.absRoot, "--", command)
+		out = append(out, args...)
+		return bin, out, s.absRoot
+	case BackendFuseBwrap:
+		bin := s.bwrapPath
+		if bin == "" {
+			bin = getBwrapPath()
+		}
+		out := s.bwrapBaseArgs()
+		out = append(out, s.credentialMaskArgs()...)
+		out = append(out, "--bind", s.fuseMerged, s.absRoot)
+		if p := joinRel(s.absRoot, ".git"); dirExists(p) {
+			out = append(out, "--ro-bind", p, p)
+		}
+		for _, name := range []string{".graft", ".buckley"} {
+			p := joinRel(s.absRoot, name)
+			if dirExists(p) {
+				out = append(out, "--bind", p, p)
+			}
+		}
+		out = append(out, "--chdir", s.absRoot, "--", command)
+		out = append(out, args...)
+		return bin, out, s.absRoot
+	default:
+		cp := append([]string(nil), args...)
+		root := s.snapshotTree
+		if root == "" {
+			root = s.absRoot
+		}
+		return command, cp, root
+	}
+}
+
+func (s *Session) baseFor(rel string) baseFileSnapshot {
+	if base, ok := s.baseSnapshots[rel]; ok {
+		return base
+	}
+	return captureBase(s.absRoot, rel)
+}
+
+type overlayFileState struct {
+	data []byte
+	mode os.FileMode
+	hash [32]byte
+}
+
+func collectTree(root string) (map[string]overlayFileState, error) {
+	out := make(map[string]overlayFileState)
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if shouldIgnoreRel(relSlash) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		out[relSlash] = overlayFileState{data: data, mode: info.Mode(), hash: sha256.Sum256(data)}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Changes walks the writable layer against the recorded baseline and
+// returns the sorted file changes. When files were claimed, any
+// modified, created, or deleted unclaimed path fails closed.
+func (s *Session) Changes() ([]FileChange, error) {
+	if s == nil {
+		return nil, fmt.Errorf("overlay: nil session")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, fmt.Errorf("overlay: session closed")
+	}
+	switch s.backend {
+	case BackendBwrapDirs:
+		return s.bwrapChanges()
+	case BackendFuseBwrap:
+		return s.fuseChanges()
+	default:
+		return s.snapshotChanges()
+	}
+}
+
+func (s *Session) bwrapChanges() ([]FileChange, error) {
+	seen := make(map[string]overlayFileState)
+	for _, sd := range s.shadowDirs {
+		err := filepath.WalkDir(sd.shadowDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if p == sd.shadowDir {
+				return nil
+			}
+			relTo, err := filepath.Rel(sd.shadowDir, p)
+			if err != nil {
+				return err
+			}
+			rel := path.Join(sd.relDir, filepath.ToSlash(relTo))
+			if shouldIgnoreRel(rel) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				return nil
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			if s.claimedSet[rel] {
+				if info.Mode()&os.ModeSymlink != 0 {
+					target, err := os.Readlink(p)
+					if err != nil {
+						return err
+					}
+					seen[rel] = overlayFileState{data: []byte(target), mode: info.Mode(), hash: sha256.Sum256([]byte(target))}
+					return nil
+				}
+				if !info.Mode().IsRegular() {
+					return nil
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					return err
+				}
+				seen[rel] = overlayFileState{data: data, mode: info.Mode(), hash: sha256.Sum256(data)}
+				return nil
+			}
+			// Unclaimed entries in a shadow are read-only mount stubs
+			// for files that existed on the host at prepare time.
+			// A regular file with no host counterpart was newly
+			// created inside the writable shadow: fail closed.
+			if s.seededReadOnlySet[rel] {
+				return nil
+			}
+			if info.Mode().IsRegular() {
+				if _, herr := os.Lstat(joinRel(s.absRoot, rel)); herr != nil {
+					return fmt.Errorf("overlay modified unclaimed path %q", rel)
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				if _, herr := os.Lstat(joinRel(s.absRoot, rel)); herr != nil {
+					return fmt.Errorf("overlay modified unclaimed path %q", rel)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var changes []FileChange
+	for _, rel := range s.claimedFiles {
+		base := s.baseSnapshots[rel]
+		st, ok := seen[rel]
+		if !ok {
+			if base.exists && !base.mode.IsDir() {
+				changes = append(changes, FileChange{
+					RelPath:    rel,
+					Base:       base.data,
+					BaseExists: true,
+					BaseMode:   base.mode,
+					Deleted:    true,
+				})
+			}
+			continue
+		}
+		if !base.exists {
+			changes = append(changes, FileChange{
+				RelPath:   rel,
+				After:     st.data,
+				AfterMode: st.mode,
+			})
+			continue
+		}
+		if !bytes.Equal(base.data, st.data) || base.mode.Perm() != st.mode.Perm() {
+			changes = append(changes, FileChange{
+				RelPath:    rel,
+				Base:       base.data,
+				BaseExists: true,
+				BaseMode:   base.mode,
+				After:      st.data,
+				AfterMode:  st.mode,
+			})
+		}
+	}
+	sort.Slice(changes, func(i, j int) bool { return changes[i].RelPath < changes[j].RelPath })
+	return changes, nil
+}
+
+func (s *Session) snapshotChanges() ([]FileChange, error) {
+	if s.snapshotTree == "" {
+		return nil, fmt.Errorf("overlay: snapshot tree missing")
+	}
+	seen, err := collectTree(s.snapshotTree)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: walk snapshot tree: %w", err)
+	}
+	return s.treeChanges(seen)
+}
+
+// treeChanges diffs a collected tree state against the recorded
+// baseline hashes (used by the snapshot backend).
+func (s *Session) treeChanges(seen map[string]overlayFileState) ([]FileChange, error) {
+	failClosed := len(s.claimedSet) > 0
+
+	seenRels := make([]string, 0, len(seen))
+	for rel := range seen {
+		seenRels = append(seenRels, rel)
+	}
+	sort.Strings(seenRels)
+
+	if failClosed {
+		for _, rel := range seenRels {
+			if s.claimedSet[rel] {
+				continue
+			}
+			st := seen[rel]
+			origHash, existed := s.snapshotHashes[rel]
+			modified := !existed || origHash != st.hash || s.snapshotModes[rel].Perm() != st.mode.Perm()
+			if modified {
+				return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+			}
+		}
+		for rel := range s.snapshotHashes {
+			if _, ok := seen[rel]; !ok && !s.claimedSet[rel] {
+				return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+			}
+		}
+	}
+
+	var changes []FileChange
+	for _, rel := range seenRels {
+		st := seen[rel]
+		origHash, existed := s.snapshotHashes[rel]
+		if !existed {
+			base := s.baseFor(rel)
+			ch := FileChange{
+				RelPath:    rel,
+				Base:       base.data,
+				BaseExists: base.exists,
+				BaseMode:   base.mode,
+				After:      st.data,
+				AfterMode:  st.mode,
+			}
+			changes = append(changes, ch)
+			continue
+		}
+		if origHash != st.hash || s.snapshotModes[rel].Perm() != st.mode.Perm() {
+			base := s.baseFor(rel)
+			changes = append(changes, FileChange{
+				RelPath:    rel,
+				Base:       base.data,
+				BaseExists: base.exists,
+				BaseMode:   base.mode,
+				After:      st.data,
+				AfterMode:  st.mode,
+			})
+		}
+	}
+
+	deletedRels := make([]string, 0)
+	for rel := range s.snapshotHashes {
+		if _, ok := seen[rel]; !ok {
+			deletedRels = append(deletedRels, rel)
+		}
+	}
+	sort.Strings(deletedRels)
+	for _, rel := range deletedRels {
+		base := s.baseFor(rel)
+		changes = append(changes, FileChange{
+			RelPath:    rel,
+			Base:       base.data,
+			BaseExists: base.exists,
+			BaseMode:   base.mode,
+			Deleted:    true,
+		})
+	}
+
+	sort.Slice(changes, func(i, j int) bool { return changes[i].RelPath < changes[j].RelPath })
+	return changes, nil
+}
+
+func (s *Session) fuseChanges() ([]FileChange, error) {
+	if s.fuseUpper == "" {
+		return nil, fmt.Errorf("overlay: fuse upper missing")
+	}
+	failClosed := len(s.claimedSet) > 0
+	seen := make(map[string]overlayFileState)
+	deleted := make(map[string]bool)
+
+	err := filepath.WalkDir(s.fuseUpper, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(s.fuseUpper, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if shouldIgnoreRel(relSlash) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".wh.") {
+			parent := path.Dir(relSlash)
+			name := d.Name()[len(".wh."):]
+			delRel := name
+			if parent != "." {
+				delRel = path.Join(parent, name)
+			}
+			deleted[delRel] = true
+			return nil
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeDevice != 0 {
+			deleted[relSlash] = true
+			return nil
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			seen[relSlash] = overlayFileState{data: []byte(target), mode: info.Mode(), hash: sha256.Sum256([]byte(target))}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		seen[relSlash] = overlayFileState{data: data, mode: info.Mode(), hash: sha256.Sum256(data)}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("overlay: walk fuse upper: %w", err)
+	}
+
+	var changes []FileChange
+	seenRels := make([]string, 0, len(seen))
+	for rel := range seen {
+		seenRels = append(seenRels, rel)
+	}
+	sort.Strings(seenRels)
+	for _, rel := range seenRels {
+		st := seen[rel]
+		base := s.baseFor(rel)
+		changed := !base.exists || !bytes.Equal(base.data, st.data) || base.mode.Perm() != st.mode.Perm()
+		if !changed {
+			continue
+		}
+		if failClosed && !s.claimedSet[rel] {
+			return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+		}
+		changes = append(changes, FileChange{
+			RelPath:    rel,
+			Base:       base.data,
+			BaseExists: base.exists,
+			BaseMode:   base.mode,
+			After:      st.data,
+			AfterMode:  st.mode,
+		})
+	}
+
+	deletedRels := make([]string, 0, len(deleted))
+	for rel := range deleted {
+		if _, ok := seen[rel]; !ok {
+			deletedRels = append(deletedRels, rel)
+		}
+	}
+	sort.Strings(deletedRels)
+	for _, rel := range deletedRels {
+		base := s.baseFor(rel)
+		if !base.exists {
+			continue
+		}
+		if failClosed && !s.claimedSet[rel] {
+			return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+		}
+		changes = append(changes, FileChange{
+			RelPath:    rel,
+			Base:       base.data,
+			BaseExists: true,
+			BaseMode:   base.mode,
+			Deleted:    true,
+		})
+	}
+
+	sort.Slice(changes, func(i, j int) bool { return changes[i].RelPath < changes[j].RelPath })
+	return changes, nil
+}
+
+// Close unmounts the fuse mount (if any) and removes the scratch dir.
+// It is idempotent.
+func (s *Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	s.closed = true
+
+	var unmountErr error
+	if s.fuseMounted && s.fuseMerged != "" {
+		unmountErr = unmountFuse(s.fuseMerged)
+		s.fuseMounted = false
+	}
+	if s.scratchDir != "" {
+		if err := os.RemoveAll(s.scratchDir); err != nil && unmountErr == nil {
+			return err
+		}
+	}
+	return unmountErr
+}

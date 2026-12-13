@@ -158,6 +158,8 @@ func printBuckbotUsage() {
 	fmt.Println("  buckley buckbot")
 	fmt.Println("  buckley buckbot --scope branch")
 	fmt.Println("  buckley buckbot repo --model codex/auto --effort xhigh")
+	fmt.Println("  buckley buckbot --backend agy")
+	fmt.Println("  buckley buckbot repo --backend agy --model agy/gemini-4-neon-high")
 	fmt.Println("  buckley buckbot repo --depth balanced")
 	fmt.Println("  buckley buckbot repo --depth in-depth --timeout 45m")
 	fmt.Println("  buckley buckbot --max-tool-calls 12")
