@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-13
+
+### Added
+- **Embedded CorkScrewDB Shared Scratchpad (`pkg/scratch`)**: Enabled out of the box via `m31labs.dev/corkscrewdb v0.6.0` for hybrid vector/BM25 worker & orchestrator coordination, with clean opt-out via YAML (`scratch.enabled: false`), environment (`BUCKLEY_SCRATCH_DISABLED=1`, `BUCKLEY_SCRATCH=0`), CLI (`--no-scratch`), or manifest (`"scratch": false`).
+- **Swarm v3 Scaling & Orchestration (`pkg/tool/builtin`, `pkg/subagent`, `cmd/buckley`)**: Raised swarm caps to `128` workers and `32` concurrent workers (`DefaultMaxConcurrent = 32`), plus `worker_defaults`, `model_pool` round-robin scheduling, `--dry-run`, `auto_context` Canopy declaration packing, `promote_by_initiative`, `max_verify_concurrency` / `--max-verify-concurrency` verification semaphore, and worker role presets (`scout`, `implementer`, `reviewer`, `verifier`, `repairer`).
+- **Declaration & Scratch Worker Tools (`pkg/overlay`, `pkg/tool`)**: Added `read_decl`, `edit_decl`, `scratch_put`, `scratch_query`, and `request_scope` tools wired into the built-in tool registry and parent swarm Unix control socket.
+- **Swarm v3 Live Steering & Budget Visibility**: Added `diff`, `scratch`, `grant-scope`, and `wait --until` control endpoints and CLI/subagent actions, `DelegationEnvelope` attenuation (`BUCKLEY_DELEGATION_ENVELOPE_V1`), and inline remaining request/cost budget footers for bounded non-journaled tool rounds.
+
 ## [0.13.1] - 2026-12-13
 
 ### Fixed
@@ -920,7 +928,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/odvcencio/buckley/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/odvcencio/buckley/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/odvcencio/buckley/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/odvcencio/buckley/compare/v0.11.9...v0.12.0
