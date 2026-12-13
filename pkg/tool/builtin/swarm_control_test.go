@@ -158,6 +158,14 @@ func TestSubagentTool_SwarmControl_SteerEnrichRedirectRecallPauseAdd(t *testing.
 
 		r1 := fake.waitStart(t)
 		cli := waitSwarmClient(t, dir, "ctl_steer")
+		waitDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(waitDeadline) {
+			snap, serr := cli.Status(context.Background())
+			if serr == nil && len(snap.Workers) > 0 && snap.Workers[0].RunID == r1.ID {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 
 		if _, err := cli.Steer(context.Background(), SwarmSteerRequest{Target: "w1", Message: "focus edge case"}); err != nil {
 			t.Fatalf("Steer w1: %v", err)

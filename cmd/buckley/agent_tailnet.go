@@ -104,10 +104,6 @@ func resolveTailnetHost(ctx context.Context, host string) (netip.Addr, error) {
 	return addr, nil
 }
 
-func tailnetSender(head string, writes bool) func(context.Context, string, []byte) ([]byte, error) {
-	return tailnetStreamSender(head, writes, false)
-}
-
 func tailnetStreamSender(head string, writes, stream bool) func(context.Context, string, []byte) ([]byte, error) {
 	return func(ctx context.Context, peer string, payload []byte) ([]byte, error) {
 		if !validTailnetHead(head) {

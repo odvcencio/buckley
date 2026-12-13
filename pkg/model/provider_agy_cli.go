@@ -564,11 +564,6 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 	}, nil
 }
 
-func (p *AgyCLIProvider) buildExecArgs(req ChatRequest, prompt, resumeThread string) []string {
-	args, _ := p.buildExecArgsWithStdin(req, prompt, resumeThread, "")
-	return args
-}
-
 func (p *AgyCLIProvider) buildExecArgsWithStdin(req ChatRequest, prompt, resumeThread, execDir string) ([]string, string) {
 	workDir := strings.TrimSpace(execDir)
 	if workDir == "" {

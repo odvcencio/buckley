@@ -184,7 +184,7 @@ jobs:
         if: steps.changes.outputs.go == 'true'
         uses: actions/setup-go@v6
         with:
-          go-version: '1.27.3'
+          go-version-file: go.mod
           cache: true
 
       - name: Install bubblewrap (execmode sandbox tests)

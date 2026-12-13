@@ -88,7 +88,7 @@ func TestTailnetSender_RoundtripAndFailures(t *testing.T) {
 			t.Setenv("TEST_HEAD", tc.testHead)
 			t.Setenv("TEST_TRUST", tc.trust)
 			t.Setenv("TEST_TAILSCALE_IP", tc.ip)
-			out, err := tailnetSender(head, false)(t.Context(), peer, payload)
+			out, err := tailnetStreamSender(head, false, false)(t.Context(), peer, payload)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("want error, got out %q", out)

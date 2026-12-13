@@ -579,6 +579,11 @@ func TestAgyJSONSchemaArg(t *testing.T) {
 	}
 }
 
+func agyExecArgsForTest(p *AgyCLIProvider, req ChatRequest, prompt, resumeThread string) []string {
+	args, _ := p.buildExecArgsWithStdin(req, prompt, resumeThread, "")
+	return args
+}
+
 func TestAgyReadOnlyArgsGrantOnlyReads(t *testing.T) {
 	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "yolo"})
 	root := t.TempDir()
@@ -589,7 +594,7 @@ func TestAgyReadOnlyArgsGrantOnlyReads(t *testing.T) {
 		RequestMetadataReadOnly:  "true",
 		RequestMetadataReadRoots: extra,
 	}}
-	args := p.buildExecArgs(req, "hi", "")
+	args := agyExecArgsForTest(p, req, "hi", "")
 	var settings struct {
 		Permissions struct {
 			Allow []string `json:"allow"`
@@ -635,7 +640,7 @@ func TestAgyReadOnlyArgsGrantOnlyReads(t *testing.T) {
 
 func TestAgyWritableArgsOmitSettings(t *testing.T) {
 	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "safe"})
-	args := p.buildExecArgs(ChatRequest{}, "hi", "")
+	args := agyExecArgsForTest(p, ChatRequest{}, "hi", "")
 	if containsArgs(args, "--settings") || containsArgs(args, "--mode") {
 		t.Fatalf("writable args = %v", args)
 	}
@@ -691,7 +696,7 @@ func TestAgyPlanModeFromConfigGetsReadGrant(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := NewAgyCLIProvider(tc.cfg, tc.sandbox, config.ApprovalConfig{Mode: "yolo"})
-			args := p.buildExecArgs(ChatRequest{}, "hi", "")
+			args := agyExecArgsForTest(p, ChatRequest{}, "hi", "")
 			if !containsSubsequence(args, []string{"--mode", "plan"}) {
 				t.Fatalf("missing --mode plan: %v", args)
 			}
@@ -708,7 +713,7 @@ func TestAgyPlanModeFromConfigGetsReadGrant(t *testing.T) {
 		})
 	}
 	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy", Mode: "accept-edits"}, config.SandboxConfig{}, config.ApprovalConfig{})
-	if containsArgs(p.buildExecArgs(ChatRequest{}, "hi", ""), "--settings") {
+	if containsArgs(agyExecArgsForTest(p, ChatRequest{}, "hi", ""), "--settings") {
 		t.Fatal("accept-edits must not get a read grant")
 	}
 }

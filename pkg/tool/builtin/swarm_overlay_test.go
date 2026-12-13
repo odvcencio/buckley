@@ -98,8 +98,8 @@ func TestSubagentTool_SwarmOverlayUnlocksSameGoPackageConcurrency(t *testing.T) 
 		}
 		workers = append(workers, w)
 	}
-	if got := deriveSwarmTimeoutSecondsWithOverlay(workers, 3, false, true); got != 300 {
-		t.Fatalf("deriveSwarmTimeoutSecondsWithOverlay = %d, want 300", got)
+	if got := deriveSwarmTimeoutSecondsWithDAG(workers, 3, false, true, nil); got != 300 {
+		t.Fatalf("deriveSwarmTimeoutSecondsWithDAG = %d, want 300", got)
 	}
 
 	snapshot := fake.snapshot()

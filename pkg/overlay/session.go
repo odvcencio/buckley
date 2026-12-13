@@ -45,16 +45,6 @@ func effectiveForceBackend() BackendKind {
 	return forcedBackend
 }
 
-func resetDetectCache() {
-	bwrapOnce = sync.Once{}
-	bwrapAvailable = false
-	bwrapResolvedPath = ""
-	fuseOnce = sync.Once{}
-	fuseAvailable = false
-	fuseResolvedPath = ""
-	fusermountResolvedPath = ""
-}
-
 // DetectBwrap probes for a working bubblewrap once and caches the result
 // together with the resolved binary path.
 func DetectBwrap() bool {
@@ -208,10 +198,6 @@ func stripDeclSuffix(s string) string {
 		return s[:i]
 	}
 	return s
-}
-
-func stripDecl(s string) string {
-	return stripDeclSuffix(s)
 }
 
 func joinRel(root, rel string) string {

@@ -998,14 +998,6 @@ type prEvidenceSnapshot struct {
 	ResolvedThreadsFiltered int
 }
 
-// RevalidatePRContext verifies that the PR identity, revisions, CI, review
-// decision, and prior feedback captured before a review still match GitHub.
-// Commands should call this after long-running model and critic passes so a
-// concurrent push or evidence change cannot make a stale verdict look current.
-func RevalidatePRContext(ctx *PRContext) error {
-	return RevalidatePRContextWithContext(context.Background(), ctx)
-}
-
 // RevalidatePRContextWithContext verifies PR evidence propagating goCtx to commands.
 func RevalidatePRContextWithContext(goCtx context.Context, ctx *PRContext) error {
 	if goCtx == nil {

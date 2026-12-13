@@ -644,7 +644,7 @@ func launchDetachedSwarm(workDir, swarmID string, params map[string]any, compact
 	cmd.Dir = workDir
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	configureDetachedSwarmCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = outFile.Close()
 		_ = errFile.Close()

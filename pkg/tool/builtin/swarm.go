@@ -536,14 +536,6 @@ func validateSwarmDAG(workers []swarmWorker) (depIndices [][]int, hasDAG bool, e
 	return depIndices, true, nil
 }
 
-func deriveSwarmTimeoutSeconds(workers []swarmWorker, concurrency int, economy bool) int {
-	return deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, false, nil)
-}
-
-func deriveSwarmTimeoutSecondsWithOverlay(workers []swarmWorker, concurrency int, economy bool, overlayEnabled bool) int {
-	return deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, nil)
-}
-
 func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, economy bool, overlayEnabled bool, depIndices [][]int) int {
 	maxWorker := 0
 	sumWorkers := 0
@@ -1501,6 +1493,8 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			return false
 		}
 		runID := ctrl.records[i].RunID
+		midSpawnQueued := append([]string(nil), ctrl.queuedUpdates[i]...)
+		ctrl.queuedUpdates[i] = nil
 		ctrl.running++
 		snap := ctrl.snapshotLocked()
 		label := ctrl.workerIDOrIndex(i)
@@ -1508,6 +1502,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 
 		ctrl.writeSnapshot(snap)
 		ctrl.emitEvent("worker.launched", label, i, runID, fmt.Sprintf("attempt %d model=%s", attemptNum, w.model), nil)
+		for _, queuedMsg := range midSpawnQueued {
+			if coordinator != nil {
+				_, _ = coordinator.Steer(waitCtx, runID, queuedMsg)
+			}
+		}
 
 		go func(idx int, rid string, tok uint64) {
 			run, werr := coordinator.Wait(waitCtx, rid)

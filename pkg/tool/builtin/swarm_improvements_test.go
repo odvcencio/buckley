@@ -113,8 +113,8 @@ func TestSubagentTool_SwarmDerivedTimeout(t *testing.T) {
 				}
 				parsed[i] = pw
 			}
-			if derived := deriveSwarmTimeoutSeconds(parsed, tc.deriveConcurrency, false); derived != tc.wantDerived {
-				t.Fatalf("deriveSwarmTimeoutSeconds() = %d, want %d", derived, tc.wantDerived)
+			if derived := deriveSwarmTimeoutSecondsWithDAG(parsed, tc.deriveConcurrency, false, false, nil); derived != tc.wantDerived {
+				t.Fatalf("deriveSwarmTimeoutSecondsWithDAG() = %d, want %d", derived, tc.wantDerived)
 			}
 
 			fake := newSwarmQueueFake(len(tc.workers))

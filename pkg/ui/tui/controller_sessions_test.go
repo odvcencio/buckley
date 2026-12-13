@@ -50,6 +50,10 @@ func createControllerTestSession(t *testing.T, store *storage.Store, id, project
 	}
 }
 
+func loadOrCreateControllerSessions(cfg ControllerConfig, workDir string) ([]*SessionState, int, error) {
+	return loadControllerSessions(cfg, workDir, nil)
+}
+
 func TestLoadOrCreateControllerSessions_CreatesGeneratedSession(t *testing.T) {
 	cfg, store, workDir := newControllerSessionTestConfig(t)
 

@@ -428,10 +428,6 @@ func (c *Controller) handleApproval(requestID string, approved, alwaysAllow bool
 	c.approvalRouter.resolve(requestID, approved, alwaysAllow)
 }
 
-func loadOrCreateControllerSessions(cfg ControllerConfig, workDir string) ([]*SessionState, int, error) {
-	return loadControllerSessions(cfg, workDir, nil)
-}
-
 func loadControllerSessions(cfg ControllerConfig, workDir string, preview *WidgetApp) ([]*SessionState, int, error) {
 	projectSessions, err := loadActiveProjectSessions(cfg, workDir)
 	if err != nil {
