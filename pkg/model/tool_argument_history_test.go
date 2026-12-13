@@ -26,7 +26,7 @@ func TestToolArgumentHistoryWrapsInvalidObjectsWithoutChangingSource(t *testing.
 		for _, raw := range []string{`{"path":`, `{"path":"x",}`, `{} trailing`, `{} {}`, `[]`, `42`, `true`, `"quoted"`, "```json\n{}\n``` trailing"} {
 			t.Run(provider+"/"+raw, func(t *testing.T) {
 				messages := invalidArgumentHistory(raw)
-				got := normalizeChatMessages(messages, provider, "modern-model")
+				got := normalizeChatMessagesWithOptions(messages, provider, "modern-model", providerTransformOptions{})
 				if len(got) != 3 || len(got[1].ToolCalls) != 1 {
 					t.Fatalf("history structure changed: %+v", got)
 				}
@@ -40,7 +40,7 @@ func TestToolArgumentHistoryWrapsInvalidObjectsWithoutChangingSource(t *testing.
 				if got[2].ToolCallID != got[1].ToolCalls[0].ID {
 					t.Fatal("tool/result pairing lost")
 				}
-				if twice := normalizeChatMessages(got, provider, "modern-model"); !reflect.DeepEqual(got, twice) {
+				if twice := normalizeChatMessagesWithOptions(got, provider, "modern-model", providerTransformOptions{}); !reflect.DeepEqual(got, twice) {
 					t.Fatalf("history normalization is not idempotent: %+v", twice)
 				}
 			})
@@ -66,7 +66,7 @@ func TestToolArgumentHistoryMatchesRecoveredExecution(t *testing.T) {
 					{Role: "assistant", ToolCalls: []ToolCall{{ID: "call-1", Type: "function", Function: FunctionCall{Name: "read_file", Arguments: tc.raw}}}},
 					{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: "Read succeeded."},
 				}
-				got := normalizeChatMessages(messages, provider, "modern-model")
+				got := normalizeChatMessagesWithOptions(messages, provider, "modern-model", providerTransformOptions{})
 				if len(got) != 3 || len(got[1].ToolCalls) != 1 || got[1].ToolCalls[0].Function.Arguments != tc.want {
 					t.Fatalf("recovered history = %+v, want arguments %q", got, tc.want)
 				}
@@ -76,7 +76,7 @@ func TestToolArgumentHistoryMatchesRecoveredExecution(t *testing.T) {
 				if messages[1].ToolCalls[0].Function.Arguments != tc.raw {
 					t.Fatal("source transcript arguments changed")
 				}
-				if twice := normalizeChatMessages(got, provider, "modern-model"); !reflect.DeepEqual(got, twice) {
+				if twice := normalizeChatMessagesWithOptions(got, provider, "modern-model", providerTransformOptions{}); !reflect.DeepEqual(got, twice) {
 					t.Fatalf("recovered history normalization is not idempotent: %+v", twice)
 				}
 			})
@@ -87,7 +87,7 @@ func TestToolArgumentHistoryMatchesRecoveredExecution(t *testing.T) {
 func TestToolArgumentHistoryPreservesValidObjectBytes(t *testing.T) {
 	for _, raw := range []string{`{}`, " \n{\"path\": \"a\\nb\", \"n\": 123456789012345678901234567890, \"huge\": 1e1000}\t", `{"nested":{"array":[null,true,1]}}`, `{"_buckley_invalid_tool_arguments":"already wrapped"}`} {
 		messages := invalidArgumentHistory(raw)
-		got := normalizeChatMessages(messages, "openai_compatible", "modern-model")
+		got := normalizeChatMessagesWithOptions(messages, "openai_compatible", "modern-model", providerTransformOptions{})
 		if got[1].ToolCalls[0].Function.Arguments != raw || messages[1].ToolCalls[0].Function.Arguments != raw {
 			t.Fatalf("valid object bytes were rewritten: %q", raw)
 		}
@@ -180,7 +180,7 @@ func TestOpenAICompatibleHistorySendsRecoveredToolArgumentsAsExecuted(t *testing
 				{Role: "assistant", ToolCalls: []ToolCall{{ID: "call-1", Type: "function", Function: FunctionCall{Name: "read_file", Arguments: raw}}}},
 				{Role: "tool", ToolCallID: "call-1", Name: "read_file", Content: "Read succeeded."},
 			}
-			req := applyProviderTransforms(ChatRequest{Model: "modern-model", Messages: messages}, "openai_compatible")
+			req := applyProviderTransformsWithOptions(ChatRequest{Model: "modern-model", Messages: messages}, "openai_compatible", providerTransformOptions{})
 			response, err := provider.ChatCompletion(t.Context(), req)
 			if err != nil || response == nil || len(response.Choices) != 1 || requests.Load() != 1 {
 				t.Fatalf("continuation failed: response=%+v requests=%d err=%v", response, requests.Load(), err)

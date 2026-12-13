@@ -5,49 +5,6 @@ import (
 	"testing"
 )
 
-func TestAcquireResult_Basic(t *testing.T) {
-	r := AcquireResult()
-	if r == nil {
-		t.Fatal("expected non-nil result")
-	}
-
-	// Verify it's reset
-	if r.Success {
-		t.Error("expected Success to be false")
-	}
-	if r.Error != "" {
-		t.Errorf("expected empty Error, got %q", r.Error)
-	}
-	if r.Data != nil {
-		t.Error("expected nil Data")
-	}
-}
-
-func TestReleaseResult_Basic(t *testing.T) {
-	r := AcquireResult()
-	r.Success = true
-	r.Error = "test error"
-	r.Data = map[string]any{"key": "value"}
-	r.DisplayData = map[string]any{"display": "data"}
-
-	// Release should reset
-	ReleaseResult(r)
-
-	// Acquire again - should be reset
-	r2 := AcquireResult()
-	if r2.Success {
-		t.Error("expected Success to be false after release/acquire")
-	}
-	if r2.Error != "" {
-		t.Errorf("expected empty Error, got %q", r2.Error)
-	}
-}
-
-func TestReleaseResult_Nil(t *testing.T) {
-	// Should not panic
-	ReleaseResult(nil)
-}
-
 func TestResult_Reset(t *testing.T) {
 	r := &Result{
 		Success:       true,
@@ -129,43 +86,4 @@ func TestResult_Reset_PreservesCapacity(t *testing.T) {
 	if len(r.DisplayData) != 1 {
 		t.Errorf("expected 1 item in DisplayData, got %d", len(r.DisplayData))
 	}
-}
-
-func TestAcquireResultSlice_Basic(t *testing.T) {
-	s := AcquireResultSlice()
-	if s == nil {
-		t.Fatal("expected non-nil slice")
-	}
-	if len(s) != 0 {
-		t.Errorf("expected empty slice, got len=%d", len(s))
-	}
-	if cap(s) < 1 {
-		t.Error("expected some capacity")
-	}
-}
-
-func TestReleaseResultSlice_Basic(t *testing.T) {
-	s := AcquireResultSlice()
-	s = append(s, &Result{Success: true})
-	s = append(s, &Result{Success: false})
-
-	ReleaseResultSlice(s)
-
-	// Should be able to acquire again
-	s2 := AcquireResultSlice()
-	if len(s2) != 0 {
-		t.Errorf("expected empty slice after release, got len=%d", len(s2))
-	}
-}
-
-func TestReleaseResultSlice_Nil(t *testing.T) {
-	// Should not panic
-	ReleaseResultSlice(nil)
-}
-
-func TestReleaseResultSlice_LargeSlice(t *testing.T) {
-	// Large slices should not be pooled
-	largeSlice := make([]*Result, 0, 2048)
-	ReleaseResultSlice(largeSlice)
-	// Should be dropped, not pooled
 }

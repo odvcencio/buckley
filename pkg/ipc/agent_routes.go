@@ -76,15 +76,6 @@ func (s *Server) resolveAgentProjectPath(raw string) (string, error) {
 	return filepath.Clean(absProject), nil
 }
 
-// resolveHeadlessAgentProfile turns an agent/subagent selector into the
-// daemon-owned prompt section used by a new headless runner. Selectors match
-// the stable catalog name, kind, filename, or path; an empty selector chooses
-// the conventional .buckley/agent.yaml when one exists.
-func (s *Server) resolveHeadlessAgentProfile(project, selector, subagent string) (string, error) {
-	profile, _, _, err := s.resolveHeadlessAgentSelection(project, selector, subagent)
-	return profile, err
-}
-
 func (s *Server) resolveHeadlessAgentSelection(project, selector, subagent string) (string, string, *headless.ToolPolicy, error) {
 	selector = strings.TrimSpace(selector)
 	subagent = strings.TrimSpace(subagent)

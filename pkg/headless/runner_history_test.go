@@ -278,7 +278,11 @@ func TestRunner_ToolOfferPolicyKeepsUnknownModelEligible(t *testing.T) {
 	}
 	runner.conv.AddUserMessage("hello")
 
-	req := runner.buildRawChatRequest("future-openai-tool-model")
+	route := model.ModelRoute{RequestedModel: "future-openai-tool-model", SelectedModel: "future-openai-tool-model"}
+	if resolved, err := mgr.ResolveModelRoute("future-openai-tool-model"); err == nil {
+		route = resolved
+	}
+	req := runner.buildRawChatRequestForRoute(route)
 	if len(req.Tools) != 1 || req.ToolChoice != "auto" {
 		t.Fatalf("unknown model request tools=%d tool_choice=%q, want one schema with auto", len(req.Tools), req.ToolChoice)
 	}

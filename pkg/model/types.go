@@ -714,8 +714,8 @@ type RequestTokenEstimate struct {
 // EstimateRequestTokens includes tool schemas and request controls, which the
 // conversation-only char/4 estimator historically missed. It walks the
 // request fields directly instead of JSON-marshaling the whole request (the
-// prior implementation, kept unexported below as
-// estimateRequestTokensByMarshal for differential testing), adding a JSON
+// prior marshal-based implementation, kept as a test helper in
+// types_field_estimate_test.go for differential testing), adding a JSON
 // envelope estimate -- key names, quotes, and an escaping approximation for
 // the characters Go's encoder treats specially -- on top of each field's raw
 // byte length so the result tracks the marshal-based byte count.
@@ -724,26 +724,6 @@ func EstimateRequestTokens(req ChatRequest) RequestTokenEstimate {
 		Messages: estimateMessagesBytes(req.Messages) / 4,
 		Tools:    estimateToolsBytes(req.Tools) / 4,
 		Fixed:    estimateFixedRequestBytes(req) / 4,
-	}
-	estimate.Total = estimate.Messages + estimate.Tools + estimate.Fixed
-	return estimate
-}
-
-// estimateRequestTokensByMarshal is the original JSON-marshal-based
-// estimator. It stays unexported and unused in production so the
-// differential test in types_field_estimate_test.go can assert the
-// field-walk estimate above tracks it within tolerance.
-func estimateRequestTokensByMarshal(req ChatRequest) RequestTokenEstimate {
-	messages, _ := json.Marshal(req.Messages)
-	tools, _ := json.Marshal(req.Tools)
-	copyReq := req
-	copyReq.Messages = nil
-	copyReq.Tools = nil
-	fixed, _ := json.Marshal(copyReq)
-	estimate := RequestTokenEstimate{
-		Messages: len(messages) / 4,
-		Tools:    len(tools) / 4,
-		Fixed:    len(fixed) / 4,
 	}
 	estimate.Total = estimate.Messages + estimate.Tools + estimate.Fixed
 	return estimate
@@ -1228,7 +1208,7 @@ func estimateReasoningConfigBytes(cfg ReasoningConfig) int {
 
 // estimateFixedRequestBytes mirrors ChatRequest's field order and omitempty
 // rules for every field except Messages and Tools, which EstimateRequestTokens
-// accounts for separately (matching estimateRequestTokensByMarshal, which
+// accounts for separately (matching the marshal-based test helper, which
 // nils those two fields before marshaling the rest). Messages has no
 // omitempty tag, so even nilled it contributes a "messages":null pair; Tools
 // has omitempty, so nilled it contributes nothing here.

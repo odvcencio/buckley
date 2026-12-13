@@ -52,11 +52,11 @@ func TestAgentCallbackErrorsDoNotExposeRawData(t *testing.T) {
 			code:    ErrCodeInternal,
 			message: "spawn_agent failed",
 			setup: func(agent *Agent) {
-				agent.SetMachineHandlers(MachineHandlers{
+				agent.machineHandlers = MachineHandlers{
 					OnSpawnAgent: func(context.Context, *SpawnAgentParams) (*SpawnAgentResult, error) {
 						return nil, errors.New("raw spawn failure " + callbackSecret)
 					},
-				})
+				}
 			},
 			params: SpawnAgentParams{SessionID: "sess-1", Task: "work"},
 		},
@@ -66,11 +66,11 @@ func TestAgentCallbackErrorsDoNotExposeRawData(t *testing.T) {
 			code:    ErrCodeInternal,
 			message: "steer_agent failed",
 			setup: func(agent *Agent) {
-				agent.SetMachineHandlers(MachineHandlers{
+				agent.machineHandlers = MachineHandlers{
 					OnSteerAgent: func(context.Context, *SteerAgentParams) error {
 						return errors.New("raw steer failure " + callbackSecret)
 					},
-				})
+				}
 			},
 			params: SteerAgentParams{SessionID: "sess-1", AgentID: "agent-1", Content: "go"},
 		},
@@ -80,11 +80,11 @@ func TestAgentCallbackErrorsDoNotExposeRawData(t *testing.T) {
 			code:    ErrCodeInternal,
 			message: "list_agents failed",
 			setup: func(agent *Agent) {
-				agent.SetMachineHandlers(MachineHandlers{
+				agent.machineHandlers = MachineHandlers{
 					OnListAgents: func(context.Context, *ListAgentsParams) (*ListAgentsResult, error) {
 						return nil, errors.New("raw list failure " + callbackSecret)
 					},
-				})
+				}
 			},
 			params: ListAgentsParams{SessionID: "sess-1"},
 		},
@@ -94,11 +94,11 @@ func TestAgentCallbackErrorsDoNotExposeRawData(t *testing.T) {
 			code:    ErrCodeInternal,
 			message: "escalate_mode failed",
 			setup: func(agent *Agent) {
-				agent.SetMachineHandlers(MachineHandlers{
+				agent.machineHandlers = MachineHandlers{
 					OnEscalateMode: func(context.Context, *EscalateModeParams) (*EscalateModeResult, error) {
 						return nil, errors.New("raw escalate failure " + callbackSecret)
 					},
-				})
+				}
 			},
 			params: EscalateModeParams{SessionID: "sess-1", AgentID: "agent-1", Modality: "rlm"},
 		},
@@ -154,11 +154,11 @@ func TestAgentPromptCancellationStillReturnsPromptResult(t *testing.T) {
 
 func TestAgentMachineSpawnSuccessUnaffected(t *testing.T) {
 	resp, raw := handleAgentRequest(t, "_machine/spawn_agent", SpawnAgentParams{SessionID: "sess-1", Task: "work"}, func(agent *Agent) {
-		agent.SetMachineHandlers(MachineHandlers{
+		agent.machineHandlers = MachineHandlers{
 			OnSpawnAgent: func(context.Context, *SpawnAgentParams) (*SpawnAgentResult, error) {
 				return &SpawnAgentResult{AgentID: "agent-1"}, nil
 			},
-		})
+		}
 	})
 	if resp.Error != nil {
 		t.Fatalf("error = %+v, raw response %s", resp.Error, raw)

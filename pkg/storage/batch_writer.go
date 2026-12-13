@@ -16,36 +16,6 @@ const (
 // BatchWriterOption configures a BatchWriter.
 type BatchWriterOption func(*BatchWriter)
 
-// WithMaxRetries sets the maximum number of consecutive flush retries before a
-// failing batch is discarded. A value of 0 disables retries; negative values
-// keep the default.
-func WithMaxRetries(retries int) BatchWriterOption {
-	return func(bw *BatchWriter) {
-		if retries >= 0 {
-			bw.maxRetries = retries
-		}
-	}
-}
-
-// WithMaxPending sets the upper bound on retained pending messages when flushes
-// fail and batches are re-queued.
-func WithMaxPending(maxPending int) BatchWriterOption {
-	return func(bw *BatchWriter) {
-		if maxPending > 0 {
-			bw.maxPending = maxPending
-		}
-	}
-}
-
-// WithErrorHandler registers a callback invoked whenever a batch flush fails.
-// dropped reports how many messages were discarded on that failure (either due
-// to retry exhaustion or pending-queue capping).
-func WithErrorHandler(fn func(err error, dropped int)) BatchWriterOption {
-	return func(bw *BatchWriter) {
-		bw.onError = fn
-	}
-}
-
 // BatchWriterStats reports durability and error metrics for a BatchWriter.
 type BatchWriterStats struct {
 	Pending         int

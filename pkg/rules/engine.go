@@ -7,7 +7,6 @@ import (
 	"sync"
 
 	"m31labs.dev/arbiter"
-	"m31labs.dev/arbiter/govern"
 	"m31labs.dev/arbiter/strategy"
 	"m31labs.dev/arbiter/vm"
 )
@@ -29,29 +28,21 @@ func compileArbiterProgram(src []byte) (*arbiter.Program, error) {
 
 // Engine loads compiled defaults and provides typed evaluation of .arb domains.
 type Engine struct {
-	compiled      map[string]*arbiter.Program
-	loader        *Loader
-	arbitraceSink ArbitraceSink
-	mu            sync.RWMutex
+	compiled map[string]*arbiter.Program
+	loader   *Loader
+	mu       sync.RWMutex
 }
 
 // Option configures engine construction.
 type Option func(*engineOpts)
 
 type engineOpts struct {
-	overrideDir   string
-	arbitraceSink ArbitraceSink
+	overrideDir string
 }
 
 // WithUserOverrides sets a directory to check for user .arb overrides.
 func WithUserOverrides(dir string) Option {
 	return func(o *engineOpts) { o.overrideDir = dir }
-}
-
-// WithArbitraceSink registers a sink to receive Arbitrace summaries whenever
-// EvalGoverned runs on the engine.
-func WithArbitraceSink(sink ArbitraceSink) Option {
-	return func(o *engineOpts) { o.arbitraceSink = sink }
 }
 
 // NewEngine loads compiled defaults and compiles changed user overrides.
@@ -91,30 +82,9 @@ func NewEngine(opts ...Option) (*Engine, error) {
 	}
 
 	return &Engine{
-		compiled:      compiled,
-		loader:        loader,
-		arbitraceSink: o.arbitraceSink,
+		compiled: compiled,
+		loader:   loader,
 	}, nil
-}
-
-// SetArbitraceSink replaces the engine's governed evaluation trace sink.
-func (e *Engine) SetArbitraceSink(sink ArbitraceSink) {
-	if e == nil {
-		return
-	}
-	e.mu.Lock()
-	e.arbitraceSink = sink
-	e.mu.Unlock()
-}
-
-func (e *Engine) getArbitraceSink() ArbitraceSink {
-	if e == nil {
-		return nil
-	}
-	e.mu.RLock()
-	sink := e.arbitraceSink
-	e.mu.RUnlock()
-	return sink
 }
 
 func (e *Engine) getProgram(domain string) (*arbiter.Program, error) {
@@ -143,25 +113,6 @@ func Eval[T any](e *Engine, domain string, facts T) ([]vm.MatchedRule, error) {
 		return nil, err
 	}
 	return matched, nil
-}
-
-// EvalGoverned evaluates rule-based domains with governance and records the
-// resulting Arbitrace summary.
-func EvalGoverned[T any](e *Engine, domain string, facts T, ctx map[string]any) ([]vm.MatchedRule, *govern.Arbitrace, error) {
-	prog, err := e.getProgram(domain)
-	if err != nil {
-		slog.Warn("arbiter governed rule evaluation failed", "domain", domain, "error", err)
-		return nil, nil, err
-	}
-	matched, trace, err := arbiter.EvalGovernedTyped(prog, facts, prog.Segments, ctx)
-	if trace != nil {
-		RecordArbitrace(domain, trace, e.getArbitraceSink())
-	}
-	if err != nil {
-		slog.Warn("arbiter governed rule evaluation failed", "domain", domain, "error", err)
-		return nil, trace, err
-	}
-	return matched, trace, nil
 }
 
 // EvalStrategy evaluates strategy-based domains with composed facts.

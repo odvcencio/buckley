@@ -184,26 +184,6 @@ func modelsDevModality(m ModelsDevModalities) string {
 	return "text"
 }
 
-func modelsDevSupportedParameters(m ModelsDevModel) []string {
-	var params []string
-	if m.ToolCall {
-		params = append(params, "tools")
-	}
-	if m.Reasoning {
-		params = append(params, "reasoning")
-	}
-	if m.Attachment {
-		params = append(params, "attachment")
-	}
-	if m.Temperature {
-		params = append(params, "temperature")
-	}
-	if m.StructuredOutput {
-		params = append(params, "structured_output")
-	}
-	return params
-}
-
 type modelsDevCapabilityUpdate struct {
 	field  string
 	add    string

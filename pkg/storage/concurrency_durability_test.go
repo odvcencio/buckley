@@ -100,13 +100,12 @@ func TestBatchWriter_RetainsAndRetriesOnTransientFailure(t *testing.T) {
 
 	var errorCallbacks atomic.Int32
 	var droppedReported atomic.Int32
-	writer := store.NewBatchWriter(2, 20*time.Millisecond,
-		WithMaxRetries(3),
-		WithErrorHandler(func(_ error, dropped int) {
-			errorCallbacks.Add(1)
-			droppedReported.Add(int32(dropped))
-		}),
-	)
+	writer := store.NewBatchWriter(2, 20*time.Millisecond)
+	writer.maxRetries = 3
+	writer.onError = func(_ error, dropped int) {
+		errorCallbacks.Add(1)
+		droppedReported.Add(int32(dropped))
+	}
 	t.Cleanup(func() { _ = writer.Close() })
 
 	var attempts atomic.Int32
@@ -179,12 +178,11 @@ func TestBatchWriter_DropsAfterMaxRetriesExhausted(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	var lastDropped atomic.Int32
-	writer := store.NewBatchWriter(10, time.Hour,
-		WithMaxRetries(2),
-		WithErrorHandler(func(_ error, dropped int) {
-			lastDropped.Store(int32(dropped))
-		}),
-	)
+	writer := store.NewBatchWriter(10, time.Hour)
+	writer.maxRetries = 2
+	writer.onError = func(_ error, dropped int) {
+		lastDropped.Store(int32(dropped))
+	}
 	t.Cleanup(func() { _ = writer.Close() })
 
 	permErr := errors.New("disk full")
@@ -235,10 +233,9 @@ func TestBatchWriter_BoundsPendingQueueOnRepeatedFailures(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
-	writer := store.NewBatchWriter(2, time.Hour,
-		WithMaxRetries(10),
-		WithMaxPending(3),
-	)
+	writer := store.NewBatchWriter(2, time.Hour)
+	writer.maxRetries = 10
+	writer.maxPending = 3
 	t.Cleanup(func() { _ = writer.Close() })
 
 	writer.saveBatch = func(_ []*Message) error {
@@ -332,7 +329,8 @@ func TestBatchWriter_TimerNotArmedDuringFlushAndPendingAutoFlushes(t *testing.T)
 }
 
 func TestBatchWriter_BackpressureDuringFlushNoLoss(t *testing.T) {
-	writer := (&Store{}).NewBatchWriter(2, time.Hour, WithMaxPending(2))
+	writer := (&Store{}).NewBatchWriter(2, time.Hour)
+	writer.maxPending = 2
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	batches := make(chan []string, 8)

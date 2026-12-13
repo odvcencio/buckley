@@ -38,18 +38,6 @@ func TestRegistry(t *testing.T) {
 	if len(all) != 1 {
 		t.Errorf("List returned %d, want 1", len(all))
 	}
-
-	// List builtins
-	builtins := r.ListBuiltin()
-	if len(builtins) != 1 {
-		t.Errorf("ListBuiltin returned %d, want 1", len(builtins))
-	}
-
-	// List plugins (should be empty)
-	plugins := r.ListPlugins()
-	if len(plugins) != 0 {
-		t.Errorf("ListPlugins returned %d, want 0", len(plugins))
-	}
 }
 
 func TestRegistryEmptyName(t *testing.T) {

@@ -29,12 +29,12 @@ func TestSwarmV3_WorkerDefaultsModelPoolDryRunAndAutoContext(t *testing.T) {
 	tool := &SubagentTool{workDir: workDir}
 
 	dryRes, err := tool.swarm(context.Background(), fake, map[string]any{
-		"dry_run":               true,
-		"max_concurrency":       12,
+		"dry_run":                true,
+		"max_concurrency":        12,
 		"max_verify_concurrency": 3,
-		"promote_by_initiative": true,
-		"auto_context":          true,
-		"model_pool":            []any{"m-fast-1", "m-fast-2"},
+		"promote_by_initiative":  true,
+		"auto_context":           true,
+		"model_pool":             []any{"m-fast-1", "m-fast-2"},
 		"worker_defaults": map[string]any{
 			"role":               "scout",
 			"max_model_requests": 8,

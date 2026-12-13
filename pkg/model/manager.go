@@ -859,10 +859,6 @@ func requestDisablesFallbacks(req ChatRequest) bool {
 	return ok && !enabled
 }
 
-func applyProviderTransforms(req ChatRequest, providerID string) ChatRequest {
-	return applyProviderTransformsWithOptions(req, providerID, providerTransformOptions{})
-}
-
 func applyProviderTransformsWithOptions(req ChatRequest, providerID string, opts providerTransformOptions) ChatRequest {
 	req = normalizeProviderChatRequestWithOptions(req, providerID, opts)
 	if providerID == "openrouter" && len(req.Transforms) == 0 {

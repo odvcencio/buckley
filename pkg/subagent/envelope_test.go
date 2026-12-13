@@ -279,11 +279,11 @@ func TestDelegationEnvelopeAttenuate_ChainedClampsToIntermediate(t *testing.T) {
 
 func TestDelegationEnvelopeAttenuate_DepthLimit(t *testing.T) {
 	cases := []struct {
-		name       string
-		depth      int
-		maxDepth   int
-		wantErr    bool
-		wantDepth  int
+		name      string
+		depth     int
+		maxDepth  int
+		wantErr   bool
+		wantDepth int
 	}{
 		{name: "at limit cannot delegate", depth: 4, maxDepth: 4, wantErr: true},
 		{name: "below limit delegates to limit", depth: 3, maxDepth: 4, wantDepth: 4},

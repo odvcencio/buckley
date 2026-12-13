@@ -379,7 +379,7 @@ func TestCodexCLIProviderReadOnlyRequestOverridesWritableConfig(t *testing.T) {
 		t.Fatal("disposable review workspace was not cleaned")
 	}
 
-	writableArgs := provider.buildExecArgs("codex/gpt-5.6-terra", "/tmp/out", "/workspace", nil, "")
+	writableArgs := provider.buildExecArgsWithPolicy("codex/gpt-5.6-terra", "/tmp/out", "/workspace", nil, "", nil)
 	if !containsSubsequence(writableArgs, []string{"--sandbox", "danger-full-access"}) {
 		t.Fatalf("ordinary non-review request lost configured write capability: %v", writableArgs)
 	}

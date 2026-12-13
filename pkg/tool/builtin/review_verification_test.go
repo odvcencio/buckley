@@ -39,7 +39,7 @@ func TestRunVerificationToolSuccessRequiresPassAndZeroExit(t *testing.T) {
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
-			tool, err := NewRunVerificationTool(t.TempDir())
+			tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -104,7 +104,7 @@ func TestRunVerificationToolSuccessRequiresPassAndZeroExit(t *testing.T) {
 }
 
 func TestRunVerificationToolNoTestFilesIsBuildOnlyPass(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestRunVerificationToolNoTestFilesIsBuildOnlyPass(t *testing.T) {
 }
 
 func TestRunVerificationToolNodeNoTestScriptIsTypedNotApplicable(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +174,7 @@ func TestRunVerificationToolNodeNoTestScriptIsTypedNotApplicable(t *testing.T) {
 }
 
 func TestRunVerificationToolClampsRequestedTimeoutToReviewPlan(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,10 +247,10 @@ func TestRunVerificationToolUsesCallerContextAndSealedRoot(t *testing.T) {
 }
 
 func TestNewRunVerificationToolRejectsInvalidSnapshot(t *testing.T) {
-	if _, err := NewRunVerificationTool(""); err == nil {
+	if _, err := NewRunVerificationToolWithSource("", ""); err == nil {
 		t.Fatal("empty snapshot root was accepted")
 	}
-	if _, err := NewRunVerificationTool(t.TempDir() + "/missing"); err == nil {
+	if _, err := NewRunVerificationToolWithSource(t.TempDir()+"/missing", ""); err == nil {
 		t.Fatal("missing snapshot root was accepted")
 	}
 }
@@ -333,7 +333,7 @@ func TestRunVerificationToolRejectsHostTestRequiredInDocker(t *testing.T) {
 `), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tool, err := NewRunVerificationTool(root)
+	tool, err := NewRunVerificationToolWithSource(root, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,7 +367,7 @@ func TestRunVerificationToolRejectsHostTestRequiredInDocker(t *testing.T) {
 }
 
 func TestRunVerificationToolAbridgedFailureKeepsOutputTails(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +406,7 @@ func TestRunVerificationToolAbridgedFailureKeepsOutputTails(t *testing.T) {
 }
 
 func TestRunVerificationToolSilentFailureIsInconclusive(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +440,7 @@ func TestRunVerificationToolSilentFailureIsInconclusive(t *testing.T) {
 // not evidence the change is broken, and must not be graded CONFIRMED_FAIL
 // -- that produced a false PASS-vs-FAIL parity mismatch downstream.
 func TestRunVerificationToolGoToolchainMismatchIsInconclusive(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,7 +471,7 @@ func TestRunVerificationToolGoToolchainMismatchIsInconclusive(t *testing.T) {
 // toolchain-mismatch carve-out swallowing genuine failures: an ordinary
 // compile error with real output must still grade CONFIRMED_FAIL.
 func TestRunVerificationToolRealBuildFailureStaysConfirmed(t *testing.T) {
-	tool, err := NewRunVerificationTool(t.TempDir())
+	tool, err := NewRunVerificationToolWithSource(t.TempDir(), "")
 	if err != nil {
 		t.Fatal(err)
 	}

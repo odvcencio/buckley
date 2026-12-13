@@ -105,57 +105,6 @@ func TestCursorPagination(t *testing.T) {
 	}
 }
 
-func TestCursorEncodeDecode(t *testing.T) {
-	original := &Cursor{
-		ID:        12345,
-		Timestamp: time.Date(2024, 1, 15, 10, 30, 0, 0, time.UTC),
-	}
-
-	encoded, err := EncodeCursor(original)
-	if err != nil {
-		t.Fatalf("encode cursor: %v", err)
-	}
-	if encoded == "" {
-		t.Fatal("expected non-empty encoded cursor")
-	}
-
-	decoded, err := DecodeCursor(encoded)
-	if err != nil {
-		t.Fatalf("decode cursor: %v", err)
-	}
-
-	if decoded.ID != original.ID {
-		t.Errorf("expected ID %d, got %d", original.ID, decoded.ID)
-	}
-	if !decoded.Timestamp.Equal(original.Timestamp) {
-		t.Errorf("expected timestamp %v, got %v", original.Timestamp, decoded.Timestamp)
-	}
-
-	// Test empty cursor
-	emptyEncoded, err := EncodeCursor(nil)
-	if err != nil {
-		t.Fatalf("encode nil cursor: %v", err)
-	}
-	if emptyEncoded != "" {
-		t.Errorf("expected empty string for nil cursor, got %q", emptyEncoded)
-	}
-
-	// Test decoding empty string
-	emptyDecoded, err := DecodeCursor("")
-	if err != nil {
-		t.Fatalf("decode empty cursor: %v", err)
-	}
-	if emptyDecoded != nil {
-		t.Errorf("expected nil for empty cursor, got %v", emptyDecoded)
-	}
-
-	// Test decoding invalid string
-	_, err = DecodeCursor("invalid-base64!!!")
-	if err == nil {
-		t.Error("expected error decoding invalid cursor")
-	}
-}
-
 func TestGetMessagesWithSessions(t *testing.T) {
 	dir := t.TempDir()
 	store, err := New(filepath.Join(dir, "test.db"))
@@ -346,58 +295,6 @@ func TestGetSessionStats(t *testing.T) {
 	}
 	if !stats.FirstMessage.Equal(baseTime) {
 		t.Errorf("expected first message at %v, got %v", baseTime, stats.FirstMessage)
-	}
-}
-
-func TestStatementCache(t *testing.T) {
-	dir := t.TempDir()
-	store, err := New(filepath.Join(dir, "test.db"))
-	if err != nil {
-		t.Fatalf("failed to init store: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = store.Close()
-	})
-
-	// Test that getStmt returns a statement
-	query := "SELECT 1"
-	stmt1, err := store.getStmt(query)
-	if err != nil {
-		t.Fatalf("get stmt first time: %v", err)
-	}
-	if stmt1 == nil {
-		t.Fatal("expected non-nil statement")
-	}
-
-	// Test that getStmt returns the same cached statement
-	stmt2, err := store.getStmt(query)
-	if err != nil {
-		t.Fatalf("get stmt second time: %v", err)
-	}
-	if stmt1 != stmt2 {
-		t.Error("expected same cached statement")
-	}
-
-	// Test clearStmtCache
-	store.clearStmtCache()
-
-	// After clearing, should get a new statement
-	stmt3, err := store.getStmt(query)
-	if err != nil {
-		t.Fatalf("get stmt after clear: %v", err)
-	}
-	if stmt3 == stmt1 {
-		t.Error("expected different statement after cache clear")
-	}
-
-	// Test with different queries
-	query2 := "SELECT 2"
-	stmt4, err := store.getStmt(query2)
-	if err != nil {
-		t.Fatalf("get stmt for different query: %v", err)
-	}
-	if stmt4 == stmt1 {
-		t.Error("expected different statements for different queries")
 	}
 }
 

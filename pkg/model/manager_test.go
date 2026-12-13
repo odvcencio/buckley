@@ -701,9 +701,9 @@ func TestRouteMetadataLookupUsesUnqualifiedSelectedModelWithoutRoutingHooks(t *t
 		Pricing:             ModelPricing{Prompt: 3, Completion: 15},
 		PricingKnown:        true,
 	}
-	selectedInfo.markSupportedParametersComplete()
+	selectedInfo.supportedParametersComplete = true
 	otherInfo := ModelInfo{ID: "other/" + modelID, ContextLength: 8_000, SupportedParameters: []string{}}
-	otherInfo.markSupportedParametersComplete()
+	otherInfo.supportedParametersComplete = true
 	selected := &stubProvider{id: "selected", catalog: ModelCatalog{Data: []ModelInfo{selectedInfo}}}
 	other := &stubProvider{id: "other", catalog: ModelCatalog{Data: []ModelInfo{otherInfo}}}
 	mgr := &Manager{

@@ -84,13 +84,6 @@ func shouldOfferToolsFromCapabilities(tools, functions CapabilityResolution) boo
 		functions.State != CapabilityNotAdvertised
 }
 
-func (m *ModelInfo) markSupportedParametersComplete() {
-	if m == nil {
-		return
-	}
-	m.supportedParametersComplete = true
-}
-
 func (m *ModelInfo) markSupportedParameterEvidence(params ...string) {
 	m.setSupportedParameterEvidence(params...)
 }

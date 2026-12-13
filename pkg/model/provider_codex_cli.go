@@ -326,10 +326,6 @@ func (p *CodexCLIProvider) ChatCompletionStream(ctx context.Context, req ChatReq
 	return chunkChan, errChan
 }
 
-func (p *CodexCLIProvider) buildExecArgs(modelID, outputPath, workDir string, reasoning *ReasoningConfig, sandboxOverride string) []string {
-	return p.buildExecArgsWithPolicy(modelID, outputPath, workDir, reasoning, sandboxOverride, nil)
-}
-
 func (p *CodexCLIProvider) buildExecArgsWithPolicy(modelID, outputPath, workDir string, reasoning *ReasoningConfig, sandboxOverride string, permissionArgs []string) []string {
 	args := []string{"exec", "--json", "--color", "never", "--ephemeral", "--output-last-message", outputPath}
 	if model := codexCLIModelArg(modelID); model != "" {

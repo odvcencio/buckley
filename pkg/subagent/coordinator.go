@@ -72,69 +72,14 @@ func WithRunLedger(ledger runledger.Store) CoordinatorOption {
 	return func(c *Coordinator) { c.ledger = ledger }
 }
 
-// WithClaimJournal overrides the claim backend. Normally NewCoordinator uses
-// the ClaimJournal implemented by a SQLite run ledger automatically.
-func WithClaimJournal(journal runledger.ClaimJournal) CoordinatorOption {
-	return func(c *Coordinator) { c.claims = journal }
-}
-
 // WithEvidence enables replayable task, mailbox, and report bodies.
 func WithEvidence(store evidence.Store) CoordinatorOption {
 	return func(c *Coordinator) { c.evidence = store }
 }
 
-// WithMailboxStore overrides the operational durable mailbox. It is useful
-// for composition tests and keeps the mailbox port independent from the
-// immutable run ledger port.
-func WithMailboxStore(store agentcoord.MailboxStore) CoordinatorOption {
-	return func(c *Coordinator) { c.mailbox = store }
-}
-
-// WithAttachmentStore overrides the durable process-attachment fence.
-func WithAttachmentStore(store agentcoord.AttachmentStore) CoordinatorOption {
-	return func(c *Coordinator) { c.attachments = store }
-}
-
-// WithAttachmentLease sets the renewable durable ownership window. The
-// coordinator canonicalizes it to the same bounds as the storage adapter.
-func WithAttachmentLease(duration time.Duration) CoordinatorOption {
-	return func(c *Coordinator) {
-		c.attachmentLease = duration
-	}
-}
-
-// WithHeartbeatInterval injects the manager renewal cadence. NewCoordinator
-// narrows unsafe values to remain below the configured attachment lease.
-func WithHeartbeatInterval(interval time.Duration) CoordinatorOption {
-	return func(c *Coordinator) {
-		if interval > 0 {
-			c.heartbeatInterval = interval
-		}
-	}
-}
-
 // WithAdmissionPolicy applies a governed admission policy to every spawn.
 func WithAdmissionPolicy(policy AdmissionPolicy) CoordinatorOption {
 	return func(c *Coordinator) { c.policy = policy }
-}
-
-// WithAdapterName changes the durable adapter identity shown in projections.
-func WithAdapterName(name string) CoordinatorOption {
-	return func(c *Coordinator) {
-		if name = strings.TrimSpace(name); name != "" {
-			c.adapter = name
-		}
-	}
-}
-
-// WithMailboxLimit bounds in-memory mailbox retention for coordinator modes
-// without a durable ledger. Durable mail remains limited by the query surface.
-func WithMailboxLimit(limit int) CoordinatorOption {
-	return func(c *Coordinator) {
-		if limit > 0 {
-			c.mailboxLimit = limit
-		}
-	}
 }
 
 // Coordinator adapts Manager's local process lifecycle to the shared domain
@@ -1741,14 +1686,6 @@ func heartbeatTimingForLease(lease, requested time.Duration) (time.Duration, tim
 	return requested, timeout, nil
 }
 
-func heartbeatIntervalForLease(lease, requested time.Duration) time.Duration {
-	interval, _, err := heartbeatTimingForLease(lease, requested)
-	if err != nil {
-		return 0
-	}
-	return interval
-}
-
 func heartbeatRenewalTimeout(lease time.Duration) time.Duration {
 	_, timeout, err := heartbeatTimingForLease(lease, 0)
 	if err != nil {
@@ -2626,28 +2563,6 @@ func (c *Coordinator) mailboxCount(runID string) int {
 	count := len(c.mailboxes[runID])
 	c.mu.RUnlock()
 	return count
-}
-
-func messageFromEvent(event runledger.Event) agentcoord.AgentMessage {
-	payload := event.Payload
-	message := agentcoord.AgentMessage{
-		ID:           mapString(payload, "message_id"),
-		RunID:        event.RunID,
-		From:         mapString(payload, "from"),
-		To:           mapString(payload, "to"),
-		Kind:         mapString(payload, "kind"),
-		Content:      mapString(payload, "content_preview"),
-		Delivery:     mapString(payload, "delivery"),
-		EvidenceRefs: append([]string(nil), event.EvidenceIDs...),
-		CreatedAt:    event.Timestamp,
-	}
-	if message.Kind == "" && event.Type == runledger.EventSubagentSteered {
-		message.Kind = "steer"
-	}
-	if message.Delivery == "" {
-		message.Delivery = "queued"
-	}
-	return message
 }
 
 func budgetFromMap(values map[string]any) agentcoord.AgentBudget {

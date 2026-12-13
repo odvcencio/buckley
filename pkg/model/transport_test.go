@@ -29,7 +29,7 @@ func TestLoggingTransport_RoundTrip(t *testing.T) {
 	defer server.Close()
 
 	// Create transport and make request
-	transport := NewLoggingTransport(nil)
+	transport := NewLoggingTransportWithEnabled(nil, true)
 	t.Cleanup(func() { _ = transport.Close() })
 
 	req, err := http.NewRequest("POST", server.URL+"/test", bytes.NewReader([]byte(`{"input": "test"}`)))

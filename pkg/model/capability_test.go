@@ -175,9 +175,9 @@ func TestManagerResolveReasoningCapabilityUnknownFutureModelStillRoutes(t *testi
 func TestManagerResolveReasoningCapabilityUsesSelectedProviderMetadataOnly(t *testing.T) {
 	const modelID = "vendor/shared"
 	selectedInfo := ModelInfo{ID: modelID, SupportedParameters: []string{"reasoning_effort"}}
-	selectedInfo.markSupportedParametersComplete()
+	selectedInfo.supportedParametersComplete = true
 	collisionInfo := ModelInfo{ID: modelID, SupportedParameters: []string{"tools"}}
-	collisionInfo.markSupportedParametersComplete()
+	collisionInfo.supportedParametersComplete = true
 	selected := &stubProvider{id: "selected", catalog: ModelCatalog{Data: []ModelInfo{selectedInfo}}}
 	other := &stubProvider{id: "other", catalog: ModelCatalog{Data: []ModelInfo{collisionInfo}}}
 	mgr := &Manager{
@@ -202,9 +202,9 @@ func TestManagerResolveReasoningCapabilityUsesSelectedProviderMetadataOnly(t *te
 func TestManagerResolveParameterCapabilityForRouteUsesSelectedProviderMetadata(t *testing.T) {
 	const modelID = "vendor/shared"
 	selectedInfo := ModelInfo{ID: modelID, SupportedParameters: []string{"tools"}}
-	selectedInfo.markSupportedParametersComplete()
+	selectedInfo.supportedParametersComplete = true
 	collisionInfo := ModelInfo{ID: modelID, SupportedParameters: []string{}}
-	collisionInfo.markSupportedParametersComplete()
+	collisionInfo.supportedParametersComplete = true
 	selected := &stubProvider{id: "selected", catalog: ModelCatalog{Data: []ModelInfo{selectedInfo}}}
 	other := &stubProvider{id: "other", catalog: ModelCatalog{Data: []ModelInfo{collisionInfo}}}
 	mgr := &Manager{
@@ -249,11 +249,11 @@ func TestResolveReasoningCapabilityRequiresBothAliasesNotAdvertised(t *testing.T
 
 func TestManagerOfferToolsOnlyFalseWhenBothToolAliasesNotAdvertised(t *testing.T) {
 	knownNoTools := ModelInfo{ID: "openai/o1-mini", SupportedParameters: []string{}}
-	knownNoTools.markSupportedParametersComplete()
+	knownNoTools.supportedParametersComplete = true
 	knownTools := ModelInfo{ID: "openai/gpt-tools", SupportedParameters: []string{"tools"}}
-	knownTools.markSupportedParametersComplete()
+	knownTools.supportedParametersComplete = true
 	legacyFunctions := ModelInfo{ID: "openai/gpt-functions", SupportedParameters: []string{"functions"}}
-	legacyFunctions.markSupportedParametersComplete()
+	legacyFunctions.supportedParametersComplete = true
 	partialNegative := ModelInfo{ID: "openai/partial-negative"}
 	partialNegative.markSupportedParameterEvidence("tools")
 	future := ModelInfo{ID: "openai/future"}

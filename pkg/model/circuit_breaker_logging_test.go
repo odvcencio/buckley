@@ -16,7 +16,7 @@ func TestCircuitBreaker_FailureLogIsRedactedAndBounded(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(original) })
 	secret := "sk-or-v1-" + strings.Repeat("a", 64)
 	cause := errors.New("upstream overloaded; " + secret + "; password=private-value " + strings.Repeat("x", 5000))
-	breaker := DefaultCircuitBreaker()
+	breaker := NewCircuitBreaker(DefaultCircuitBreakerConfig())
 	if got := breaker.Call(func() error { return cause }); got != cause {
 		t.Fatalf("error identity changed: %v", got)
 	}

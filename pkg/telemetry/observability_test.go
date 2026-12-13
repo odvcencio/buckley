@@ -1,19 +1,12 @@
 package telemetry
 
 import (
-	"context"
-	"errors"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	"go.opentelemetry.io/otel/trace"
-	"go.opentelemetry.io/otel/trace/noop"
 )
 
 func counterValue(t *testing.T, c prometheus.Metric) float64 {
@@ -213,119 +206,5 @@ func TestMetrics_AttachHubObservesRuntimeTelemetry(t *testing.T) {
 	}
 	if !foundToolLat {
 		t.Fatal("expected buckley_tool_latency_seconds to record 2 samples")
-	}
-}
-
-func TestTracing_DefaultNoopSafe(t *testing.T) {
-	restore := SetTracerProvider(nil)
-	defer restore()
-
-	ctx, turnSpan := StartTurnSpan(nil, "sess-1", "turn-1")
-	if turnSpan == nil {
-		t.Fatal("expected non-nil noop span")
-	}
-	if turnSpan.IsRecording() {
-		t.Fatal("expected default noop span not to record")
-	}
-
-	ctx, modelSpan := StartModelSpan(ctx, "openai", "gpt-5")
-	RecordModelUsage(modelSpan, 100, 50, 0.02)
-	RecordSpanError(modelSpan, errors.New("boom"))
-	modelSpan.End()
-
-	_, toolSpan := StartToolSpan(ctx, "read_file", "call-1")
-	toolSpan.End()
-	turnSpan.End()
-}
-
-type recordedSpan struct {
-	noop.Span
-	name       string
-	kind       trace.SpanKind
-	attrs      map[string]any
-	errs       []error
-	statusCode codes.Code
-	statusDesc string
-	ended      bool
-}
-
-func (s *recordedSpan) End(...trace.SpanEndOption) { s.ended = true }
-func (s *recordedSpan) IsRecording() bool          { return true }
-func (s *recordedSpan) RecordError(err error, _ ...trace.EventOption) {
-	s.errs = append(s.errs, err)
-}
-func (s *recordedSpan) SetStatus(code codes.Code, desc string) {
-	s.statusCode = code
-	s.statusDesc = desc
-}
-func (s *recordedSpan) SetAttributes(kv ...attribute.KeyValue) {
-	for _, a := range kv {
-		s.attrs[string(a.Key)] = a.Value.AsInterface()
-	}
-}
-func (s *recordedSpan) SpanContext() trace.SpanContext { return trace.SpanContext{} }
-
-type recordingTracer struct {
-	noop.Tracer
-	mu    sync.Mutex
-	spans []*recordedSpan
-}
-
-func (rt *recordingTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
-	cfg := trace.NewSpanStartConfig(opts...)
-	sp := &recordedSpan{
-		name:  name,
-		kind:  cfg.SpanKind(),
-		attrs: make(map[string]any),
-	}
-	for _, kv := range cfg.Attributes() {
-		sp.attrs[string(kv.Key)] = kv.Value.AsInterface()
-	}
-	rt.mu.Lock()
-	rt.spans = append(rt.spans, sp)
-	rt.mu.Unlock()
-	return trace.ContextWithSpan(ctx, sp), sp
-}
-
-type recordingTracerProvider struct {
-	noop.TracerProvider
-	tracer *recordingTracer
-}
-
-func (p *recordingTracerProvider) Tracer(string, ...trace.TracerOption) trace.Tracer {
-	return p.tracer
-}
-
-func TestTracing_CustomProviderCapturesSpans(t *testing.T) {
-	rt := &recordingTracer{}
-	restore := SetTracerProvider(&recordingTracerProvider{tracer: rt})
-	defer restore()
-
-	ctx, turnSpan := StartTurnSpan(context.Background(), "sess-42", "turn-7")
-	ctx, modelSpan := StartModelSpan(ctx, "anthropic", "claude-sonnet-4")
-	RecordModelUsage(modelSpan, 200, 80, 0.015)
-	modelSpan.End()
-
-	_, toolSpan := StartToolSpan(ctx, "edit_file", "call-9")
-	RecordSpanError(toolSpan, errors.New("permission denied"))
-	toolSpan.End()
-	turnSpan.End()
-
-	if len(rt.spans) != 3 {
-		t.Fatalf("recorded spans = %d, want 3", len(rt.spans))
-	}
-
-	if sp := rt.spans[0]; sp.name != "buckley.turn" || sp.attrs["buckley.session_id"] != "sess-42" || sp.attrs["buckley.turn_id"] != "turn-7" || !sp.ended {
-		t.Fatalf("unexpected turn span: %+v", sp)
-	}
-	if sp := rt.spans[1]; sp.name != "buckley.model.request" || sp.kind != trace.SpanKindClient ||
-		sp.attrs["gen_ai.system"] != "anthropic" || sp.attrs["gen_ai.request.model"] != "claude-sonnet-4" ||
-		sp.attrs["gen_ai.usage.input_tokens"] != int64(200) || sp.attrs["gen_ai.usage.output_tokens"] != int64(80) ||
-		sp.attrs["buckley.cost_usd"] != 0.015 || !sp.ended {
-		t.Fatalf("unexpected model span: %+v", sp)
-	}
-	if sp := rt.spans[2]; sp.name != "buckley.tool.execute" || sp.attrs["buckley.tool.name"] != "edit_file" ||
-		sp.attrs["buckley.tool.call_id"] != "call-9" || sp.statusCode != codes.Error || len(sp.errs) != 1 || !sp.ended {
-		t.Fatalf("unexpected tool span: %+v", sp)
 	}
 }

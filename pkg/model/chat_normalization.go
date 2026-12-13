@@ -22,10 +22,6 @@ type providerTransformOptions struct {
 	PreserveReasoningMessages bool
 }
 
-func normalizeProviderChatRequest(req ChatRequest, providerID string) ChatRequest {
-	return normalizeProviderChatRequestWithOptions(req, providerID, providerTransformOptions{})
-}
-
 func normalizeProviderChatRequestWithOptions(req ChatRequest, providerID string, opts providerTransformOptions) ChatRequest {
 	req.Messages = normalizeChatMessagesWithOptions(req.Messages, providerID, req.Model, opts)
 	req.Reasoning = NormalizeReasoningConfig(req.Reasoning)
@@ -65,10 +61,6 @@ func NormalizeReasoningConfig(reasoning *ReasoningConfig) *ReasoningConfig {
 		return nil
 	}
 	return &normalized
-}
-
-func normalizeChatMessages(messages []Message, providerID, modelID string) []Message {
-	return normalizeChatMessagesWithOptions(messages, providerID, modelID, providerTransformOptions{})
 }
 
 func normalizeChatMessagesWithOptions(messages []Message, providerID, modelID string, opts providerTransformOptions) []Message {

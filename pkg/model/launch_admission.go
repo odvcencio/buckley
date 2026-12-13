@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"regexp"
-	"strings"
 	"time"
 
 	"m31labs.dev/buckley/pkg/launchcontract"
@@ -91,34 +90,6 @@ var (
 	priceDimensionPattern = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	priceNumberPattern    = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
 )
-
-// ApplyOpenRouterFreeLaunchRequest applies the exact wire and retry contract
-// from an immutable launch profile. It is intentionally not wired into goal
-// start until durable reservations are available.
-func ApplyOpenRouterFreeLaunchRequest(req ChatRequest, contract OpenRouterFreeLaunchContract) (ChatRequest, error) {
-	if err := contract.Validate(); err != nil {
-		return req, err
-	}
-	if strings.TrimSpace(req.Model) != "" && strings.TrimSpace(req.Model) != contract.Model {
-		return req, errors.New("model: launch request model conflicts with its profile")
-	}
-	req.Model = contract.Model
-	req.Models = nil
-	req.MaxTokens = int(contract.MaxOutputPerRequest)
-	req.MaxCompletionTokens = 0
-	req.Reasoning = &ReasoningConfig{Effort: contract.ReasoningEffort}
-	req.Provider = map[string]any{
-		"allow_fallbacks":    false,
-		"require_parameters": true,
-		"data_collection":    contract.DataCollection,
-		"zdr":                false,
-		"max_price": map[string]any{
-			"prompt": 0, "completion": 0, "request": 0, "image": 0,
-		},
-	}
-	req.RetryMode = RequestRetrySingleAttempt
-	return req, nil
-}
 
 // ValidateOpenRouterFreeLaunchRequest is the final fail-closed boundary for a
 // single-attempt launch request. It is called after Manager transforms and
@@ -382,10 +353,6 @@ func rawCatalogPrice(raw json.RawMessage) (string, error) {
 
 func validCatalogPrice(value string) bool {
 	return launchcontract.ValidPriceLexeme(value)
-}
-
-func exactNumericZero(value string) bool {
-	return launchcontract.ExactNumericZero(value)
 }
 
 func canonicalEvidenceTime(value time.Time) bool {

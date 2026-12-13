@@ -187,17 +187,17 @@ func buildSwarmDryRunPreview(
 	}
 
 	return map[string]any{
-		"dry_run":               true,
-		"worker_count":          n,
-		"max_concurrency":       concurrency,
+		"dry_run":                true,
+		"worker_count":           n,
+		"max_concurrency":        concurrency,
 		"max_verify_concurrency": verifyConcurrency,
-		"overlay_enabled":       overlayEnabled,
-		"scratch_enabled":       scratchEnabled,
-		"auto_context":          autoContextDefault,
-		"promote_by_initiative": promoteByInitiative,
-		"waves":                 waves,
-		"initiatives":           sortedInitiatives,
-		"workers":               workerPreviews,
+		"overlay_enabled":        overlayEnabled,
+		"scratch_enabled":        scratchEnabled,
+		"auto_context":           autoContextDefault,
+		"promote_by_initiative":  promoteByInitiative,
+		"waves":                  waves,
+		"initiatives":            sortedInitiatives,
+		"workers":                workerPreviews,
 	}
 }
 

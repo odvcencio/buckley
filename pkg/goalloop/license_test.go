@@ -76,22 +76,6 @@ func TestInspectWorkspaceLicense_FailClosedStates(t *testing.T) {
 	}
 }
 
-func TestRecognizeLicense_ExactCatalog(t *testing.T) {
-	mit := "MIT License\n\nCopyright (c) 2026 Example\n\n" + canonicalMITBody
-	if got := recognizeLicense([]byte(mit)); got != LicenseIDMIT {
-		t.Fatalf("MIT recognition = %q", got)
-	}
-	if got := recognizeLicense([]byte(mit + "Additional restriction.\n")); got != "" {
-		t.Fatalf("modified MIT recognition = %q", got)
-	}
-	if got := recognizedExactLicenseDigest("c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"); got != LicenseIDApache20 {
-		t.Fatalf("Apache-2.0 digest recognition = %q", got)
-	}
-	if got := recognizedExactLicenseDigest(strings.Repeat("0", 64)); got != "" {
-		t.Fatalf("unknown exact digest recognition = %q", got)
-	}
-}
-
 func TestInspectWorkspaceLicense_CanonicalRootAlias(t *testing.T) {
 	root := t.TempDir()
 	writeMITLicense(t, root, "2026 Example")
@@ -109,38 +93,6 @@ func TestInspectWorkspaceLicense_CanonicalRootAlias(t *testing.T) {
 	}
 	if fromAlias != fromRoot {
 		t.Fatalf("alias inspection = %+v, root = %+v", fromAlias, fromRoot)
-	}
-}
-
-func TestInspectWorkspaceLicense_DetectsSameInodeMutationBetweenReads(t *testing.T) {
-	root := t.TempDir()
-	writeMITLicense(t, root, "2026 Example Contributors")
-	path := filepath.Join(root, "LICENSE")
-	before, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("Stat before mutation: %v", err)
-	}
-
-	mutated := false
-	inspection, err := inspectWorkspaceLicense(root, func(name string) {
-		if name != "LICENSE" || mutated {
-			return
-		}
-		mutated = true
-		writeMITLicense(t, root, "2027 Example Contributors")
-	})
-	if err != nil {
-		t.Fatalf("inspectWorkspaceLicense: %v", err)
-	}
-	after, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("Stat after mutation: %v", err)
-	}
-	if !os.SameFile(before, after) {
-		t.Fatal("fixture replaced the license inode; want same-inode truncate/write")
-	}
-	if inspection.Status != LicenseStatusChanged || !inspection.Evidence.IsZero() {
-		t.Fatalf("inspection = %+v, want changed with no evidence", inspection)
 	}
 }
 

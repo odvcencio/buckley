@@ -1,12 +1,9 @@
 package context
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"m31labs.dev/buckley/pkg/conversation"
 )
 
 // ProjectContext holds parsed AGENTS.md content
@@ -99,74 +96,4 @@ func extractValue(line, label string) string {
 		return ""
 	}
 	return strings.TrimSpace(parts[1])
-}
-
-// InjectIntoConversation adds project context to the conversation as a system message
-func (l *Loader) InjectIntoConversation(conv *conversation.Conversation, ctx *ProjectContext) {
-	if conv == nil || ctx == nil || !ctx.Loaded {
-		return
-	}
-
-	message := buildContextSystemMessage(ctx)
-	trimmedMsg := strings.TrimSpace(message)
-	if trimmedMsg == "" {
-		return
-	}
-
-	// Avoid double-injecting the same AGENTS.md content if already present in a
-	// system message (e.g. via runtime prompt instruction discovery).
-	trimmedRaw := strings.TrimSpace(ctx.RawContent)
-	for _, existing := range conv.Messages {
-		if existing.Role != "system" {
-			continue
-		}
-		existingText := strings.TrimSpace(conversation.GetContentAsString(existing.Content))
-		if existingText == "" {
-			continue
-		}
-		if existingText == trimmedMsg || strings.Contains(existingText, trimmedMsg) {
-			return
-		}
-		if trimmedRaw != "" && strings.Contains(existingText, trimmedRaw) {
-			return
-		}
-	}
-
-	// Add as system message at start of conversation
-	conv.AddSystemMessage(message)
-}
-
-// buildContextSystemMessage formats parsed AGENTS.md content into the system message injected into conversations.
-func buildContextSystemMessage(ctx *ProjectContext) string {
-	if ctx == nil || !ctx.Loaded {
-		return ""
-	}
-
-	var b strings.Builder
-	b.WriteString("# Project Context\n\n")
-
-	hasStructuredContent := ctx.Summary != "" || len(ctx.Rules) > 0 || len(ctx.Guidelines) > 0
-	if hasStructuredContent {
-		if ctx.Summary != "" {
-			b.WriteString(fmt.Sprintf("**Summary:** %s\n\n", ctx.Summary))
-		}
-		if len(ctx.Rules) > 0 {
-			b.WriteString("**Development Rules:**\n")
-			for _, rule := range ctx.Rules {
-				b.WriteString(fmt.Sprintf("- %s\n", rule))
-			}
-			b.WriteString("\n")
-		}
-		if len(ctx.Guidelines) > 0 {
-			b.WriteString("**Agent Guidelines:**\n")
-			for _, guideline := range ctx.Guidelines {
-				b.WriteString(fmt.Sprintf("- %s\n", guideline))
-			}
-		}
-	} else if strings.TrimSpace(ctx.RawContent) != "" {
-		b.WriteString("## From AGENTS.md\n\n")
-		b.WriteString(ctx.RawContent)
-	}
-
-	return b.String()
 }

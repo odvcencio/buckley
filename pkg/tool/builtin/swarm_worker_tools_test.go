@@ -28,11 +28,11 @@ func TestScratchPutQueryDirectRoundtrip(t *testing.T) {
 
 	putTool := NewScratchPutTool(dir)
 	res, err := putTool.Execute(map[string]any{
-		"text":    "quixotic zephyr needle in the scratch haystack",
-		"id":      "entry-1",
-		"kind":    "note",
-		"symbol":  "FindThing",
-		"file":    "pkg/find.go",
+		"text":     "quixotic zephyr needle in the scratch haystack",
+		"id":       "entry-1",
+		"kind":     "note",
+		"symbol":   "FindThing",
+		"file":     "pkg/find.go",
 		"metadata": map[string]any{"source": "direct-test"},
 	})
 	if err != nil {

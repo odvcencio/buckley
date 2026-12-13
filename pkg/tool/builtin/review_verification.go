@@ -25,13 +25,6 @@ type RunVerificationTool struct {
 	timeoutLimit   time.Duration
 }
 
-// NewRunVerificationTool seals the tool to one canonical immutable snapshot.
-// It is intentionally not registered as a general builtin and implements no
-// SetWorkDir method. Review registries must opt in and register it explicitly.
-func NewRunVerificationTool(snapshotRoot string, codexCommand ...string) (*RunVerificationTool, error) {
-	return newRunVerificationTool(snapshotRoot, "", codexCommand...)
-}
-
 // NewRunVerificationToolWithSource additionally seals the host-owned source
 // repository used for validated, read-only offline dependency projection. The
 // source root is never exposed in the model-controlled tool schema.

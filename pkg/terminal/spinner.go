@@ -220,20 +220,3 @@ func (s *Spinner) StopWithError(message string) {
 		fmt.Fprintf(s.out, "%s%s %s\n", s.clearLine(), mark, message)
 	}
 }
-
-// WithSpinner runs a function with a spinner active.
-// Returns the function result and stops the spinner appropriately.
-func WithSpinner[T any](message string, fn func() (T, error)) (T, error) {
-	spinner := NewSpinner(message)
-	spinner.Start()
-
-	result, err := fn()
-
-	if err != nil {
-		spinner.StopWithError(err.Error())
-	} else {
-		spinner.StopWithSuccess(message + " done")
-	}
-
-	return result, err
-}

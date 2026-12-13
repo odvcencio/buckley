@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
@@ -51,6 +52,39 @@ func openAIContinuationTestServer(t *testing.T, requests *[]map[string]any, text
 			}]
 		}`)
 	}))
+}
+
+// continuationTestRequest mirrors the live controller wiring configured in
+// newTurnControllerForCommand: buildRawChatRequestForRoute plus
+// agentloop.ProjectForContinuation gated by continuationEligible and the
+// session continuation coordinator. It lets callModel's continuation path
+// be exercised directly without driving a full turn.
+func continuationTestRequest(t *testing.T, runner *Runner) (model.ChatRequest, bool) {
+	t.Helper()
+	modelID := strings.TrimSpace(model.ResolvePhaseModel(runner.config, runner.modelManager, runner.rulesEngine, "execution", runner.modelOverride))
+	route := model.ModelRoute{RequestedModel: modelID, SelectedModel: modelID}
+	if runner.modelManager != nil {
+		if resolved, err := runner.modelManager.ResolveModelRoute(modelID); err == nil {
+			route = resolved
+		}
+	}
+	useContinuation := runner.continuationEligible(modelID)
+	var coordinator *model.ContinuationCoordinator
+	if useContinuation {
+		coordinator = runner.continuationCoordinator()
+		useContinuation = coordinator != nil
+	}
+	req := runner.buildRawChatRequestForRoute(route)
+	contextWindow := 0
+	if runner.modelManager != nil {
+		contextWindow, _ = runner.modelManager.GetContextLengthForRoute(route)
+	}
+	providerID := ""
+	if useContinuation {
+		providerID = route.ProviderID
+	}
+	req = agentloop.ProjectForContinuation(req, contextWindow, coordinator, providerID, useContinuation)
+	return req, useContinuation
 }
 
 func TestRunner_ContinuationEligibleRequiresFlagAndProviderSupport(t *testing.T) {
@@ -108,7 +142,7 @@ func TestRunner_ContinuationHitsOnSecondTurnAndPersists(t *testing.T) {
 		modelOverride: "gpt-6.2-sol",
 	}
 
-	req, useContinuation := runner.buildChatRequest()
+	req, useContinuation := continuationTestRequest(t, runner)
 	if !useContinuation {
 		t.Fatal("expected continuation to be used for a reasoning-capable model")
 	}
@@ -131,7 +165,7 @@ func TestRunner_ContinuationHitsOnSecondTurnAndPersists(t *testing.T) {
 	conv.AddAssistantMessageWithReasoningDetails(text, resp.Choices[0].Message.Reasoning, resp.Choices[0].Message.ReasoningDetails)
 	conv.AddUserMessage("continue")
 
-	req2, useContinuation2 := runner.buildChatRequest()
+	req2, useContinuation2 := continuationTestRequest(t, runner)
 	if !useContinuation2 {
 		t.Fatal("expected continuation to still be used on the second turn")
 	}
@@ -184,7 +218,7 @@ func TestRunner_WorkingSetEvictionStartsNewContinuationEpoch(t *testing.T) {
 			conv.AddUserMessage("original task")
 			runner := &Runner{sessionID: "session-1", config: cfg, modelManager: mgr,
 				conv: conv, store: store, modelOverride: "gpt-6.2-sol"}
-			req, useContinuation := runner.buildChatRequest()
+			req, useContinuation := continuationTestRequest(t, runner)
 			if _, err := runner.callModel(context.Background(), req, useContinuation); err != nil {
 				t.Fatal(err)
 			}
@@ -206,7 +240,7 @@ func TestRunner_WorkingSetEvictionStartsNewContinuationEpoch(t *testing.T) {
 			if !runner.conv.HasPartialHistory() {
 				t.Fatal("history did not exceed the working budget")
 			}
-			req, useContinuation = runner.buildChatRequest()
+			req, useContinuation = continuationTestRequest(t, runner)
 			if _, err := runner.callModel(context.Background(), req, useContinuation); err != nil {
 				t.Fatal(err)
 			}
@@ -221,12 +255,12 @@ func TestRunner_WorkingSetEvictionStartsNewContinuationEpoch(t *testing.T) {
 	}
 }
 
-// TestRunner_BuildChatRequestProjectionAloneBoundsLargeTranscript proves the
-// non-continuation path in buildChatRequest, now that it starts from the
+// TestRunner_ProjectionAloneBoundsLargeTranscript proves the
+// non-continuation path, now that it starts from the
 // full transcript (conv.ToModelMessages) instead of running an independent
 // ToEfficientModelMessages compaction pass first, still ends up bounded: the
 // single ProjectModelMessagesForRequestPinned pass is enough on its own.
-func TestRunner_BuildChatRequestProjectionAloneBoundsLargeTranscript(t *testing.T) {
+func TestRunner_ProjectionAloneBoundsLargeTranscript(t *testing.T) {
 	t.Parallel()
 	cfg := newContinuationTestConfig("")
 	cfg.Models.ProviderContinuation = false
@@ -249,7 +283,7 @@ func TestRunner_BuildChatRequestProjectionAloneBoundsLargeTranscript(t *testing.
 		modelOverride: "gpt-4o",
 	}
 
-	req, useContinuation := runner.buildChatRequest()
+	req, useContinuation := continuationTestRequest(t, runner)
 	if useContinuation {
 		t.Fatal("expected the non-continuation path for this test")
 	}
@@ -306,7 +340,7 @@ func TestRunner_ContinuationErrorFallsBackToNormalChatCompletion(t *testing.T) {
 		modelOverride: "gpt-6.2-sol",
 	}
 
-	req, useContinuation := runner.buildChatRequest()
+	req, useContinuation := continuationTestRequest(t, runner)
 	if !useContinuation {
 		t.Fatal("expected continuation to be attempted")
 	}

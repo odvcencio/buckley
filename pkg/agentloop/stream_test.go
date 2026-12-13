@@ -2,85 +2,81 @@ package agentloop
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"testing"
-	"time"
 
 	"m31labs.dev/buckley/pkg/model"
 )
 
-func TestController_StreamSinkReceivesDeltasAcrossToolLoop(t *testing.T) {
-	stopReason := "stop"
-	toolReason := "tool_calls"
+type streamSinkFunc func(delta StreamDelta)
 
-	roundIdx := 0
-	caller := NewStreamingModelCaller(func(ctx context.Context, req model.ChatRequest) (<-chan model.StreamChunk, <-chan error) {
-		roundIdx++
-		chunks := make(chan model.StreamChunk, 8)
-		errs := make(chan error, 1)
-		switch roundIdx {
-		case 1:
-			chunks <- model.StreamChunk{
-				ID:    "resp-1",
-				Model: "test-model",
-				Choices: []model.StreamChoice{{
+func (f streamSinkFunc) OnDelta(delta StreamDelta) { f(delta) }
+
+// fakeStreamingCaller emits scripted deltas directly to the sink, so
+// TestController_StreamSinkReceivesDeltasAcrossToolLoop continues to cover
+// Controller's live StreamingModelCaller dispatch without the removed
+// production streaming helpers.
+type fakeStreamingCaller struct {
+	rounds int
+}
+
+func (f *fakeStreamingCaller) Call(ctx context.Context, req model.ChatRequest, useContinuation bool) (*model.ChatResponse, error) {
+	return f.CallStream(ctx, ModelDispatchCall{Request: req, UseContinuation: useContinuation}, nil)
+}
+
+func (f *fakeStreamingCaller) CallStream(ctx context.Context, call ModelDispatchCall, sink StreamSink) (*model.ChatResponse, error) {
+	f.rounds++
+	switch f.rounds {
+	case 1:
+		if sink != nil {
+			sink.OnDelta(StreamDelta{
+				Round:     call.Round,
+				StepKind:  call.Kind,
+				Reasoning: "checking file",
+			})
+			sink.OnDelta(StreamDelta{
+				Round:    call.Round,
+				StepKind: call.Kind,
+				ToolCalls: []model.ToolCallDelta{{
 					Index: 0,
-					Delta: model.MessageDelta{
-						Role:      "assistant",
-						Reasoning: "checking file",
+					ID:    "call-1",
+					Type:  "function",
+					Function: &model.FunctionCallDelta{
+						Name:      "read_file",
+						Arguments: `{"path":"a.go"}`,
 					},
 				}},
-			}
-			chunks <- model.StreamChunk{
-				ID:    "resp-1",
-				Model: "test-model",
-				Choices: []model.StreamChoice{{
-					Index: 0,
-					Delta: model.MessageDelta{
-						ToolCalls: []model.ToolCallDelta{{
-							Index: 0,
-							ID:    "call-1",
-							Type:  "function",
-							Function: &model.FunctionCallDelta{
-								Name:      "read_file",
-								Arguments: `{"path":"a.go"}`,
-							},
-						}},
-					},
-					FinishReason: &toolReason,
-				}},
-				Usage: &model.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15},
-			}
-		default:
-			chunks <- model.StreamChunk{
-				ID:    "resp-2",
-				Model: "test-model",
-				Choices: []model.StreamChoice{{
-					Index: 0,
-					Delta: model.MessageDelta{
-						Role:    "assistant",
-						Content: "Hello, ",
-					},
-				}},
-			}
-			chunks <- model.StreamChunk{
-				ID:    "resp-2",
-				Model: "test-model",
-				Choices: []model.StreamChoice{{
-					Index: 0,
-					Delta: model.MessageDelta{
-						Content: "world!",
-					},
-					FinishReason: &stopReason,
-				}},
-				Usage: &model.Usage{PromptTokens: 20, CompletionTokens: 6, TotalTokens: 26},
-			}
+			})
 		}
-		close(chunks)
-		close(errs)
-		return chunks, errs
-	})
+		resp := toolCallResponse("call-1", "read_file", `{"path":"a.go"}`, model.Usage{PromptTokens: 10, CompletionTokens: 5, TotalTokens: 15})
+		resp.ID = "resp-1"
+		resp.Model = "test-model"
+		resp.UsagePresent = true
+		resp.Choices[0].FinishReason = "tool_calls"
+		return resp, nil
+	default:
+		if sink != nil {
+			sink.OnDelta(StreamDelta{
+				Round:    call.Round,
+				StepKind: call.Kind,
+				Content:  "Hello, ",
+			})
+			sink.OnDelta(StreamDelta{
+				Round:    call.Round,
+				StepKind: call.Kind,
+				Content:  "world!",
+			})
+		}
+		resp := textResponse("Hello, world!", model.Usage{PromptTokens: 20, CompletionTokens: 6, TotalTokens: 26})
+		resp.ID = "resp-2"
+		resp.Model = "test-model"
+		resp.UsagePresent = true
+		resp.Choices[0].FinishReason = "stop"
+		return resp, nil
+	}
+}
+
+func TestController_StreamSinkReceivesDeltasAcrossToolLoop(t *testing.T) {
+	caller := &fakeStreamingCaller{}
 
 	messages := []model.Message{{Role: "user", Content: "greet"}}
 	var deltas []StreamDelta
@@ -103,7 +99,7 @@ func TestController_StreamSinkReceivesDeltasAcrossToolLoop(t *testing.T) {
 		History: HistorySinkFunc(func(msg model.Message) {
 			messages = append(messages, msg)
 		}),
-		StreamSink: StreamSinkFunc(func(delta StreamDelta) {
+		StreamSink: streamSinkFunc(func(delta StreamDelta) {
 			deltas = append(deltas, delta)
 		}),
 	})
@@ -135,113 +131,6 @@ func TestController_StreamSinkReceivesDeltasAcrossToolLoop(t *testing.T) {
 	}
 }
 
-func TestConsumeModelStream_PreservesPartialResponseOnMidStreamError(t *testing.T) {
-	chunks := make(chan model.StreamChunk, 2)
-	errs := make(chan error, 1)
-	chunks <- model.StreamChunk{
-		ID:    "resp-partial",
-		Model: "test-model",
-		Choices: []model.StreamChoice{{
-			Index: 0,
-			Delta: model.MessageDelta{Role: "assistant", Content: "partial output"},
-		}},
-	}
-	close(chunks)
-	errs <- errors.New("connection reset")
-	close(errs)
-
-	var seen strings.Builder
-	resp, err := ConsumeModelStream(context.Background(), ModelDispatchCall{Round: 1, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) {
-		seen.WriteString(d.Content)
-	}))
-	if err == nil || !strings.Contains(err.Error(), "connection reset") {
-		t.Fatalf("err = %v, want connection reset", err)
-	}
-	if resp == nil || len(resp.Choices) != 1 || resp.Choices[0].Message.Content != "partial output" {
-		t.Fatalf("partial response not preserved: %+v", resp)
-	}
-	if seen.String() != "partial output" {
-		t.Fatalf("streamed text = %q, want partial output", seen.String())
-	}
-}
-
-func TestConsumeModelStream_ErrorBeforeQueuedFramesDrainsBuffered(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	chunks := make(chan model.StreamChunk, 4)
-	errs := make(chan error, 1)
-	finish := "stop"
-	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Role: "assistant", Content: "he"}}}}
-	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Reasoning: "think-", ToolCalls: []model.ToolCallDelta{{Index: 0, ID: "c1", Type: "function", Function: &model.FunctionCallDelta{Name: "fn", Arguments: "{}"}}}}}}}
-	chunks <- model.StreamChunk{ID: "r1", Model: "m", Choices: []model.StreamChoice{{Index: 0, Delta: model.MessageDelta{Content: "llo"}, FinishReason: &finish}}, Usage: &model.Usage{PromptTokens: 3, CompletionTokens: 4, TotalTokens: 7}}
-	sentinel := errors.New("boom")
-	errs <- sentinel
-	var deltas []StreamDelta
-	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 2, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { deltas = append(deltas, d) }))
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("err=%v want sentinel", err)
-	}
-	if resp == nil || len(resp.Choices) != 1 {
-		t.Fatalf("resp=%+v", resp)
-	}
-	msg := resp.Choices[0].Message
-	text, _ := model.ExtractTextContent(msg.Content)
-	if text != "hello" || msg.Reasoning != "think-" || len(msg.ToolCalls) != 1 || msg.ToolCalls[0].Function.Name != "fn" {
-		t.Fatalf("msg=%+v text=%q", msg, text)
-	}
-	if !resp.UsagePresent || resp.Usage.TotalTokens != 7 || resp.Choices[0].FinishReason != "stop" {
-		t.Fatalf("usage/finish resp=%+v", resp)
-	}
-	if len(deltas) != 3 || deltas[0].Content != "he" || deltas[1].Reasoning != "think-" || len(deltas[1].ToolCalls) != 1 || deltas[2].Content != "llo" {
-		t.Fatalf("deltas=%+v", deltas)
-	}
-}
-
-func TestConsumeModelStream_CancellationDrainsBuffered(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	chunks := make(chan model.StreamChunk, 3)
-	errs := make(chan error)
-	chunks <- model.StreamChunk{ID: "r2", Model: "m", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Role: "assistant", Content: "a"}}}}
-	chunks <- model.StreamChunk{Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: "b"}}}}
-	chunks <- model.StreamChunk{Usage: &model.Usage{PromptTokens: 1, CompletionTokens: 2, TotalTokens: 3}}
-	cancel()
-	var seen strings.Builder
-	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 1, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { seen.WriteString(d.Content) }))
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("err=%v want canceled", err)
-	}
-	if resp == nil || len(resp.Choices) != 1 {
-		t.Fatalf("resp=%+v", resp)
-	}
-	text, _ := model.ExtractTextContent(resp.Choices[0].Message.Content)
-	if text != "ab" || seen.String() != "ab" || !resp.UsagePresent || resp.Usage.TotalTokens != 3 {
-		t.Fatalf("text=%q seen=%q resp=%+v", text, seen.String(), resp)
-	}
-}
-
-func TestConsumeModelStream_EmbeddedErrorWithTerminalUsage(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	chunks := make(chan model.StreamChunk, 3)
-	errs := make(chan error)
-	chunks <- model.StreamChunk{ID: "r3", Model: "m", Choices: []model.StreamChoice{{Delta: model.MessageDelta{Role: "assistant", Content: "x"}}}}
-	chunks <- model.StreamChunk{Error: &model.ErrorDetail{Message: "embedded fail"}, Choices: []model.StreamChoice{{Delta: model.MessageDelta{Content: "y"}}}}
-	chunks <- model.StreamChunk{Usage: &model.Usage{PromptTokens: 5, CompletionTokens: 6, TotalTokens: 11}}
-	var seen strings.Builder
-	resp, err := ConsumeModelStream(ctx, ModelDispatchCall{Round: 1, Kind: "model"}, chunks, errs, StreamSinkFunc(func(d StreamDelta) { seen.WriteString(d.Content) }))
-	if err == nil || !strings.Contains(err.Error(), "embedded fail") {
-		t.Fatalf("err=%v", err)
-	}
-	if resp == nil || len(resp.Choices) != 1 {
-		t.Fatalf("resp=%+v", resp)
-	}
-	text, _ := model.ExtractTextContent(resp.Choices[0].Message.Content)
-	if text != "xy" || seen.String() != "xy" || !resp.UsagePresent || resp.Usage.TotalTokens != 11 {
-		t.Fatalf("text=%q seen=%q resp=%+v", text, seen.String(), resp)
-	}
-}
-
 func TestController_StreamSinkNonStreamingFallback(t *testing.T) {
 	var deltas []StreamDelta
 	ctrl, err := NewController(ControllerConfig{
@@ -261,7 +150,7 @@ func TestController_StreamSinkNonStreamingFallback(t *testing.T) {
 				}},
 			}, nil
 		}),
-		StreamSink: StreamSinkFunc(func(d StreamDelta) {
+		StreamSink: streamSinkFunc(func(d StreamDelta) {
 			deltas = append(deltas, d)
 		}),
 	})

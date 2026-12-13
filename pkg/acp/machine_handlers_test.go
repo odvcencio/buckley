@@ -18,11 +18,11 @@ func TestMachineMethods_AreUnderscorePrefixed(t *testing.T) {
 	var out bytes.Buffer
 	agent := NewAgent("test", "0.1", AgentHandlers{})
 	agent.transport = NewTransport(strings.NewReader(""), &out)
-	agent.SetMachineHandlers(MachineHandlers{
+	agent.machineHandlers = MachineHandlers{
 		OnSpawnAgent: func(ctx context.Context, params *SpawnAgentParams) (*SpawnAgentResult, error) {
 			return &SpawnAgentResult{AgentID: "agent-1"}, nil
 		},
-	})
+	}
 
 	req := &Request{
 		JSONRPC: "2.0",

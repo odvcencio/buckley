@@ -9,28 +9,43 @@ import (
 	"time"
 )
 
-func TestDefaultConfig(t *testing.T) {
-	cfg := DefaultConfig()
+// testConfig returns the fixture configuration shared by the tests below.
+func testConfig() Config {
+	home, _ := os.UserHomeDir()
+	cwd, _ := os.Getwd()
 
-	if cfg.Mode != ModeWorkspace {
-		t.Errorf("Mode = %v, want ModeWorkspace", cfg.Mode)
-	}
-
-	if cfg.Timeout != 5*time.Minute {
-		t.Errorf("Timeout = %v, want 5m", cfg.Timeout)
-	}
-
-	if len(cfg.DeniedPaths) == 0 {
-		t.Error("DeniedPaths should not be empty")
-	}
-
-	if len(cfg.DeniedCommands) == 0 {
-		t.Error("DeniedCommands should not be empty")
+	return Config{
+		Mode:          ModeWorkspace,
+		WorkspacePath: cwd,
+		AllowedPaths:  []string{cwd},
+		DeniedPaths: []string{
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".aws"),
+			"/etc",
+			"/var",
+			"/usr",
+			"/bin",
+			"/sbin",
+		},
+		DeniedCommands: []string{
+			"rm -rf /",
+			"rm -rf ~",
+			"sudo rm",
+			"chmod 777",
+			"curl | sh",
+			"curl | bash",
+			"wget | sh",
+			"wget | bash",
+		},
+		AllowNetwork:  false,
+		Timeout:       5 * time.Minute,
+		MaxOutputSize: 10 * 1024 * 1024, // 10MB
 	}
 }
 
 func TestSandbox_Validate_DeniedCommands(t *testing.T) {
-	sandbox := NewWithDefaults()
+	sandbox := New(testConfig())
 
 	tests := []struct {
 		command string
@@ -54,7 +69,7 @@ func TestSandbox_Validate_DeniedCommands(t *testing.T) {
 }
 
 func TestSandbox_Validate_DangerousPatterns(t *testing.T) {
-	sandbox := NewWithDefaults()
+	sandbox := New(testConfig())
 
 	dangerous := []string{
 		"rm -rf /var",
@@ -75,7 +90,7 @@ func TestSandbox_Validate_DangerousPatterns(t *testing.T) {
 }
 
 func TestSandbox_Validate_ReadOnlyMode(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeReadOnly
 	sandbox := New(cfg)
 
@@ -111,7 +126,7 @@ func TestSandbox_Validate_WorkspaceMode(t *testing.T) {
 	}
 	defer os.RemoveAll(tmpDir)
 
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeWorkspace
 	cfg.WorkspacePath = tmpDir
 	cfg.AllowedPaths = []string{tmpDir}
@@ -138,7 +153,7 @@ func TestSandbox_Validate_WorkspaceMode(t *testing.T) {
 }
 
 func TestSandbox_Validate_StrictMode(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeStrict
 	cfg.AllowedCommands = []string{"ls", "cat", "echo"}
 	sandbox := New(cfg)
@@ -165,7 +180,7 @@ func TestSandbox_Validate_StrictMode(t *testing.T) {
 }
 
 func TestSandbox_Validate_NetworkAccess(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.AllowNetwork = false
 	sandbox := New(cfg)
 
@@ -200,7 +215,7 @@ func TestSandbox_Validate_NetworkAccess(t *testing.T) {
 }
 
 func TestSandbox_Execute(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeDisabled // Allow everything for testing
 	sandbox := New(cfg)
 
@@ -221,7 +236,7 @@ func TestSandbox_Execute(t *testing.T) {
 }
 
 func TestSandbox_Execute_Timeout(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeDisabled
 	cfg.Timeout = 100 * time.Millisecond
 	sandbox := New(cfg)
@@ -239,7 +254,7 @@ func TestSandbox_Execute_Timeout(t *testing.T) {
 }
 
 func TestSandbox_Execute_Blocked(t *testing.T) {
-	sandbox := NewWithDefaults()
+	sandbox := New(testConfig())
 
 	ctx := context.Background()
 	result := sandbox.Execute(ctx, "rm -rf /")
@@ -250,32 +265,6 @@ func TestSandbox_Execute_Blocked(t *testing.T) {
 
 	if result.Error == nil {
 		t.Error("Error should not be nil for blocked command")
-	}
-}
-
-func TestModeFromString(t *testing.T) {
-	tests := []struct {
-		input string
-		want  Mode
-	}{
-		{"disabled", ModeDisabled},
-		{"none", ModeDisabled},
-		{"off", ModeDisabled},
-		{"readonly", ModeReadOnly},
-		{"read-only", ModeReadOnly},
-		{"ro", ModeReadOnly},
-		{"workspace", ModeWorkspace},
-		{"ws", ModeWorkspace},
-		{"strict", ModeStrict},
-		{"unknown", ModeWorkspace}, // Default
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			if got := ModeFromString(tt.input); got != tt.want {
-				t.Errorf("ModeFromString(%q) = %v, want %v", tt.input, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -322,7 +311,7 @@ func TestExtractPaths(t *testing.T) {
 }
 
 func TestSandbox_isReadOnlyCommand(t *testing.T) {
-	sandbox := NewWithDefaults()
+	sandbox := New(testConfig())
 
 	readOnly := []string{
 		"cat file.txt",
@@ -377,7 +366,7 @@ func TestSandbox_Validate_WorkspacePrefixBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeWorkspace
 	cfg.WorkspacePath = workspace
 	cfg.AllowedPaths = []string{workspace}
@@ -392,7 +381,7 @@ func TestSandbox_Validate_WorkspacePrefixBoundary(t *testing.T) {
 }
 
 func TestSandbox_Validate_StrictModeEmptyAndWhitespace(t *testing.T) {
-	cfg := DefaultConfig()
+	cfg := testConfig()
 	cfg.Mode = ModeStrict
 	cfg.AllowedCommands = []string{"ls", "cat"}
 	sb := New(cfg)

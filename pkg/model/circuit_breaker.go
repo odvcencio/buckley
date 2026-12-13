@@ -101,11 +101,6 @@ func NewCircuitBreaker(config CircuitBreakerConfig) *CircuitBreaker {
 	}
 }
 
-// DefaultCircuitBreaker creates a circuit breaker with default settings
-func DefaultCircuitBreaker() *CircuitBreaker {
-	return NewCircuitBreaker(DefaultCircuitBreakerConfig())
-}
-
 // State returns the current state of the circuit breaker
 func (cb *CircuitBreaker) State() string {
 	cb.mu.RLock()

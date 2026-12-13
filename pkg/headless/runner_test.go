@@ -2,10 +2,14 @@ package headless
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/ipc/command"
 	"m31labs.dev/buckley/pkg/model"
@@ -73,7 +77,7 @@ func TestRunnerStateTransitions(t *testing.T) {
 			name: "resume from paused transitions to idle",
 			action: func(r *Runner) error {
 				_ = r.pause()
-				return r.resume()
+				return r.resumeForCommand("")
 			},
 			expected: StateIdle,
 		},
@@ -554,7 +558,7 @@ func TestUpdateApprovalStatusPersistsDecisionReason(t *testing.T) {
 	}
 }
 
-func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
+func TestDispatchToolCallsLogsAuditDecisionMetadata(t *testing.T) {
 	t.Parallel()
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
@@ -596,18 +600,17 @@ func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runner.handleToolCalls(context.Background(), model.Message{
-			ToolCalls: []model.ToolCall{
-				{
-					ID:   "tc1",
-					Type: "function",
-					Function: model.FunctionCall{
-						Name:      "write_file",
-						Arguments: "{}",
-					},
+		_, err := runner.dispatchToolCalls(context.Background(), []model.ToolCall{
+			{
+				ID:   "tc1",
+				Type: "function",
+				Function: model.FunctionCall{
+					Name:      "write_file",
+					Arguments: "{}",
 				},
 			},
 		})
+		errCh <- err
 	}()
 
 	approval, err := store.GetPendingApproval("tc1")
@@ -630,10 +633,10 @@ func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
 	select {
 	case err := <-errCh:
 		if err != nil {
-			t.Fatalf("handleToolCalls: %v", err)
+			t.Fatalf("dispatchToolCalls: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("handleToolCalls timed out")
+		t.Fatalf("dispatchToolCalls timed out")
 	}
 
 	entries, err := store.GetAuditLog("s1", 10)
@@ -655,8 +658,39 @@ func TestHandleToolCallsLogsAuditDecisionMetadata(t *testing.T) {
 	}
 }
 
-func TestHandleToolCallsPersistsModelVisibleToolTurns(t *testing.T) {
+func TestRunner_ToolTurnsPersistModelVisibleToolTurns(t *testing.T) {
 	t.Parallel()
+	var bodies []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, string(body))
+		w.Header().Set("Content-Type", "application/json")
+		if len(bodies) == 1 {
+			_, _ = io.WriteString(w, `{
+				"id":"chatcmpl-1","model":"gpt-4o",
+				"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"tc1","type":"function","function":{"name":"echo_tool","arguments":"{\"text\":\"hello from tool\"}"}}]},"finish_reason":"tool_calls"}],
+				"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+			}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{
+			"id":"chatcmpl-2","model":"gpt-4o",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+		}`)
+	}))
+	defer server.Close()
+
+	cfg := config.DefaultConfig()
+	cfg.Providers.OpenAI.Enabled = true
+	cfg.Providers.OpenAI.APIKey = "test-key"
+	cfg.Providers.OpenAI.BaseURL = server.URL
+	cfg.Models.DefaultProvider = "openai"
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
 	store, err := storage.New(t.TempDir() + "/buckley.db")
 	if err != nil {
 		t.Fatalf("storage.New: %v", err)
@@ -676,51 +710,44 @@ func TestHandleToolCallsPersistsModelVisibleToolTurns(t *testing.T) {
 	registry := tool.NewEmptyRegistry()
 	registry.Register(fakeEchoTool{})
 	runner := &Runner{
-		sessionID: "s1",
-		session:   &storage.Session{ID: "s1"},
-		conv:      conversation.New("s1"),
-		store:     store,
-		tools:     registry,
+		sessionID:     "s1",
+		session:       &storage.Session{ID: "s1"},
+		conv:          conversation.New("s1"),
+		store:         store,
+		config:        cfg,
+		modelManager:  mgr,
+		tools:         registry,
+		modelOverride: "gpt-4o",
+		approvalChan:  make(chan ApprovalResponse, 1),
 	}
 
-	msg := model.Message{
-		Reasoning: "Need to call echo_tool so the next turn sees the result.",
-		ToolCalls: []model.ToolCall{{
-			ID:   "tc1",
-			Type: "function",
-			Function: model.FunctionCall{
-				Name:      "echo_tool",
-				Arguments: `{"text":"hello from tool"}`,
-			},
-		}},
-	}
-	if err := runner.handleToolCalls(context.Background(), msg); err != nil {
-		t.Fatalf("handleToolCalls: %v", err)
+	if err := runner.processUserInput("please echo hello from tool"); err != nil {
+		t.Fatalf("processUserInput: %v", err)
 	}
 
 	loaded := conversation.New("s1")
 	if err := loaded.LoadFromStorage(store); err != nil {
 		t.Fatalf("LoadFromStorage: %v", err)
 	}
-	if len(loaded.Messages) != 2 {
-		t.Fatalf("expected assistant tool call and tool response, got %d messages: %+v", len(loaded.Messages), loaded.Messages)
+	if len(loaded.Messages) != 4 {
+		t.Fatalf("expected user, assistant tool call, tool response and final assistant, got %d messages: %+v", len(loaded.Messages), loaded.Messages)
 	}
-	if loaded.Messages[0].Role != "assistant" || len(loaded.Messages[0].ToolCalls) != 1 {
-		t.Fatalf("expected persisted assistant tool-call message, got %+v", loaded.Messages[0])
+	if loaded.Messages[1].Role != "assistant" || len(loaded.Messages[1].ToolCalls) != 1 {
+		t.Fatalf("expected persisted assistant tool-call message, got %+v", loaded.Messages[1])
 	}
-	if loaded.Messages[1].Role != "tool" || loaded.Messages[1].ToolCallID != "tc1" || loaded.Messages[1].Name != "echo_tool" {
-		t.Fatalf("expected persisted tool response metadata, got %+v", loaded.Messages[1])
+	if loaded.Messages[2].Role != "tool" || loaded.Messages[2].ToolCallID != "tc1" || loaded.Messages[2].Name != "echo_tool" {
+		t.Fatalf("expected persisted tool response metadata, got %+v", loaded.Messages[2])
 	}
 
 	modelMsgs := loaded.ToModelMessages()
-	if len(modelMsgs) != 2 {
-		t.Fatalf("expected 2 model messages, got %d", len(modelMsgs))
+	if len(modelMsgs) != 4 {
+		t.Fatalf("expected 4 model messages, got %d", len(modelMsgs))
 	}
-	if len(modelMsgs[0].ToolCalls) != 1 || modelMsgs[0].ToolCalls[0].ID != "tc1" {
-		t.Fatalf("assistant tool call missing after reload: %+v", modelMsgs[0])
+	if len(modelMsgs[1].ToolCalls) != 1 || modelMsgs[1].ToolCalls[0].ID != "tc1" {
+		t.Fatalf("assistant tool call missing after reload: %+v", modelMsgs[1])
 	}
-	if modelMsgs[1].ToolCallID != "tc1" || modelMsgs[1].Name != "echo_tool" {
-		t.Fatalf("tool response missing correlation metadata after reload: %+v", modelMsgs[1])
+	if modelMsgs[2].ToolCallID != "tc1" || modelMsgs[2].Name != "echo_tool" {
+		t.Fatalf("tool response missing correlation metadata after reload: %+v", modelMsgs[2])
 	}
 }
 

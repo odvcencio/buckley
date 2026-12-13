@@ -20,6 +20,22 @@ import (
 	"m31labs.dev/buckley/pkg/runledger"
 )
 
+func withTestAttachmentStore(store agentcoord.AttachmentStore) CoordinatorOption {
+	return func(c *Coordinator) { c.attachments = store }
+}
+
+func withTestAttachmentLease(duration time.Duration) CoordinatorOption {
+	return func(c *Coordinator) { c.attachmentLease = duration }
+}
+
+func withTestHeartbeatInterval(interval time.Duration) CoordinatorOption {
+	return func(c *Coordinator) {
+		if interval > 0 {
+			c.heartbeatInterval = interval
+		}
+	}
+}
+
 type flakyAppendLedger struct {
 	*runledger.SQLiteStore
 	failType string
@@ -660,7 +676,7 @@ func TestCoordinator_DurableSteerRetryUsesReplacementAttachmentFence(t *testing.
 	spec := agentcoord.TaskSpec{
 		RunID: "run-durable-steer-replacement", ParentSessionID: "session-durable-steer-replacement", Task: "reattach and retry direction",
 	}
-	firstCoordinator := NewCoordinator(firstManager, WithRunLedger(ledger), WithEvidence(evidenceStore), WithAttachmentLease(5*time.Second), WithHeartbeatInterval(time.Second))
+	firstCoordinator := NewCoordinator(firstManager, WithRunLedger(ledger), WithEvidence(evidenceStore), withTestAttachmentLease(5*time.Second), withTestHeartbeatInterval(time.Second))
 	firstRun, err := firstCoordinator.Spawn(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -699,7 +715,7 @@ func TestCoordinator_DurableSteerRetryUsesReplacementAttachmentFence(t *testing.
 		}
 	}), 1)
 	t.Cleanup(func() { _ = replacementManager.Close() })
-	replacementCoordinator := NewCoordinator(replacementManager, WithRunLedger(ledger), WithEvidence(evidenceStore), WithAttachmentLease(5*time.Second), WithHeartbeatInterval(time.Second))
+	replacementCoordinator := NewCoordinator(replacementManager, WithRunLedger(ledger), WithEvidence(evidenceStore), withTestAttachmentLease(5*time.Second), withTestHeartbeatInterval(time.Second))
 	replacementRun, err := replacementCoordinator.Spawn(context.Background(), spec)
 	if err != nil {
 		t.Fatal(err)
@@ -1104,7 +1120,7 @@ func TestCoordinator_HeartbeatKeepsLongRunOwnedPastLease(t *testing.T) {
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(200*time.Millisecond), WithHeartbeatInterval(10*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(200*time.Millisecond), withTestHeartbeatInterval(10*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat", ParentSessionID: "session-heartbeat", Task: "run beyond one lease",
 	})
@@ -1184,7 +1200,7 @@ func TestCoordinator_InitialHeartbeatWaitsForSQLiteContentionBeforeRunner(t *tes
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(2*time.Second), WithHeartbeatInterval(50*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(2*time.Second), withTestHeartbeatInterval(50*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat-contention", ParentSessionID: "session-heartbeat-contention", Task: "wait for exact renewal",
 	})
@@ -1243,7 +1259,7 @@ func TestCoordinator_InitialHeartbeatSQLiteContentionTimesOutWithoutRunner(t *te
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(100*time.Millisecond), WithHeartbeatInterval(10*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(100*time.Millisecond), withTestHeartbeatInterval(10*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat-contention-timeout", ParentSessionID: "session-heartbeat-contention-timeout", Task: "fail closed on blocked renewal",
 	})
@@ -1293,7 +1309,7 @@ func TestCoordinator_CancelDuringBlockedInitialRenewalSkipsRunner(t *testing.T) 
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(2*time.Second), WithHeartbeatInterval(50*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(2*time.Second), withTestHeartbeatInterval(50*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat-contention-cancel", ParentSessionID: "session-heartbeat-contention-cancel", Task: "cancel before launch",
 	})
@@ -1334,7 +1350,7 @@ func TestCoordinator_DeadlineDuringBlockedInitialRenewalSkipsRunner(t *testing.T
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(4*time.Second), WithHeartbeatInterval(100*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(4*time.Second), withTestHeartbeatInterval(100*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat-contention-deadline", ParentSessionID: "session-heartbeat-contention-deadline", Task: "deadline before launch",
 		TimeoutSeconds: 1,
@@ -1407,7 +1423,7 @@ func TestCoordinator_InitialHeartbeatFailureOutranksConcurrentTaskExit(t *testin
 				}), 1)
 				t.Cleanup(func() { _ = manager.Close() })
 				coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-					WithAttachmentStore(attachments), WithAttachmentLease(4*time.Second), WithHeartbeatInterval(100*time.Millisecond))
+					withTestAttachmentStore(attachments), withTestAttachmentLease(4*time.Second), withTestHeartbeatInterval(100*time.Millisecond))
 				run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 					RunID: "run-initial-race-" + suffix, ParentSessionID: "session-initial-race-" + suffix,
 					Task: "initial heartbeat race", WorkspaceClaims: []string{"pkg/initial-race-" + suffix}, TimeoutSeconds: 1,
@@ -1562,7 +1578,7 @@ func TestCoordinator_InvalidAttachmentLeaseFailsBeforeDurableSideEffects(t *test
 				return "must not run", nil
 			}), 1)
 			t.Cleanup(func() { _ = manager.Close() })
-			coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore), WithAttachmentLease(lease))
+			coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore), withTestAttachmentLease(lease))
 
 			_, err = coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 				RunID: "run-invalid-lease", ParentSessionID: "session-invalid-lease", Task: "must fail before persistence",
@@ -1606,7 +1622,7 @@ func TestCoordinator_MinimumAttachmentLeaseIsAccepted(t *testing.T) {
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(minimumAttachmentLease), WithHeartbeatInterval(minimumHeartbeatInterval))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(minimumAttachmentLease), withTestHeartbeatInterval(minimumHeartbeatInterval))
 	if coordinator.configurationErr != nil || coordinator.attachmentLease != minimumAttachmentLease {
 		t.Fatalf("minimum lease configuration = %s, %v", coordinator.attachmentLease, coordinator.configurationErr)
 	}
@@ -1646,7 +1662,7 @@ func TestCoordinator_AboveMaximumLeaseMatchesPersistedExpiry(t *testing.T) {
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentLease(runledger.AttachmentMaxLease+time.Hour))
+		withTestAttachmentLease(runledger.AttachmentMaxLease+time.Hour))
 	if coordinator.configurationErr != nil || coordinator.attachmentLease != runledger.AttachmentMaxLease {
 		t.Fatalf("maximum lease configuration = %s, %v", coordinator.attachmentLease, coordinator.configurationErr)
 	}
@@ -1694,8 +1710,8 @@ func TestCoordinator_HeartbeatOwnershipLossBlocksTerminalMutationAndClaimRelease
 	t.Cleanup(func() { _ = manager.Close() })
 	attachments := &losingAttachmentStore{SQLiteStore: ledger}
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments),
-		WithAttachmentLease(time.Second), WithHeartbeatInterval(10*time.Millisecond))
+		withTestAttachmentStore(attachments),
+		withTestAttachmentLease(time.Second), withTestHeartbeatInterval(10*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-heartbeat-loss", ParentSessionID: "session-heartbeat-loss", Task: "lose ownership",
 		WorkspaceClaims: []string{"pkg/owned"},
@@ -1744,7 +1760,7 @@ func TestCoordinator_ExternalTerminalizationStopsRunnerWithoutLocalFinalization(
 	}), 1)
 	t.Cleanup(func() { _ = manager.Close() })
 	coordinator := NewCoordinator(manager, WithRunLedger(ledger), WithEvidence(evidenceStore),
-		WithAttachmentStore(attachments), WithAttachmentLease(time.Second), WithHeartbeatInterval(10*time.Millisecond))
+		withTestAttachmentStore(attachments), withTestAttachmentLease(time.Second), withTestHeartbeatInterval(10*time.Millisecond))
 	run, err := coordinator.Spawn(context.Background(), agentcoord.TaskSpec{
 		RunID: "run-external-terminal", ParentSessionID: "session-external-terminal", Task: "stop after canonical terminalization",
 		WorkspaceClaims: []string{"pkg/external-owned"},
@@ -1989,7 +2005,7 @@ func TestCoordinator_CrashAfterAttachmentRequiresExpiryBeforeNewProcessLaunch(t 
 	}), 1)
 	t.Cleanup(func() { _ = firstManager.Close() })
 	spec := agentcoord.TaskSpec{RunID: "run-spawn-crash", ParentSessionID: "session-spawn-crash", Task: "recover after crash"}
-	first := NewCoordinator(firstManager, WithRunLedger(flaky), WithEvidence(evidenceStore), WithAttachmentLease(200*time.Millisecond), WithHeartbeatInterval(30*time.Millisecond))
+	first := NewCoordinator(firstManager, WithRunLedger(flaky), WithEvidence(evidenceStore), withTestAttachmentLease(200*time.Millisecond), withTestHeartbeatInterval(30*time.Millisecond))
 	if _, err := first.Spawn(context.Background(), spec); err == nil {
 		t.Fatal("first Spawn unexpectedly succeeded")
 	}
@@ -1999,7 +2015,7 @@ func TestCoordinator_CrashAfterAttachmentRequiresExpiryBeforeNewProcessLaunch(t 
 		return "resumed", nil
 	}), 1)
 	t.Cleanup(func() { _ = secondManager.Close() })
-	second := NewCoordinator(secondManager, WithRunLedger(base), WithEvidence(evidenceStore), WithAttachmentLease(200*time.Millisecond), WithHeartbeatInterval(30*time.Millisecond))
+	second := NewCoordinator(secondManager, WithRunLedger(base), WithEvidence(evidenceStore), withTestAttachmentLease(200*time.Millisecond), withTestHeartbeatInterval(30*time.Millisecond))
 	listed, err := second.List(context.Background(), agentcoord.AgentRunFilter{SessionID: spec.ParentSessionID})
 	if err != nil || len(listed) != 1 || listed[0].Task.Task != spec.Task || listed[0].AttemptID == "" || listed[0].LeaseGeneration != 1 {
 		t.Fatalf("restart reconstruction = %+v, %v", listed, err)

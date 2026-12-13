@@ -78,34 +78,6 @@ func (r *Registry) List() []*Command {
 	return cmds
 }
 
-// ListBuiltin returns only builtin commands.
-func (r *Registry) ListBuiltin() []*Command {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	var cmds []*Command
-	for _, cmd := range r.commands {
-		if cmd.Builtin {
-			cmds = append(cmds, cmd)
-		}
-	}
-	return cmds
-}
-
-// ListPlugins returns only plugin commands.
-func (r *Registry) ListPlugins() []*Command {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	var cmds []*Command
-	for _, cmd := range r.commands {
-		if !cmd.Builtin {
-			cmds = append(cmds, cmd)
-		}
-	}
-	return cmds
-}
-
 // DefaultRegistry is the global command registry.
 var DefaultRegistry = NewRegistry()
 

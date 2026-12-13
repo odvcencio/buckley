@@ -10,7 +10,7 @@ import (
 	"m31labs.dev/buckley/pkg/headless"
 )
 
-func TestResolveHeadlessAgentProfile_SelectsSubagent(t *testing.T) {
+func TestResolveHeadlessAgentSelection_SelectsSubagent(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".buckley"), 0o755); err != nil {
 		t.Fatal(err)
@@ -34,7 +34,7 @@ subagents:
 	server := &Server{projectRoot: root}
 	got, model, policy, err := server.resolveHeadlessAgentSelection(root, "workspace", "reviewer")
 	if err != nil {
-		t.Fatalf("resolveHeadlessAgentProfile() error = %v", err)
+		t.Fatalf("resolveHeadlessAgentSelection() error = %v", err)
 	}
 	if model != "codex/gpt-5.6-sol" {
 		t.Fatalf("resolved model = %q, want codex/gpt-5.6-sol", model)
@@ -54,7 +54,7 @@ subagents:
 	}
 }
 
-func TestResolveHeadlessAgentProfileRejectsUnknownSubagent(t *testing.T) {
+func TestResolveHeadlessAgentSelectionRejectsUnknownSubagent(t *testing.T) {
 	root := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(root, ".buckley"), 0o755); err != nil {
 		t.Fatal(err)
@@ -68,7 +68,7 @@ subagents:
 	}
 
 	server := &Server{projectRoot: root}
-	if _, err := server.resolveHeadlessAgentProfile(root, "", "missing"); err == nil {
+	if _, _, _, err := server.resolveHeadlessAgentSelection(root, "", "missing"); err == nil {
 		t.Fatal("expected unknown subagent error")
 	}
 }

@@ -113,11 +113,6 @@ func getDefaultTransport() *http.Transport {
 	return defaultTransport
 }
 
-// NewLoggingTransport creates a new logging transport
-func NewLoggingTransport(base http.RoundTripper) *LoggingTransport {
-	return NewLoggingTransportWithEnabled(base, true)
-}
-
 // NewLoggingTransportWithEnabled creates a new logging transport and optionally
 // disables request/response logging entirely.
 func NewLoggingTransportWithEnabled(base http.RoundTripper, enabled bool) *LoggingTransport {

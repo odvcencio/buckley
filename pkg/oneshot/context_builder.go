@@ -35,13 +35,6 @@ type ContextOpts struct {
 	RankDiffForPR bool
 }
 
-// DefaultContextOpts returns sensible defaults.
-func DefaultContextOpts() ContextOpts {
-	return ContextOpts{
-		MaxDiffBytes: 80_000,
-	}
-}
-
 // BuildContext gathers content from the given sources and returns a unified Context.
 func BuildContext(sources []ContextSource, opts ContextOpts) (*Context, error) {
 	if opts.MaxDiffBytes <= 0 {

@@ -186,13 +186,6 @@ func TestMergeModelsDevCatalog_EmptyBaseAddsEverything(t *testing.T) {
 	}
 }
 
-func TestModelsDevSupportedParameters_NoCapabilitiesIsEmpty(t *testing.T) {
-	params := modelsDevSupportedParameters(ModelsDevModel{})
-	if len(params) != 0 {
-		t.Fatalf("params = %v, want empty", params)
-	}
-}
-
 func TestModelsDevModality_InputOnlyDeterminesVision(t *testing.T) {
 	tests := []struct {
 		name       string

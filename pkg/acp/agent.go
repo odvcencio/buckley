@@ -28,10 +28,6 @@ type Agent struct {
 	activePrompts   map[string]context.CancelFunc
 	activePromptsMu sync.Mutex
 
-	// Capabilities the client advertised at initialize (S9).
-	capsMu             sync.RWMutex
-	clientCapabilities ClientCapabilities
-
 	// Server info
 	name    string
 	version string
@@ -115,21 +111,6 @@ func NewAgent(name, version string, handlers AgentHandlers) *Agent {
 		name:          name,
 		version:       version,
 	}
-}
-
-// SetMachineHandlers configures the Buckley machine extension handlers.
-func (a *Agent) SetMachineHandlers(h MachineHandlers) {
-	a.sessionsMu.Lock()
-	defer a.sessionsMu.Unlock()
-	a.machineHandlers = h
-}
-
-// ClientCapabilities returns the capabilities the client advertised at
-// initialize (S9). Before initialize completes, it returns the zero value.
-func (a *Agent) ClientCapabilities() ClientCapabilities {
-	a.capsMu.RLock()
-	defer a.capsMu.RUnlock()
-	return a.clientCapabilities
 }
 
 // Serve starts the agent on the given reader/writer (typically stdin/stdout).
@@ -234,16 +215,10 @@ func (a *Agent) handleRequest(ctx context.Context, req *Request) {
 
 // handleInitialize handles the initialize request.
 func (a *Agent) handleInitialize(ctx context.Context, req *Request) {
-	params, err := ParseParams[InitializeParams](req)
+	_, err := ParseParams[InitializeParams](req)
 	if err != nil {
 		_ = a.transport.SendError(req.ID, ErrCodeInvalidParams, "Invalid params", err.Error())
 		return
-	}
-
-	if params.ClientCapabilities != nil {
-		a.capsMu.Lock()
-		a.clientCapabilities = *params.ClientCapabilities
-		a.capsMu.Unlock()
 	}
 
 	title := a.name
@@ -554,18 +529,6 @@ func (a *Agent) WriteFile(ctx context.Context, path string, content string) erro
 		return a.handlers.OnWriteFile(ctx, path, content)
 	}
 	return fmt.Errorf("write file not supported")
-}
-
-// RequestPermission asks the user for permission to perform an action using
-// Buckley's local, risk-based fallback (AgentHandlers.OnRequestPermission).
-// This does not talk to the client -- see RequestClientPermission for the
-// ACP-spec session/request_permission flow, which this fallback backs up
-// when the client can't be reached.
-func (a *Agent) RequestPermission(ctx context.Context, tool, description string, args json.RawMessage, risk string) (granted bool, remember bool, err error) {
-	if a.handlers.OnRequestPermission != nil {
-		return a.handlers.OnRequestPermission(ctx, tool, description, args, risk)
-	}
-	return false, false, fmt.Errorf("permission request not supported")
 }
 
 // RequestClientPermission sends a "session/request_permission" request to

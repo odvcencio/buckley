@@ -507,9 +507,9 @@ func TestReviewSnapshotRegistryReadsOnlyMaterializedState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReviewWorkspaceRepositoryRoot: %v", err)
 	}
-	registry, err := newReviewSnapshotRegistry(root, []string{"read_file", "find_files", "search_text"})
+	registry, err := newReviewSnapshotRegistryWithLimits(root, "", []string{"read_file", "find_files", "search_text"}, 0, nil)
 	if err != nil {
-		t.Fatalf("newReviewSnapshotRegistry: %v", err)
+		t.Fatalf("newReviewSnapshotRegistryWithLimits: %v", err)
 	}
 
 	read, err := registry.Execute("read_file", map[string]any{"path": "behavior.txt"})
@@ -545,15 +545,15 @@ func TestReviewSnapshotRegistryReadsOnlyMaterializedState(t *testing.T) {
 }
 
 func TestReviewSnapshotRegistryRejectsNonReviewTools(t *testing.T) {
-	if _, err := newReviewSnapshotRegistry(t.TempDir(), []string{"read_file", "run_shell"}); err == nil {
+	if _, err := newReviewSnapshotRegistryWithLimits(t.TempDir(), "", []string{"read_file", "run_shell"}, 0, nil); err == nil {
 		t.Fatal("snapshot registry accepted an executable tool")
 	}
 }
 
 func TestReviewSnapshotRegistryAcceptsAuditedCodeModeSurface(t *testing.T) {
-	registry, err := newReviewSnapshotRegistry(t.TempDir(), []string{"exec_program", "read_file"})
+	registry, err := newReviewSnapshotRegistryWithLimits(t.TempDir(), "", []string{"exec_program", "read_file"}, 0, nil)
 	if err != nil {
-		t.Fatalf("newReviewSnapshotRegistry: %v", err)
+		t.Fatalf("newReviewSnapshotRegistryWithLimits: %v", err)
 	}
 	defer registry.Close()
 	if _, exists := registry.Get("exec_program"); exists {
@@ -579,7 +579,7 @@ func TestRegisterReviewCodeModeToolReadsThroughAuditedSnapshotCapabilities(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := newReviewSnapshotRegistry(root, []string{"exec_program", "read_file"})
+	registry, err := newReviewSnapshotRegistryWithLimits(root, "", []string{"exec_program", "read_file"}, 0, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -619,9 +619,9 @@ func main() {
 
 func TestReviewSnapshotRegistryExplicitlyRegistersSealedVerification(t *testing.T) {
 	root := t.TempDir()
-	registry, err := newReviewSnapshotRegistry(root, []string{"read_file", "run_verification"}, "/usr/bin/true")
+	registry, err := newReviewSnapshotRegistryWithLimits(root, "", []string{"read_file", "run_verification"}, 0, nil, "/usr/bin/true")
 	if err != nil {
-		t.Fatalf("newReviewSnapshotRegistry: %v", err)
+		t.Fatalf("newReviewSnapshotRegistryWithLimits: %v", err)
 	}
 	verification, ok := registry.Get("run_verification")
 	if !ok {

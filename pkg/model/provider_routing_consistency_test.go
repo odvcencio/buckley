@@ -142,9 +142,9 @@ func TestProviderRoutingConsistency_CapabilityResolvesRouteOnce(t *testing.T) {
 	cfg := &config.Config{Providers: config.ProviderConfig{ModelRouting: map[string]string{}}}
 	mgr := routingConsistencyManager(cfg)
 	real := ModelInfo{ID: "p2/real-model", SupportedParameters: []string{"reasoning", "tools"}}
-	real.markSupportedParametersComplete()
+	real.supportedParametersComplete = true
 	wrong := ModelInfo{ID: "p1/wrong-model", SupportedParameters: []string{}}
-	wrong.markSupportedParametersComplete()
+	wrong.supportedParametersComplete = true
 	mgr.catalog[real.ID] = real
 	mgr.modelProviders[real.ID] = "p2"
 	mgr.catalog[wrong.ID] = wrong

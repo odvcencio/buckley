@@ -27,7 +27,7 @@ func TestApplyProviderTransformsRepairsInterruptedToolCall(t *testing.T) {
 		},
 	}
 
-	got := applyProviderTransforms(req, "openai")
+	got := applyProviderTransformsWithOptions(req, "openai", providerTransformOptions{})
 
 	if len(got.Messages) != 4 {
 		t.Fatalf("expected repaired history to have 4 messages, got %d: %+v", len(got.Messages), got.Messages)
@@ -66,7 +66,7 @@ func TestApplyProviderTransformsConvertsOrphanToolResult(t *testing.T) {
 		},
 	}
 
-	got := applyProviderTransforms(req, "openai")
+	got := applyProviderTransformsWithOptions(req, "openai", providerTransformOptions{})
 
 	if len(got.Messages) != 3 {
 		t.Fatalf("expected 3 messages, got %d: %+v", len(got.Messages), got.Messages)
@@ -103,7 +103,7 @@ func TestApplyProviderTransformsResolvesPendingBeforeOrphanToolResult(t *testing
 		},
 	}
 
-	got := applyProviderTransforms(req, "openai")
+	got := applyProviderTransformsWithOptions(req, "openai", providerTransformOptions{})
 
 	if len(got.Messages) != 5 {
 		t.Fatalf("expected 5 messages, got %d: %+v", len(got.Messages), got.Messages)
@@ -138,7 +138,7 @@ func TestApplyProviderTransformsScrubsAnthropicToolIDs(t *testing.T) {
 		},
 	}
 
-	got := applyProviderTransforms(req, "anthropic")
+	got := applyProviderTransformsWithOptions(req, "anthropic", providerTransformOptions{})
 
 	if len(got.Messages) != 3 {
 		t.Fatalf("expected 3 messages, got %d: %+v", len(got.Messages), got.Messages)
@@ -176,7 +176,7 @@ func TestApplyProviderTransformsAddsCompatibleNoopToolForToolHistory(t *testing.
 
 	for _, providerID := range []string{"openai_compatible", "litellm"} {
 		t.Run(providerID, func(t *testing.T) {
-			got := applyProviderTransforms(req, providerID)
+			got := applyProviderTransformsWithOptions(req, providerID, providerTransformOptions{})
 			if len(got.Tools) != 1 {
 				t.Fatalf("expected one noop tool, got %+v", got.Tools)
 			}
@@ -217,7 +217,7 @@ func TestApplyProviderTransformsPreservesCompatibleNoToolFinalizationIntent(t *t
 
 	for _, providerID := range []string{"openai_compatible", "litellm"} {
 		t.Run(providerID, func(t *testing.T) {
-			got := applyProviderTransforms(req, providerID)
+			got := applyProviderTransformsWithOptions(req, providerID, providerTransformOptions{})
 			if len(got.Tools) != 1 {
 				t.Fatalf("expected compatibility noop tool, got %+v", got.Tools)
 			}
@@ -252,7 +252,7 @@ func TestApplyProviderTransformsSuppressesCompatibleNoopForCatalogConfirmedTooll
 
 	for _, providerID := range []string{"openai_compatible", "litellm"} {
 		t.Run(providerID, func(t *testing.T) {
-			got := applyProviderTransforms(req, providerID)
+			got := applyProviderTransformsWithOptions(req, providerID, providerTransformOptions{})
 			if len(got.Tools) != 0 {
 				t.Fatalf("tools = %+v, want none", got.Tools)
 			}
@@ -280,7 +280,7 @@ func TestApplyProviderTransformsDropsToolChoiceWithoutTools(t *testing.T) {
 		},
 	}
 
-	got := applyProviderTransforms(req, "openrouter")
+	got := applyProviderTransformsWithOptions(req, "openrouter", providerTransformOptions{})
 
 	if got.ToolChoice != "" {
 		t.Fatalf("tool choice=%q want omitted when tools are absent", got.ToolChoice)
@@ -295,7 +295,7 @@ func TestApplyProviderTransformsReasoningEffortWinsOverTokenBudget(t *testing.T)
 		Messages:  []Message{{Role: "user", Content: "review this"}},
 	}
 
-	got := applyProviderTransforms(req, "openrouter")
+	got := applyProviderTransformsWithOptions(req, "openrouter", providerTransformOptions{})
 
 	if got.Reasoning == nil {
 		t.Fatal("Reasoning = nil, want effort-only reasoning")
@@ -318,7 +318,7 @@ func TestApplyProviderTransformsPreservesReasoningTokenBudgetOnly(t *testing.T) 
 		Messages:  []Message{{Role: "user", Content: "review this"}},
 	}
 
-	got := applyProviderTransforms(req, "openrouter")
+	got := applyProviderTransformsWithOptions(req, "openrouter", providerTransformOptions{})
 
 	if got.Reasoning == nil || got.Reasoning.Effort != "" || got.Reasoning.MaxTokens != 2048 {
 		t.Fatalf("Reasoning = %+v, want token-budget-only reasoning preserved", got.Reasoning)
@@ -359,7 +359,7 @@ func TestApplyProviderTransformsDropsEmptyAssistantMessages(t *testing.T) {
 		},
 	}
 
-	got := applyProviderTransforms(req, "openai")
+	got := applyProviderTransformsWithOptions(req, "openai", providerTransformOptions{})
 
 	if len(got.Messages) != 3 {
 		t.Fatalf("expected 3 messages after dropping empty assistant turn, got %d: %+v", len(got.Messages), got.Messages)
@@ -393,7 +393,7 @@ func TestApplyProviderTransformsPreservesOpenRouterReasoningDetails(t *testing.T
 		},
 	}
 
-	got := applyProviderTransforms(req, "openrouter")
+	got := applyProviderTransformsWithOptions(req, "openrouter", providerTransformOptions{})
 
 	if len(got.Messages) != 3 {
 		t.Fatalf("expected 3 messages, got %d", len(got.Messages))
@@ -457,7 +457,7 @@ func TestApplyProviderTransformsStripsCompatibleReasoningWithoutOptIn(t *testing
 		}},
 	}
 
-	got := applyProviderTransforms(req, "openai_compatible")
+	got := applyProviderTransformsWithOptions(req, "openai_compatible", providerTransformOptions{})
 
 	if len(got.Messages) != 1 {
 		t.Fatalf("messages = %d, want 1", len(got.Messages))

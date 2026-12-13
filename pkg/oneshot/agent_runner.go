@@ -848,10 +848,6 @@ func salvageText(value string, limit int) string {
 	return value
 }
 
-func newReviewSnapshotRegistry(root string, allowedTools []string, codexCommand ...string) (*tool.Registry, error) {
-	return newReviewSnapshotRegistryWithLimits(root, "", allowedTools, 0, nil, codexCommand...)
-}
-
 // newReviewSnapshotRegistryWithLimits builds the snapshot-bound registry
 // shared by the live review agent (Run) and the harness's deterministic
 // evidence collector (CollectAgentEvidence). wrapper, when non-empty,

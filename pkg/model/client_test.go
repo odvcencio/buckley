@@ -768,9 +768,8 @@ func TestClient_ChatCompletion_ContextCancellation(t *testing.T) {
 }
 
 func TestClient_ParseSSEStreamReturnsInBandProviderError(t *testing.T) {
-	client := NewClient("test-key", "http://example.invalid")
 	stream := "data: {\"error\":{\"code\":400,\"message\":\"invalid tool schema\",\"type\":\"invalid_request\"},\"choices\":[]}\n\n"
-	err := client.parseSSEStream(context.Background(), strings.NewReader(stream), make(chan StreamChunk, 1))
+	err := ParseSSEStream(context.Background(), strings.NewReader(stream), make(chan StreamChunk, 1))
 	if err == nil {
 		t.Fatal("expected streaming provider error")
 	}

@@ -951,17 +951,12 @@ func (r *Runner) processUserInputWithIntent(content string, taskIntent string) e
 	return r.runConversationLoopWithIntent(taskIntent)
 }
 
-// runConversationLoop drives one turn -- one or more model rounds until the
-// model stops requesting tools -- through the shared turn engine
+// runConversationLoopWithIntent drives one turn -- one or more model rounds
+// until the model stops requesting tools -- through the shared turn engine
 // (pkg/agentloop.Controller). It preserves the exact continuation wiring,
-// posture/permission integration, and danger checks handleToolCalls and
-// buildChatRequest already had (both stay directly callable and directly
-// tested); the engine only owns the round loop, projection, ID backfill,
-// usage accumulation, and the loop guard around them.
-func (r *Runner) runConversationLoop() error {
-	return r.runConversationLoopWithIntent("")
-}
-
+// posture/permission integration, and danger checks dispatchToolCalls
+// already had; the engine only owns the round loop, projection, ID
+// backfill, usage accumulation, and the loop guard around them.
 func (r *Runner) runConversationLoopWithIntent(taskIntent string) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	r.mu.Lock()
@@ -1064,7 +1059,7 @@ func (r *Runner) runConversationLoopForCommand(ctx context.Context, command *ses
 }
 
 // persistFinalAssistantMessage appends and saves the turn's closing
-// assistant message, exactly as the pre-engine runConversationLoop did for
+// assistant message, exactly as the pre-engine runConversationLoopWithIntent did for
 // its "regular text response" branch.
 func (r *Runner) persistFinalAssistantMessage(content, reasoning string, reasoningDetails []model.ReasoningDetail) {
 	r.conv.AddAssistantMessageWithReasoningDetails(content, reasoning, reasoningDetails)
@@ -1140,13 +1135,9 @@ func (r *Runner) emitIncompleteTurnEvent(notice agentloop.IncompleteResultNotice
 	})
 }
 
-// newTurnController wires the shared turn engine for one conversation turn.
+// newTurnControllerForCommand wires the shared turn engine for one conversation turn.
 // A fresh Governor is created per turn (per user message), matching how the
 // pre-engine loop had no cross-turn round budget either.
-func (r *Runner) newTurnController() (*agentloop.Controller, error) {
-	return r.newTurnControllerForCommand(nil, "")
-}
-
 func (r *Runner) newTurnControllerForCommand(command *sessionexec.Command, taskIntent string) (*agentloop.Controller, error) {
 	if command != nil {
 		if err := sessionexec.ValidateCommandTaskIntent(command.Type, command.TaskIntent); err != nil {
@@ -1210,7 +1201,7 @@ func (r *Runner) newTurnControllerForCommand(command *sessionexec.Command, taskI
 		// The sink records the mid-loop tool exchange only: assistant
 		// tool-call messages and their tool results, each persisted as it
 		// lands. Plain assistant messages are the turn's terminal output,
-		// which runConversationLoop persists once via
+		// which runConversationLoopForCommand persists once via
 		// persistFinalAssistantMessage — appending them here too would
 		// duplicate the final message.
 		History: agentloop.HistorySinkFunc(func(msg model.Message) {
@@ -1317,13 +1308,6 @@ func (r *Runner) continuationEligible(modelID string) bool {
 	return r.modelManager.SupportsContinuation(modelID)
 }
 
-func (r *Runner) continuationEligibleForRoute(route model.ModelRoute) bool {
-	if r == nil || r.config == nil || !r.config.Models.ProviderContinuation || r.modelManager == nil {
-		return false
-	}
-	return r.modelManager.SupportsContinuationForRoute(route)
-}
-
 // continuationCoordinator lazily creates and caches this session's
 // ContinuationCursor coordinator (decision 0001).
 func (r *Runner) continuationCoordinator() *model.ContinuationCoordinator {
@@ -1343,60 +1327,14 @@ func (r *Runner) continuationCoordinator() *model.ContinuationCoordinator {
 	return r.continuation
 }
 
-// buildChatRequest builds the next turn's request and reports whether it
-// should be sent through the continuation-aware path. It gathers the raw
-// request (buildRawChatRequest) and projects it (agentloop.ProjectForContinuation)
-// itself, sharing the exact continuation-pin and epoch-rule logic
-// pkg/agentloop.Controller uses for its own projection step, so this
-// directly-tested method and the Controller-driven turn loop never diverge.
-func (r *Runner) buildChatRequest() (model.ChatRequest, bool) {
-	modelID := r.resolveExecutionModel()
-	route := model.ModelRoute{RequestedModel: modelID, SelectedModel: modelID}
-	if r.modelManager != nil {
-		if resolved, err := r.modelManager.ResolveModelRoute(modelID); err == nil {
-			route = resolved
-		}
-	}
-
-	useContinuation := r.continuationEligibleForRoute(route)
-	var coordinator *model.ContinuationCoordinator
-	if useContinuation {
-		coordinator = r.continuationCoordinator()
-		useContinuation = coordinator != nil
-	}
-
-	req := r.buildRawChatRequestForRoute(route)
-
-	contextWindow := 0
-	if r.modelManager != nil {
-		contextWindow, _ = r.modelManager.GetContextLengthForRoute(route)
-	}
-	providerID := ""
-	if useContinuation {
-		providerID = route.ProviderID
-	}
-	req = agentloop.ProjectForContinuation(req, contextWindow, coordinator, providerID, useContinuation)
-	return req, useContinuation
-}
-
-// buildRawChatRequest gathers modelID, tools, reasoning configuration, and
+// buildRawChatRequestForRoute gathers modelID, tools, reasoning configuration, and
 // the full unprojected message transcript for one turn. Callers project
-// req.Messages afterward (buildChatRequest above, or Controller.Run's own
+// req.Messages afterward (Controller.Run's own
 // projection step) -- always using the full portable transcript here:
 // ToEfficientModelMessages's independent compaction pass would otherwise run
 // first -- redundant work always, and unsafe when a continuation window is
 // active because it is pin-unaware and could strip reasoning from the
 // region the window represents.
-func (r *Runner) buildRawChatRequest(modelID string) model.ChatRequest {
-	route := model.ModelRoute{RequestedModel: modelID, SelectedModel: modelID}
-	if r.modelManager != nil {
-		if resolved, err := r.modelManager.ResolveModelRoute(modelID); err == nil {
-			route = resolved
-		}
-	}
-	return r.buildRawChatRequestForRoute(route)
-}
-
 func (r *Runner) buildRawChatRequestForRoute(route model.ModelRoute) model.ChatRequest {
 	modelID := route.RequestedModel
 	req := model.ChatRequest{
@@ -1545,37 +1483,11 @@ func (r *Runner) callModelForCommand(ctx context.Context, command *sessionexec.C
 	return response, errors.Join(callErr, endErr)
 }
 
-// handleToolCalls appends msg's tool-call turn to the conversation, then
-// dispatches every call (dispatchToolCalls) and appends each result. It is
-// the direct entry point pkg/headless tests exercise; the Controller-driven
-// turn loop (newTurnController) uses dispatchToolCalls too, so both share
-// one implementation of approval, posture/permission gating, audit
-// logging, and danger checks.
-func (r *Runner) handleToolCalls(ctx context.Context, msg model.Message) error {
-	toolCalls := msg.ToolCalls
-	r.conv.AddToolCallMessageWithReasoning(toolCalls, msg.Reasoning, msg.ReasoningDetails)
-	r.persistLatestConversationMessage()
-
-	outcomes, err := r.dispatchToolCalls(ctx, toolCalls)
-	if err != nil {
-		return err
-	}
-	for i, tc := range toolCalls {
-		outcome := agentloop.ToolOutcome{}
-		if i < len(outcomes) {
-			outcome = outcomes[i]
-		}
-		r.conv.AddToolResponseMessage(tc.ID, tc.Function.Name, outcome.Content)
-		r.persistLatestConversationMessage()
-	}
-	return nil
-}
-
 // dispatchToolCalls executes toolCalls in order -- interactive-shell
 // rejection, approval gating, execution, audit logging, and event emission
 // -- and returns one agentloop.ToolOutcome per call. It never touches
-// r.conv: handleToolCalls above and the Controller-driven turn loop both
-// append the returned outcomes to history themselves, so a posture-parked
+// r.conv: the Controller-driven turn loop appends the returned outcomes
+// to history itself, so a posture-parked
 // decision or a rejected approval passes straight through to the model as
 // ordinary (non-error) tool content. A non-nil error means ctx was
 // cancelled while waiting on an approval; the caller aborts the turn.
@@ -2426,10 +2338,6 @@ func (r *Runner) pause() error {
 	return nil
 }
 
-func (r *Runner) resume() error {
-	return r.resumeForCommand("")
-}
-
 // resumeForCommand restores the session to processing when another command
 // is still active. A legacy command loop marks the resume command itself as
 // active, so its ID is excluded from that check.
@@ -3035,13 +2943,6 @@ func formatWorkflowPhases(phases []orchestrator.TaskPhase) string {
 		}
 	}
 	return b.String()
-}
-
-func (r *Runner) resolveExecutionModel() string {
-	if r == nil {
-		return ""
-	}
-	return strings.TrimSpace(model.ResolvePhaseModel(r.config, r.modelManager, r.rulesEngine, "execution", r.modelOverride))
 }
 
 type toolRiskAssessment struct {

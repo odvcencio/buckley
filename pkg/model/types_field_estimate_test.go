@@ -7,9 +7,28 @@ import (
 	"testing"
 )
 
+// estimateRequestTokensByMarshal is the original JSON-marshal-based
+// estimator, kept in this test file so the differential test can assert
+// the field-walk estimate tracks it within tolerance.
+func estimateRequestTokensByMarshal(req ChatRequest) RequestTokenEstimate {
+	messages, _ := json.Marshal(req.Messages)
+	tools, _ := json.Marshal(req.Tools)
+	copyReq := req
+	copyReq.Messages = nil
+	copyReq.Tools = nil
+	fixed, _ := json.Marshal(copyReq)
+	estimate := RequestTokenEstimate{
+		Messages: len(messages) / 4,
+		Tools:    len(tools) / 4,
+		Fixed:    len(fixed) / 4,
+	}
+	estimate.Total = estimate.Messages + estimate.Tools + estimate.Fixed
+	return estimate
+}
+
 // TestEstimateRequestTokens_TracksMarshalBaseline is a differential test: the
 // field-walk EstimateRequestTokens must stay within 3% of the original
-// marshal-based estimator (kept unexported as estimateRequestTokensByMarshal)
+// marshal-based estimator (estimateRequestTokensByMarshal above)
 // across representative transcript shapes.
 func TestEstimateRequestTokens_TracksMarshalBaseline(t *testing.T) {
 	signature := "sig-abc123"

@@ -1,9 +1,7 @@
 package storage
 
 import (
-	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 )
 
@@ -79,26 +77,4 @@ func migrateLegacyEmbeddings(db MigrationDB, hasFilePath, hasSourceMod bool) err
 	}
 
 	return nil
-}
-
-func normalizeEmbeddingsPath(path string) string {
-	if path == "" {
-		return ""
-	}
-	cleaned := filepath.Clean(path)
-	return filepath.ToSlash(cleaned)
-}
-
-func extractFilePathFromMetadata(meta string) string {
-	if strings.TrimSpace(meta) == "" {
-		return ""
-	}
-	var data map[string]any
-	if err := json.Unmarshal([]byte(meta), &data); err != nil {
-		return ""
-	}
-	if value, ok := data["file"].(string); ok {
-		return value
-	}
-	return ""
 }

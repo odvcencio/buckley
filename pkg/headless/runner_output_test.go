@@ -1,15 +1,18 @@
 package headless
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/storage"
@@ -35,15 +38,41 @@ func TestRunner_ReadPageSurvivesToolDispatchAndReload(t *testing.T) {
 			if err := store.CreateSession(session); err != nil {
 				t.Fatal(err)
 			}
+			var bodies []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				bodies = append(bodies, string(body))
+				w.Header().Set("Content-Type", "application/json")
+				if len(bodies) == 1 {
+					_, _ = io.WriteString(w, `{
+						"id":"chatcmpl-1","model":"gpt-4o",
+						"choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"page-call","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"page.txt\",\"start_line\":101,\"end_line\":200,\"line_numbers\":true}"}}]},"finish_reason":"tool_calls"}],
+						"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+					}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{
+					"id":"chatcmpl-2","model":"gpt-4o",
+					"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],
+					"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+				}`)
+			}))
+			defer server.Close()
+			cfg := config.DefaultConfig()
+			cfg.Providers.OpenAI.Enabled = true
+			cfg.Providers.OpenAI.APIKey = "test-key"
+			cfg.Providers.OpenAI.BaseURL = server.URL
+			cfg.Models.DefaultProvider = "openai"
+			mgr, err := model.NewManager(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
 			reader := &builtin.ReadFileTool{}
 			reader.SetWorkDir(root)
 			registry := tool.NewEmptyRegistry()
 			registry.Register(reader)
-			runner := &Runner{sessionID: session.ID, session: session, conv: conversation.New(session.ID), store: store, tools: registry}
-			call := model.ToolCall{ID: "page-call", Type: "function", Function: model.FunctionCall{
-				Name: "read_file", Arguments: `{"path":"page.txt","start_line":101,"end_line":200,"line_numbers":true}`,
-			}}
-			if err := runner.handleToolCalls(context.Background(), model.Message{ToolCalls: []model.ToolCall{call}}); err != nil {
+			runner := &Runner{sessionID: session.ID, session: session, conv: conversation.New(session.ID), store: store, config: cfg, modelManager: mgr, tools: registry, modelOverride: "gpt-4o", approvalChan: make(chan ApprovalResponse, 1)}
+			if err := runner.processUserInput("read page.txt lines 101-200"); err != nil {
 				t.Fatal(err)
 			}
 			loaded := conversation.New(session.ID)
@@ -51,10 +80,18 @@ func TestRunner_ReadPageSurvivesToolDispatchAndReload(t *testing.T) {
 				t.Fatal(err)
 			}
 			messages := loaded.ToModelMessages()
-			if len(messages) != 2 || messages[1].Role != "tool" || messages[1].ToolCallID != call.ID {
+			var output string
+			found := false
+			for _, msg := range messages {
+				if msg.Role == "tool" && msg.ToolCallID == "page-call" {
+					found = true
+					output = model.ExtractTextContentOrEmpty(msg.Content)
+					break
+				}
+			}
+			if !found {
 				t.Fatalf("persisted tool exchange = %+v", messages)
 			}
-			output := model.ExtractTextContentOrEmpty(messages[1].Content)
 			for _, want := range []string{"line_101", "line_200", "next_start_line", "201"} {
 				if !strings.Contains(output, want) {
 					t.Errorf("model output omitted %q", want)

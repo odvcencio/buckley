@@ -36,7 +36,7 @@ func TestNormalizeChatMessages_MistralMixedSanitizedAndPrespecifiedIDsAcrossProv
 		}
 		return seen
 	}
-	mistral := normalizeChatMessages(messages, "mistral", "mistral-large")
+	mistral := normalizeChatMessagesWithOptions(messages, "mistral", "mistral-large", providerTransformOptions{})
 	seen := assertPairedUnique(mistral, "mistral")
 	for id := range seen {
 		if len(id) != 9 || strings.Trim(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "" {
@@ -51,10 +51,10 @@ func TestNormalizeChatMessages_MistralMixedSanitizedAndPrespecifiedIDsAcrossProv
 	}
 	// Provider switch: re-normalizing Mistral output for another provider
 	// must preserve uniqueness and call/result pairing.
-	switchSame := normalizeChatMessages(mistral, "openai", "gpt-5")
+	switchSame := normalizeChatMessagesWithOptions(mistral, "openai", "gpt-5", providerTransformOptions{})
 	assertPairedUnique(switchSame, "openai-after-mistral")
 	// And the original history normalized directly for the other provider.
-	assertPairedUnique(normalizeChatMessages(messages, "openai", "gpt-5"), "openai")
+	assertPairedUnique(normalizeChatMessagesWithOptions(messages, "openai", "gpt-5", providerTransformOptions{}), "openai")
 }
 
 func TestNormalizeChatMessages_MistralCollisionBeyond999_ShellIDsStayUniqueAndPaired(t *testing.T) {
@@ -78,7 +78,7 @@ func TestNormalizeChatMessages_MistralCollisionBeyond999_ShellIDsStayUniqueAndPa
 		return messages
 	}
 
-	normalized := normalizeChatMessages(build(), "mistral", "mistral-large")
+	normalized := normalizeChatMessagesWithOptions(build(), "mistral", "mistral-large", providerTransformOptions{})
 	if len(normalized) != 2*total {
 		t.Fatalf("normalized messages = %d, want %d", len(normalized), 2*total)
 	}
@@ -118,7 +118,7 @@ func TestNormalizeChatMessages_MistralCollisionBeyond999_ShellIDsStayUniqueAndPa
 	}
 
 	// Deterministic: normalizing the same history again yields identical IDs.
-	again := normalizeChatMessages(build(), "mistral", "mistral-large")
+	again := normalizeChatMessagesWithOptions(build(), "mistral", "mistral-large", providerTransformOptions{})
 	if len(again) != len(normalized) {
 		t.Fatalf("second normalized length = %d, want %d", len(again), len(normalized))
 	}

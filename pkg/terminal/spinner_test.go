@@ -165,40 +165,6 @@ func TestSpinner_StopWithError_WithoutTime(t *testing.T) {
 	}
 }
 
-func TestWithSpinner_Success(t *testing.T) {
-	result, err := WithSpinner("Testing", func() (string, error) {
-		return "success", nil
-	})
-
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-	if result != "success" {
-		t.Errorf("result = %q, want 'success'", result)
-	}
-}
-
-func TestWithSpinner_Error(t *testing.T) {
-	_, err := WithSpinner("Testing", func() (string, error) {
-		return "", &testError{msg: "something failed"}
-	})
-
-	if err == nil {
-		t.Error("expected error, got nil")
-	}
-	if err.Error() != "something failed" {
-		t.Errorf("error = %q, want 'something failed'", err.Error())
-	}
-}
-
-type testError struct {
-	msg string
-}
-
-func (e *testError) Error() string {
-	return e.msg
-}
-
 func TestSpinnerFrames(t *testing.T) {
 	if len(SpinnerFrames) == 0 {
 		t.Error("SpinnerFrames should not be empty")

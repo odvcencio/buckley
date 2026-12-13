@@ -36,7 +36,7 @@ func TestSaveAndLoadCatalogCache_RoundTrips(t *testing.T) {
 		},
 	}
 	info := original["openai/gpt-4o"]
-	info.markSupportedParametersComplete()
+	info.supportedParametersComplete = true
 	original["openai/gpt-4o"] = info
 	info = original["anthropic/claude-4.5"]
 	info.markSupportedParameterEvidence("tools", "functions", "temperature")

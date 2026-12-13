@@ -298,7 +298,3 @@ func excludeReviewUntrackedPath(path string) bool {
 func unsafeReviewUntrackedPath(path string) bool {
 	return secretsafety.UnsafePath(path)
 }
-
-func reviewUntrackedBinaryPath(base string) bool {
-	return secretsafety.BinaryPath(base)
-}

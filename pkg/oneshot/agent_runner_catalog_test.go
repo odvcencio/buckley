@@ -143,7 +143,7 @@ func TestRegisterReviewCodeModeTool_PreservesVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	registry, err := newReviewSnapshotRegistry(root, []string{"exec_program", "read_file", "find_files", "search_text", "run_verification"}, "/usr/bin/true")
+	registry, err := newReviewSnapshotRegistryWithLimits(root, "", []string{"exec_program", "read_file", "find_files", "search_text", "run_verification"}, 0, nil, "/usr/bin/true")
 	if err != nil {
 		t.Fatal(err)
 	}

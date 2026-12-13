@@ -107,41 +107,6 @@ type Config struct {
 	MaxOutputSize   int64 // Max output bytes (0 = unlimited)
 }
 
-// DefaultConfig returns a safe default configuration
-func DefaultConfig() Config {
-	home, _ := os.UserHomeDir()
-	cwd, _ := os.Getwd()
-
-	return Config{
-		Mode:          ModeWorkspace,
-		WorkspacePath: cwd,
-		AllowedPaths:  []string{cwd},
-		DeniedPaths: []string{
-			filepath.Join(home, ".ssh"),
-			filepath.Join(home, ".gnupg"),
-			filepath.Join(home, ".aws"),
-			"/etc",
-			"/var",
-			"/usr",
-			"/bin",
-			"/sbin",
-		},
-		DeniedCommands: []string{
-			"rm -rf /",
-			"rm -rf ~",
-			"sudo rm",
-			"chmod 777",
-			"curl | sh",
-			"curl | bash",
-			"wget | sh",
-			"wget | bash",
-		},
-		AllowNetwork:  false,
-		Timeout:       5 * time.Minute,
-		MaxOutputSize: 10 * 1024 * 1024, // 10MB
-	}
-}
-
 // Sandbox provides sandboxed command execution
 type Sandbox struct {
 	config Config
@@ -150,11 +115,6 @@ type Sandbox struct {
 // New creates a new sandbox with the given configuration
 func New(config Config) *Sandbox {
 	return &Sandbox{config: config}
-}
-
-// NewWithDefaults creates a sandbox with default configuration
-func NewWithDefaults() *Sandbox {
-	return New(DefaultConfig())
 }
 
 // Result contains the result of a sandboxed command execution
@@ -233,9 +193,14 @@ func (s *Sandbox) Execute(ctx context.Context, command string) *Result {
 	// Set up process group for cleanup (platform-specific)
 	setSysProcAttr(cmd)
 
-	// Restrict environment if in strict mode
+	// Restrict environment if in strict mode: only pass through safe variables
 	if s.config.Mode == ModeStrict {
-		cmd.Env = s.restrictedEnv()
+		safeVars := []string{"PATH", "HOME", "USER", "SHELL", "TERM", "LANG", "LC_ALL", "TZ"}
+		for _, key := range safeVars {
+			if val := os.Getenv(key); val != "" {
+				cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", key, val))
+			}
+		}
 	}
 
 	// Set working directory
@@ -418,29 +383,6 @@ func (s *Sandbox) usesNetwork(command string) bool {
 	return false
 }
 
-func (s *Sandbox) restrictedEnv() []string {
-	// Only pass through safe environment variables
-	safeVars := []string{
-		"PATH",
-		"HOME",
-		"USER",
-		"SHELL",
-		"TERM",
-		"LANG",
-		"LC_ALL",
-		"TZ",
-	}
-
-	var env []string
-	for _, key := range safeVars {
-		if val := os.Getenv(key); val != "" {
-			env = append(env, fmt.Sprintf("%s=%s", key, val))
-		}
-	}
-
-	return env
-}
-
 // extractPaths attempts to extract file paths from a command
 func extractPaths(command string) []string {
 	var paths []string
@@ -471,22 +413,6 @@ func extractPaths(command string) []string {
 	}
 
 	return paths
-}
-
-// ModeFromString parses a mode string
-func ModeFromString(s string) Mode {
-	switch strings.ToLower(s) {
-	case "disabled", "none", "off":
-		return ModeDisabled
-	case "readonly", "read-only", "ro":
-		return ModeReadOnly
-	case "workspace", "ws":
-		return ModeWorkspace
-	case "strict":
-		return ModeStrict
-	default:
-		return ModeWorkspace
-	}
 }
 
 // String returns the string representation of a mode

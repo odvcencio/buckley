@@ -1136,14 +1136,6 @@ func boundedOutput(output string) string {
 	return strings.TrimSpace(output[:half] + marker + output[len(output)-half:])
 }
 
-func boundedMessage(message string) string {
-	message = strings.TrimSpace(message)
-	if len(message) <= 1024 {
-		return message
-	}
-	return message[:1021] + "..."
-}
-
 func boundedTask(task string) string {
 	task = strings.TrimSpace(task)
 	if len(task) <= 4096 {

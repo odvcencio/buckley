@@ -38,7 +38,6 @@ import (
 	"m31labs.dev/buckley/pkg/mission"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/orchestrator"
-	"m31labs.dev/buckley/pkg/paths"
 	"m31labs.dev/buckley/pkg/personality"
 	"m31labs.dev/buckley/pkg/prompts"
 	"m31labs.dev/buckley/pkg/runledger"
@@ -2698,36 +2697,6 @@ func slugifyProjectName(value string) string {
 	return strings.Trim(b.String(), "-")
 }
 
-func resolvePlanLogPath(plan *orchestrator.Plan, kind string) (string, error) {
-	if plan == nil {
-		return "", fmt.Errorf("plan not found")
-	}
-	if plan.Logs.BaseDir == "" {
-		identifier := orchestrator.SanitizeIdentifier(plan.ID)
-		if identifier == "" {
-			identifier = "default"
-		}
-		plan.Logs.BaseDir = paths.BuckleyLogsDir(identifier)
-	}
-	switch kind {
-	case "builder":
-		if plan.Logs.BuilderLog != "" {
-			return plan.Logs.BuilderLog, nil
-		}
-	case "review":
-		if plan.Logs.ReviewLog != "" {
-			return plan.Logs.ReviewLog, nil
-		}
-	case "research":
-		if plan.Logs.ResearchLog != "" {
-			return plan.Logs.ResearchLog, nil
-		}
-	default:
-		return "", fmt.Errorf("unknown log kind: %s", kind)
-	}
-	return "", fmt.Errorf("log path not recorded for %s", kind)
-}
-
 func planToSnapshot(plan *orchestrator.Plan) map[string]any {
 	if plan == nil {
 		return nil
@@ -2748,28 +2717,6 @@ func planToSnapshot(plan *orchestrator.Plan) map[string]any {
 		"description": plan.Description,
 		"tasks":       tasks,
 	}
-}
-
-func readLogTail(path string, limit int) ([]string, error) {
-	if path == "" {
-		return []string{}, nil
-	}
-	data, err := os.ReadFile(path)
-	if stdliberrors.Is(err, os.ErrNotExist) {
-		return []string{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	content := strings.TrimSpace(string(data))
-	if content == "" {
-		return []string{}, nil
-	}
-	lines := strings.Split(content, "\n")
-	if limit > 0 && len(lines) > limit {
-		lines = lines[len(lines)-limit:]
-	}
-	return lines, nil
 }
 
 func (s *Server) issueAuthSession(principal *requestPrincipal) (string, error) {

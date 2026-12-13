@@ -37,7 +37,7 @@ func TestDefaultCircuitBreakerConfig(t *testing.T) {
 }
 
 func TestCircuitBreaker_InitialState(t *testing.T) {
-	cb := DefaultCircuitBreaker()
+	cb := NewCircuitBreaker(DefaultCircuitBreakerConfig())
 	if cb.State() != "closed" {
 		t.Errorf("initial state = %v, want closed", cb.State())
 	}
@@ -47,7 +47,7 @@ func TestCircuitBreaker_InitialState(t *testing.T) {
 }
 
 func TestCircuitBreaker_SuccessfulCalls(t *testing.T) {
-	cb := DefaultCircuitBreaker()
+	cb := NewCircuitBreaker(DefaultCircuitBreakerConfig())
 
 	// Multiple successful calls should keep circuit closed
 	for i := 0; i < 10; i++ {

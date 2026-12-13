@@ -109,7 +109,7 @@ func TestRunnerResumeWithActiveCommandRemainsProcessingAndNonIdle(t *testing.T) 
 		idleTimeout:     time.Minute,
 	}
 
-	if err := runner.resume(); err != nil {
+	if err := runner.resumeForCommand(""); err != nil {
 		t.Fatalf("resume: %v", err)
 	}
 	if got := runner.State(); got != StateProcessing {

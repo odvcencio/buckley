@@ -56,14 +56,15 @@ func TestRegistry_DefaultMutatingExecutionUsesSingleCanonicalApproval(t *testing
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- runner.handleToolCalls(ctx, model.Message{ToolCalls: []model.ToolCall{{
+		_, err := runner.dispatchToolCalls(ctx, []model.ToolCall{{
 			ID:   callID,
 			Type: "function",
 			Function: model.FunctionCall{
 				Name:      "write_file",
 				Arguments: string(arguments),
 			},
-		}}})
+		}})
+		errCh <- err
 	}()
 
 	pending := waitForRunnerApproval(t, runner, 2*time.Second)
@@ -93,7 +94,7 @@ func TestRegistry_DefaultMutatingExecutionUsesSingleCanonicalApproval(t *testing
 	select {
 	case err := <-errCh:
 		if err != nil {
-			t.Fatalf("handleToolCalls: %v", err)
+			t.Fatalf("dispatchToolCalls: %v", err)
 		}
 	case <-time.After(1500 * time.Millisecond):
 		t.Fatal("mutating execution did not finish after canonical approval; possible hidden second gate")

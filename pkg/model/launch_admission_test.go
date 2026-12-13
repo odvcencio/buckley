@@ -96,51 +96,23 @@ func (p *launchContinuationProvider) ChatCompletionWithContinuation(_ context.Co
 	}}, nil
 }
 
-func TestApplyOpenRouterFreeLaunchRequest_ExactWireContract(t *testing.T) {
-	request, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{
-		Model:               OpenRouterLaunchModel,
-		Models:              []string{"paid/fallback"},
-		Provider:            map[string]any{"allow_fallbacks": true, "zdr": true},
-		MaxCompletionTokens: 999,
-	}, CanonicalOpenRouterFreeLaunchContract())
-	if err != nil {
-		t.Fatal(err)
+func launchRequestForTest(req ChatRequest) ChatRequest {
+	req.Model = OpenRouterLaunchModel
+	req.Models = nil
+	req.MaxTokens = OpenRouterLaunchMaxOutput
+	req.MaxCompletionTokens = 0
+	req.Reasoning = &ReasoningConfig{Effort: OpenRouterLaunchReasoning}
+	req.Provider = map[string]any{
+		"allow_fallbacks":    false,
+		"require_parameters": true,
+		"data_collection":    OpenRouterLaunchDataPolicy,
+		"zdr":                false,
+		"max_price": map[string]any{
+			"prompt": 0, "completion": 0, "request": 0, "image": 0,
+		},
 	}
-	if request.Model != OpenRouterLaunchModel || len(request.Models) != 0 || request.MaxTokens != OpenRouterLaunchMaxOutput || request.MaxCompletionTokens != 0 || request.RetryMode != RequestRetrySingleAttempt || request.Reasoning == nil || request.Reasoning.Effort != OpenRouterLaunchReasoning {
-		t.Fatalf("launch request = %+v", request)
-	}
-	raw, err := json.Marshal(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var wire map[string]any
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		t.Fatal(err)
-	}
-	if _, leaked := wire["retry_mode"]; leaked {
-		t.Fatal("internal retry mode entered provider JSON")
-	}
-	provider, ok := wire["provider"].(map[string]any)
-	if !ok || len(provider) != 5 || provider["allow_fallbacks"] != false || provider["require_parameters"] != true || provider["data_collection"] != "deny" || provider["zdr"] != false {
-		t.Fatalf("provider wire = %#v", wire["provider"])
-	}
-	maxPrice, ok := provider["max_price"].(map[string]any)
-	if !ok || len(maxPrice) != 4 {
-		t.Fatalf("max_price = %#v", provider["max_price"])
-	}
-	for _, dimension := range []string{"prompt", "completion", "request", "image"} {
-		if value, ok := maxPrice[dimension].(float64); !ok || value != 0 {
-			t.Fatalf("max_price[%s] = %#v", dimension, maxPrice[dimension])
-		}
-	}
-	if _, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{Model: "ox-alpha"}, CanonicalOpenRouterFreeLaunchContract()); err == nil {
-		t.Fatal("conflicting model accepted")
-	}
-	changed := CanonicalOpenRouterFreeLaunchContract()
-	changed.ZDR = true
-	if _, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{}, changed); err == nil {
-		t.Fatal("noncanonical contract accepted")
-	}
+	req.RetryMode = RequestRetrySingleAttempt
+	return req
 }
 
 func TestObservePrice_BypassesCacheAndBindsOfficialExactModel(t *testing.T) {
@@ -312,10 +284,7 @@ func TestClient_RequestRetrySingleAttempt_ChatAndStream(t *testing.T) {
 			defer server.Close()
 			client := NewClient("test-key", server.URL)
 			client.SetRetryConfig(RetryConfig{MaxRetries: 2, MaxRateLimitRetries: 2, InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1})
-			request, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{Messages: []Message{{Role: "user", Content: "harmless"}}}, CanonicalOpenRouterFreeLaunchContract())
-			if err != nil {
-				t.Fatal(err)
-			}
+			request := launchRequestForTest(ChatRequest{Messages: []Message{{Role: "user", Content: "harmless"}}})
 			if stream {
 				chunks, errs := client.ChatCompletionStream(context.Background(), request)
 				for range chunks {
@@ -364,10 +333,7 @@ func TestManager_RequestRetrySingleAttempt_AllAffordabilityPaths(t *testing.T) {
 	affordable := &APIError{StatusCode: http.StatusPaymentRequired, Message: "You requested up to 32768 tokens, but can only afford 4156."}
 
 	chatProvider := &stubProvider{id: OpenRouterLaunchProvider, errors: []error{affordable, nil}}
-	request, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{}, CanonicalOpenRouterFreeLaunchContract())
-	if err != nil {
-		t.Fatal(err)
-	}
+	request := launchRequestForTest(ChatRequest{})
 	if _, err := launchTestManager(chatProvider).ChatCompletion(context.Background(), request); !errors.Is(err, affordable) || len(chatProvider.requests) != 1 {
 		t.Fatalf("chat err=%v requests=%d", err, len(chatProvider.requests))
 	}
@@ -413,10 +379,7 @@ func TestManager_RequestRetrySingleAttempt_AllAffordabilityPaths(t *testing.T) {
 }
 
 func TestManager_RequestRetrySingleAttempt_RejectsProviderRouteDrift(t *testing.T) {
-	request, err := ApplyOpenRouterFreeLaunchRequest(ChatRequest{}, CanonicalOpenRouterFreeLaunchContract())
-	if err != nil {
-		t.Fatal(err)
-	}
+	request := launchRequestForTest(ChatRequest{})
 	provider := &stubProvider{id: "openai", catalog: ModelCatalog{Data: []ModelInfo{{ID: OpenRouterLaunchModel}}}}
 	manager := launchTestManager(provider)
 	if _, err := manager.ChatCompletion(context.Background(), request); err == nil {

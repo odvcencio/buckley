@@ -15,15 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/termenv"
 	"golang.org/x/term"
-
-	"m31labs.dev/fluffyui/compositor"
-	fluffymd "m31labs.dev/fluffyui/markdown"
-	"m31labs.dev/fluffyui/theme"
 )
-
-// markdownWrapWidth matches the word-wrap width previously passed to
-// glamour.WithWordWrap.
-const markdownWrapWidth = 100
 
 var globalNoColor atomic.Bool
 
@@ -42,7 +34,6 @@ func NoColor() bool {
 // Writer provides styled terminal output with markdown rendering.
 type Writer struct {
 	out        io.Writer
-	renderer   *fluffymd.Renderer
 	mu         sync.Mutex
 	noColorSet bool
 	noColor    bool
@@ -65,16 +56,12 @@ func New() *Writer {
 
 // NewWithOutput creates a terminal Writer with a custom output destination.
 func NewWithOutput(out io.Writer) *Writer {
-	// Initialize the markdown renderer with the default (dark) theme.
-	renderer := fluffymd.NewRenderer(theme.DefaultTheme())
-
 	// Detect color profile for adaptive colors
 	// lipgloss uses this internally for AdaptiveColor
 	_ = termenv.ColorProfile()
 
 	return &Writer{
-		out:      out,
-		renderer: renderer,
+		out: out,
 
 		// Red for errors
 		errorStyle: lipgloss.NewStyle().
@@ -143,70 +130,6 @@ func (w *Writer) Println(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	fmt.Fprintf(w.out, format+"\n", args...)
-}
-
-// Markdown renders markdown to the terminal with syntax highlighting.
-func (w *Writer) Markdown(md string) error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.renderer == nil {
-		// Fallback to plain text
-		fmt.Fprintln(w.out, md)
-		return nil
-	}
-
-	lines := w.renderer.RenderWidth("", md, markdownWrapWidth)
-	if w.isNoColorLocked() {
-		fmt.Fprintln(w.out, renderPlainLines(lines))
-		return nil
-	}
-	fmt.Fprintln(w.out, renderStyledLines(lines))
-	return nil
-}
-
-// renderStyledLines converts fluffyui markdown's styled lines into a plain
-// ANSI-escaped string suitable for a non-interactive io.Writer.
-func renderStyledLines(lines []fluffymd.StyledLine) string {
-	return renderLines(lines, true)
-}
-
-func renderPlainLines(lines []fluffymd.StyledLine) string {
-	return renderLines(lines, false)
-}
-
-func renderLines(lines []fluffymd.StyledLine, styled bool) string {
-	var sb strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			sb.WriteByte('\n')
-		}
-		if line.BlankLine {
-			continue
-		}
-		if line.Indent > 0 {
-			sb.WriteString(strings.Repeat(" ", line.Indent))
-		}
-		writeSpans(&sb, line.Prefix, styled)
-		writeSpans(&sb, line.Spans, styled)
-	}
-	return sb.String()
-}
-
-// writeSpans writes each span, optionally wrapped with its ANSI style.
-func writeSpans(sb *strings.Builder, spans []fluffymd.StyledSpan, styled bool) {
-	for _, span := range spans {
-		if span.Text == "" {
-			continue
-		}
-		if styled {
-			sb.WriteString(compositor.StyleToANSI(span.Style))
-			sb.WriteString(span.Text)
-			sb.WriteString(compositor.ANSIReset)
-		} else {
-			sb.WriteString(span.Text)
-		}
-	}
 }
 
 // Error prints an error message in red.
@@ -304,12 +227,6 @@ func (w *Writer) Code(code string) {
 		return
 	}
 	fmt.Fprint(w.out, w.codeStyle.Render(code))
-}
-
-// CodeBlock prints a code block with optional language syntax highlighting.
-func (w *Writer) CodeBlock(code, language string) error {
-	md := fmt.Sprintf("```%s\n%s\n```", language, code)
-	return w.Markdown(md)
 }
 
 // Newline prints a blank line.
@@ -461,61 +378,23 @@ func (w *Writer) List(items []string) {
 	}
 }
 
-// NumberedList prints a numbered list.
-func (w *Writer) NumberedList(items []string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	for i, item := range items {
-		fmt.Fprintf(w.out, "  %d. %s\n", i+1, item)
-	}
-}
-
-// Stream writes a single character or string chunk for streaming output.
-// Use for real-time model responses.
-func (w *Writer) Stream(chunk string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	fmt.Fprint(w.out, chunk)
-}
-
-// StreamEnd finalizes streaming output with a newline.
-func (w *Writer) StreamEnd() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	fmt.Fprintln(w.out)
-}
-
 // Progress prints a progress indicator.
 func (w *Writer) Progress(current, total int, message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	pct := float64(current) / float64(total) * 100
-	bar := renderProgressBar(current, total, 30)
+	filled := 0
+	if total != 0 {
+		filled = int(float64(current) / float64(total) * 30)
+		if filled > 30 {
+			filled = 30
+		}
+	}
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", 30-filled)
 
 	// Use carriage return to overwrite previous line
 	fmt.Fprintf(w.out, "\r%s %3.0f%% %s", bar, pct, message)
-}
-
-// ProgressDone finalizes progress output.
-func (w *Writer) ProgressDone() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	fmt.Fprintln(w.out)
-}
-
-func renderProgressBar(current, total, width int) string {
-	if total == 0 {
-		return strings.Repeat("░", width)
-	}
-
-	filled := int(float64(current) / float64(total) * float64(width))
-	if filled > width {
-		filled = width
-	}
-
-	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 }
 
 // MenuItem represents a menu option.
@@ -608,29 +487,6 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 	}
 
 	return ""
-}
-
-// Confirm prompts for yes/no confirmation.
-// Returns true if user confirms, false otherwise.
-func (w *Writer) Confirm(prompt string, defaultYes bool) bool {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	hint := "y/N"
-	if defaultYes {
-		hint = "Y/n"
-	}
-
-	fmt.Fprintf(w.out, "%s [%s]: ", prompt, hint)
-
-	var input string
-	fmt.Scanln(&input)
-	input = strings.TrimSpace(strings.ToLower(input))
-
-	if input == "" {
-		return defaultYes
-	}
-	return input == "y" || input == "yes"
 }
 
 // Prompt asks for text input.

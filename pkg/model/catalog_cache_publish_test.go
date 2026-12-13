@@ -24,7 +24,7 @@ func catalogCacheFixture(generation, count int) map[string]ModelInfo {
 			ContextLength: 100000 + generation, MaxCompletionTokens: 4096,
 			Pricing: ModelPricing{Prompt: .125, Completion: .5}, PricingKnown: true,
 			SupportedParameters: []string{"tools", "tool_choice", "temperature", "reasoning"}}
-		info.markSupportedParametersComplete()
+		info.supportedParametersComplete = true
 		catalog[id] = info
 	}
 	return catalog

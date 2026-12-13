@@ -1003,9 +1003,9 @@ func TestController_ProviderPartialUsesPrimaryTerminalBlockedStep(t *testing.T) 
 	}
 }
 
-func TestBoundedModelStepError_RedactsAndBounds(t *testing.T) {
+func TestModelstepNormalizeError_RedactsAndBounds(t *testing.T) {
 	secret := "sk-" + strings.Repeat("a", 24)
-	got := boundedModelStepError(errors.New(secret + strings.Repeat("x", blockedModelStepErrorRunes+100)))
+	got := modelstep.NormalizeError(errors.New(secret + strings.Repeat("x", blockedModelStepErrorRunes+100)))
 	if strings.Contains(got, secret) || !strings.Contains(got, "[REDACTED]") {
 		t.Fatalf("bounded error did not redact secret: %q", got)
 	}

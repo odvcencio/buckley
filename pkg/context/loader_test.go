@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"m31labs.dev/buckley/pkg/conversation"
 )
 
 func TestLoaderParsesStructuredSections(t *testing.T) {
@@ -73,76 +71,6 @@ Buckley overview line.
 	}
 }
 
-func TestInjectFallsBackToRawContent(t *testing.T) {
-	root := t.TempDir()
-	raw := "Unstructured AGENTS content"
-	path := filepath.Join(root, "AGENTS.md")
-	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
-		t.Fatalf("write AGENTS.md: %v", err)
-	}
-
-	loader := NewLoader(root)
-	ctx, err := loader.Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-
-	conv := conversation.New("session-1")
-	loader.InjectIntoConversation(conv, ctx)
-
-	if len(conv.Messages) != 1 {
-		t.Fatalf("expected a single injected message, got %d", len(conv.Messages))
-	}
-	msg := conv.Messages[0]
-	if msg.Role != "system" {
-		t.Fatalf("expected system role, got %s", msg.Role)
-	}
-	content := conversation.GetContentAsString(msg.Content)
-	if !strings.Contains(content, "## From AGENTS.md") || !strings.Contains(content, raw) {
-		t.Fatalf("fallback content missing raw AGENTS data: %q", content)
-	}
-}
-
-func TestInjectUsesStructuredContentWhenAvailable(t *testing.T) {
-	root := t.TempDir()
-	agents := `## Project Summary
-Buckley overview line.
-
-## Development Rules
-- Rule alpha
-- Rule beta
-
-## Agent Guidelines
-- Guideline delta`
-
-	path := filepath.Join(root, "AGENTS.md")
-	if err := os.WriteFile(path, []byte(agents), 0o644); err != nil {
-		t.Fatalf("write AGENTS.md: %v", err)
-	}
-
-	loader := NewLoader(root)
-	ctx, err := loader.Load()
-	if err != nil {
-		t.Fatalf("Load() error = %v", err)
-	}
-
-	conv := conversation.New("session-structured")
-	loader.InjectIntoConversation(conv, ctx)
-
-	if len(conv.Messages) != 1 {
-		t.Fatalf("expected one injected system message, got %d", len(conv.Messages))
-	}
-	content := conversation.GetContentAsString(conv.Messages[0].Content)
-	if strings.Contains(content, "## From AGENTS.md") {
-		t.Fatalf("should not use raw fallback when structured content exists: %q", content)
-	}
-	for _, want := range []string{"Project Context", "Summary:", "Buckley overview line.", "Rule alpha", "Guideline delta"} {
-		if !strings.Contains(content, want) {
-			t.Fatalf("context message missing %q: %q", want, content)
-		}
-	}
-}
-
 func TestSummaryTrimsWhitespace(t *testing.T) {
 	root := t.TempDir()
 	agents := `
@@ -166,7 +94,7 @@ func TestSummaryTrimsWhitespace(t *testing.T) {
 	}
 }
 
-func TestLoaderRecordsCanonicalSourcePathAndAvoidsDoubleInjection(t *testing.T) {
+func TestLoaderRecordsCanonicalSourcePath(t *testing.T) {
 	root := t.TempDir()
 	agentsPath := filepath.Join(root, "AGENTS.md")
 	raw := "Follow repository conventions."
@@ -185,19 +113,5 @@ func TestLoaderRecordsCanonicalSourcePathAndAvoidsDoubleInjection(t *testing.T) 
 	}
 	if ctx.SourcePath != filepath.Clean(wantPath) {
 		t.Fatalf("SourcePath = %q, want %q", ctx.SourcePath, filepath.Clean(wantPath))
-	}
-
-	conv := conversation.New("session-dedup")
-	loader.InjectIntoConversation(conv, ctx)
-	loader.InjectIntoConversation(conv, ctx)
-	if len(conv.Messages) != 1 {
-		t.Fatalf("expected repeated InjectIntoConversation to add only 1 message, got %d", len(conv.Messages))
-	}
-
-	convWithPrompt := conversation.New("session-runtime-dedup")
-	convWithPrompt.AddSystemMessage("Repository Instructions:\n\n## AGENTS.md\n" + raw)
-	loader.InjectIntoConversation(convWithPrompt, ctx)
-	if len(convWithPrompt.Messages) != 1 {
-		t.Fatalf("expected InjectIntoConversation to skip when AGENTS.md already in system prompt, got %d", len(convWithPrompt.Messages))
 	}
 }

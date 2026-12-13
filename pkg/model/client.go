@@ -642,11 +642,6 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 
 }
 
-// parseSSEStream parses Server-Sent Events stream.
-func (c *Client) parseSSEStream(ctx context.Context, r io.Reader, chunkChan chan<- StreamChunk) error {
-	return ParseSSEStream(ctx, r, chunkChan)
-}
-
 // parseSSEStreamWithEventCount reports how many SSE events reached the
 // caller, allowing executeStreamRequest to retry only before any output.
 func (c *Client) parseSSEStreamWithEventCount(ctx context.Context, r io.Reader, chunkChan chan<- StreamChunk) (int, error) {

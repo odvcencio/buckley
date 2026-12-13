@@ -40,7 +40,7 @@ func profileNetworkTransport(t *testing.T, base http.RoundTripper) (*LoggingTran
 	dir := t.TempDir()
 	networkLogDir = dir
 	t.Cleanup(func() { networkLogDir = oldDir })
-	transport := NewLoggingTransport(base)
+	transport := NewLoggingTransportWithEnabled(base, true)
 	t.Cleanup(func() { _ = transport.Close() })
 	return transport, filepath.Join(dir, "network.jsonl")
 }

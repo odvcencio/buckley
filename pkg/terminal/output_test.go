@@ -88,66 +88,6 @@ func TestWriterList(t *testing.T) {
 	}
 }
 
-func TestWriterNumberedList(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	w.NumberedList([]string{"first", "second"})
-	got := buf.String()
-	if !strings.Contains(got, "1. first") {
-		t.Errorf("NumberedList should contain numbered items, got %q", got)
-	}
-	if !strings.Contains(got, "2. second") {
-		t.Errorf("NumberedList should contain all items, got %q", got)
-	}
-}
-
-func TestWriterStream(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	w.Stream("Hello")
-	w.Stream(" ")
-	w.Stream("World")
-	w.StreamEnd()
-
-	if got := buf.String(); got != "Hello World\n" {
-		t.Errorf("Stream = %q, want 'Hello World\\n'", got)
-	}
-}
-
-func TestWriterMarkdown(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	err := w.Markdown("# Hello\n\nThis is **bold** text.")
-	if err != nil {
-		t.Fatalf("Markdown error: %v", err)
-	}
-
-	got := buf.String()
-	// Glamour transforms markdown - exact output depends on terminal
-	// Just verify we got some output
-	if got == "" {
-		t.Error("Markdown produced no output")
-	}
-}
-
-func TestWriterCodeBlock(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	err := w.CodeBlock("func main() {}", "go")
-	if err != nil {
-		t.Fatalf("CodeBlock error: %v", err)
-	}
-
-	got := buf.String()
-	if got == "" {
-		t.Error("CodeBlock produced no output")
-	}
-}
-
 func TestWriterProgress(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWithOutput(&buf)
@@ -161,28 +101,6 @@ func TestWriterProgress(t *testing.T) {
 	}
 	if !strings.Contains(got, "50%") {
 		t.Errorf("Progress should contain percentage, got %q", got)
-	}
-}
-
-func TestRenderProgressBar(t *testing.T) {
-	tests := []struct {
-		current, total, width int
-		wantFilled            int
-	}{
-		{0, 100, 10, 0},
-		{50, 100, 10, 5},
-		{100, 100, 10, 10},
-		{25, 100, 20, 5},
-		{0, 0, 10, 0}, // edge case: total is 0
-	}
-
-	for _, tt := range tests {
-		bar := renderProgressBar(tt.current, tt.total, tt.width)
-		filled := strings.Count(bar, "█")
-		if filled != tt.wantFilled {
-			t.Errorf("renderProgressBar(%d, %d, %d) filled=%d, want %d",
-				tt.current, tt.total, tt.width, filled, tt.wantFilled)
-		}
 	}
 }
 
@@ -326,15 +244,12 @@ func TestWriterNoColor_EnvAndSetterStripANSI(t *testing.T) {
 			w.Divider()
 			w.Box("Title", "Body")
 			w.CommitMessage("feat: clean output\n\ndetails")
-			if err := w.Markdown("# Heading\n\nSome **bold** and `code` text.\n\n```go\nfmt.Println(1)\n```"); err != nil {
-				t.Fatalf("Markdown: %v", err)
-			}
 
 			got := buf.String()
 			if strings.Contains(got, "\x1b[") {
 				t.Fatalf("expected no ANSI escape sequences in no-color mode, got %q", got)
 			}
-			for _, want := range []string{"error: boom", "warning: careful", "✓ ok", "Section", "COMMIT", "Heading", "fmt.Println(1)"} {
+			for _, want := range []string{"error: boom", "warning: careful", "✓ ok", "Section", "COMMIT"} {
 				if !strings.Contains(got, want) {
 					t.Fatalf("no-color output missing %q: %q", want, got)
 				}

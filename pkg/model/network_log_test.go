@@ -109,7 +109,7 @@ func TestLoggingTransport_WriterProcess(t *testing.T) {
 		t.Skip("subprocess fixture")
 	}
 	networkLogDir = dir
-	transport := NewLoggingTransport(nil)
+	transport := NewLoggingTransportWithEnabled(nil, true)
 	defer transport.Close()
 	for i := range 300 {
 		transport.log(NetworkLogEntry{URL: fmt.Sprintf("process/%d/%d", os.Getpid(), i), RequestBody: strings.Repeat("x", 10000), ResponseBody: strings.Repeat("y", 10000)})
@@ -182,7 +182,7 @@ func TestLoggingTransport_ExistingOversizedFileAndSymlink(t *testing.T) {
 					t.Skipf("symlink unavailable: %v", err)
 				}
 			}
-			next := NewLoggingTransport(nil)
+			next := NewLoggingTransportWithEnabled(nil, true)
 			t.Cleanup(func() { _ = next.Close() })
 			info, err := os.Stat(path)
 			if err != nil || (info.Size() > 8<<20) != symlink {

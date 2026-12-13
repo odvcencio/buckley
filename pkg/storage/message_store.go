@@ -2,8 +2,6 @@ package storage
 
 import (
 	"database/sql"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -60,36 +58,6 @@ type stmtCache struct {
 	stmts map[string]*sql.Stmt
 }
 
-// getStmt retrieves or prepares a cached statement for the given query.
-// Thread-safe: uses read lock for cache hits, write lock for cache misses.
-func (s *Store) getStmt(query string) (*sql.Stmt, error) {
-	s.stmtCache.mu.RLock()
-	if stmt, ok := s.stmtCache.stmts[query]; ok {
-		s.stmtCache.mu.RUnlock()
-		return stmt, nil
-	}
-	s.stmtCache.mu.RUnlock()
-
-	s.stmtCache.mu.Lock()
-	defer s.stmtCache.mu.Unlock()
-
-	// Double-check after acquiring write lock
-	if stmt, ok := s.stmtCache.stmts[query]; ok {
-		return stmt, nil
-	}
-
-	stmt, err := s.db.Prepare(query)
-	if err != nil {
-		return nil, fmt.Errorf("preparing statement: %w", err)
-	}
-
-	if s.stmtCache.stmts == nil {
-		s.stmtCache.stmts = make(map[string]*sql.Stmt)
-	}
-	s.stmtCache.stmts[query] = stmt
-	return stmt, nil
-}
-
 // clearStmtCache closes and removes all cached prepared statements.
 // Should be called during store cleanup or when statements may become invalid.
 func (s *Store) clearStmtCache() {
@@ -100,51 +68,6 @@ func (s *Store) clearStmtCache() {
 		_ = stmt.Close()
 	}
 	s.stmtCache.stmts = make(map[string]*sql.Stmt)
-}
-
-// EncodeCursor encodes a cursor to a base64 string for API use.
-func EncodeCursor(cursor *Cursor) (string, error) {
-	if cursor == nil {
-		return "", nil
-	}
-	if cursor.Version != 0 && cursor.Version != MessageCursorVersion {
-		return "", fmt.Errorf("unsupported message cursor version %d", cursor.Version)
-	}
-	data, err := json.Marshal(cursor)
-	if err != nil {
-		return "", fmt.Errorf("encoding cursor: %w", err)
-	}
-	encoded := base64.URLEncoding.EncodeToString(data)
-	if cursor.Version == MessageCursorVersion {
-		// Older decoders reject the prefix instead of silently changing order.
-		encoded = "id." + encoded
-	}
-	return encoded, nil
-}
-
-// DecodeCursor decodes a base64 string to a cursor.
-func DecodeCursor(encoded string) (*Cursor, error) {
-	if encoded == "" {
-		return nil, nil
-	}
-	appendOrder := strings.HasPrefix(encoded, "id.")
-	encoded = strings.TrimPrefix(encoded, "id.")
-	data, err := base64.URLEncoding.DecodeString(encoded)
-	if err != nil {
-		return nil, fmt.Errorf("decoding cursor: %w", err)
-	}
-	var cursor Cursor
-	if err := json.Unmarshal(data, &cursor); err != nil {
-		return nil, fmt.Errorf("parsing cursor: %w", err)
-	}
-	if appendOrder {
-		if cursor.Version != MessageCursorVersion {
-			return nil, fmt.Errorf("unsupported append-order cursor version %d", cursor.Version)
-		}
-	} else if cursor.Version != 0 {
-		return nil, fmt.Errorf("message cursor version %d requires append-order encoding", cursor.Version)
-	}
-	return &cursor, nil
 }
 
 // SaveMessage persists a message and updates aggregate session stats.

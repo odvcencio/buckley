@@ -3106,10 +3106,6 @@ func (c *Controller) blockModelStepRetry(ctx context.Context, step runledger.Exe
 	return nil
 }
 
-func boundedModelStepError(err error) string {
-	return modelstep.NormalizeError(err)
-}
-
 func (c *Controller) replayModelStep(ctx context.Context, stepID string, step runledger.ExecutionStep, payload map[string]any) (*modelRoundResult, error) {
 	if step.OutputEvidenceID == "" {
 		return nil, fmt.Errorf("agentloop: completed model step %s has no response evidence", stepID)

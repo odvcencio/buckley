@@ -82,7 +82,7 @@ func TestAnthropicProvider_OpusSignedToolLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Messages = append(req.Messages, restored, Message{Role: "tool", ToolCallID: "toolu_1", Content: "readme contents"})
-	req = applyProviderTransforms(req, "anthropic")
+	req = applyProviderTransformsWithOptions(req, "anthropic", providerTransformOptions{})
 	response, err = p.ChatCompletion(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)

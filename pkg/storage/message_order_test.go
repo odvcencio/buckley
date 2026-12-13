@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"encoding/base64"
 	"path/filepath"
 	"testing"
 	"time"
@@ -123,14 +122,6 @@ func TestMessageCursor_ClockRollbackAndConcurrentAppend(t *testing.T) {
 		if n > len(want) {
 			t.Fatal("pagination did not terminate")
 		}
-		encoded, err := EncodeCursor(cursor)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cursor, err = DecodeCursor(encoded)
-		if err != nil {
-			t.Fatal(err)
-		}
 		page, next, err := store.GetMessagesWithCursor(sid, cursor, 2)
 		if err != nil {
 			t.Fatal(err)
@@ -145,14 +136,6 @@ func TestMessageCursor_LegacyTimestampContinuation(t *testing.T) {
 	store, sid, messages := rollbackMessageStore(t)
 	// A pre-upgrade first page emitted the oldest timestamp, which has ID4.
 	legacy := &Cursor{ID: messages[3].ID, Timestamp: messages[3].Timestamp}
-	encoded, err := EncodeCursor(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy, err = DecodeCursor(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
 	got, next, err := store.GetMessagesWithCursor(sid, legacy, 3)
 	if err != nil {
 		t.Fatal(err)
@@ -174,17 +157,6 @@ func TestMessageCursor_LegacyTimestampContinuation(t *testing.T) {
 func TestMessageCursor_VersionAndTimestampMetadata(t *testing.T) {
 	store, sid, messages := rollbackMessageStore(t)
 	cursor := &Cursor{ID: messages[1].ID, Timestamp: messages[1].Timestamp.Add(24 * time.Hour), Version: MessageCursorVersion}
-	encoded, err := EncodeCursor(cursor)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := base64.URLEncoding.DecodeString(encoded); err == nil {
-		t.Fatal("legacy decoder would silently reinterpret an append-order cursor")
-	}
-	cursor, err = DecodeCursor(encoded)
-	if err != nil || cursor.Version != MessageCursorVersion {
-		t.Fatalf("cursor=%+v error=%v", cursor, err)
-	}
 	got, _, err := store.GetMessagesWithCursor(sid, cursor, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -195,23 +167,5 @@ func TestMessageCursor_VersionAndTimestampMetadata(t *testing.T) {
 		if _, _, err := store.GetMessagesWithCursor(sid, cursor, 2); err == nil {
 			t.Fatalf("unsupported cursor version %d accepted", version)
 		}
-	}
-}
-
-func TestMessageCursor_MismatchedEncodingIsRejected(t *testing.T) {
-	for _, raw := range []string{
-		`{"id":2,"timestamp":"2026-10-23T12:00:00Z","version":1}`,
-		`{"id":2,"timestamp":"2026-10-23T12:00:00Z","version":2}`,
-	} {
-		if _, err := DecodeCursor(base64.URLEncoding.EncodeToString([]byte(raw))); err == nil {
-			t.Fatal("versioned cursor accepted without its ordering prefix")
-		}
-	}
-	legacy := base64.URLEncoding.EncodeToString([]byte(`{"id":2,"timestamp":"2026-10-23T12:00:00Z"}`))
-	if _, err := DecodeCursor("id." + legacy); err == nil {
-		t.Fatal("append-order prefix accepted a legacy payload")
-	}
-	if _, err := EncodeCursor(&Cursor{Version: MessageCursorVersion + 1}); err == nil {
-		t.Fatal("encoded unsupported cursor version")
 	}
 }

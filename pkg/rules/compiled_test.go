@@ -20,6 +20,21 @@ import (
 
 var updateCompiledRules = flag.Bool("update-compiled-rules", false, "regenerate embedded compiled rule defaults")
 
+// validArbOverride is a minimal valid .arb file for complexity override.
+const validArbOverride = `rule CustomDirect priority 10 {
+    when {
+        true
+    }
+    then Direct {
+        action: "direct",
+        confidence: 0.5,
+    }
+}
+`
+
+// invalidArbContent is intentionally malformed to trigger a compile error.
+const invalidArbContent = `this is not valid arbiter syntax !!!`
+
 func TestCompiledDefaults_MatchSources(t *testing.T) {
 	loader := NewLoader("")
 	domains, err := loader.Domains()
