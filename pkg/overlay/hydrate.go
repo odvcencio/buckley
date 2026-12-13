@@ -6,19 +6,27 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"m31labs.dev/canopy/pkg/impact"
 	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/testmap"
 )
 
 type HydrateOptions struct {
-	MaxBytes          int // default 12288
-	MaxDeclLines      int // default 60
-	MaxOutlineSymbols int // default 40
-	MaxSiblingSymbols int // default 30
+	MaxBytes           int   // default 12288
+	MaxDeclLines       int   // default 60
+	MaxOutlineSymbols  int   // default 40
+	MaxSiblingSymbols  int   // default 30
+	IncludeImports     *bool // default true
+	IncludeCallers     *bool // default true
+	MaxImportedSymbols int   // default 30
+	MaxCallerEntries   int   // default 15
 }
 
 func HydrateContext(workDir string, resources []string, seedChanges []FileChange, opts HydrateOptions) (string, error) {
@@ -40,6 +48,12 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 	}
 	if opts.MaxSiblingSymbols <= 0 {
 		opts.MaxSiblingSymbols = 30
+	}
+	if opts.MaxImportedSymbols <= 0 {
+		opts.MaxImportedSymbols = 30
+	}
+	if opts.MaxCallerEntries <= 0 {
+		opts.MaxCallerEntries = 15
 	}
 
 	targetSet := map[string]bool{}
@@ -323,6 +337,200 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 		}
 	}
 
+	// Cross-package local Go imports.
+	includeImports := opts.IncludeImports == nil || *opts.IncludeImports
+	if includeImports && builder != nil {
+		if modRoot, modulePath := modulePathForDir(absRoot); modulePath != "" {
+			importDirSet := map[string]bool{}
+			for _, rel := range targetFiles {
+				sum, ok := summaryByPath[rel]
+				if !ok {
+					continue
+				}
+				for _, imp := range sum.Imports {
+					pkgRel, ok := resolveLocalGoImportDir(absRoot, modRoot, modulePath, imp)
+					if !ok || targetParentDirs[pkgRel] {
+						continue
+					}
+					importDirSet[pkgRel] = true
+				}
+			}
+			if len(importDirSet) > 0 {
+				importDirs := structuralSortedKeys(importDirSet)
+				importFileSet := map[string]bool{}
+				for _, pkgRel := range importDirs {
+					dirPath := joinRel(absRoot, pkgRel)
+					if pkgRel == "." {
+						dirPath = absRoot
+					}
+					entries, rerr := os.ReadDir(dirPath)
+					if rerr != nil {
+						continue
+					}
+					added := 0
+					for _, entry := range entries {
+						if added >= 30 {
+							break
+						}
+						info, ierr := entry.Info()
+						if ierr != nil || !info.Mode().IsRegular() {
+							continue
+						}
+						name := entry.Name()
+						if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+							continue
+						}
+						rel := cleanOverlayRel(path.Join(pkgRel, name))
+						if rel == "" || rel == "." || shouldIgnoreRel(rel) {
+							continue
+						}
+						if p, ok := builder.ParserForPath(rel); !ok || p == nil {
+							continue
+						}
+						importFileSet[rel] = true
+						added++
+					}
+				}
+				for seedRel := range seedByRel {
+					seedDir := path.Dir(seedRel)
+					if importDirSet[seedDir] && strings.HasSuffix(seedRel, ".go") && !strings.HasSuffix(seedRel, "_test.go") {
+						importFileSet[seedRel] = true
+					}
+				}
+				importFiles := structuralSortedKeys(importFileSet)
+				if len(importFiles) > 0 {
+					impDiskIdx, _ := builder.BuildPaths(context.Background(), absRoot, importFiles)
+					if impDiskIdx == nil {
+						impDiskIdx = &model.Index{Root: absRoot}
+					}
+					impIdx, oerr := OverlayIndex(impDiskIdx, seedChanges)
+					if oerr != nil || impIdx == nil {
+						impIdx = impDiskIdx
+					}
+					impSumByPath := map[string]model.FileSummary{}
+					for _, f := range impIdx.Files {
+						r := cleanOverlayRel(f.Path)
+						if importFileSet[r] {
+							impSumByPath[r] = f
+						}
+					}
+					type impSym struct {
+						pkgDir string
+						file   string
+						sym    model.Symbol
+					}
+					var impOrdered []impSym
+					seenImp := map[string]bool{}
+					addImp := func(file string, sym model.Symbol) {
+						if !isExportedOrTopLevel("go", sym.Name) {
+							return
+						}
+						key := fmt.Sprintf("%s\x00%s\x00%s\x00%d", file, sym.Kind, hydrateDisplayName(sym), sym.StartLine)
+						if seenImp[key] {
+							return
+						}
+						seenImp[key] = true
+						impOrdered = append(impOrdered, impSym{pkgDir: path.Dir(file), file: file, sym: sym})
+					}
+					for _, f := range importFiles {
+						sum := impSumByPath[f]
+						for _, sym := range sum.Symbols {
+							if refSet[sym.Name] {
+								addImp(f, sym)
+							}
+						}
+					}
+					for _, f := range importFiles {
+						sum := impSumByPath[f]
+						for _, sym := range sum.Symbols {
+							addImp(f, sym)
+						}
+					}
+					if len(impOrdered) > 0 {
+						b.WriteString("\nImported local signatures:\n")
+						shown := len(impOrdered)
+						if shown > opts.MaxImportedSymbols {
+							shown = opts.MaxImportedSymbols
+						}
+						for i := 0; i < shown; i++ {
+							e := impOrdered[i]
+							fmt.Fprintf(&b, "  * %s (%s): %s %s [L%d-L%d] %s\n", e.pkgDir, e.file, e.sym.Kind, hydrateDisplayName(e.sym), e.sym.StartLine, e.sym.EndLine, e.sym.Signature)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Callers / impacted files for explicit declaration keys.
+	includeCallers := opts.IncludeCallers == nil || *opts.IncludeCallers
+	if includeCallers && len(declKeysByFile) > 0 && builder != nil {
+		declNameSet := map[string]bool{}
+		for _, keys := range declKeysByFile {
+			for _, dk := range keys {
+				if name := declSymbolName(dk); name != "" {
+					declNameSet[name] = true
+				}
+			}
+		}
+		declNames := structuralSortedKeys(declNameSet)
+		if len(declNames) > 0 {
+			wideSet := map[string]bool{}
+			for _, wf := range structuralCollectWideFiles(absRoot) {
+				wideSet[wf] = true
+			}
+			for _, rel := range seedFiles {
+				wideSet[rel] = true
+			}
+			wideFiles := structuralSortedKeys(wideSet)
+			wideDiskIdx, _ := builder.BuildPaths(context.Background(), absRoot, wideFiles)
+			if wideDiskIdx == nil {
+				wideDiskIdx = &model.Index{Root: absRoot}
+			}
+			wideAfter, oerr := OverlayIndex(wideDiskIdx, seedChanges)
+			if oerr != nil || wideAfter == nil {
+				wideAfter = wideDiskIdx
+			}
+			if res, ierr := impact.Analyze(wideAfter, impact.Options{Changed: declNames, MaxDepth: 2}); ierr == nil && res != nil && len(res.Affected) > 0 {
+				var callers []impact.AffectedSymbol
+				seenCallers := map[string]bool{}
+				for _, a := range res.Affected {
+					rel := cleanOverlayRel(a.File)
+					if rel == "" || rel == "." {
+						continue
+					}
+					if targetSet[rel] && declNameSet[a.Name] {
+						continue
+					}
+					key := fmt.Sprintf("%s\x00%s\x00%d", rel, a.Name, a.StartLine)
+					if seenCallers[key] {
+						continue
+					}
+					seenCallers[key] = true
+					a.File = rel
+					callers = append(callers, a)
+				}
+				slices.SortFunc(callers, func(x, y impact.AffectedSymbol) int {
+					if c := strings.Compare(x.File, y.File); c != 0 {
+						return c
+					}
+					return x.StartLine - y.StartLine
+				})
+				if len(callers) > 0 {
+					b.WriteString("\nCallers / impacted files:\n")
+					shown := len(callers)
+					if shown > opts.MaxCallerEntries {
+						shown = opts.MaxCallerEntries
+					}
+					for i := 0; i < shown; i++ {
+						c := callers[i]
+						fmt.Fprintf(&b, "  * %s: %s %s [L%d-L%d]\n", c.File, c.Kind, c.Name, c.StartLine, c.EndLine)
+					}
+				}
+			}
+		}
+	}
+
 	// Upstream staged changes.
 	if len(seedChanges) > 0 && len(seedByRel) > 0 {
 		b.WriteString("\nUpstream staged changes visible in overlay:\n")
@@ -428,4 +636,205 @@ func hydrateSymbolMatches(sym model.Symbol, name string) bool {
 		}
 	}
 	return false
+}
+
+// SuggestVerificationCommand derives a bounded Go verification command for
+// the given workspace-relative resources and optional staged changes using
+// Canopy's testmap when specific tests can be mapped.
+func SuggestVerificationCommand(workDir string, resources []string, seedChanges []FileChange) string {
+	if strings.TrimSpace(workDir) == "" {
+		return ""
+	}
+	absRoot, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return ""
+	}
+	goFileSet := map[string]bool{}
+	collect := func(raw string) {
+		rel := cleanOverlayRel(stripDeclSuffix(raw))
+		if rel == "" || rel == "." || ValidateRelPath(rel) != nil {
+			return
+		}
+		if strings.HasSuffix(rel, ".go") {
+			goFileSet[rel] = true
+		}
+	}
+	for _, r := range resources {
+		collect(r)
+	}
+	for _, ch := range seedChanges {
+		collect(ch.RelPath)
+	}
+	if len(goFileSet) == 0 {
+		return ""
+	}
+
+	goFiles := structuralSortedKeys(goFileSet)
+	modRoot, _ := modulePathForDir(absRoot)
+	pkgBase := modRoot
+	if pkgBase == "" {
+		pkgBase = absRoot
+	}
+
+	pkgSet := map[string]bool{}
+	parentDirs := map[string]bool{}
+	for _, rel := range goFiles {
+		dirRel := path.Dir(rel)
+		parentDirs[dirRel] = true
+		absFile := joinRel(absRoot, rel)
+		relToMod, rerr := filepath.Rel(pkgBase, filepath.Dir(absFile))
+		if rerr != nil {
+			continue
+		}
+		relToMod = filepath.ToSlash(relToMod)
+		if relToMod == ".." || strings.HasPrefix(relToMod, "../") {
+			continue
+		}
+		if relToMod == "." || relToMod == "" {
+			pkgSet["."] = true
+		} else {
+			pkgSet["./"+relToMod] = true
+		}
+	}
+	pkgs := structuralSortedKeys(pkgSet)
+	if len(pkgs) == 0 {
+		return ""
+	}
+
+	builder := sharedIndexBuilder()
+	if builder != nil {
+		seedSet := map[string]bool{}
+		for _, r := range goFiles {
+			seedSet[r] = true
+		}
+		for dirRel := range parentDirs {
+			dirPath := joinRel(absRoot, dirRel)
+			if dirRel == "." {
+				dirPath = absRoot
+			}
+			entries, rerr := os.ReadDir(dirPath)
+			if rerr != nil {
+				continue
+			}
+			for _, entry := range entries {
+				info, ierr := entry.Info()
+				if ierr != nil || !info.Mode().IsRegular() {
+					continue
+				}
+				name := entry.Name()
+				if !strings.HasSuffix(name, ".go") {
+					continue
+				}
+				rel := cleanOverlayRel(path.Join(dirRel, name))
+				if rel != "" && rel != "." && !shouldIgnoreRel(rel) {
+					seedSet[rel] = true
+				}
+			}
+		}
+		seedFiles := structuralSortedKeys(seedSet)
+		if diskIdx, berr := builder.BuildPaths(context.Background(), absRoot, seedFiles); berr == nil && diskIdx != nil {
+			afterIdx, oerr := OverlayIndex(diskIdx, seedChanges)
+			if oerr != nil || afterIdx == nil {
+				afterIdx = diskIdx
+			}
+			if report, merr := testmap.Map(afterIdx, testmap.Options{MaxDepth: 3}); merr == nil && report != nil {
+				testSet := map[string]bool{}
+				for _, m := range report.Mappings {
+					mFile := cleanOverlayRel(m.File)
+					if !goFileSet[mFile] && !parentDirs[path.Dir(mFile)] {
+						continue
+					}
+					for _, tref := range m.Tests {
+						if strings.HasPrefix(tref.Name, "Test") {
+							testSet[tref.Name] = true
+						}
+					}
+				}
+				for _, f := range afterIdx.Files {
+					rel := cleanOverlayRel(f.Path)
+					if !goFileSet[rel] || !strings.HasSuffix(rel, "_test.go") {
+						continue
+					}
+					for _, sym := range f.Symbols {
+						if strings.HasPrefix(sym.Name, "Test") {
+							testSet[sym.Name] = true
+						}
+					}
+				}
+				tests := structuralSortedKeys(testSet)
+				if len(tests) > 0 && len(tests) <= 12 {
+					escaped := make([]string, len(tests))
+					for i, name := range tests {
+						escaped[i] = regexp.QuoteMeta(name)
+					}
+					return "go test " + strings.Join(pkgs, " ") + " -run '^(" + strings.Join(escaped, "|") + ")$'"
+				}
+			}
+		}
+	}
+	return "go test " + strings.Join(pkgs, " ")
+}
+
+func modulePathForDir(absRoot string) (modRoot string, modulePath string) {
+	dir := filepath.Clean(absRoot)
+	for {
+		goModPath := filepath.Join(dir, "go.mod")
+		data, err := os.ReadFile(goModPath)
+		if err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				line = strings.TrimSpace(line)
+				if !strings.HasPrefix(line, "module") {
+					continue
+				}
+				rest := strings.TrimSpace(strings.TrimPrefix(line, "module"))
+				if rest == "" {
+					continue
+				}
+				if idx := strings.Index(rest, "//"); idx >= 0 {
+					rest = strings.TrimSpace(rest[:idx])
+				}
+				fields := strings.Fields(rest)
+				if len(fields) > 0 {
+					modName := strings.Trim(fields[0], "\"`")
+					if modName != "" {
+						return dir, modName
+					}
+				}
+			}
+			return dir, ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ""
+		}
+		dir = parent
+	}
+}
+
+func resolveLocalGoImportDir(absRoot, modRoot, modulePath, rawImport string) (string, bool) {
+	imp := strings.Trim(strings.TrimSpace(rawImport), "\"`'")
+	if imp == "" || modulePath == "" || modRoot == "" {
+		return "", false
+	}
+	var sub string
+	if imp == modulePath {
+		sub = ""
+	} else if strings.HasPrefix(imp, modulePath+"/") {
+		sub = strings.TrimPrefix(imp, modulePath+"/")
+	} else {
+		return "", false
+	}
+	importDirAbs := modRoot
+	if sub != "" {
+		importDirAbs = filepath.Join(modRoot, filepath.FromSlash(sub))
+	}
+	relToRoot, err := filepath.Rel(absRoot, importDirAbs)
+	if err != nil {
+		return "", false
+	}
+	relToRoot = cleanOverlayRel(relToRoot)
+	if relToRoot == ".." || strings.HasPrefix(relToRoot, "../") {
+		return "", false
+	}
+	return relToRoot, true
 }

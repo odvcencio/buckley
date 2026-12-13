@@ -112,6 +112,79 @@ func (r *Reconciler) StagedWorkerCount() int {
 	return r.stagedWorkerCount
 }
 
+// DiscardWorker removes any staged entries for workerID and decrements the
+// staged worker count accordingly.
+func (r *Reconciler) DiscardWorker(workerID string) bool {
+	if r == nil || strings.TrimSpace(workerID) == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	removed := false
+	kept := r.staged[:0]
+	for _, sw := range r.staged {
+		if sw.workerID == workerID {
+			removed = true
+			if len(sw.changes) > 0 && r.stagedWorkerCount > 0 {
+				r.stagedWorkerCount--
+			}
+			continue
+		}
+		kept = append(kept, sw)
+	}
+	if !removed {
+		return false
+	}
+	r.staged = kept
+	return true
+}
+
+// ExportStagedChanges reconciles either the specified workers (+ transitive
+// dependencies) or all staged workers when workerIDs is empty into a sorted
+// slice of FileChange values suitable for snapshots or resume.
+func (r *Reconciler) ExportStagedChanges(workerIDs []string) ([]FileChange, error) {
+	if r == nil {
+		return nil, fmt.Errorf("overlay: nil reconciler")
+	}
+	if len(workerIDs) > 0 {
+		return r.SeedChangesForWorkers(workerIDs)
+	}
+	r.mu.Lock()
+	staged := append([]stagedWorker(nil), r.staged...)
+	r.mu.Unlock()
+	if len(staged) == 0 {
+		return nil, nil
+	}
+	accByRel, _, conflicts := reconcileStagedWorkers(staged)
+	if len(conflicts) > 0 {
+		keys := make([]string, 0, len(conflicts))
+		for rel := range conflicts {
+			keys = append(keys, rel)
+		}
+		sort.Strings(keys)
+		return nil, fmt.Errorf("overlay: conflicting staged changes in %s", strings.Join(keys, ", "))
+	}
+	keys := make([]string, 0, len(accByRel))
+	for rel := range accByRel {
+		keys = append(keys, rel)
+	}
+	sort.Strings(keys)
+	out := make([]FileChange, 0, len(keys))
+	for _, rel := range keys {
+		ch := accByRel[rel]
+		ch.RelPath = rel
+		ch.Base = slices.Clone(ch.Base)
+		ch.After = slices.Clone(ch.After)
+		out = append(out, ch)
+	}
+	return out, nil
+}
+
+// ImportStagedChanges restores pre-staged changes (for example from a resume snapshot).
+func (r *Reconciler) ImportStagedChanges(workerID string, dependsOn []string, changes []FileChange) error {
+	return r.StageWithDeps(workerID, dependsOn, BackendSnapshotDir, changes)
+}
+
 // PromoteSingle promotes the changes from a single session without
 // combined-overlay verification.
 func (r *Reconciler) PromoteSingle(workerID string, s *Session) (OverlayReceipt, error) {
@@ -388,6 +461,300 @@ func (r *Reconciler) CommitBatch(ctx context.Context, verifyFn func(ctx context.
 	defer r.mu.Unlock()
 
 	staged := append([]stagedWorker(nil), r.staged...)
+	return r.commitStagedLocked(ctx, staged, verifyFn)
+}
+
+// CommitSelected merges and promotes only the staged workers present in allowedWorkerIDs.
+func (r *Reconciler) CommitSelected(ctx context.Context, allowedWorkerIDs map[string]bool, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
+	if r == nil {
+		return OverlayReceipt{}, fmt.Errorf("overlay: nil reconciler")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	var staged []stagedWorker
+	for _, sw := range r.staged {
+		if allowedWorkerIDs[sw.workerID] {
+			staged = append(staged, sw)
+		}
+	}
+	return r.commitStagedLocked(ctx, staged, verifyFn)
+}
+
+// PrepareRepairChanges reconciles staged changes and synthesizes explicit conflict
+// markers for any file that has conflicting worker edits or live-disk drift so
+// a combined-overlay repair worker can resolve them cleanly.
+func (r *Reconciler) PrepareRepairChanges() (changes []FileChange, conflictFiles []string, err error) {
+	if r == nil {
+		return nil, nil, fmt.Errorf("overlay: nil reconciler")
+	}
+	r.mu.Lock()
+	staged := append([]stagedWorker(nil), r.staged...)
+	r.mu.Unlock()
+
+	accByRel, _, conflicts := reconcileStagedWorkers(staged)
+
+	// Recompute explicit conflict-marked content for conflicted staged files.
+	if len(conflicts) > 0 {
+		ordered := orderedStagedWorkers(staged)
+		ancestors := stagedWorkerAncestors(staged)
+		type repairAcc struct {
+			change FileChange
+			owners map[string]bool
+			owner  string
+		}
+		byRel := map[string]*repairAcc{}
+		for _, sw := range ordered {
+			for _, next := range sw.changes {
+				rel := stripDeclSuffix(next.RelPath)
+				if !conflicts[rel] {
+					continue
+				}
+				acc, ok := byRel[rel]
+				if !ok {
+					cp := next
+					cp.RelPath = rel
+					cp.Base = slices.Clone(next.Base)
+					cp.After = slices.Clone(next.After)
+					byRel[rel] = &repairAcc{change: cp, owners: map[string]bool{sw.workerID: true}, owner: sw.workerID}
+					continue
+				}
+				allAncestors := len(acc.owners) > 0
+				for owner := range acc.owners {
+					if !ancestors[sw.workerID][owner] {
+						allAncestors = false
+						break
+					}
+				}
+				if allAncestors {
+					acc.change.After = slices.Clone(next.After)
+					acc.change.AfterMode = next.AfterMode
+					acc.change.Deleted = next.Deleted
+					acc.owners = map[string]bool{sw.workerID: true}
+					acc.owner = sw.workerID
+					continue
+				}
+				marked := formatConflictMarkers(acc.owner, acc.change.After, acc.change.Deleted, sw.workerID, next.After, next.Deleted)
+				acc.change.After = marked
+				acc.change.Deleted = false
+				acc.owners[sw.workerID] = true
+				acc.owner = acc.owner + "+" + sw.workerID
+			}
+		}
+		for rel, ra := range byRel {
+			accByRel[rel] = ra.change
+		}
+	}
+
+	// Check live-disk drift against repair candidates too.
+	for rel, acc := range accByRel {
+		target := joinRel(r.absRoot, rel)
+		liveBytes, liveErr := os.ReadFile(target)
+		liveExists := liveErr == nil
+		if liveErr != nil && !os.IsNotExist(liveErr) {
+			conflicts[rel] = true
+			continue
+		}
+		if liveExists && !acc.BaseExists {
+			conflicts[rel] = true
+			acc.After = formatConflictMarkers("disk", liveBytes, false, "staged", acc.After, acc.Deleted)
+			acc.Base = liveBytes
+			acc.BaseExists = true
+			acc.Deleted = false
+			accByRel[rel] = acc
+			continue
+		}
+		if !liveExists && acc.BaseExists && !acc.Deleted {
+			conflicts[rel] = true
+			acc.Base = nil
+			acc.BaseExists = false
+			accByRel[rel] = acc
+			continue
+		}
+		if liveExists && acc.BaseExists && !bytes.Equal(liveBytes, acc.Base) {
+			if acc.Deleted {
+				conflicts[rel] = true
+				acc.After = formatConflictMarkers("disk", liveBytes, false, "staged", nil, true)
+				acc.Base = liveBytes
+				acc.Deleted = false
+				accByRel[rel] = acc
+				continue
+			}
+			res, merr := merge.MergeFiles(rel, acc.Base, liveBytes, acc.After)
+			if merr != nil || res == nil || res.HasConflicts {
+				conflicts[rel] = true
+				acc.After = formatConflictMarkers("disk", liveBytes, false, "staged", acc.After, false)
+				acc.Base = liveBytes
+				accByRel[rel] = acc
+				continue
+			}
+			acc.After = res.Merged
+			acc.Base = liveBytes
+			accByRel[rel] = acc
+		}
+	}
+
+	keys := make([]string, 0, len(accByRel))
+	for rel := range accByRel {
+		keys = append(keys, rel)
+	}
+	sort.Strings(keys)
+	changes = make([]FileChange, 0, len(keys))
+	for _, rel := range keys {
+		ch := accByRel[rel]
+		ch.RelPath = rel
+		ch.Base = slices.Clone(ch.Base)
+		ch.After = slices.Clone(ch.After)
+		changes = append(changes, ch)
+	}
+	for rel := range conflicts {
+		conflictFiles = append(conflictFiles, rel)
+	}
+	sort.Strings(conflictFiles)
+	return changes, conflictFiles, nil
+}
+
+// ReplaceAllStaged replaces all currently staged workers with a single
+// reconciled/repaired change set so a subsequent CommitBatch promotes it cleanly.
+func (r *Reconciler) ReplaceAllStaged(workerID string, changes []FileChange) error {
+	if r == nil {
+		return fmt.Errorf("overlay: nil reconciler")
+	}
+	copied := make([]FileChange, len(changes))
+	for i, ch := range changes {
+		rel := stripDeclSuffix(ch.RelPath)
+		if err := ValidateRelPath(rel); err != nil {
+			return fmt.Errorf("overlay: invalid repair path %q: %w", ch.RelPath, err)
+		}
+		cp := ch
+		cp.RelPath = rel
+		cp.Base = slices.Clone(ch.Base)
+		cp.After = slices.Clone(ch.After)
+		copied[i] = cp
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.staged = []stagedWorker{{
+		workerID: workerID,
+		backend:  BackendSnapshotDir,
+		changes:  copied,
+	}}
+	r.backends = []BackendKind{BackendSnapshotDir}
+	if len(copied) > 0 {
+		r.stagedWorkerCount = 1
+	} else {
+		r.stagedWorkerCount = 0
+	}
+	return nil
+}
+
+func formatConflictMarkers(leftLabel string, left []byte, leftDeleted bool, rightLabel string, right []byte, rightDeleted bool) []byte {
+	leftText := string(left)
+	if leftDeleted {
+		leftText = "[DELETED BY " + leftLabel + "]\n"
+	} else if leftText != "" && !strings.HasSuffix(leftText, "\n") {
+		leftText += "\n"
+	}
+	rightText := string(right)
+	if rightDeleted {
+		rightText = "[DELETED BY " + rightLabel + "]\n"
+	} else if rightText != "" && !strings.HasSuffix(rightText, "\n") {
+		rightText += "\n"
+	}
+	return []byte(fmt.Sprintf("<<<<<<< %s\n%s=======\n%s>>>>>>> %s\n", leftLabel, leftText, rightText, rightLabel))
+}
+
+func stagedWorkerAncestors(staged []stagedWorker) map[string]map[string]bool {
+	indexByID := map[string]int{}
+	for i, sw := range staged {
+		if _, ok := indexByID[sw.workerID]; !ok {
+			indexByID[sw.workerID] = i
+		}
+	}
+	ancestors := map[string]map[string]bool{}
+	for _, sw := range staged {
+		set, ok := ancestors[sw.workerID]
+		if !ok {
+			set = map[string]bool{}
+			ancestors[sw.workerID] = set
+		}
+		processed := map[string]bool{}
+		stack := append([]string(nil), sw.dependsOn...)
+		for len(stack) > 0 {
+			dep := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if dep == sw.workerID || processed[dep] {
+				continue
+			}
+			processed[dep] = true
+			idx, ok := indexByID[dep]
+			if !ok {
+				continue
+			}
+			set[dep] = true
+			stack = append(stack, staged[idx].dependsOn...)
+		}
+	}
+	return ancestors
+}
+
+func orderedStagedWorkers(staged []stagedWorker) []stagedWorker {
+	if len(staged) <= 1 {
+		return staged
+	}
+	indexByID := map[string]int{}
+	for i, sw := range staged {
+		if _, ok := indexByID[sw.workerID]; !ok {
+			indexByID[sw.workerID] = i
+		}
+	}
+	indegree := make([]int, len(staged))
+	dependents := make([][]int, len(staged))
+	for i, sw := range staged {
+		seenDepIdx := map[int]bool{}
+		for _, dep := range sw.dependsOn {
+			depIdx, ok := indexByID[dep]
+			if !ok || depIdx == i || seenDepIdx[depIdx] {
+				continue
+			}
+			seenDepIdx[depIdx] = true
+			dependents[depIdx] = append(dependents[depIdx], i)
+			indegree[i]++
+		}
+	}
+	order := make([]int, 0, len(staged))
+	emitted := make([]bool, len(staged))
+	for len(order) < len(staged) {
+		nextIdx := -1
+		for i := range staged {
+			if !emitted[i] && indegree[i] == 0 {
+				nextIdx = i
+				break
+			}
+		}
+		if nextIdx < 0 {
+			for i := range staged {
+				if !emitted[i] {
+					order = append(order, i)
+					emitted[i] = true
+				}
+			}
+			break
+		}
+		emitted[nextIdx] = true
+		order = append(order, nextIdx)
+		for _, dependent := range dependents[nextIdx] {
+			indegree[dependent]--
+		}
+	}
+	out := make([]stagedWorker, len(order))
+	for i, idx := range order {
+		out[i] = staged[idx]
+	}
+	return out
+}
+
+func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
 
 	backendName := string(BackendBwrapDirs)
 	if len(r.backends) > 0 {

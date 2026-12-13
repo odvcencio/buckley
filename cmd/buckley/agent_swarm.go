@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -42,7 +43,8 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "verification_wrapper":
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "verification_wrapper",
+			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -110,7 +112,12 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		if !ok || strings.TrimSpace(s) == "" {
 			return nil, fmt.Errorf("parse swarm request verification_command: verification_command must be a nonempty string")
 		}
-		params["verification_command"] = strings.TrimSpace(s)
+		trimmed := strings.TrimSpace(s)
+		if strings.EqualFold(trimmed, "auto") {
+			params["verification_command"] = "auto"
+		} else {
+			params["verification_command"] = trimmed
+		}
 	}
 	if v, present := envelope["overlay"]; present {
 		switch ov := v.(type) {
@@ -161,6 +168,72 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		}
 		params["verification_wrapper"] = strings.TrimSpace(s)
 	}
+	if v, present := envelope["swarm_id"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("parse swarm request swarm_id: swarm_id must be a nonempty string")
+		}
+		params["swarm_id"] = strings.TrimSpace(s)
+	}
+	for _, boolKey := range []string{"handoff", "auto_repair", "progress", "auto_commit", "commit_push"} {
+		if v, present := envelope[boolKey]; present {
+			b, ok := v.(bool)
+			if !ok {
+				return nil, fmt.Errorf("parse swarm request %s: %s must be a boolean", boolKey, boolKey)
+			}
+			params[boolKey] = b
+		}
+	}
+	for _, intBound := range []struct {
+		key string
+		max int
+	}{
+		{"max_retries", 3},
+		{"max_repair_attempts", 2},
+	} {
+		if v, present := envelope[intBound.key]; present {
+			n, ok := v.(float64)
+			if !ok || n != float64(int(n)) || int(n) < 0 || int(n) > intBound.max {
+				return nil, fmt.Errorf("parse swarm request %s: %s must be an integer between 0 and %d", intBound.key, intBound.key, intBound.max)
+			}
+			params[intBound.key] = int(n)
+		}
+	}
+	for _, strKey := range []string{"fallback_model", "repair_model"} {
+		if v, present := envelope[strKey]; present {
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("parse swarm request %s: %s must be a nonempty string", strKey, strKey)
+			}
+			params[strKey] = strings.TrimSpace(s)
+		}
+	}
+	if v, present := envelope["commit_policy"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request commit_policy: commit_policy must be \"all\" or \"completed\"")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "all" && trimmed != "completed" {
+			return nil, fmt.Errorf("parse swarm request commit_policy: commit_policy must be \"all\" or \"completed\"")
+		}
+		params["commit_policy"] = trimmed
+	}
+	if v, present := envelope["pause_after"]; present {
+		arr, ok := v.([]any)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request pause_after: pause_after must be an array of strings")
+		}
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("parse swarm request pause_after: entries must be nonempty strings")
+			}
+			out = append(out, strings.TrimSpace(s))
+		}
+		params["pause_after"] = out
+	}
 	return params, nil
 }
 
@@ -189,6 +262,9 @@ func emitSwarmResult(result *builtin.Result, compact bool, execErr error) error 
 }
 
 func runAgentSwarm(args []string) error {
+	if len(args) > 0 && isSwarmControlSubcommand(args[0]) {
+		return runAgentSwarmControlSubcommand(args[0], args[1:])
+	}
 	compact := false
 	entities := ""
 	entitiesSet := false
@@ -208,6 +284,26 @@ func runAgentSwarm(args []string) error {
 	isolationSet := false
 	verificationWrapper := ""
 	verificationWrapperSet := false
+	swarmID := ""
+	swarmIDSet := false
+	detachSet := false
+	detachedChild := false
+	resumeID := ""
+	resumeSet := false
+	progressSet := false
+	autoRepairSet := false
+	repairModel := ""
+	repairModelSet := false
+	commitPolicy := ""
+	commitPolicySet := false
+	maxRetries := 0
+	maxRetriesSet := false
+	fallbackModel := ""
+	fallbackModelSet := false
+	noHandoffSet := false
+	autoCommitTrue := false
+	autoCommitFalse := false
+	commitPushSet := false
 
 	receiveHead := ""
 	receiveSet := false
@@ -349,6 +445,109 @@ func runAgentSwarm(args []string) error {
 			}
 		case args[i] == "--compact":
 			compact = true
+		case args[i] == "--swarm-id":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("usage: buckley agent swarm --swarm-id ID")
+			}
+			i++
+			swarmID = strings.TrimSpace(args[i])
+			swarmIDSet = true
+		case strings.HasPrefix(args[i], "--swarm-id="):
+			swarmID = strings.TrimSpace(strings.TrimPrefix(args[i], "--swarm-id="))
+			if swarmID == "" {
+				return fmt.Errorf("usage: buckley agent swarm --swarm-id ID")
+			}
+			swarmIDSet = true
+		case args[i] == "--detach":
+			detachSet = true
+		case args[i] == "--detached-child":
+			detachedChild = true
+		case args[i] == "--resume":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("usage: buckley agent swarm --resume SWARM_ID")
+			}
+			i++
+			resumeID = strings.TrimSpace(args[i])
+			resumeSet = true
+		case strings.HasPrefix(args[i], "--resume="):
+			resumeID = strings.TrimSpace(strings.TrimPrefix(args[i], "--resume="))
+			if resumeID == "" {
+				return fmt.Errorf("usage: buckley agent swarm --resume SWARM_ID")
+			}
+			resumeSet = true
+		case args[i] == "--progress":
+			progressSet = true
+		case args[i] == "--auto-repair":
+			autoRepairSet = true
+		case args[i] == "--repair-model":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("usage: buckley agent swarm --repair-model MODEL")
+			}
+			i++
+			repairModel = strings.TrimSpace(args[i])
+			repairModelSet = true
+		case strings.HasPrefix(args[i], "--repair-model="):
+			repairModel = strings.TrimSpace(strings.TrimPrefix(args[i], "--repair-model="))
+			if repairModel == "" {
+				return fmt.Errorf("usage: buckley agent swarm --repair-model MODEL")
+			}
+			repairModelSet = true
+		case args[i] == "--commit-policy":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --commit-policy all|completed")
+			}
+			i++
+			commitPolicy = strings.ToLower(strings.TrimSpace(args[i]))
+			if commitPolicy != "all" && commitPolicy != "completed" {
+				return fmt.Errorf("invalid --commit-policy %q: must be all or completed", args[i])
+			}
+			commitPolicySet = true
+		case strings.HasPrefix(args[i], "--commit-policy="):
+			commitPolicy = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[i], "--commit-policy=")))
+			if commitPolicy != "all" && commitPolicy != "completed" {
+				return fmt.Errorf("invalid --commit-policy %q: must be all or completed", commitPolicy)
+			}
+			commitPolicySet = true
+		case args[i] == "--max-retries":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --max-retries N")
+			}
+			i++
+			n, perr := strconv.Atoi(args[i])
+			if perr != nil || n < 0 || n > 3 {
+				return fmt.Errorf("invalid --max-retries %q: must be 0..3", args[i])
+			}
+			maxRetries = n
+			maxRetriesSet = true
+		case strings.HasPrefix(args[i], "--max-retries="):
+			raw := strings.TrimPrefix(args[i], "--max-retries=")
+			n, perr := strconv.Atoi(raw)
+			if perr != nil || n < 0 || n > 3 {
+				return fmt.Errorf("invalid --max-retries %q: must be 0..3", raw)
+			}
+			maxRetries = n
+			maxRetriesSet = true
+		case args[i] == "--fallback-model":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("usage: buckley agent swarm --fallback-model MODEL")
+			}
+			i++
+			fallbackModel = strings.TrimSpace(args[i])
+			fallbackModelSet = true
+		case strings.HasPrefix(args[i], "--fallback-model="):
+			fallbackModel = strings.TrimSpace(strings.TrimPrefix(args[i], "--fallback-model="))
+			if fallbackModel == "" {
+				return fmt.Errorf("usage: buckley agent swarm --fallback-model MODEL")
+			}
+			fallbackModelSet = true
+		case args[i] == "--no-handoff":
+			noHandoffSet = true
+		case args[i] == "--auto-commit":
+			autoCommitTrue = true
+		case args[i] == "--no-auto-commit":
+			autoCommitFalse = true
+		case args[i] == "--commit-push":
+			commitPushSet = true
 		case args[i] == "-h" || args[i] == "--help":
 			fmt.Println("usage: buckley agent swarm [--compact] --file PATH")
 			fmt.Println("usage: buckley agent swarm --entities PATH")
@@ -376,6 +575,8 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
 			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
+			fmt.Println("Live steering & control subcommands: list, status, watch, wait, steer, enrich, redirect, recall, pause, resume, add, abort, plan.")
+			fmt.Println("Control/resilience flags: --swarm-id ID, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push.")
 			return nil
 		default:
 			return fmt.Errorf("usage: buckley agent swarm --file PATH")
@@ -393,8 +594,24 @@ func runAgentSwarm(args []string) error {
 	if (overlaySet || noOverlaySet || isolationSet || verificationWrapperSet) && entitiesSet {
 		return fmt.Errorf("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --entities")
 	}
+	if autoCommitTrue && autoCommitFalse {
+		return fmt.Errorf("--auto-commit and --no-auto-commit cannot be combined")
+	}
+	if detachSet && detachedChild {
+		return fmt.Errorf("--detach and --detached-child cannot be combined")
+	}
+	if detachSet && (resumeSet || len(tailnetPeers) > 0 || entitiesSet || recoverSet || recordSet || receiveSet) {
+		return fmt.Errorf("--detach cannot be combined with --resume, --tailnet, --entities, --recover-swarm, --record-swarm, or --receive-writes")
+	}
+	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
+		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
+	}
+	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet) {
+		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
+	}
 	if recoverSet {
-		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet {
+		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
+			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -449,44 +666,143 @@ func runAgentSwarm(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(resources)
 	}
-	var data []byte
-	var err error
-	if file == "-" {
-		data, err = io.ReadAll(io.LimitReader(os.Stdin, maxSwarmRequestSize+1))
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	if detachedChild {
+		signal.Ignore(syscall.SIGHUP)
+	}
+	var params map[string]any
+	if resumeSet {
+		overrides := map[string]any{}
+		if hydrateTrue {
+			overrides["hydrate"] = true
+		} else if hydrateFalse {
+			overrides["hydrate"] = false
+		}
+		if overlaySet {
+			overrides["overlay"] = true
+		} else if noOverlaySet {
+			overrides["overlay"] = false
+		}
+		if isolationSet {
+			overrides["isolation"] = isolation
+		}
+		if verificationWrapperSet {
+			overrides["verification_wrapper"] = verificationWrapper
+		}
+		if progressSet {
+			overrides["progress"] = true
+		}
+		if autoRepairSet {
+			overrides["auto_repair"] = true
+		}
+		if repairModelSet {
+			overrides["repair_model"] = repairModel
+		}
+		if commitPolicySet {
+			overrides["commit_policy"] = commitPolicy
+		}
+		if maxRetriesSet {
+			overrides["max_retries"] = maxRetries
+		}
+		if fallbackModelSet {
+			overrides["fallback_model"] = fallbackModel
+		}
+		if noHandoffSet {
+			overrides["handoff"] = false
+		}
+		if autoCommitTrue {
+			overrides["auto_commit"] = true
+		} else if autoCommitFalse {
+			overrides["auto_commit"] = false
+		}
+		if commitPushSet {
+			overrides["commit_push"] = true
+		}
+		params, err = builtin.PrepareResumeParams(workDir, resumeID, overrides)
+		if err != nil {
+			return err
+		}
 	} else {
-		var f *os.File
-		f, err = os.Open(file)
-		if err == nil {
-			defer f.Close()
-			data, err = io.ReadAll(io.LimitReader(f, maxSwarmRequestSize+1))
+		var data []byte
+		if file == "-" {
+			data, err = io.ReadAll(io.LimitReader(os.Stdin, maxSwarmRequestSize+1))
+		} else {
+			var f *os.File
+			f, err = os.Open(file)
+			if err == nil {
+				defer f.Close()
+				data, err = io.ReadAll(io.LimitReader(f, maxSwarmRequestSize+1))
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("read swarm request: %w", err)
+		}
+		params, err = parseSwarmParams(data)
+		if err != nil {
+			return err
+		}
+		if swarmIDSet {
+			params["swarm_id"] = swarmID
+		}
+		if hydrateTrue {
+			params["hydrate"] = true
+		} else if hydrateFalse {
+			params["hydrate"] = false
+		}
+		if overlaySet {
+			params["overlay"] = true
+		}
+		if noOverlaySet {
+			params["overlay"] = false
+		}
+		if isolationSet {
+			params["isolation"] = isolation
+		}
+		if verificationWrapperSet {
+			params["verification_wrapper"] = verificationWrapper
+		}
+		if progressSet {
+			params["progress"] = true
+		}
+		if autoRepairSet {
+			params["auto_repair"] = true
+		}
+		if repairModelSet {
+			params["repair_model"] = repairModel
+		}
+		if commitPolicySet {
+			params["commit_policy"] = commitPolicy
+		}
+		if maxRetriesSet {
+			params["max_retries"] = maxRetries
+		}
+		if fallbackModelSet {
+			params["fallback_model"] = fallbackModel
+		}
+		if noHandoffSet {
+			params["handoff"] = false
+		}
+		if autoCommitTrue {
+			params["auto_commit"] = true
+		} else if autoCommitFalse {
+			params["auto_commit"] = false
+		}
+		if commitPushSet {
+			params["commit_push"] = true
 		}
 	}
-	if err != nil {
-		return fmt.Errorf("read swarm request: %w", err)
-	}
-	params, err := parseSwarmParams(data)
-	if err != nil {
-		return err
-	}
-	if hydrateTrue {
-		params["hydrate"] = true
-	} else if hydrateFalse {
-		params["hydrate"] = false
-	}
-	if overlaySet {
-		params["overlay"] = true
-	}
-	if noOverlaySet {
-		params["overlay"] = false
-	}
-	if isolationSet {
-		params["isolation"] = isolation
-	}
-	if verificationWrapperSet {
-		params["verification_wrapper"] = verificationWrapper
+	if detachSet {
+		effSwarmID, _ := params["swarm_id"].(string)
+		return launchDetachedSwarm(workDir, effSwarmID, params, compact)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if prog, _ := params["progress"].(bool); prog || progressSet {
+		ctx = builtin.WithSwarmProgressWriter(ctx, os.Stderr)
+	}
 	if tailnetBalance {
 		ctx = builtin.WithSwarmBalancing(ctx)
 	}
@@ -563,10 +879,6 @@ func runAgentSwarm(args []string) error {
 	subagentTool.SetTelemetry(nil, sessionID)
 	subagentTool.SetDurability(stores.ledger, stores.evidence)
 	registry.Register(subagentTool)
-	workDir, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("get working directory: %w", err)
-	}
 	registry.SetWorkDir(workDir)
 	result, execErr := registry.ExecuteWithContext(ctx, "spawn_subagent", params)
 

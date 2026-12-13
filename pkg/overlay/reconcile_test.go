@@ -490,3 +490,126 @@ func TestReconciler_DAGFanInSeed(t *testing.T) {
 		}
 	})
 }
+
+func TestReconciler_DiscardWorker(t *testing.T) {
+	forceSnapshotBackend = true
+	t.Cleanup(func() { forceSnapshotBackend = false })
+
+	workDir, r := reconcileTestSetup(t, reconcileCalcBase)
+	after1 := strings.Replace(reconcileCalcBase, "return 1", "return 10", 1)
+	after2 := strings.Replace(reconcileCalcBase, "return 2", "return 20", 1)
+	if err := r.Stage("worker-1", BackendSnapshotDir, []FileChange{reconcileTestChange("calc.go", reconcileCalcBase, after1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stage("worker-2", BackendSnapshotDir, []FileChange{reconcileTestChange("calc.go", reconcileCalcBase, after2)}); err != nil {
+		t.Fatal(err)
+	}
+	if r.StagedWorkerCount() != 2 {
+		t.Fatalf("StagedWorkerCount = %d, want 2", r.StagedWorkerCount())
+	}
+	if !r.DiscardWorker("worker-1") {
+		t.Fatal("DiscardWorker(worker-1) = false, want true")
+	}
+	if r.DiscardWorker("worker-1") {
+		t.Fatal("second DiscardWorker(worker-1) = true, want false")
+	}
+	if r.StagedWorkerCount() != 1 {
+		t.Fatalf("StagedWorkerCount after discard = %d, want 1", r.StagedWorkerCount())
+	}
+	receipt, err := r.CommitBatch(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("CommitBatch: %v (receipt=%+v)", err, receipt)
+	}
+	if got := reconcileTestRead(t, workDir, "calc.go"); got != after2 {
+		t.Fatalf("calc.go = %q, want only worker-2 change %q", got, after2)
+	}
+}
+
+func TestReconciler_CommitSelected_PromotesOnlyAllowedWorkers(t *testing.T) {
+	forceSnapshotBackend = true
+	t.Cleanup(func() { forceSnapshotBackend = false })
+
+	workDir, r := reconcileTestSetup(t, reconcileCalcBase)
+	reconcileTestWrite(t, workDir, "other.go", "package calc\n\nfunc Other() int { return 1 }\n")
+
+	after1 := strings.Replace(reconcileCalcBase, "return 1", "return 11", 1)
+	otherBase := "package calc\n\nfunc Other() int { return 1 }\n"
+	otherAfter := "package calc\n\nfunc Other() int { return 99 }\n"
+
+	if err := r.Stage("w1", BackendSnapshotDir, []FileChange{reconcileTestChange("calc.go", reconcileCalcBase, after1)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stage("w2", BackendSnapshotDir, []FileChange{reconcileTestChange("other.go", otherBase, otherAfter)}); err != nil {
+		t.Fatal(err)
+	}
+
+	receipt, err := r.CommitSelected(context.Background(), map[string]bool{"w1": true}, nil)
+	if err != nil {
+		t.Fatalf("CommitSelected: %v (receipt=%+v)", err, receipt)
+	}
+	if !reconcileContains(receipt.PromotedFiles, "calc.go") || reconcileContains(receipt.PromotedFiles, "other.go") {
+		t.Fatalf("PromotedFiles = %v, want only calc.go", receipt.PromotedFiles)
+	}
+	if got := reconcileTestRead(t, workDir, "calc.go"); got != after1 {
+		t.Fatalf("calc.go = %q, want %q", got, after1)
+	}
+	if got := reconcileTestRead(t, workDir, "other.go"); got != otherBase {
+		t.Fatalf("other.go = %q, want untouched %q", got, otherBase)
+	}
+}
+
+func TestReconciler_ExportImportAndRepairChanges(t *testing.T) {
+	forceSnapshotBackend = true
+	t.Cleanup(func() { forceSnapshotBackend = false })
+
+	workDir, r := reconcileTestSetup(t, reconcileCalcBase)
+	afterA := strings.Replace(reconcileCalcBase, "return 1", "return 111", 1)
+	afterB := strings.Replace(reconcileCalcBase, "return 1", "return 222", 1)
+	if err := r.Stage("w1", BackendSnapshotDir, []FileChange{reconcileTestChange("calc.go", reconcileCalcBase, afterA)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Stage("w2", BackendSnapshotDir, []FileChange{reconcileTestChange("calc.go", reconcileCalcBase, afterB)}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.ExportStagedChanges(nil); err == nil {
+		t.Fatal("ExportStagedChanges on conflict succeeded, want error")
+	}
+
+	repairChanges, conflictFiles, err := r.PrepareRepairChanges()
+	if err != nil {
+		t.Fatalf("PrepareRepairChanges: %v", err)
+	}
+	if !reconcileContains(conflictFiles, "calc.go") {
+		t.Fatalf("conflictFiles = %v, want calc.go", conflictFiles)
+	}
+	if len(repairChanges) != 1 || !strings.Contains(string(repairChanges[0].After), "<<<<<<<") || !strings.Contains(string(repairChanges[0].After), ">>>>>>>") {
+		t.Fatalf("repairChanges = %+v, want conflict markers", repairChanges)
+	}
+
+	repairedAfter := strings.Replace(reconcileCalcBase, "return 1", "return 333", 1)
+	repairChanges[0].After = []byte(repairedAfter)
+	if err := r.ReplaceAllStaged("repair-1", repairChanges); err != nil {
+		t.Fatalf("ReplaceAllStaged: %v", err)
+	}
+
+	exported, err := r.ExportStagedChanges(nil)
+	if err != nil || len(exported) != 1 || string(exported[0].After) != repairedAfter {
+		t.Fatalf("ExportStagedChanges = %+v, %v", exported, err)
+	}
+
+	r2, err := NewReconciler(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r2.ImportStagedChanges("imported-1", nil, exported); err != nil {
+		t.Fatalf("ImportStagedChanges: %v", err)
+	}
+	receipt, err := r2.CommitBatch(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("CommitBatch after import: %v (receipt=%+v)", err, receipt)
+	}
+	if got := reconcileTestRead(t, workDir, "calc.go"); got != repairedAfter {
+		t.Fatalf("calc.go = %q, want %q", got, repairedAfter)
+	}
+}

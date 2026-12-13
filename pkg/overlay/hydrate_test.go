@@ -170,3 +170,77 @@ func TestHydrateContext_RespectsMaxBytes(t *testing.T) {
 		t.Errorf("hydrated context should end with truncation marker:\n%s", out)
 	}
 }
+
+func TestHydrateContext_CrossPackageImports(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "core"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/demo\n\ngo 1.22\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "core"), "types.go", "package core\n\ntype Config struct {\n\tName string\n}\n\nfunc NewConfig(name string) Config {\n\treturn Config{Name: name}\n}\n\nfunc helperHidden() {}\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "svc"), "use.go", "package svc\n\nimport \"example.com/demo/pkg/core\"\n\nfunc Build() core.Config {\n\treturn core.NewConfig(\"ok\")\n}\n")
+
+	out, err := HydrateContext(dir, []string{"pkg/svc/use.go"}, nil, HydrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Imported local signatures:",
+		"pkg/core (pkg/core/types.go):",
+		"NewConfig",
+		"Config",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("cross-package hydrated context missing %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "helperHidden") {
+		t.Errorf("imported section should not include unexported helperHidden:\n%s", out)
+	}
+}
+
+func TestHydrateContext_CallersAndImpact(t *testing.T) {
+	dir := t.TempDir()
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/demo\n\ngo 1.22\n")
+	writeHydrateTestFile(t, dir, "a.go", "package sample\n\nfunc TargetFn() int {\n\treturn 42\n}\n")
+	writeHydrateTestFile(t, dir, "caller.go", "package sample\n\nfunc UseTarget() int {\n\treturn TargetFn()\n}\n")
+
+	out, err := HydrateContext(dir, []string{"a.go::decl:function_declaration::TargetFn:0"}, nil, HydrateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Callers / impacted files:",
+		"caller.go:",
+		"UseTarget",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("caller hydrated context missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestSuggestVerificationCommand_FocusedAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/demo\n\ngo 1.22\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "a"), "a.go", "package a\n\nfunc Compute() int {\n\treturn 7\n}\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "a"), "a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestCompute(t *testing.T) {\n\tif Compute() != 7 {\n\t\tt.Fatal(\"bad\")\n\t}\n}\n")
+
+	got := SuggestVerificationCommand(dir, []string{"pkg/a/a.go"}, nil)
+	if !strings.Contains(got, "go test ./pkg/a") {
+		t.Fatalf("SuggestVerificationCommand = %q, want go test ./pkg/a", got)
+	}
+	if !strings.Contains(got, "TestCompute") {
+		t.Fatalf("SuggestVerificationCommand = %q, want TestCompute", got)
+	}
+
+	if none := SuggestVerificationCommand(dir, []string{"README.md"}, nil); none != "" {
+		t.Fatalf("SuggestVerificationCommand non-go = %q, want empty", none)
+	}
+}

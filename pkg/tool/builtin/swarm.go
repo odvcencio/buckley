@@ -4,12 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
-	"os/exec"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -48,6 +47,13 @@ type swarmWorker struct {
 	id                  string
 	dependsOn           []string
 	hydrate             *bool
+	role                string
+	gate                *bool
+	handoff             *bool
+	maxRetries          *int
+	fallbackModel       string
+	pauseBefore         bool
+	autoCommit          *bool
 }
 
 type swarmRecord struct {
@@ -57,11 +63,19 @@ type swarmRecord struct {
 	RunID        string                  `json:"run_id,omitempty"`
 	ID           string                  `json:"id,omitempty"`
 	DependsOn    []string                `json:"depends_on,omitempty"`
+	Role         string                  `json:"role,omitempty"`
 	State        string                  `json:"state,omitempty"`
 	Answer       string                  `json:"answer,omitempty"`
 	Summary      string                  `json:"summary,omitempty"`
 	Error        string                  `json:"error,omitempty"`
 	Skipped      bool                    `json:"skipped,omitempty"`
+	Recalled     bool                    `json:"recalled,omitempty"`
+	Attempts     int                     `json:"attempts,omitempty"`
+	GatePassed   *bool                   `json:"gate_passed,omitempty"`
+	SteerCount   int                     `json:"steer_count,omitempty"`
+	CommitSHA    string                  `json:"commit_sha,omitempty"`
+	CommitError  string                  `json:"commit_error,omitempty"`
+	RetryHistory []swarmAttemptRecord    `json:"retry_history,omitempty"`
 	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
 	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
 	Overlay      *overlay.OverlayReceipt `json:"overlay,omitempty"`
@@ -107,6 +121,9 @@ var swarmWorkerFields = map[string]bool{
 	"max_tool_calls": true, "max_cost_usd": true,
 	"timeout_seconds": true, "resources": true, "verification_command": true,
 	"isolation": true, "id": true, "depends_on": true, "hydrate": true,
+	"role": true, "gate": true, "handoff": true,
+	"max_retries": true, "fallback_model": true, "pause_before": true,
+	"auto_commit": true,
 }
 
 var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
@@ -141,6 +158,9 @@ func swarmIntValue(value any, name string) (int, bool, error) {
 func swarmStringSlice(value any, name string) ([]string, error) {
 	if value == nil {
 		return nil, nil
+	}
+	if strs, ok := value.([]string); ok {
+		return slices.Clone(strs), nil
 	}
 	arr, ok := value.([]any)
 	if !ok {
@@ -221,6 +241,64 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		}
 		ptr := b
 		w.hydrate = &ptr
+	}
+	if v, present := m["role"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].role must be a string", index)
+		}
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "", "worker", "scout", "review", "repair":
+			w.role = strings.ToLower(strings.TrimSpace(s))
+		default:
+			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, or repair", index)
+		}
+	}
+	if v, present := m["gate"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].gate must be a bool", index)
+		}
+		ptr := b
+		w.gate = &ptr
+	}
+	if v, present := m["handoff"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].handoff must be a bool", index)
+		}
+		ptr := b
+		w.handoff = &ptr
+	}
+	if v, present := m["max_retries"]; present {
+		n, _, ierr := swarmIntValue(v, "max_retries")
+		if ierr != nil || n < 0 || n > 3 {
+			return swarmWorker{}, fmt.Errorf("workers[%d].max_retries must be between 0 and 3", index)
+		}
+		ptr := n
+		w.maxRetries = &ptr
+	}
+	if v, present := m["fallback_model"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmWorker{}, fmt.Errorf("workers[%d].fallback_model must be a non-empty string", index)
+		}
+		w.fallbackModel = strings.TrimSpace(s)
+	}
+	if v, present := m["pause_before"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].pause_before must be a bool", index)
+		}
+		w.pauseBefore = b
+	}
+	if v, present := m["auto_commit"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].auto_commit must be a bool", index)
+		}
+		ptr := b
+		w.autoCommit = &ptr
 	}
 	if v, present := m["model"]; present {
 		s, ok := v.(string)
@@ -308,12 +386,21 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		}
 		verificationCommand = strings.TrimSpace(s)
 	}
-	if verificationCommand != "" {
+	if strings.EqualFold(verificationCommand, "auto") {
+		verificationCommand = "auto"
+	} else if verificationCommand != "" {
 		if reason := CoordinatorVerificationCommandRejection(verificationCommand); reason != "" {
 			return swarmWorker{}, fmt.Errorf("workers[%d].verification_command: %s", index, reason)
 		}
 	}
 	w.verificationCommand = verificationCommand
+	if w.role == "review" && w.allowedTools == nil {
+		w.allowedTools = []string{"read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}
+	}
+	if w.role == "review" && w.gate == nil {
+		tr := true
+		w.gate = &tr
+	}
 	if v, present := m["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
@@ -357,7 +444,10 @@ func (w swarmWorker) params() map[string]any {
 }
 
 func workerIsWritable(w swarmWorker, economy bool) bool {
-	return !economy && (w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch"))
+	if economy || w.role == "review" || w.role == "scout" {
+		return false
+	}
+	return w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch")
 }
 
 func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
@@ -814,10 +904,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			return swarmResult(nil, "verification_command must be a non-empty string"), nil
 		}
 		trimmed := strings.TrimSpace(s)
-		if reason := CoordinatorVerificationCommandRejection(trimmed); reason != "" {
-			return swarmResult(nil, "verification_command: "+reason), nil
+		if strings.EqualFold(trimmed, "auto") {
+			defaults.verificationCommand = "auto"
+		} else {
+			if reason := CoordinatorVerificationCommandRejection(trimmed); reason != "" {
+				return swarmResult(nil, "verification_command: "+reason), nil
+			}
+			defaults.verificationCommand = trimmed
 		}
-		defaults.verificationCommand = trimmed
 	}
 	verificationWrapper := ""
 	if v, present := params["verification_wrapper"]; present {
@@ -899,6 +993,123 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			return swarmResult(nil, "hydrate must be a bool or \"auto\""), nil
 		}
 	}
+	swarmID := ""
+	if v, present := params["swarm_id"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "swarm_id must be a non-empty string"), nil
+		}
+		if err := validateSwarmID(s); err != nil {
+			return swarmResult(nil, err.Error()), nil
+		}
+		swarmID = strings.TrimSpace(s)
+	}
+	controlDir := ""
+	if v, present := params["control_dir"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "control_dir must be a string"), nil
+		}
+		controlDir = strings.TrimSpace(s)
+	}
+	if v, present := params["handoff"]; present {
+		if _, ok := v.(bool); !ok {
+			return swarmResult(nil, "handoff must be a bool"), nil
+		}
+	}
+	defaultMaxRetries := 0
+	if v, present := params["max_retries"]; present {
+		n, _, ierr := swarmIntValue(v, "max_retries")
+		if ierr != nil || n < 0 || n > 3 {
+			return swarmResult(nil, "max_retries must be between 0 and 3"), nil
+		}
+		defaultMaxRetries = n
+	}
+	defaultFallbackModel := ""
+	if v, present := params["fallback_model"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "fallback_model must be a non-empty string"), nil
+		}
+		defaultFallbackModel = strings.TrimSpace(s)
+	}
+	autoRepair := false
+	if v, present := params["auto_repair"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "auto_repair must be a bool"), nil
+		}
+		autoRepair = b
+	}
+	repairModel := ""
+	if v, present := params["repair_model"]; present {
+		s, ok := v.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return swarmResult(nil, "repair_model must be a non-empty string"), nil
+		}
+		repairModel = strings.TrimSpace(s)
+	}
+	maxRepairAttempts := 0
+	if autoRepair {
+		maxRepairAttempts = 1
+	}
+	if v, present := params["max_repair_attempts"]; present {
+		n, _, ierr := swarmIntValue(v, "max_repair_attempts")
+		if ierr != nil || n < 0 || n > 2 {
+			return swarmResult(nil, "max_repair_attempts must be between 0 and 2"), nil
+		}
+		maxRepairAttempts = n
+	}
+	commitPolicy := "all"
+	if v, present := params["commit_policy"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "commit_policy must be all or completed"), nil
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "all" && trimmed != "completed" {
+			return swarmResult(nil, "commit_policy must be all or completed"), nil
+		}
+		commitPolicy = trimmed
+	}
+	pauseAfterList, err := swarmStringSlice(params["pause_after"], "pause_after")
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
+	}
+	progressEnabled := false
+	if v, present := params["progress"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "progress must be a bool"), nil
+		}
+		progressEnabled = b
+	}
+	autoCommitDefault := os.Getenv("BUCKLEY_SWARM_AUTO_COMMIT") == "1"
+	if v, present := params["auto_commit"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "auto_commit must be a bool"), nil
+		}
+		autoCommitDefault = b
+	}
+	commitPush := false
+	if v, present := params["commit_push"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "commit_push must be a bool"), nil
+		}
+		commitPush = b
+	}
+	var resumeSnap *swarmResumeSnapshot
+	if rawSnap, present := params["_resume_snapshot"]; present && rawSnap != nil {
+		switch s := rawSnap.(type) {
+		case swarmResumeSnapshot:
+			cp := s
+			resumeSnap = &cp
+		case *swarmResumeSnapshot:
+			resumeSnap = s
+		}
+	}
 	rawWorkers, ok := params["workers"].([]any)
 	if !ok || len(rawWorkers) == 0 || len(rawWorkers) > maxSwarmWorkers {
 		return swarmResult(nil, fmt.Sprintf("workers must be an array of 1 to %d workers", maxSwarmWorkers)), nil
@@ -934,11 +1145,38 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if hasDAG && send != nil {
 		return swarmResult(nil, "depends_on is not supported with peer swarms"), nil
 	}
+	pauseAfterMap := make(map[string]bool, len(pauseAfterList))
+	if len(pauseAfterList) > 0 {
+		validIDs := make(map[string]bool, len(workers))
+		for _, w := range workers {
+			if w.id != "" {
+				validIDs[w.id] = true
+			}
+		}
+		for _, pid := range pauseAfterList {
+			if !validIDs[pid] {
+				return swarmResult(nil, fmt.Sprintf("pause_after references unknown worker id %q", pid)), nil
+			}
+			pauseAfterMap[pid] = true
+		}
+	}
+	if repairModel == "" {
+		if defaults.model != "" {
+			repairModel = defaults.model
+		} else if len(workers) > 0 {
+			repairModel = workers[0].model
+		}
+	}
 	t.mu.Lock()
 	runner := t.runner
 	workDir := t.workDir
 	mgr := t.manager
 	t.mu.Unlock()
+	handoffDefault := !economy && send == nil && strings.TrimSpace(workDir) != ""
+	if v, present := params["handoff"]; present {
+		b, _ := v.(bool)
+		handoffDefault = b
+	}
 	hydrateDefault := !economy && send == nil && strings.TrimSpace(workDir) != ""
 	if hydrateExplicitTrue {
 		hydrateDefault = true
@@ -999,9 +1237,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
-	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG) {
+	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair) {
 		batch = &swarmOverlayBatch{verificationWrapper: verificationWrapper, workerReceipts: make(map[string]overlay.OverlayReceipt)}
-		if overlayEnabled && strings.TrimSpace(workDir) != "" {
+		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {
 				return swarmResult(nil, err.Error()), nil
@@ -1011,149 +1249,197 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		runner.setBatch(batch)
 		defer runner.clearBatch(batch)
 	}
-	records := make([]swarmRecord, len(workers))
-	launched := make([]bool, len(workers))
-	done := make([]bool, len(workers))
-	succeeded := make([]bool, len(workers))
-	failed := make([]bool, len(workers))
-	receipt := swarmReceiptCallback(ctx)
-	var emitted []bool
-	if receipt != nil {
-		emitted = make([]bool, len(workers))
+	if swarmID == "" && (strings.TrimSpace(workDir) != "" || strings.TrimSpace(controlDir) != "") {
+		swarmID = generateSwarmID()
 	}
+	var progressWriter io.Writer
+	if progressEnabled {
+		progressWriter = swarmProgressWriterFromContext(ctx)
+		if progressWriter == nil {
+			progressWriter = os.Stderr
+		}
+	}
+	ctrl, err := newSwarmController(
+		swarmID, workDir, controlDir,
+		coordinator, batch, waitCtx, cancel, progressWriter,
+		params, defaults,
+		hydrateDefault, handoffDefault, overlayEnabled, economy,
+		defaultMaxRetries, defaultFallbackModel, topIsolation, concurrency,
+		autoCommitDefault, commitPush, commitPolicy, pauseAfterMap,
+		workers, depIndices,
+	)
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
+	}
+	defer ctrl.close()
+
+	// Restore completed workers & staged overlay changes when resuming.
+	if resumeSnap != nil {
+		ctrl.mu.Lock()
+		var restoredIDs []string
+		for _, rec := range resumeSnap.CompletedRecords {
+			if rec.Index >= 0 && rec.Index < len(ctrl.workers) && rec.State == string(agentcoord.RunCompleted) {
+				ctrl.records[rec.Index] = rec
+				ctrl.launched[rec.Index] = true
+				ctrl.done[rec.Index] = true
+				ctrl.succeeded[rec.Index] = true
+				ctrl.removeFromPendingLocked(rec.Index)
+				if rec.RunID != "" {
+					restoredIDs = append(restoredIDs, rec.RunID)
+				}
+			}
+		}
+		ctrl.mu.Unlock()
+		if batch != nil && batch.reconciler != nil && len(resumeSnap.StagedChanges) > 0 && len(restoredIDs) > 0 {
+			lastID := restoredIDs[len(restoredIDs)-1]
+			prevIDs := restoredIDs[:len(restoredIDs)-1]
+			_ = batch.reconciler.ImportStagedChanges(lastID, prevIDs, resumeSnap.StagedChanges)
+		}
+		ctrl.mu.Lock()
+		ctrl.writeStateSnapshotLocked()
+		ctrl.mu.Unlock()
+	}
+
+	ctrl.emitEvent("swarm.started", "", -1, "", fmt.Sprintf("started %d workers", len(ctrl.workers)), nil)
+
+	receipt := swarmReceiptCallback(ctx)
+	emitted := make(map[int]bool, len(workers))
 	emitRecord := func(i int) {
 		if receipt == nil || emitted[i] {
 			return
 		}
 		emitted[i] = true
-		emitSwarmReceipt(receipt, records[i])
-	}
-	for i, w := range workers {
-		records[i] = swarmRecord{Index: w.index, Model: w.model, ID: w.id, DependsOn: w.dependsOn}
+		ctrl.mu.Lock()
+		rec := ctrl.records[i]
+		ctrl.mu.Unlock()
+		emitSwarmReceipt(receipt, rec)
 	}
 	type swarmCompletion struct {
 		index int
+		token uint64
 		run   agentcoord.Run
 		err   error
 	}
-	completions := make(chan swarmCompletion, concurrency)
-	workerPkgs := make([][]string, len(workers))
-	workerVerifies := make([]bool, len(workers))
-	for i, w := range workers {
-		pkgs, verifies := workerGoPackageConflicts(w, economy)
-		workerPkgs[i] = pkgs
-		workerVerifies[i] = verifies
-	}
-	pending := make([]int, len(workers))
-	for i := range workers {
-		pending[i] = i
-	}
-	type pkgLock struct{ writers, verifiers int }
-	activePkgs := make(map[string]pkgLock)
-	cascadeSkipped := func() {
-		for {
-			changed := false
-			for pos := 0; pos < len(pending); {
-				idx := pending[pos]
-				failedDep := -1
-				for _, depIdx := range depIndices[idx] {
-					if failed[depIdx] {
-						failedDep = depIdx
-						break
-					}
-				}
-				if failedDep < 0 {
-					pos++
-					continue
-				}
-				pending = append(pending[:pos], pending[pos+1:]...)
-				done[idx] = true
-				failed[idx] = true
-				records[idx].State = "skipped"
-				records[idx].Skipped = true
-				records[idx].Error = fmt.Sprintf("skipped: dependency %q failed", workers[failedDep].id)
-				emitRecord(idx)
-				changed = true
-			}
-			if !changed {
-				break
-			}
-		}
-	}
-	canLaunch := func(idx int) bool {
-		for _, depIdx := range depIndices[idx] {
-			if !done[depIdx] || !succeeded[depIdx] {
-				return false
-			}
-		}
-		if overlayEnabled && workers[idx].isolation == overlay.ModeOverlay {
-			return true
-		}
-		for _, pkg := range workerPkgs[idx] {
-			st := activePkgs[pkg]
-			if st.writers > 0 && (workerVerifies[idx] || st.verifiers > 0) {
-				return false
-			}
-		}
-		return true
-	}
-	acquirePkgs := func(idx int) {
-		for _, pkg := range workerPkgs[idx] {
-			st := activePkgs[pkg]
-			st.writers++
-			if workerVerifies[idx] {
-				st.verifiers++
-			}
-			activePkgs[pkg] = st
-		}
-	}
-	releasePkgs := func(idx int) {
-		for _, pkg := range workerPkgs[idx] {
-			st := activePkgs[pkg]
-			st.writers--
-			if workerVerifies[idx] {
-				st.verifiers--
-			}
-			if st.writers == 0 && st.verifiers == 0 {
-				delete(activePkgs, pkg)
-			} else {
-				activePkgs[pkg] = st
-			}
-		}
-	}
-	running := 0
+	completions := make(chan swarmCompletion, 64)
+
 	var waitErr error
 	launchOne := func(i int) bool {
-		w := workers[i]
-		launchParams := w.params()
+		ctrl.mu.Lock()
+		w := ctrl.workers[i]
+		if w.pauseBefore {
+			w.pauseBefore = false
+			ctrl.workers[i] = w
+			ctrl.paused = true
+			ctrl.pauseReason = "pause_before " + ctrl.workerIDOrIndex(i)
+			ctrl.pending = append([]int{i}, ctrl.pending...)
+			ctrl.releasePkgsLocked(i)
+			snap := ctrl.snapshotLocked()
+			reason := ctrl.pauseReason
+			label := ctrl.workerIDOrIndex(i)
+			ctrl.mu.Unlock()
+			ctrl.writeSnapshot(snap)
+			ctrl.emitEvent("swarm.paused", label, i, "", reason, nil)
+			return false
+		}
+		ctrl.attempts[i]++
+		attemptNum := ctrl.attempts[i]
+		ctrl.records[i].Attempts = attemptNum
+		ctrl.records[i].Model = w.model
+		ctrl.attemptStarted[i] = time.Now()
+		ctrl.nextToken++
+		token := ctrl.nextToken
+		ctrl.activeAttemptToken[i] = token
 		var depRunIDs []string
-		for _, depIdx := range depIndices[i] {
-			if runID := records[depIdx].RunID; runID != "" {
+		for _, depIdx := range ctrl.depIndices[i] {
+			if ctrl.waivedDeps[i][depIdx] {
+				continue
+			}
+			if runID := ctrl.records[depIdx].RunID; runID != "" {
 				depRunIDs = append(depRunIDs, runID)
 			}
 		}
+		queued := append([]string(nil), ctrl.queuedUpdates[i]...)
+		ctrl.queuedUpdates[i] = nil
+		feedback := ctrl.retryFeedback[i]
+		ctrl.retryFeedback[i] = ""
+		forceRehydrate := ctrl.rehydrateOnLaunch[i]
+		ctrl.rehydrateOnLaunch[i] = false
+		workersSnap := append([]swarmWorker(nil), ctrl.workers...)
+		recordsSnap := append([]swarmRecord(nil), ctrl.records...)
+		depListSnap := append([]int(nil), ctrl.depIndices[i]...)
+		waivedSnap := maps.Clone(ctrl.waivedDeps[i])
+		ctrl.mu.Unlock()
+
 		var seedChanges []overlay.FileChange
 		if batch != nil && batch.reconciler != nil && len(depRunIDs) > 0 {
 			var sErr error
 			seedChanges, sErr = batch.reconciler.SeedChangesForWorkers(depRunIDs)
 			if sErr != nil {
-				failed[i] = true
-				done[i] = true
-				records[i].Error = sErr.Error()
+				ctrl.mu.Lock()
+				ctrl.failed[i] = true
+				ctrl.done[i] = true
+				ctrl.records[i].Error = sErr.Error()
+				ctrl.mu.Unlock()
 				emitRecord(i)
 				return false
 			}
 		}
+
+		launchParams := w.params()
+		resolvedVC := w.verificationCommand
+		if resolvedVC == "auto" {
+			resolvedVC = overlay.SuggestVerificationCommand(workDir, w.resources, seedChanges)
+			if resolvedVC != "" {
+				launchParams["verification_command"] = resolvedVC
+				if w.allowedTools != nil && !slices.Contains(w.allowedTools, "run_verification") {
+					launchParams["allowed_tools"] = append(append([]string(nil), w.allowedTools...), "run_verification")
+				}
+			} else {
+				delete(launchParams, "verification_command")
+				if w.allowedTools != nil {
+					launchParams["allowed_tools"] = append([]string(nil), w.allowedTools...)
+				}
+			}
+		}
+		if overlayEnabled && w.role == "review" && len(seedChanges) > 0 && w.isolation == "" {
+			launchParams["isolation"] = overlay.ModeOverlay
+		}
+
+		var promptBlocks []string
 		wantHydrate := hydrateDefault
 		if w.hydrate != nil {
 			wantHydrate = *w.hydrate
 		}
+		if forceRehydrate {
+			wantHydrate = true
+		}
 		if wantHydrate && strings.TrimSpace(workDir) != "" && len(w.resources) > 0 {
 			hydrated, _ := overlay.HydrateContext(workDir, w.resources, seedChanges, overlay.HydrateOptions{})
 			if hydrated != "" {
-				launchParams["initial_task"] = hydrated + "\n\n" + w.task
+				promptBlocks = append(promptBlocks, hydrated)
 			}
 		}
+		wantHandoff := handoffDefault
+		if w.handoff != nil {
+			wantHandoff = *w.handoff
+		}
+		if wantHandoff && len(depListSnap) > 0 {
+			if handoffText := buildUpstreamHandoffBlock(workersSnap, recordsSnap, depListSnap, waivedSnap); handoffText != "" {
+				promptBlocks = append(promptBlocks, handoffText)
+			}
+		}
+		if w.role == "review" {
+			promptBlocks = append(promptBlocks, buildReviewContextBlock(seedChanges))
+		}
+		if feedback != "" {
+			promptBlocks = append(promptBlocks, feedback)
+		}
+		if len(queued) > 0 {
+			promptBlocks = append(promptBlocks, strings.Join(queued, "\n\n"))
+		}
+		promptBlocks = append(promptBlocks, w.task)
+		launchParams["initial_task"] = strings.Join(promptBlocks, "\n\n")
+
 		taskID := "swarm-" + uuid.NewString()
 		launchParams["task_id"] = taskID
 		if len(depRunIDs) > 0 {
@@ -1163,143 +1449,429 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			batch.registerWorkerLaunch(taskID, depRunIDs, seedChanges)
 		}
 		res, err := t.spawnAdmitted(waitCtx, coordinator, launchParams, userInitiated, true)
+
+		ctrl.mu.Lock()
+		if ctrl.activeAttemptToken[i] != token {
+			// Superseded (recalled or restarted while spawning).
+			var spawnedRunID string
+			if res != nil {
+				if run, ok := res.Data["run"].(agentcoord.Run); ok {
+					spawnedRunID = run.ID
+				}
+			}
+			ctrl.mu.Unlock()
+			if spawnedRunID != "" && coordinator != nil {
+				_, _ = coordinator.Cancel(context.Background(), spawnedRunID, "superseded by operator control")
+			}
+			return false
+		}
 		if err != nil {
-			failed[i] = true
-			done[i] = true
-			records[i].Error = err.Error()
+			ctrl.failed[i] = true
+			ctrl.done[i] = true
+			ctrl.records[i].Error = err.Error()
+			snap := ctrl.snapshotLocked()
+			ctrl.mu.Unlock()
+			ctrl.writeSnapshot(snap)
 			emitRecord(i)
 			return false
 		}
 		if res != nil {
 			if run, ok := res.Data["run"].(agentcoord.Run); ok && run.ID != "" {
-				records[i].applyRun(run)
-				launched[i] = true
+				ctrl.records[i].applyRun(run)
+				ctrl.launched[i] = true
 			}
 		}
-		if res == nil || !res.Success {
-			if res != nil && res.Error != "" && records[i].Error == "" {
-				records[i].Error = res.Error
+		if res == nil || !res.Success || !ctrl.launched[i] {
+			if res != nil && res.Error != "" && ctrl.records[i].Error == "" {
+				ctrl.records[i].Error = res.Error
 			}
-			if records[i].Error == "" && !launched[i] {
-				records[i].Error = "spawn failed"
+			if ctrl.records[i].Error == "" && !ctrl.launched[i] {
+				if res == nil || !res.Success {
+					ctrl.records[i].Error = "spawn failed"
+				} else {
+					ctrl.records[i].Error = "spawn did not return a run"
+				}
 			}
-			failed[i] = true
-			done[i] = true
+			ctrl.failed[i] = true
+			ctrl.done[i] = true
+			snap := ctrl.snapshotLocked()
+			ctrl.mu.Unlock()
+			ctrl.writeSnapshot(snap)
 			emitRecord(i)
 			return false
 		}
-		if !launched[i] {
-			records[i].Error = "spawn did not return a run"
-			failed[i] = true
-			done[i] = true
-			emitRecord(i)
-			return false
-		}
-		running++
-		go func(idx int, runID string) {
-			run, werr := coordinator.Wait(waitCtx, runID)
-			completions <- swarmCompletion{index: idx, run: run, err: werr}
-		}(i, records[i].RunID)
+		runID := ctrl.records[i].RunID
+		ctrl.running++
+		snap := ctrl.snapshotLocked()
+		label := ctrl.workerIDOrIndex(i)
+		ctrl.mu.Unlock()
+
+		ctrl.writeSnapshot(snap)
+		ctrl.emitEvent("worker.launched", label, i, runID, fmt.Sprintf("attempt %d model=%s", attemptNum, w.model), nil)
+
+		go func(idx int, rid string, tok uint64) {
+			run, werr := coordinator.Wait(waitCtx, rid)
+			completions <- swarmCompletion{index: idx, token: tok, run: run, err: werr}
+		}(i, runID, token)
 		return true
 	}
-	for running > 0 || (len(pending) > 0 && waitCtx.Err() == nil) {
-		cascadeSkipped()
-		for pos := 0; pos < len(pending) && running < concurrency && waitCtx.Err() == nil; {
-			idx := pending[pos]
-			if !canLaunch(idx) {
-				pos++
-				continue
+
+	for {
+		ctrl.mu.Lock()
+		skipped := ctrl.cascadeSkippedLocked()
+		for {
+			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || ctrl.running >= concurrency {
+				break
 			}
-			pending = append(pending[:pos], pending[pos+1:]...)
-			acquirePkgs(idx)
-			if !launchOne(idx) {
-				releasePkgs(idx)
+			launchedAny := false
+			for pos := 0; pos < len(ctrl.pending) && ctrl.running < concurrency; {
+				idx := ctrl.pending[pos]
+				if !ctrl.canLaunchLocked(idx) {
+					pos++
+					continue
+				}
+				ctrl.pending = append(ctrl.pending[:pos], ctrl.pending[pos+1:]...)
+				ctrl.acquirePkgsLocked(idx)
+				ctrl.mu.Unlock()
+				ok := launchOne(idx)
+				ctrl.mu.Lock()
+				if !ok {
+					ctrl.releasePkgsLocked(idx)
+				}
+				launchedAny = true
+			}
+			if !launchedAny {
+				break
 			}
 		}
-		cascadeSkipped()
-		if running == 0 {
+		moreSkipped := ctrl.cascadeSkippedLocked()
+		skipped = append(skipped, moreSkipped...)
+		runningNow := ctrl.running
+		pendingLen := len(ctrl.pending)
+		pausedNow := ctrl.paused
+		abortedNow := ctrl.aborted
+		var snap SwarmStateSnapshot
+		type skippedEvt struct {
+			idx   int
+			label string
+			err   string
+		}
+		var skippedEvts []skippedEvt
+		if len(skipped) > 0 {
+			snap = ctrl.snapshotLocked()
+			for _, sidx := range skipped {
+				skippedEvts = append(skippedEvts, skippedEvt{idx: sidx, label: ctrl.workerIDOrIndex(sidx), err: ctrl.records[sidx].Error})
+			}
+		}
+		ctrl.mu.Unlock()
+
+		for _, se := range skippedEvts {
+			ctrl.emitEvent("worker.skipped", se.label, se.idx, "", se.err, nil)
+			emitRecord(se.idx)
+		}
+		if len(skipped) > 0 {
+			ctrl.writeSnapshot(snap)
+		}
+
+		if abortedNow || waitCtx.Err() != nil {
+			// Drain any completions that are already finishing (e.g. fast peers
+			// or Wait calls unblocked by waitCtx cancellation) before running
+			// cleanup Cancel on remaining non-terminal runs.
+			if runningNow > 0 {
+				drainTimer := time.NewTimer(50 * time.Millisecond)
+			drainLoop:
+				for runningNow > 0 {
+					select {
+					case c := <-completions:
+						ctrl.mu.Lock()
+						if c.token == ctrl.activeAttemptToken[c.index] {
+							ctrl.running--
+							runningNow = ctrl.running
+							ctrl.releasePkgsLocked(c.index)
+							ctrl.records[c.index].applyRun(c.run)
+							if c.run.State.Terminal() {
+								ctrl.done[c.index] = true
+								if c.run.State == agentcoord.RunCompleted && c.err == nil && ctrl.records[c.index].Error == "" {
+									ctrl.succeeded[c.index] = true
+								} else {
+									ctrl.failed[c.index] = true
+								}
+							} else {
+								werr := c.err
+								if werr == nil {
+									werr = fmt.Errorf("worker %d wait ended in non-terminal state %q", c.index, c.run.State)
+								}
+								if waitErr == nil {
+									waitErr = werr
+								}
+								if ctrl.records[c.index].Error == "" {
+									ctrl.records[c.index].Error = werr.Error()
+								}
+							}
+						}
+						ctrl.mu.Unlock()
+					case <-drainTimer.C:
+						break drainLoop
+					}
+				}
+				drainTimer.Stop()
+			}
 			break
 		}
-		c := <-completions
-		running--
-		releasePkgs(c.index)
-		records[c.index].applyRun(c.run)
-		if c.run.State.Terminal() {
-			done[c.index] = true
+		if runningNow == 0 && (!pausedNow || pendingLen == 0) {
+			break
 		}
-		werr := c.err
-		if werr == nil && !c.run.State.Terminal() {
-			werr = fmt.Errorf("worker %d wait ended in non-terminal state %q", c.index, c.run.State)
-		}
-		if werr != nil && records[c.index].Error == "" {
-			records[c.index].Error = werr.Error()
-		}
-		if batch != nil && c.run.ID != "" {
-			batch.mu.Lock()
-			if wr, ok := batch.workerReceipts[c.run.ID]; ok {
-				wrCopy := wr
-				records[c.index].Overlay = &wrCopy
+
+		select {
+		case c := <-completions:
+			ctrl.mu.Lock()
+			if c.token != ctrl.activeAttemptToken[c.index] {
+				ctrl.mu.Unlock()
+				continue
 			}
-			batch.mu.Unlock()
-		}
-		if done[c.index] {
-			emitRecord(c.index)
-		}
-		if c.run.State == agentcoord.RunCompleted && werr == nil && records[c.index].Error == "" {
-			succeeded[c.index] = true
-		} else {
-			failed[c.index] = true
-		}
-		cascadeSkipped()
-		if werr != nil && !c.run.State.Terminal() {
-			if waitErr == nil {
-				waitErr = werr
+			ctrl.running--
+			ctrl.releasePkgsLocked(c.index)
+			ctrl.records[c.index].applyRun(c.run)
+			w := ctrl.workers[c.index]
+			attempt := ctrl.attempts[c.index]
+			durMS := time.Since(ctrl.attemptStarted[c.index]).Milliseconds()
+			if batch != nil && c.run.ID != "" {
+				batch.mu.Lock()
+				if wr, ok := batch.workerReceipts[c.run.ID]; ok {
+					wrCopy := wr
+					ctrl.records[c.index].Overlay = &wrCopy
+				}
+				batch.mu.Unlock()
 			}
-			cancel()
+			werr := c.err
+			if werr == nil && !c.run.State.Terminal() {
+				werr = fmt.Errorf("worker %d wait ended in non-terminal state %q", c.index, c.run.State)
+			}
+			if werr != nil && ctrl.records[c.index].Error == "" {
+				ctrl.records[c.index].Error = werr.Error()
+			}
+
+			runOK := c.run.State == agentcoord.RunCompleted && werr == nil && ctrl.records[c.index].Error == ""
+			if runOK && w.role == "review" && (w.gate == nil || *w.gate) {
+				passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
+				ctrl.records[c.index].GatePassed = &passed
+				if !passed {
+					runOK = false
+					ctrl.records[c.index].State = "failed"
+					ctrl.records[c.index].Error = "review gate rejected: " + gateReason
+				}
+			}
+
+			wantAutoCommit := autoCommitDefault
+			if w.autoCommit != nil {
+				wantAutoCommit = *w.autoCommit
+			}
+			ctrl.mu.Unlock()
+
+			// Non-overlay workers invoke `buckley commit` before marking succeeded & unblocking dependents.
+			if runOK && !overlayEnabled && wantAutoCommit && workerIsWritable(w, economy) {
+				changedPaths := changedWorkerGitPaths(waitCtx, workDir, w.resources)
+				if len(changedPaths) > 0 {
+					sha, _, commitErr := runSwarmWorkerCommit(waitCtx, t.command, workDir, w.model, w.effort, changedPaths, commitPush)
+					ctrl.mu.Lock()
+					if commitErr != nil {
+						runOK = false
+						ctrl.records[c.index].CommitError = commitErr.Error()
+						ctrl.records[c.index].Error = commitErr.Error()
+						ctrl.records[c.index].State = "failed"
+					} else {
+						ctrl.records[c.index].CommitSHA = sha
+						ctrl.commits = append(ctrl.commits, swarmCommitSummary{
+							WorkerIndex: w.index,
+							WorkerID:    w.id,
+							RunID:       c.run.ID,
+							Model:       w.model,
+							CommitSHA:   sha,
+							Paths:       changedPaths,
+						})
+					}
+					ctrl.mu.Unlock()
+					if commitErr == nil {
+						ctrl.emitEvent("worker.committed", ctrl.workerIDOrIndex(c.index), c.index, c.run.ID, sha, map[string]any{"paths": changedPaths})
+					}
+				}
+			}
+
+			ctrl.mu.Lock()
+			// Re-verify attempt token wasn't invalidated while running commit.
+			if c.token != ctrl.activeAttemptToken[c.index] {
+				ctrl.mu.Unlock()
+				continue
+			}
+
+			maxRetries := defaultMaxRetries
+			if w.maxRetries != nil {
+				maxRetries = *w.maxRetries
+			}
+			fallbackModel := defaultFallbackModel
+			if w.fallbackModel != "" {
+				fallbackModel = w.fallbackModel
+			}
+			canRetry := !runOK && !ctrl.recalled[c.index] && !ctrl.aborted && waitCtx.Err() == nil && attempt <= maxRetries
+			if canRetry {
+				ctrl.records[c.index].RetryHistory = append(ctrl.records[c.index].RetryHistory, swarmAttemptRecord{
+					Attempt:    attempt,
+					RunID:      ctrl.records[c.index].RunID,
+					Model:      ctrl.workers[c.index].model,
+					State:      ctrl.records[c.index].State,
+					Error:      ctrl.records[c.index].Error,
+					DurationMS: durMS,
+				})
+				prevRunID := ctrl.records[c.index].RunID
+				ctrl.retryFeedback[c.index] = formatRetryFeedback(attempt, maxRetries, ctrl.records[c.index].Error, ctrl.records[c.index].Summary, ctrl.records[c.index].Answer)
+				if fallbackModel != "" {
+					ctrl.workers[c.index].model = fallbackModel
+					ctrl.records[c.index].Model = fallbackModel
+				}
+				ctrl.launched[c.index] = false
+				ctrl.done[c.index] = false
+				ctrl.failed[c.index] = false
+				ctrl.records[c.index].Error = ""
+				ctrl.records[c.index].CommitError = ""
+				ctrl.records[c.index].State = "retrying"
+				ctrl.pending = append(ctrl.pending, c.index)
+				label := ctrl.workerIDOrIndex(c.index)
+				snap := ctrl.snapshotLocked()
+				ctrl.mu.Unlock()
+
+				if batch != nil && batch.reconciler != nil && prevRunID != "" {
+					batch.reconciler.DiscardWorker(prevRunID)
+				}
+				releaseCoordinatorClaims(waitCtx, coordinator, prevRunID, "retrying failed worker")
+				ctrl.writeSnapshot(snap)
+				ctrl.emitEvent("worker.retrying", label, c.index, prevRunID, fmt.Sprintf("retrying after failure (attempt %d/%d)", attempt, maxRetries), nil)
+				continue
+			}
+
+			if c.run.State.Terminal() || !runOK {
+				ctrl.done[c.index] = true
+			}
+			if runOK {
+				ctrl.succeeded[c.index] = true
+			} else {
+				ctrl.failed[c.index] = true
+			}
+			triggeredPauseAfter := false
+			if runOK && w.id != "" && pauseAfterMap[w.id] && len(ctrl.pending) > 0 {
+				ctrl.paused = true
+				ctrl.pauseReason = "pause_after " + w.id
+				triggeredPauseAfter = true
+			}
+			skippedAfter := ctrl.cascadeSkippedLocked()
+			type skippedAfterEvt struct {
+				idx   int
+				label string
+				err   string
+			}
+			var skippedAfterEvts []skippedAfterEvt
+			for _, sidx := range skippedAfter {
+				skippedAfterEvts = append(skippedAfterEvts, skippedAfterEvt{idx: sidx, label: ctrl.workerIDOrIndex(sidx), err: ctrl.records[sidx].Error})
+			}
+			snap := ctrl.snapshotLocked()
+			label := ctrl.workerIDOrIndex(c.index)
+			doneNow := ctrl.done[c.index]
+			errMsg := ctrl.records[c.index].Error
+			ctrl.mu.Unlock()
+
+			if doneNow {
+				if overlayEnabled && c.run.ID != "" {
+					releaseCoordinatorClaims(context.Background(), coordinator, c.run.ID, "overlay worker completed")
+				}
+				if runOK {
+					ctrl.emitEvent("worker.completed", label, c.index, c.run.ID, "completed", nil)
+				} else {
+					ctrl.emitEvent("worker.failed", label, c.index, c.run.ID, errMsg, nil)
+				}
+				emitRecord(c.index)
+			}
+			if triggeredPauseAfter {
+				ctrl.emitEvent("swarm.paused", label, c.index, c.run.ID, "pause_after "+w.id, nil)
+			}
+			for _, se := range skippedAfterEvts {
+				ctrl.emitEvent("worker.skipped", se.label, se.idx, "", se.err, nil)
+				emitRecord(se.idx)
+			}
+			ctrl.writeSnapshot(snap)
+
+			if werr != nil && !c.run.State.Terminal() {
+				if waitErr == nil {
+					waitErr = werr
+				}
+				cancel()
+			}
+		case <-ctrl.wakeCh:
+			continue
+		case <-waitCtx.Done():
+			continue
 		}
 	}
-	for _, i := range pending {
+
+	ctrl.mu.Lock()
+	for _, i := range ctrl.pending {
 		reason := "not started"
-		if waitErr != nil {
+		if ctrl.abortReason != "" {
+			reason = ctrl.abortReason
+		} else if waitErr != nil {
 			reason = waitErr.Error()
 		} else if waitCtx.Err() != nil {
 			reason = waitCtx.Err().Error()
 		}
-		records[i].Error = fmt.Sprintf("worker not started: %s", reason)
+		ctrl.records[i].Error = fmt.Sprintf("worker not started: %s", reason)
 	}
 	groupErr := ""
-	if waitCtx.Err() != nil || waitErr != nil {
+	if ctrl.abortReason != "" {
+		groupErr = ctrl.abortReason
+	} else if waitCtx.Err() != nil || waitErr != nil {
 		if waitErr != nil {
 			groupErr = waitErr.Error()
 		} else {
 			groupErr = waitCtx.Err().Error()
 		}
+	}
+	workersCopy := append([]swarmWorker(nil), ctrl.workers...)
+	launchedCopy := append([]bool(nil), ctrl.launched...)
+	doneCopy := append([]bool(nil), ctrl.done...)
+	recordsCopy := make([]swarmRecord, len(ctrl.records))
+	copy(recordsCopy, ctrl.records)
+	ctrl.mu.Unlock()
+
+	if waitCtx.Err() != nil || waitErr != nil || groupErr != "" {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		cleanupErrs := make([]error, len(workers))
+		cleanupErrs := make([]error, len(workersCopy))
 		var cleanupWG sync.WaitGroup
-		for i := range workers {
-			if launched[i] && !done[i] {
+		for i := range workersCopy {
+			if launchedCopy[i] && !doneCopy[i] && recordsCopy[i].RunID != "" {
 				cleanupWG.Add(1)
 				go func(i int) {
 					defer cleanupWG.Done()
-					run, err := coordinator.Cancel(cleanupCtx, records[i].RunID, "swarm timeout or cancellation")
-					records[i].applyRun(run)
+					run, err := coordinator.Cancel(cleanupCtx, recordsCopy[i].RunID, "swarm timeout or cancellation")
+					ctrl.mu.Lock()
+					ctrl.records[i].applyRun(run)
 					if err != nil {
 						cleanupErrs[i] = err
-						if records[i].Error == "" {
-							records[i].Error = err.Error()
+						if ctrl.records[i].Error == "" {
+							ctrl.records[i].Error = err.Error()
 						}
+						ctrl.mu.Unlock()
 						return
 					}
+					ctrl.mu.Unlock()
 					if !run.State.Terminal() {
-						waitRun, waitErr := coordinator.Wait(cleanupCtx, records[i].RunID)
-						records[i].applyRun(waitRun)
-						if waitErr != nil {
-							cleanupErrs[i] = waitErr
-							if records[i].Error == "" {
-								records[i].Error = waitErr.Error()
+						waitRun, wErr := coordinator.Wait(cleanupCtx, recordsCopy[i].RunID)
+						ctrl.mu.Lock()
+						ctrl.records[i].applyRun(waitRun)
+						if wErr != nil {
+							cleanupErrs[i] = wErr
+							if ctrl.records[i].Error == "" {
+								ctrl.records[i].Error = wErr.Error()
 							}
 						}
+						ctrl.mu.Unlock()
 					}
 				}(i)
 			}
@@ -1312,24 +1884,26 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 		}
 	}
+
+	ctrl.mu.Lock()
 	if groupErr == "" {
-		for i := range records {
-			if records[i].Skipped {
+		for i := range ctrl.records {
+			if ctrl.records[i].Skipped {
 				continue
 			}
-			if records[i].Error != "" {
-				groupErr = records[i].Error
+			if ctrl.records[i].Error != "" {
+				groupErr = ctrl.records[i].Error
 				break
 			}
-			if launched[i] && records[i].State != string(agentcoord.RunCompleted) {
-				groupErr = fmt.Sprintf("worker %d ended in state %s", i, records[i].State)
+			if ctrl.launched[i] && ctrl.records[i].State != string(agentcoord.RunCompleted) {
+				groupErr = fmt.Sprintf("worker %d ended in state %s", i, ctrl.records[i].State)
 				break
 			}
 		}
 		if groupErr == "" {
-			for i := range records {
-				if records[i].Skipped && records[i].Error != "" {
-					groupErr = records[i].Error
+			for i := range ctrl.records {
+				if ctrl.records[i].Skipped && ctrl.records[i].Error != "" {
+					groupErr = ctrl.records[i].Error
 					break
 				}
 			}
@@ -1337,134 +1911,151 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	if batch != nil {
 		batch.mu.Lock()
-		for i := range records {
-			if records[i].Overlay == nil {
-				if wr, ok := batch.workerReceipts[records[i].RunID]; ok {
+		for i := range ctrl.records {
+			if ctrl.records[i].Overlay == nil {
+				if wr, ok := batch.workerReceipts[ctrl.records[i].RunID]; ok {
 					wrCopy := wr
-					records[i].Overlay = &wrCopy
+					ctrl.records[i].Overlay = &wrCopy
 				}
 			}
 		}
 		batch.mu.Unlock()
 	}
-	if batch != nil && batch.reconciler != nil && groupErr == "" {
+	finalWorkers := append([]swarmWorker(nil), ctrl.workers...)
+	finalDepIndices := make([][]int, len(ctrl.depIndices))
+	copy(finalDepIndices, ctrl.depIndices)
+	finalRecords := make([]swarmRecord, len(ctrl.records))
+	copy(finalRecords, ctrl.records)
+	finalSucceeded := append([]bool(nil), ctrl.succeeded...)
+	ctrl.mu.Unlock()
+
+	var repairRec *swarmRecord
+	if batch != nil && batch.reconciler != nil {
 		stagedCount := batch.reconciler.StagedWorkerCount()
-		if stagedCount > 0 {
-			receiptVal, commitErr := batch.reconciler.CommitBatch(waitCtx, func(vCtx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
-				var verifyBin string
-				var verifyArgs []string
-				var verifyDir string
-				var extraEnv []string
-				if defaults.verificationCommand != "" {
-					cmdStr := defaults.verificationCommand
-					if verificationWrapper != "" && !wrapperTokensAlreadyApplied(verificationWrapper, cmdStr) {
-						cmdStr = verificationWrapper + " " + cmdStr
-					}
-					verifyBin, verifyArgs, verifyDir = combined.WrapCommand("sh", []string{"-c", cmdStr})
-				} else if stagedCount > 1 {
-					if goModDir := findGoModDir(workDir); goModDir != "" {
-						seenPkgs := make(map[string]bool)
-						var goPkgs []string
-						allFiles := append(append([]string(nil), delta.ChangedFiles...), delta.ImpactedFiles...)
-						for _, f := range allFiles {
-							if !strings.HasSuffix(f, ".go") {
-								continue
-							}
-							absPath := filepath.Join(workDir, filepath.FromSlash(f))
-							rel, err := filepath.Rel(goModDir, absPath)
-							if err != nil {
-								continue
-							}
-							if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-								continue
-							}
-							dir := filepath.Dir(rel)
-							pkg := "."
-							if dir != "." {
-								pkg = "./" + filepath.ToSlash(dir)
-							}
-							if !seenPkgs[pkg] {
-								seenPkgs[pkg] = true
-								goPkgs = append(goPkgs, pkg)
-							}
-						}
-						sort.Strings(goPkgs)
-						if len(goPkgs) > 0 {
-							runFlag := "-run=^$"
-							if delta.SignatureChanged && delta.SuggestedRunRegex != "" {
-								runFlag = "-run=" + delta.SuggestedRunRegex
-							}
-							args := append([]string{"test", runFlag}, goPkgs...)
-							if verificationWrapper != "" {
-								wrapParts := strings.Fields(verificationWrapper)
-								idx := 0
-								for idx < len(wrapParts) && strings.Contains(wrapParts[idx], "=") {
-									k := wrapParts[idx][:strings.Index(wrapParts[idx], "=")]
-									if k == "" {
-										break
-									}
-									extraEnv = append(extraEnv, wrapParts[idx])
-									idx++
-								}
-								if idx < len(wrapParts) {
-									cmdArgs := append(append([]string(nil), wrapParts[idx+1:]...), append([]string{"go"}, args...)...)
-									verifyBin, verifyArgs, verifyDir = combined.WrapCommand(wrapParts[idx], cmdArgs)
-								} else {
-									verifyBin, verifyArgs, verifyDir = combined.WrapCommand("go", args)
-								}
-							} else {
-								verifyBin, verifyArgs, verifyDir = combined.WrapCommand("go", args)
-							}
-						}
-					}
-				}
-				if verifyBin != "" {
-					goTmpDir, tmpErr := os.MkdirTemp("", "buckley-combined-gotmp-")
-					if tmpErr != nil {
-						goTmpDir = ""
-					} else {
-						defer os.RemoveAll(goTmpDir)
-					}
-					cmd := exec.CommandContext(vCtx, verifyBin, verifyArgs...)
-					cmd.Dir = verifyDir
-					if goTmpDir != "" {
-						cmd.Env = replaceEnvironmentValue(os.Environ(), "GOTMPDIR", goTmpDir)
-					}
-					if len(extraEnv) > 0 {
-						if cmd.Env == nil {
-							cmd.Env = os.Environ()
-						}
-						for _, kv := range extraEnv {
-							if eq := strings.Index(kv, "="); eq > 0 {
-								cmd.Env = replaceEnvironmentValue(cmd.Env, kv[:eq], kv[eq+1:])
-							}
-						}
-					}
-					if out, err := cmd.CombinedOutput(); err != nil {
-						return fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(string(out)))
-					}
-				}
-				return nil
-			})
+		if stagedCount > 0 && groupErr == "" {
+			verifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, stagedCount)
+			receiptVal, commitErr := batch.reconciler.CommitBatch(waitCtx, verifyFn)
+			if commitErr != nil && autoRepair && maxRepairAttempts > 0 {
+				var repairErr error
+				var repairRunID string
+				receiptVal, repairRunID, repairRec, repairErr = runCombinedOverlayAutoRepair(
+					waitCtx, t, coordinator, batch, ctrl, workDir, repairModel,
+					defaults.verificationCommand, verificationWrapper, maxRepairAttempts,
+					receiptVal, commitErr,
+				)
+				_ = repairRunID
+				commitErr = repairErr
+			}
 			if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
 				batchOverlay = &receiptVal
 			}
 			if commitErr != nil {
 				groupErr = fmt.Sprintf("overlay reconcile failed: %v", commitErr)
 			}
+		} else if stagedCount > 0 && groupErr != "" && commitPolicy == "completed" {
+			allowed := make(map[string]bool)
+			for i := range finalWorkers {
+				if finalSucceeded[i] && finalRecords[i].RunID != "" && workerIsWritable(finalWorkers[i], economy) {
+					allowed[finalRecords[i].RunID] = true
+				}
+			}
+			if len(allowed) > 0 {
+				verifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, len(allowed))
+				receiptVal, selErr := batch.reconciler.CommitSelected(waitCtx, allowed, verifyFn)
+				if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
+					batchOverlay = &receiptVal
+				}
+				if selErr != nil {
+					groupErr = fmt.Sprintf("%s; partial commit failed: %v", groupErr, selErr)
+				}
+			}
 		}
 	}
-	if receipt != nil {
-		for i := range records {
-			emitRecord(i)
+
+	// Overlay auto_commit: commit promoted files per succeeded worker (and repair pass) using each worker's own model.
+	if overlayEnabled && batchOverlay != nil && len(batchOverlay.PromotedFiles) > 0 && (groupErr == "" || commitPolicy == "completed") {
+		commitPlan := attributePromotedFilesForCommit(finalWorkers, finalDepIndices, finalRecords, finalSucceeded, batchOverlay.PromotedFiles, repairRec)
+		for _, item := range commitPlan {
+			wantCommit := autoCommitDefault
+			if item.workerIdx >= 0 && finalWorkers[item.workerIdx].autoCommit != nil {
+				wantCommit = *finalWorkers[item.workerIdx].autoCommit
+			}
+			if !wantCommit {
+				continue
+			}
+			changedPaths := changedWorkerGitPaths(waitCtx, workDir, item.paths)
+			if len(changedPaths) == 0 {
+				continue
+			}
+			sha, _, cerr := runSwarmWorkerCommit(waitCtx, t.command, workDir, item.model, item.effort, changedPaths, commitPush)
+			ctrl.mu.Lock()
+			if item.workerIdx >= 0 && item.workerIdx < len(ctrl.records) {
+				if cerr != nil {
+					ctrl.records[item.workerIdx].CommitError = cerr.Error()
+				} else {
+					ctrl.records[item.workerIdx].CommitSHA = sha
+				}
+			}
+			ctrl.commits = append(ctrl.commits, swarmCommitSummary{
+				WorkerIndex: item.workerIdx,
+				WorkerID:    item.id,
+				RunID:       item.runID,
+				Model:       item.model,
+				CommitSHA:   sha,
+				Paths:       changedPaths,
+				Error:       errString(cerr),
+			})
+			ctrl.mu.Unlock()
+			if cerr != nil {
+				if groupErr == "" {
+					groupErr = cerr.Error()
+				}
+				break
+			}
+			ctrl.emitEvent("worker.committed", item.id, item.workerIdx, item.runID, sha, map[string]any{"paths": changedPaths})
 		}
 	}
-	res := swarmResult(records, groupErr)
+
+	ctrl.mu.Lock()
+	now := time.Now().UTC()
+	ctrl.finishedAt = &now
+	ctrl.groupErr = groupErr
+	ctrl.batchOverlay = batchOverlay
+	finalSnap := ctrl.snapshotLocked()
+	finalRecsOut := make([]swarmRecord, len(ctrl.records))
+	copy(finalRecsOut, ctrl.records)
+	commitsOut := append([]swarmCommitSummary(nil), ctrl.commits...)
+	ctrl.mu.Unlock()
+
+	ctrl.writeSnapshot(finalSnap)
+	for _, rec := range finalRecsOut {
+		releaseCoordinatorClaims(context.Background(), coordinator, rec.RunID, "swarm finished")
+	}
+	ctrl.writeResumeSnapshot(groupErr)
+	ctrl.emitEvent("swarm.completed", "", -1, "", groupErr, map[string]any{"success": groupErr == ""})
+
+	for i := range finalRecsOut {
+		emitRecord(i)
+	}
+	res := swarmResult(finalRecsOut, groupErr)
+	if swarmID != "" {
+		res.Data["swarm_id"] = swarmID
+	}
+	if ctrl.controlDir != "" {
+		res.Data["control_dir"] = ctrl.controlDir
+	}
 	if batchOverlay != nil {
-		if res.Data == nil {
-			res.Data = make(map[string]any)
-		}
 		res.Data["overlay"] = *batchOverlay
 	}
+	if len(commitsOut) > 0 {
+		res.Data["commits"] = commitsOut
+	}
 	return res, nil
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

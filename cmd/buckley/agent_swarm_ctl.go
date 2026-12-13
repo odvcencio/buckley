@@ -1,0 +1,690 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+
+	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/tool/builtin"
+)
+
+func isSwarmControlSubcommand(arg string) bool {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "list", "status", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan":
+		return true
+	default:
+		return false
+	}
+}
+
+func runAgentSwarmControlSubcommand(subcmd string, args []string) error {
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	sub := strings.ToLower(strings.TrimSpace(subcmd))
+	switch sub {
+	case "list":
+		return runSwarmCtlList(workDir, args)
+	case "status":
+		return runSwarmCtlStatus(workDir, args)
+	case "watch":
+		return runSwarmCtlWatch(workDir, args)
+	case "wait":
+		return runSwarmCtlWait(workDir, args)
+	case "steer":
+		return runSwarmCtlSteer(workDir, args)
+	case "enrich":
+		return runSwarmCtlEnrich(workDir, args)
+	case "redirect":
+		return runSwarmCtlRedirect(workDir, args)
+	case "recall":
+		return runSwarmCtlRecall(workDir, args)
+	case "pause":
+		return runSwarmCtlPause(workDir, args)
+	case "resume":
+		return runSwarmCtlResume(workDir, args)
+	case "add":
+		return runSwarmCtlAdd(workDir, args)
+	case "abort":
+		return runSwarmCtlAbort(workDir, args)
+	case "plan":
+		return runSwarmCtlPlan(workDir, args)
+	default:
+		return fmt.Errorf("unknown swarm subcommand %q", subcmd)
+	}
+}
+
+func extractOptionalSwarmID(args []string) (swarmID string, remaining []string) {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		return strings.TrimSpace(args[0]), args[1:]
+	}
+	return "", args
+}
+
+func parseCtlFlagSet(name string, args []string, configure func(fs *flag.FlagSet)) (string, error) {
+	swarmID, rest := extractOptionalSwarmID(args)
+	fs := flag.NewFlagSet("agent swarm "+name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var idFlag string
+	fs.StringVar(&idFlag, "swarm-id", "", "swarm identifier")
+	if configure != nil {
+		configure(fs)
+	}
+	if err := fs.Parse(rest); err != nil {
+		return "", fmt.Errorf("agent swarm %s: %w", name, err)
+	}
+	if idFlag != "" {
+		swarmID = strings.TrimSpace(idFlag)
+	} else if swarmID == "" && fs.NArg() > 0 && !strings.HasPrefix(fs.Arg(0), "-") {
+		swarmID = strings.TrimSpace(fs.Arg(0))
+	}
+	return swarmID, nil
+}
+
+func encodeCtlJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func runSwarmCtlList(workDir string, args []string) error {
+	fs := flag.NewFlagSet("agent swarm list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	allFlag := fs.Bool("all", false, "include finished swarms")
+	jsonFlag := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("agent swarm list: %w", err)
+	}
+	items, err := builtin.ListSwarms(workDir, *allFlag)
+	if err != nil {
+		return err
+	}
+	if *jsonFlag || len(items) == 0 {
+		if items == nil {
+			items = []builtin.SwarmSummary{}
+		}
+		if *jsonFlag {
+			return encodeCtlJSON(items)
+		}
+		fmt.Println("No active swarms.")
+		return nil
+	}
+	for _, s := range items {
+		pausedTag := ""
+		if s.Paused {
+			pausedTag = " [PAUSED]"
+		}
+		fmt.Printf("%s\t%s%s\tworkers=%d\tpid=%d\tupdated=%s\n", s.SwarmID, s.State, pausedTag, s.Workers, s.PID, s.UpdatedAt.Format(time.RFC3339))
+	}
+	return nil
+}
+
+func runSwarmCtlStatus(workDir string, args []string) error {
+	var jsonFlag bool
+	swarmID, err := parseCtlFlagSet("status", args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&jsonFlag, "json", false, "output JSON")
+	})
+	if err != nil {
+		return err
+	}
+	dir, err := builtin.ResolveSwarmDir(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	var snap builtin.SwarmStateSnapshot
+	if cli, cerr := builtin.NewSwarmControlClient(dir); cerr == nil {
+		if live, lerr := cli.Status(context.Background()); lerr == nil {
+			snap = live
+		} else {
+			snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			return err
+		}
+	}
+	if jsonFlag {
+		return encodeCtlJSON(snap)
+	}
+	fmt.Printf("Swarm %s: state=%s paused=%v workers=%d pid=%d\n", snap.SwarmID, snap.State, snap.Paused, len(snap.Workers), snap.PID)
+	for _, w := range snap.Workers {
+		label := w.ID
+		if label == "" {
+			label = fmt.Sprintf("#%d", w.Index)
+		}
+		extra := ""
+		if w.GatePassed != nil {
+			extra += fmt.Sprintf(" gate_passed=%v", *w.GatePassed)
+		}
+		if w.CommitSHA != "" {
+			extra += fmt.Sprintf(" commit=%s", w.CommitSHA[:min(8, len(w.CommitSHA))])
+		}
+		if w.Error != "" {
+			extra += fmt.Sprintf(" err=%q", w.Error)
+		}
+		fmt.Printf("  - %s\tstate=%s\tmodel=%s\tattempts=%d%s\n", label, w.State, w.Model, w.Attempts, extra)
+	}
+	return nil
+}
+
+func runSwarmCtlWatch(workDir string, args []string) error {
+	var jsonFlag bool
+	swarmID, err := parseCtlFlagSet("watch", args, func(fs *flag.FlagSet) {
+		fs.BoolVar(&jsonFlag, "json", false, "stream JSON lines")
+	})
+	if err != nil {
+		return err
+	}
+	dir, err := builtin.ResolveSwarmDir(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	statePath := filepath.Join(dir, "state.json")
+	var offset int64
+	for {
+		evs, nextOff, _ := builtin.TailSwarmEvents(eventsPath, offset)
+		offset = nextOff
+		for _, ev := range evs {
+			if jsonFlag {
+				_ = json.NewEncoder(os.Stdout).Encode(ev)
+			} else if ev.WorkerID != "" {
+				fmt.Printf("[%s] %s (%s): %s\n", ev.Timestamp, ev.Type, ev.WorkerID, ev.Message)
+			} else {
+				fmt.Printf("[%s] %s: %s\n", ev.Timestamp, ev.Type, ev.Message)
+			}
+			if ev.Type == "swarm.completed" || ev.Type == "swarm.aborted" {
+				return nil
+			}
+		}
+		if snap, serr := builtin.ReadSwarmStateFile(statePath); serr == nil {
+			if snap.State == "completed" || snap.State == "failed" || snap.State == "aborted" {
+				// Final tail flush.
+				more, _, _ := builtin.TailSwarmEvents(eventsPath, offset)
+				for _, ev := range more {
+					if jsonFlag {
+						_ = json.NewEncoder(os.Stdout).Encode(ev)
+					} else {
+						fmt.Printf("[%s] %s (%s): %s\n", ev.Timestamp, ev.Type, ev.WorkerID, ev.Message)
+					}
+				}
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func runSwarmCtlWait(workDir string, args []string) error {
+	var timeoutSec int
+	swarmID, err := parseCtlFlagSet("wait", args, func(fs *flag.FlagSet) {
+		fs.IntVar(&timeoutSec, "timeout", 0, "wait timeout in seconds")
+	})
+	if err != nil {
+		return err
+	}
+	dir, err := builtin.ResolveSwarmDir(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if timeoutSec > 0 {
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	} else {
+		ctx, cancel = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	}
+	defer cancel()
+
+	statePath := filepath.Join(dir, "state.json")
+	resultPath := filepath.Join(dir, "result.json")
+	for {
+		snap, serr := builtin.ReadSwarmStateFile(statePath)
+		if serr == nil && (snap.State == "completed" || snap.State == "failed" || snap.State == "aborted") {
+			if rawResult, rerr := os.ReadFile(resultPath); rerr == nil && len(strings.TrimSpace(string(rawResult))) > 0 {
+				_, _ = os.Stdout.Write(rawResult)
+				if !strings.HasSuffix(string(rawResult), "\n") {
+					fmt.Println()
+				}
+			} else {
+				_ = encodeCtlJSON(snap)
+			}
+			if snap.State != "completed" || snap.Error != "" {
+				if snap.Error != "" {
+					return fmt.Errorf("swarm %s %s: %s", snap.SwarmID, snap.State, snap.Error)
+				}
+				return fmt.Errorf("swarm %s %s", snap.SwarmID, snap.State)
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func runSwarmCtlSteer(workDir string, args []string) error {
+	var target, message string
+	swarmID, err := parseCtlFlagSet("steer", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&target, "target", "", "worker target")
+		fs.StringVar(&message, "message", "", "steering message")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Steer(context.Background(), builtin.SwarmSteerRequest{Target: target, Message: message})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlEnrich(workDir string, args []string) error {
+	var target, message string
+	var files []string
+	var rehydrate bool
+	swarmID, err := parseCtlFlagSet("enrich", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&target, "target", "", "worker target")
+		fs.StringVar(&message, "message", "", "enrichment note")
+		fs.Func("file", "workspace file or path:start-end (repeatable)", func(v string) error {
+			files = append(files, v)
+			return nil
+		})
+		fs.BoolVar(&rehydrate, "rehydrate", false, "refresh Canopy hydration")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Enrich(context.Background(), builtin.SwarmEnrichRequest{
+		Target:    target,
+		Message:   message,
+		Files:     files,
+		Rehydrate: rehydrate,
+	})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlRedirect(workDir string, args []string) error {
+	var target, task, model, resourcesCSV, verifyCmd string
+	var maxReq int
+	var restart bool
+	hasMaxReq := false
+	swarmID, err := parseCtlFlagSet("redirect", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&target, "target", "", "worker target")
+		fs.StringVar(&task, "task", "", "updated initial_task")
+		fs.StringVar(&model, "model", "", "updated model")
+		fs.StringVar(&resourcesCSV, "resources", "", "comma-separated resources")
+		fs.StringVar(&verifyCmd, "verification-command", "", "updated verification command")
+		fs.Func("max-model-requests", "updated max_model_requests", func(v string) error {
+			var n int
+			if _, perr := fmt.Sscanf(v, "%d", &n); perr != nil || n < 0 {
+				return fmt.Errorf("invalid max-model-requests %q", v)
+			}
+			maxReq = n
+			hasMaxReq = true
+			return nil
+		})
+		fs.BoolVar(&restart, "restart", false, "cancel/discard and relaunch running or finished target")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	var resources []string
+	if strings.TrimSpace(resourcesCSV) != "" {
+		for _, item := range strings.Split(resourcesCSV, ",") {
+			if s := strings.TrimSpace(item); s != "" {
+				resources = append(resources, s)
+			}
+		}
+	}
+	var maxPtr *int
+	if hasMaxReq {
+		maxPtr = &maxReq
+	}
+	res, err := cli.Redirect(context.Background(), builtin.SwarmRedirectRequest{
+		Target:              target,
+		Task:                task,
+		Model:               model,
+		Resources:           resources,
+		VerificationCommand: verifyCmd,
+		MaxModelRequests:    maxPtr,
+		Restart:             restart,
+	})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlRecall(workDir string, args []string) error {
+	var target, reason string
+	var requeue, noCascade bool
+	swarmID, err := parseCtlFlagSet("recall", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&target, "target", "", "worker target")
+		fs.StringVar(&reason, "reason", "", "recall reason")
+		fs.BoolVar(&requeue, "requeue", false, "requeue worker cleanly instead of failing dependents")
+		fs.BoolVar(&noCascade, "no-cascade", false, "do not cascade skips to dependents")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Recall(context.Background(), builtin.SwarmRecallRequest{
+		Target:    target,
+		Reason:    reason,
+		Requeue:   requeue,
+		NoCascade: noCascade,
+	})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlPause(workDir string, args []string) error {
+	var reason string
+	swarmID, err := parseCtlFlagSet("pause", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&reason, "reason", "", "pause reason")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Pause(context.Background(), builtin.SwarmPauseRequest{Reason: reason})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlResume(workDir string, args []string) error {
+	swarmID, err := parseCtlFlagSet("resume", args, nil)
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Resume(context.Background())
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlAdd(workDir string, args []string) error {
+	var filePath, id, task, dependsCSV, resourcesCSV, model, role, verifyCmd string
+	var maxReq int
+	swarmID, err := parseCtlFlagSet("add", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&filePath, "file", "", "JSON worker spec or array file")
+		fs.StringVar(&id, "id", "", "worker id")
+		fs.StringVar(&task, "task", "", "worker initial_task")
+		fs.StringVar(&dependsCSV, "depends-on", "", "comma-separated dependency ids")
+		fs.StringVar(&resourcesCSV, "resources", "", "comma-separated resources")
+		fs.StringVar(&model, "model", "", "worker model")
+		fs.StringVar(&role, "role", "", "worker role: worker, scout, review, repair")
+		fs.StringVar(&verifyCmd, "verification-command", "", "verification command")
+		fs.IntVar(&maxReq, "max-model-requests", 0, "max model requests")
+	})
+	if err != nil {
+		return err
+	}
+	var workers []map[string]any
+	if strings.TrimSpace(filePath) != "" {
+		raw, rerr := os.ReadFile(filePath)
+		if rerr != nil {
+			return fmt.Errorf("read worker file %q: %w", filePath, rerr)
+		}
+		var one map[string]any
+		if json.Unmarshal(raw, &one) == nil && one != nil {
+			workers = []map[string]any{one}
+		} else {
+			if jerr := json.Unmarshal(raw, &workers); jerr != nil {
+				return fmt.Errorf("parse worker file %q: %w", filePath, jerr)
+			}
+		}
+	} else {
+		if strings.TrimSpace(task) == "" {
+			return fmt.Errorf("agent swarm add requires --file or --task")
+		}
+		w := map[string]any{"initial_task": task}
+		if strings.TrimSpace(id) != "" {
+			w["id"] = strings.TrimSpace(id)
+		}
+		if strings.TrimSpace(model) != "" {
+			w["model"] = strings.TrimSpace(model)
+		}
+		if strings.TrimSpace(role) != "" {
+			w["role"] = strings.TrimSpace(role)
+		}
+		if strings.TrimSpace(verifyCmd) != "" {
+			w["verification_command"] = strings.TrimSpace(verifyCmd)
+		}
+		if maxReq > 0 {
+			w["max_model_requests"] = maxReq
+		}
+		if strings.TrimSpace(dependsCSV) != "" {
+			var deps []string
+			for _, d := range strings.Split(dependsCSV, ",") {
+				if s := strings.TrimSpace(d); s != "" {
+					deps = append(deps, s)
+				}
+			}
+			w["depends_on"] = deps
+		}
+		if strings.TrimSpace(resourcesCSV) != "" {
+			var ress []string
+			for _, r := range strings.Split(resourcesCSV, ",") {
+				if s := strings.TrimSpace(r); s != "" {
+					ress = append(ress, s)
+				}
+			}
+			w["resources"] = ress
+		}
+		workers = []map[string]any{w}
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Add(context.Background(), builtin.SwarmAddRequest{Workers: workers})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlAbort(workDir string, args []string) error {
+	var reason string
+	swarmID, err := parseCtlFlagSet("abort", args, func(fs *flag.FlagSet) {
+		fs.StringVar(&reason, "reason", "", "abort reason")
+	})
+	if err != nil {
+		return err
+	}
+	cli, _, err := builtin.NewSwarmControlClientForSwarm(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	res, err := cli.Abort(context.Background(), builtin.SwarmAbortRequest{Reason: reason})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(res)
+}
+
+func runSwarmCtlPlan(workDir string, args []string) error {
+	fs := flag.NewFlagSet("agent swarm plan", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	targetsCSV := fs.String("targets", "", "comma-separated target files/directories")
+	goal := fs.String("goal", "", "goal description")
+	model := fs.String("model", "", "worker model")
+	maxConc := fs.Int("max-concurrency", 0, "max concurrency (1..8)")
+	maxFiles := fs.Int("max-files-per-worker", 0, "max files per worker (default 3)")
+	noAutoVerify := fs.Bool("no-auto-verify", false, "omit automatic verification commands")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("agent swarm plan: %w", err)
+	}
+	var targets []string
+	for _, part := range strings.Split(*targetsCSV, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			targets = append(targets, s)
+		}
+	}
+	targets = append(targets, fs.Args()...)
+	if len(targets) == 0 {
+		return fmt.Errorf("agent swarm plan requires --targets or positional paths")
+	}
+	plan, err := overlay.PlanSwarmDAG(workDir, *goal, targets, overlay.PlanOptions{
+		Model:             *model,
+		MaxConcurrency:    *maxConc,
+		MaxFilesPerWorker: *maxFiles,
+		AutoVerify:        !*noAutoVerify,
+	})
+	if err != nil {
+		return err
+	}
+	return encodeCtlJSON(plan)
+}
+
+func launchDetachedSwarm(workDir, swarmID string, params map[string]any, compact bool) error {
+	if strings.TrimSpace(swarmID) == "" {
+		swarmID = "swarm_" + strings.ToLower(ulid.Make().String()[:12])
+	}
+	params["swarm_id"] = swarmID
+
+	controlDir, err := builtin.SwarmControlDir(workDir, swarmID)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(controlDir, 0o700); err != nil {
+		return fmt.Errorf("create detached control dir: %w", err)
+	}
+	reqBytes, err := json.MarshalIndent(params, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal detached request: %w", err)
+	}
+	reqPath := filepath.Join(controlDir, "request.json")
+	if err := os.WriteFile(reqPath, reqBytes, 0o600); err != nil {
+		return fmt.Errorf("write detached request: %w", err)
+	}
+
+	resultPath := filepath.Join(controlDir, "result.json")
+	stderrPath := filepath.Join(controlDir, "stderr.log")
+	statePath := filepath.Join(controlDir, "state.json")
+	eventsPath := filepath.Join(controlDir, "events.jsonl")
+
+	outFile, err := os.OpenFile(resultPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return fmt.Errorf("open detached result file: %w", err)
+	}
+	errFile, err := os.OpenFile(stderrPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = outFile.Close()
+		return fmt.Errorf("open detached stderr file: %w", err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		exe = os.Args[0]
+	}
+	childArgs := []string{"agent", "swarm", "--detached-child", "--file", reqPath}
+	if compact {
+		childArgs = append(childArgs, "--compact")
+	}
+	cmd := exec.Command(exe, childArgs...)
+	cmd.Dir = workDir
+	cmd.Stdout = outFile
+	cmd.Stderr = errFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		_ = outFile.Close()
+		_ = errFile.Close()
+		return fmt.Errorf("start detached swarm: %w", err)
+	}
+	_ = outFile.Close()
+	_ = errFile.Close()
+
+	childDone := make(chan error, 1)
+	go func() {
+		childDone <- cmd.Wait()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	var snap builtin.SwarmStateSnapshot
+	ready := false
+	for time.Now().Before(deadline) {
+		if s, serr := builtin.ReadSwarmStateFile(statePath); serr == nil && s.SwarmID == swarmID {
+			snap = s
+			ready = true
+			break
+		}
+		select {
+		case werr := <-childDone:
+			stderrBytes, _ := os.ReadFile(stderrPath)
+			return fmt.Errorf("detached swarm exited before initialization (%v): %s", werr, strings.TrimSpace(string(stderrBytes)))
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if !ready {
+		return fmt.Errorf("detached swarm %s did not initialize state.json within 5s", swarmID)
+	}
+	return encodeCtlJSON(map[string]any{
+		"swarm_id":    swarmID,
+		"pid":         cmd.Process.Pid,
+		"control_dir": controlDir,
+		"socket":      snap.SocketPath,
+		"state_path":  statePath,
+		"events_path": eventsPath,
+		"result_path": resultPath,
+		"stderr_path": stderrPath,
+	})
+}

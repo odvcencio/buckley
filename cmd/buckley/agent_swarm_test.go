@@ -395,3 +395,62 @@ func TestAgentSwarm_HydrateFlagConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSwarmParams_V2Fields(t *testing.T) {
+	params, err := parseSwarmParams([]byte(`{
+		"workers": [],
+		"swarm_id": "sw_v2",
+		"verification_command": "auto",
+		"handoff": true,
+		"max_retries": 2,
+		"fallback_model": "strong-model",
+		"auto_repair": true,
+		"repair_model": "repair-model",
+		"max_repair_attempts": 1,
+		"commit_policy": "COMPLETED",
+		"pause_after": ["stage1"],
+		"progress": true,
+		"auto_commit": true,
+		"commit_push": false
+	}`))
+	if err != nil {
+		t.Fatalf("parseSwarmParams v2: %v", err)
+	}
+	if params["swarm_id"] != "sw_v2" || params["verification_command"] != "auto" || params["commit_policy"] != "completed" {
+		t.Fatalf("unexpected v2 normalized params: %+v", params)
+	}
+	if params["max_retries"] != 2 || params["auto_commit"] != true || params["commit_push"] != false {
+		t.Fatalf("unexpected v2 scalar params: %+v", params)
+	}
+
+	for _, bad := range []string{
+		`{"workers":[],"commit_policy":"bogus"}`,
+		`{"workers":[],"max_retries":9}`,
+		`{"workers":[],"auto_commit":"yes"}`,
+		`{"workers":[],"max_repair_attempts":5}`,
+		`{"workers":[],"pause_after":[""]}`,
+	} {
+		if _, err := parseSwarmParams([]byte(bad)); err == nil {
+			t.Errorf("expected parseSwarmParams(%s) error", bad)
+		}
+	}
+}
+
+func TestAgentSwarm_V2FlagConflicts(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"auto_commit_conflict", []string{"--auto-commit", "--no-auto-commit"}},
+		{"detach_resume_conflict", []string{"--detach", "--resume", "sw1"}},
+		{"detach_entities_conflict", []string{"--detach", "--entities", "foo.go"}},
+		{"resume_file_conflict", []string{"--resume", "sw1", "--file", "req.json"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := runAgentSwarm(tc.args); err == nil {
+				t.Fatalf("args %v expected error", tc.args)
+			}
+		})
+	}
+}

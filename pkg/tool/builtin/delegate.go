@@ -537,8 +537,8 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 		Properties: map[string]PropertySchema{
 			"action": {
 				Type:        "string",
-				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, or release (default spawn)",
-				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release"},
+				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, release, or swarm control actions (swarm_status, swarm_steer, swarm_enrich, swarm_redirect, swarm_recall, swarm_pause, swarm_resume, swarm_add, swarm_abort, swarm_plan) (default spawn)",
+				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan"},
 				Default:     "spawn",
 			},
 			"limit": {
@@ -657,6 +657,29 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			"overlay":              {Type: "boolean", Description: "Run writable swarm workers inside copy-on-write filesystem overlays and reconcile changes atomically."},
 			"hydrate":              {Type: "boolean", Description: "Auto-hydrate worker prompts with Canopy structural outlines and claimed declarations."},
 			"verification_wrapper": {Type: "string", Description: "Optional wrapper prepended to worker run_verification commands (for example, local-heavy)."},
+			"swarm_id":             {Type: "string", Description: "Optional swarm identifier (1..48 chars of [A-Za-z0-9._-]) for live control and resume."},
+			"control_dir":          {Type: "string", Description: "Optional private control directory override for live swarm inspection/control."},
+			"handoff":              {Type: "boolean", Description: "Include bounded upstream worker answers/files as handoffs to dependent workers (default true)."},
+			"max_retries":          {Type: "integer", Description: "Maximum automatic retries per failed worker (0..3)."},
+			"fallback_model":       {Type: "string", Description: "Model to escalate to when retrying a failed worker."},
+			"auto_repair":          {Type: "boolean", Description: "Spawn a repair worker inside the combined overlay on reconciliation conflict or combined verification failure."},
+			"repair_model":         {Type: "string", Description: "Model used for combined-overlay auto-repair passes."},
+			"max_repair_attempts":  {Type: "integer", Description: "Maximum auto-repair attempts (0..2)."},
+			"commit_policy":        {Type: "string", Description: "Overlay promotion policy on partial failures: all (default) or completed.", Enum: []string{"all", "completed"}},
+			"pause_after":          {Type: "array", Description: "Worker IDs that trigger a swarm pause after completing.", Items: &PropertySchema{Type: "string"}},
+			"progress":             {Type: "boolean", Description: "Emit live progress lines during swarm execution."},
+			"auto_commit":          {Type: "boolean", Description: "Have writable workers invoke `buckley commit` with their own model before completing / after promotion."},
+			"commit_push":          {Type: "boolean", Description: "Allow worker `buckley commit` calls to push (default false)."},
+			"target":               {Type: "string", Description: "Swarm control target (worker id, index, run_id, comma-separated, active, pending, or all)."},
+			"files":                {Type: "array", Description: "Files (path[:start-end]) to inject for swarm_enrich.", Items: &PropertySchema{Type: "string"}},
+			"rehydrate":            {Type: "boolean", Description: "Recompute Canopy hydration for target workers during swarm_enrich."},
+			"requeue":              {Type: "boolean", Description: "Requeue recalled worker instead of failing downstream dependencies."},
+			"no_cascade":           {Type: "boolean", Description: "Prevent recall from cascading skips to downstream dependents."},
+			"restart":              {Type: "boolean", Description: "Cancel/discard and relaunch target worker during swarm_redirect."},
+			"goal":                 {Type: "string", Description: "Goal description for swarm_plan."},
+			"targets":              {Type: "array", Description: "Target paths for swarm_plan.", Items: &PropertySchema{Type: "string"}},
+			"max_files_per_worker": {Type: "integer", Description: "Shard limit per planned worker in swarm_plan (default 3)."},
+			"auto_verify":          {Type: "boolean", Description: "Derive suggested verification commands in swarm_plan (default true)."},
 			"workers": {
 				Type:        "array",
 				Description: "Supply 1 to 64 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 64 workers per minute at root and 10 when nested.",
@@ -670,6 +693,13 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 						"depends_on":           {Type: "array", Items: &PropertySchema{Type: "string"}},
 						"hydrate":              {Type: "boolean"},
 						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay"}},
+						"role":                 {Type: "string", Enum: []string{"worker", "scout", "review", "repair"}},
+						"gate":                 {Type: "boolean"},
+						"handoff":              {Type: "boolean"},
+						"max_retries":          {Type: "integer"},
+						"fallback_model":       {Type: "string"},
+						"pause_before":         {Type: "boolean"},
+						"auto_commit":          {Type: "boolean"},
 						"initial_task":         {Type: "string"},
 						"model":                {Type: "string"},
 						"effort":               {Type: "string"},
@@ -790,6 +820,8 @@ func (t *SubagentTool) executeWithContext(ctx context.Context, params map[string
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
 		return &Result{Success: true, Data: map[string]any{"id": id}, DisplayData: map[string]any{"summary": fmt.Sprintf("Subagent %s claim release recorded", id)}, ShouldAbridge: true}, nil
+	case "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan":
+		return t.executeSwarmControlAction(ctx, action, params)
 	default:
 		return &Result{Success: false, Error: fmt.Sprintf("unknown subagent action: %s", action)}, nil
 	}
