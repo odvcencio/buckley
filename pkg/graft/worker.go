@@ -62,11 +62,11 @@ func BeginWorker(root, runID, group string, resources []string) (*Worker, error)
 	}
 	w := &Worker{c: c, root: absRoot, runID: runID, group: group, targets: targets, owns: true}
 	if len(targets) > 0 {
-		lock, err := c.Repo.AcquireRepositoryLock("buckley claims")
+		release, err := acquireRepoLock(c, absRoot, "buckley claims")
 		if err != nil {
 			return nil, fmt.Errorf("acquiring repository lock: %w", err)
 		}
-		defer lock.Release()
+		defer func() { _ = release() }()
 	}
 	if err := w.checkTargets(); err != nil {
 		return nil, fmt.Errorf("checking graft targets: %w", err)

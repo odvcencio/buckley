@@ -263,14 +263,11 @@ func (w *Worker) LockEdit(absPath string) (func() error, error) {
 	if err != nil {
 		return nil, err
 	}
-	lock, err := w.c.Repo.AcquireRepositoryLock("buckley edit")
+	release, err := acquireRepoLock(w.c, w.root, "buckley edit")
 	if err != nil {
 		return nil, fmt.Errorf("acquiring edit lock: %w", err)
 	}
-	if lock == nil {
-		return nil, fmt.Errorf("acquiring edit lock: nil lock")
-	}
-	return lock.Release, nil
+	return release, nil
 }
 
 func gaps(text string, spans [][2]int) ([]string, error) {

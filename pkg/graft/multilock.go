@@ -16,12 +16,12 @@ func (w *Worker) LockFiles(paths []string) (func() error, error) {
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("no files to lock")
 	}
-	lock, err := w.c.Repo.AcquireRepositoryLock("buckley edit")
+	release, err := acquireRepoLock(w.c, w.root, "buckley edit")
 	if err != nil {
 		return nil, err
 	}
 	fail := func(err error) (func() error, error) {
-		_ = lock.Release()
+		_ = release()
 		return nil, err
 	}
 	rels := make([]string, 0, len(paths))
@@ -64,5 +64,5 @@ func (w *Worker) LockFiles(paths []string) (func() error, error) {
 			newly = append(newly, rel)
 		}
 	}
-	return lock.Release, nil
+	return release, nil
 }
