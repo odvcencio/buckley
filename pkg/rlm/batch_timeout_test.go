@@ -434,6 +434,9 @@ func TestSubAgentTaskTerminalErrorRejectsLateSuccessAfterDeadline(t *testing.T) 
 
 func newTimeoutRuntime(t *testing.T, server *httptest.Server, registry *tool.Registry, configure func(*Config)) *Runtime {
 	t.Helper()
+	if registry != nil {
+		registry.SetWorkDir(t.TempDir())
+	}
 	return newTaskResultRuntime(t, server, registry, configure)
 }
 

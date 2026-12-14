@@ -79,11 +79,18 @@ type ShellCommandTool struct {
 	outputEvidence   evidence.Store
 	outputSessionID  string
 	commandWrapper   func(bin string, args []string) (string, []string, string)
+	commandExecutor  func(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error)
 }
 
 func (t *ShellCommandTool) SetCommandWrapper(fn func(bin string, args []string) (string, []string, string)) {
 	if t != nil {
 		t.commandWrapper = fn
+	}
+}
+
+func (t *ShellCommandTool) SetCommandExecutor(fn func(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error)) {
+	if t != nil {
+		t.commandExecutor = fn
 	}
 }
 
@@ -258,8 +265,13 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	diagnostic := io.MultiWriter(&stderr, newShellProgressWriter(ctx, "stderr"))
 	var err error
 	var remote containerCommandState
+	var execExitCode int
+	var hasExecCode bool
 	if t.containerEnabled {
 		remote, err = t.runContainerCommand(ctx, cmd, out, diagnostic)
+	} else if t.commandExecutor != nil {
+		execExitCode, err = t.commandExecutor(ctx, cmd, strings.TrimSpace(t.workDir), mergeEnv(nil, t.env), out, diagnostic)
+		hasExecCode = true
 	} else {
 		bin, args := "bash", []string{"-lc", cmd}
 		dir := strings.TrimSpace(t.workDir)
@@ -290,10 +302,16 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 
 	exitCode := 0
 	executionError := ""
+	if hasExecCode && err == nil && execExitCode != 0 {
+		exitCode = execExitCode
+		executionError = fmt.Sprintf("command exited with code %d", exitCode)
+	}
 	if err != nil {
 		exitCode = -1
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			exitCode = exitErr.ExitCode()
+		} else if hasExecCode && execExitCode >= 0 {
+			exitCode = execExitCode
 		}
 		switch cause {
 		case context.Canceled:
@@ -308,6 +326,8 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 			}
 		}
 	}
+
+	succeeded := err == nil && (!hasExecCode || execExitCode == 0)
 
 	stdoutStr := strings.TrimRight(stdout.preview.String(), "\n")
 	stderrStr := strings.TrimRight(stderr.preview.String(), "\n")
@@ -338,7 +358,7 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	}
 
 	result := &Result{
-		Success: err == nil,
+		Success: succeeded,
 		Data:    data,
 		Error:   executionError,
 	}

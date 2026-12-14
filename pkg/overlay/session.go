@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/odvcencio/cells"
 )
 
 var (
@@ -272,6 +274,8 @@ type Session struct {
 	fuseWork          string
 	fuseMerged        string
 	fuseMounted       bool
+	cellRT            *cells.Runtime
+	cellInst          *cells.Instance
 	snapshotTree      string
 	snapshotHashes    map[string][32]byte
 	snapshotModes     map[string]os.FileMode
@@ -294,7 +298,7 @@ func prepareSession(workDir string, claims []string, force BackendKind) (*Sessio
 	return prepareSessionWithSeed(workDir, claims, nil, force)
 }
 
-func prepareSessionWithSeed(workDir string, claims []string, seed []FileChange, force BackendKind) (*Session, error) {
+func initBaseSession(workDir string, claims []string, seed []FileChange) (*Session, error) {
 	absRoot, err := canonicalWorkDir(workDir)
 	if err != nil {
 		return nil, err
@@ -344,7 +348,7 @@ func prepareSessionWithSeed(workDir string, claims []string, seed []FileChange, 
 		return nil, fmt.Errorf("overlay: create scratch dir: %w", err)
 	}
 
-	s := &Session{
+	return &Session{
 		absRoot:           absRoot,
 		scratchDir:        scratchDir,
 		claimedFiles:      claimedFiles,
@@ -352,7 +356,19 @@ func prepareSessionWithSeed(workDir string, claims []string, seed []FileChange, 
 		baseSnapshots:     baseSnapshots,
 		seedByRel:         seedByRel,
 		seededReadOnlySet: make(map[string]bool),
+	}, nil
+}
+
+func prepareSessionWithSeed(workDir string, claims []string, seed []FileChange, force BackendKind) (*Session, error) {
+	s, err := initBaseSession(workDir, claims, seed)
+	if err != nil {
+		return nil, err
 	}
+	absRoot := s.absRoot
+	scratchDir := s.scratchDir
+	claimedFiles := s.claimedFiles
+	seedByRel := s.seedByRel
+	_ = absRoot
 	fail := func(err error) (*Session, error) {
 		_ = os.RemoveAll(scratchDir)
 		return nil, err
@@ -1087,6 +1103,8 @@ func (s *Session) HostPathToLive(hostPath string) (string, bool) {
 				return filepath.Join(s.absRoot, filepath.FromSlash(sd.relDir), rel), true
 			}
 		}
+	case BackendCells:
+		return s.hostPathToLiveCell(clean)
 	}
 	return "", false
 }
@@ -1108,6 +1126,8 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 		return joinRel(s.snapshotTree, rel), true, nil
 	case BackendFuseBwrap:
 		return joinRel(s.fuseMerged, rel), true, nil
+	case BackendCells:
+		return s.resolveCellHostPath(rel)
 	case BackendBwrapDirs:
 		if s.seededReadOnlySet[rel] {
 			return filepath.Join(s.scratchDir, "seeds", dirKey(rel)), false, nil
@@ -1373,6 +1393,8 @@ func (s *Session) Changes() ([]FileChange, error) {
 		return s.bwrapChanges()
 	case BackendFuseBwrap:
 		return s.fuseChanges()
+	case BackendCells:
+		return s.cellChanges()
 	default:
 		return s.snapshotChanges()
 	}
@@ -1716,6 +1738,10 @@ func (s *Session) Close() error {
 		return nil
 	}
 	s.closed = true
+
+	if s.backend == BackendCells {
+		return s.cellClose()
+	}
 
 	var unmountErr error
 	if s.fuseMounted && s.fuseMerged != "" {

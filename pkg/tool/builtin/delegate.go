@@ -661,7 +661,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
 			"verification_command": {Type: "string", Description: "Optional accepted verification command automatically executed before final synthesis when edits remain unverified."},
-			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, or overlay.", Enum: []string{"none", "shared", "overlay"}},
+			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, overlay, or cell.", Enum: []string{"none", "shared", "overlay", "cell"}},
 			"overlay":              {Type: "boolean", Description: "Run writable swarm workers inside copy-on-write filesystem overlays and reconcile changes atomically."},
 			"hydrate":              {Type: "boolean", Description: "Auto-hydrate worker prompts with Canopy structural outlines and claimed declarations."},
 			"verification_wrapper": {Type: "string", Description: "Optional wrapper prepended to worker run_verification commands (for example, local-heavy)."},
@@ -710,7 +710,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 						"id":                   {Type: "string"},
 						"depends_on":           {Type: "array", Items: &PropertySchema{Type: "string"}},
 						"hydrate":              {Type: "boolean"},
-						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay"}},
+						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay", "cell"}},
 						"role":                 {Type: "string", Enum: []string{"worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "entity_editor", "verifier"}},
 						"gate":                 {Type: "boolean"},
 						"handoff":              {Type: "boolean"},
@@ -1059,8 +1059,8 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 		return &Result{Success: false, Error: "max_cost_usd " + err.Error()}, nil
 	}
 	iso := delegateStringParam(params, "isolation")
-	if iso != "" && iso != "none" && iso != "shared" && iso != "overlay" {
-		return &Result{Success: false, Error: fmt.Sprintf("invalid isolation %q (must be none, shared, or overlay)", iso)}, nil
+	if iso != "" && iso != "none" && iso != "shared" && iso != "overlay" && iso != "cell" {
+		return &Result{Success: false, Error: fmt.Sprintf("invalid isolation %q (must be none, shared, overlay, or cell)", iso)}, nil
 	}
 	if vw := delegateStringParam(params, "verification_wrapper"); vw != "" {
 		if err := ValidateVerificationWrapper(vw); err != nil {
@@ -1517,10 +1517,26 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		}()
 	}
 	resolved.GraftResources = request.WorkspaceClaims
-	useOverlay := strings.EqualFold(strings.TrimSpace(request.Isolation), overlay.ModeOverlay) && strings.TrimSpace(workDir) != ""
+	isoMode := strings.ToLower(strings.TrimSpace(request.Isolation))
+	useCell := isoMode == overlay.ModeCell && strings.TrimSpace(workDir) != ""
+	if useCell && !useInProc {
+		return subagent.CapturedOutput{}, fmt.Errorf("isolation %q requires inproc execution mode so model calls stay outside the isolated cell", overlay.ModeCell)
+	}
+	useOverlay := isoMode == overlay.ModeOverlay && strings.TrimSpace(workDir) != ""
 	var sess *overlay.Session
 	var snapshotWorker *graft.Worker
-	if useOverlay {
+	if useCell {
+		var err error
+		sess, err = overlay.PrepareCellSessionWithSeed(workDir, request.WorkspaceClaims, seedChanges)
+		if err != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("prepare cell session: %w", err)
+		}
+		defer func() {
+			if sess != nil {
+				_ = sess.Close()
+			}
+		}()
+	} else if useOverlay {
 		var err error
 		sess, err = overlay.PrepareSessionWithSeed(workDir, request.WorkspaceClaims, seedChanges)
 		if err != nil {

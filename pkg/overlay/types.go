@@ -6,6 +6,7 @@ const (
 	ModeNone    = "none"
 	ModeShared  = "shared"
 	ModeOverlay = "overlay"
+	ModeCell    = "cell"
 )
 
 type BackendKind string
@@ -14,6 +15,7 @@ const (
 	BackendBwrapDirs   BackendKind = "bwrap_dirs"
 	BackendFuseBwrap   BackendKind = "fuse_bwrap"
 	BackendSnapshotDir BackendKind = "snapshot_dir"
+	BackendCells       BackendKind = "cells"
 )
 
 type FileChange struct {

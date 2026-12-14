@@ -513,7 +513,12 @@ func buildInProcTools(
 			if batch != nil && strings.TrimSpace(batch.verificationWrapper) != "" {
 				_ = concrete.SetWrapper(batch.verificationWrapper)
 			}
-			if sess != nil {
+			if sess != nil && sess.Backend() == overlay.BackendCells {
+				concrete.SetCommandExecutor(sess.ExecCommand)
+				if len(workerEnv) > 0 {
+					concrete.SetEnv(workerEnv)
+				}
+			} else if sess != nil {
 				concrete.SetCommandWrapper(sess.WrapCommand)
 				if goTmpDir == "" {
 					dir, err := os.MkdirTemp("", "buckley-inproc-gotmp-")

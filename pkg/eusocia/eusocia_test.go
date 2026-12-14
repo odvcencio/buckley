@@ -411,3 +411,35 @@ func TestDecodeWireJSONRejectsDuplicatesAndTrailingTokens(t *testing.T) {
 		t.Error("expected non-object root error")
 	}
 }
+
+func TestLowerCellIsolationAndEffort(t *testing.T) {
+	src := `
+swarm "cell_swarm" {
+  isolation = "cell"
+  effort = "off"
+  model = "anthropic/claude-haiku-5-5"
+  worker "w1" {
+    isolation = "cell"
+    effort = "off"
+    resources = ["pkg/a/x.go"]
+    initial_task = "verify inside cell"
+  }
+}
+`
+	res, err := LowerEUSToJSON("cell.eus", []byte(src), LowerOptions{CheckClaims: true})
+	if err != nil {
+		t.Fatalf("LowerEUSToJSON: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(res.JSON, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if obj["isolation"] != "cell" || obj["effort"] != "off" {
+		t.Fatalf("swarm isolation=%v effort=%v", obj["isolation"], obj["effort"])
+	}
+	ws := obj["workers"].([]any)
+	w0 := ws[0].(map[string]any)
+	if w0["isolation"] != "cell" || w0["effort"] != "off" {
+		t.Fatalf("worker isolation=%v effort=%v", w0["isolation"], w0["effort"])
+	}
+}

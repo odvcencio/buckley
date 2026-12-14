@@ -267,3 +267,85 @@ pipeline "cellsandbox" {
 		t.Fatalf("cell_out.txt leaked into host workspace")
 	}
 }
+
+func TestEusociaDurableRunsApproveSignalResume(t *testing.T) {
+	tmp := t.TempDir()
+	runsDir := filepath.Join(tmp, ".eusocia", "runs")
+	histDir := filepath.Join(tmp, ".eusocia", "history")
+	eusPath := filepath.Join(tmp, "release.eus")
+	src := `
+pipeline "release" {
+  shell "prep" {
+    command = "printf x >> prep.count && echo ready"
+  }
+  approve "gate" {
+    after prep
+    message = "Approve deploy?"
+  }
+  pause "wait_go" {
+    after gate
+    signal = "go"
+  }
+  shell "deploy" {
+    after wait_go
+    env = { WHO = gate.decided_by, PAY = wait_go.payload }
+    command = "printf 'done:%s:%s' \"$WHO\" \"$PAY\" > deployed.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run 1 failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	var r1 struct {
+		RunID  string `json:"run_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.RunID == "" || r1.Status != "waiting" {
+		t.Fatalf("run 1 = (%+v, %v)", r1, err)
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"runs", "--runs-dir", runsDir, "--status", "waiting", "--format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("runs failed: %v", err)
+	}
+	if !strings.Contains(out.String(), r1.RunID) {
+		t.Fatalf("runs output missing %s: %s", r1.RunID, out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"approve", "--runs-dir", runsDir, "--by", "alice", "--reason", "ok", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"resume", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", r1.RunID, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("resume 1 failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"wait_signal": "go"`) {
+		t.Fatalf("expected wait_signal go after resume 1: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"signal", "--runs-dir", runsDir, "--payload", "v1", r1.RunID, "go"}, &out, &errBuf); err != nil {
+		t.Fatalf("signal failed: %v", err)
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"resume", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", r1.RunID, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("resume 2 failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"succeeded": true`) {
+		t.Fatalf("expected succeeded resume 2: %s", out.String())
+	}
+	if cnt, _ := os.ReadFile(filepath.Join(tmp, "prep.count")); string(cnt) != "x" {
+		t.Fatalf("prep step re-executed: count=%q, want x", string(cnt))
+	}
+	if got, _ := os.ReadFile(filepath.Join(tmp, "deployed.txt")); string(got) != "done:alice:v1" {
+		t.Fatalf("deployed.txt = %q, want done:alice:v1", string(got))
+	}
+}

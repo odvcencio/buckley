@@ -1,0 +1,271 @@
+package overlay
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/odvcencio/cells"
+	"github.com/odvcencio/cells/workspace"
+)
+
+// PrepareCellSessionWithSeed creates an isolated Cells CoW session rooted at
+// workDir using TierHardened (user/mount/pid/net namespaces + Landlock + overlayfs)
+// when available, or TierWorkspace otherwise, seeding any prior FileChanges.
+func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChange) (*Session, error) {
+	s, err := initBaseSession(workDir, claims, seed)
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*Session, error) {
+		_ = workspace.RemoveTree(s.scratchDir)
+		return nil, err
+	}
+
+	cellCache := filepath.Join(os.TempDir(), "buckley-cells-cache")
+	rt, err := cells.New(
+		cells.WithWorkDir(s.absRoot),
+		cells.WithStateDir(filepath.Join(s.scratchDir, "cell-state")),
+		cells.WithCacheDir(cellCache),
+		cells.WithZygoteWarmup(1),
+	)
+	if err != nil {
+		return fail(fmt.Errorf("overlay: init cells runtime: %w", err))
+	}
+
+	ctx := context.Background()
+	caps, err := rt.Probe(ctx)
+	if err != nil {
+		_ = rt.Close()
+		return fail(fmt.Errorf("overlay: probe cells runtime: %w", err))
+	}
+	tier := cells.TierWorkspace
+	if caps.MaxTier >= uint8(cells.TierHardened) {
+		tier = cells.TierHardened
+	}
+	resolved, err := rt.Resolve(ctx, cells.Spec{
+		Workspace:   s.absRoot,
+		MinimumTier: tier,
+		Network:     cells.NetworkPolicy{Mode: "none"},
+		Caches: []cells.CacheMount{
+			{Name: "gocache", Mode: cells.CacheShared},
+		},
+	})
+	if err != nil {
+		_ = rt.Close()
+		return fail(fmt.Errorf("overlay: resolve cell spec: %w", err))
+	}
+
+	inst, err := rt.Instantiate(ctx, resolved, resolved.RootTree)
+	if err != nil {
+		_ = rt.Close()
+		return fail(fmt.Errorf("overlay: instantiate cell: %w", err))
+	}
+
+	for _, rel := range sortedSeedRels(s.seedByRel) {
+		sc := s.seedByRel[rel]
+		if sc.Deleted {
+			if _, eerr := inst.Exec(ctx, cells.Command{Argv: []string{"rm", "-f", "--", rel}}, cells.Streams{}); eerr != nil {
+				_ = inst.Destroy(context.Background())
+				_ = rt.Close()
+				return fail(fmt.Errorf("overlay: seed delete %q in cell: %w", rel, eerr))
+			}
+			continue
+		}
+		if werr := inst.WriteFile(rel, sc.After, sc.AfterMode); werr != nil {
+			_ = inst.Destroy(context.Background())
+			_ = rt.Close()
+			return fail(fmt.Errorf("overlay: seed write %q in cell: %w", rel, werr))
+		}
+	}
+
+	s.backend = BackendCells
+	s.cellRT = rt
+	s.cellInst = inst
+	return s, nil
+}
+
+func sortedSeedRels(m map[string]FileChange) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
+func (s *Session) hostPathToLiveCell(clean string) (string, bool) {
+	if s.cellInst == nil {
+		return "", false
+	}
+	upper := s.cellInst.UpperDir()
+	if upper == "" {
+		return "", false
+	}
+	if rel, err := filepath.Rel(upper, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return filepath.Join(s.absRoot, rel), true
+	}
+	return "", false
+}
+
+func (s *Session) resolveCellHostPath(rel string) (string, bool, error) {
+	if s.cellInst == nil {
+		return "", false, fmt.Errorf("overlay: cell instance closed")
+	}
+	if len(s.claimedSet) > 0 && !sessionClaimCovers(s.claimedSet, rel) {
+		return joinRel(s.absRoot, rel), false, nil
+	}
+	upperPath := joinRel(s.cellInst.UpperDir(), rel)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cellInst.UsesOverlay() {
+		if _, err := os.Lstat(upperPath); os.IsNotExist(err) {
+			livePath := joinRel(s.absRoot, rel)
+			if info, lerr := os.Lstat(livePath); lerr == nil && info.Mode().IsRegular() {
+				if data, rerr := os.ReadFile(livePath); rerr == nil {
+					if derr := os.MkdirAll(filepath.Dir(upperPath), 0o755); derr == nil {
+						_ = os.WriteFile(upperPath, data, info.Mode().Perm())
+					}
+				}
+			}
+		}
+	}
+	return upperPath, true, nil
+}
+
+// ExecCommand executes a shell command inside the Cell sandbox (or returns an
+// error if called on a non-Cell session).
+func (s *Session) ExecCommand(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error) {
+	if s == nil || s.backend != BackendCells || s.cellInst == nil {
+		return -1, fmt.Errorf("overlay: ExecCommand requires active cells session")
+	}
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		// Never leak host temp/cache paths outside Landlock/overlay bounds.
+		switch k {
+		case "TMPDIR", "TEMP", "TMP", "GOTMPDIR", "GOCACHE":
+			continue
+		}
+		envMap[k] = v
+	}
+	execDir := "."
+	if strings.TrimSpace(dir) != "" {
+		cleanDir := filepath.Clean(dir)
+		if rel, err := filepath.Rel(s.absRoot, cleanDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			execDir = filepath.ToSlash(rel)
+		} else if upper := s.cellInst.UpperDir(); upper != "" {
+			if rel, err := filepath.Rel(upper, cleanDir); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				execDir = filepath.ToSlash(rel)
+			}
+		}
+	}
+	exit, err := s.cellInst.Exec(ctx, cells.Command{
+		Command: command,
+		Dir:     execDir,
+		Env:     envMap,
+	}, cells.Streams{
+		Stdout: stdout,
+		Stderr: stderr,
+	})
+	return exit.Code, err
+}
+
+func (s *Session) cellChanges() ([]FileChange, error) {
+	if s.cellInst == nil {
+		return nil, fmt.Errorf("overlay: cell instance closed")
+	}
+	patch, err := s.cellInst.Diff(context.Background(), "")
+	if err != nil {
+		return nil, fmt.Errorf("overlay: cell diff: %w", err)
+	}
+	failClosed := len(s.claimedSet) > 0
+	upperDir := s.cellInst.UpperDir()
+	changes := make([]FileChange, 0, len(patch.Changes))
+	for _, ch := range patch.Changes {
+		rel := ch.Path
+		claimed := sessionClaimCovers(s.claimedSet, rel)
+		sc, seeded := s.seedByRel[rel]
+		if ch.Kind == cells.ChangeDelete {
+			if seeded && sc.Deleted {
+				continue
+			}
+			if failClosed && !claimed {
+				return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+			}
+			base := s.baseFor(rel)
+			if !base.exists {
+				continue
+			}
+			changes = append(changes, FileChange{
+				RelPath:    rel,
+				Base:       base.data,
+				BaseExists: true,
+				BaseMode:   base.mode,
+				Deleted:    true,
+			})
+			continue
+		}
+		data, rerr := os.ReadFile(joinRel(upperDir, rel))
+		if rerr != nil {
+			return nil, fmt.Errorf("overlay: read cell changed file %q: %w", rel, rerr)
+		}
+		if seeded && !sc.Deleted && bytes.Equal(data, sc.After) {
+			continue
+		}
+		if failClosed && !claimed {
+			return nil, fmt.Errorf("overlay modified unclaimed path %q", rel)
+		}
+		base := s.baseFor(rel)
+		afterMode := os.FileMode(ch.AfterMode)
+		if afterMode == 0 {
+			afterMode = 0o644
+		}
+		if base.exists && bytes.Equal(data, base.data) && afterMode == base.mode {
+			continue
+		}
+		changes = append(changes, FileChange{
+			RelPath:    rel,
+			Base:       base.data,
+			BaseExists: base.exists,
+			BaseMode:   base.mode,
+			After:      data,
+			AfterMode:  afterMode,
+		})
+	}
+	return changes, nil
+}
+
+func (s *Session) cellClose() error {
+	var err error
+	if s.cellInst != nil {
+		err = s.cellInst.Destroy(context.Background())
+		s.cellInst = nil
+	}
+	if s.cellRT != nil {
+		if cerr := s.cellRT.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+		s.cellRT = nil
+	}
+	if s.scratchDir != "" {
+		if rerr := workspace.RemoveTree(s.scratchDir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}
+	return err
+}

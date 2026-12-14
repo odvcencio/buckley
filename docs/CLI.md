@@ -1500,7 +1500,7 @@ parent session.
 ##### Execution modes, overlays & v0.16 controls
 
 - `--execution-mode auto|inproc|process` — Select worker runtime (`auto` defaults to in-process goroutines when safe).
-- `--overlay` / `--no-overlay`, `--isolation none|shared|overlay`, `--hydrate` / `--no-hydrate` — Control copy-on-write workspace overlays and incremental promotion.
+- `--overlay` / `--no-overlay`, `--isolation none|shared|overlay|cell`, `--hydrate` / `--no-hydrate` — Control copy-on-write workspace overlays (or Cells CoW + Landlock/namespace sandboxes with `cell`) and incremental promotion.
 - `resources` entries support Canopy declaration slices (`pkg/file.go::decl:Symbol`), unlocking minimal `entity_editor` tools (`read_decl`, `edit_decl`, `edit_decls`).
 - `--verification-wrapper WRAPPER` — Wrap `run_verification` commands cleanly; per-command Linux `bwrap` sandboxing isolates shell checks when enabled.
 - Swarm v4 request fields & CLI flags: `quality_gates`, `bisect_on_verify_failure`, `model_pool`, `race_models`, `allow_self_spawn`, `worker_defaults`, `auto_context`, `promote_by_initiative`, `--swarm-id ID`, `--detach`, `--resume ID`, `--plan`, `--dry-run`, `--no-scratch`, `--max-verify-concurrency N`, `--promote-by-initiative`, `--auto-repair`, `--repair-model MODEL`, `--max-retries N`, `--fallback-model MODEL`, `--commit-policy all|completed`, `--auto-commit` / `--no-auto-commit`, `--commit-push`, `--progress`, and `--no-handoff`.
@@ -1522,7 +1522,11 @@ buckley eusocia fmt [--check|-w] <file.eus>
 buckley eusocia migrate [-o|--output FILE] <file.json>
 buckley eusocia emit [--target buckley-swarm-json|eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus>
 buckley eusocia explain [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
-buckley eusocia run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
+buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>
+buckley eusocia approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
+buckley eusocia signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
 buckley eusocia history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
 buckley eusocia history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
 buckley eusocia history search [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
@@ -1537,7 +1541,7 @@ buckley eusocia sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] 
 - `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`), binds typed `--param K=V` values, and runs dependency/resource claim checks (`BUC1001`–`BUC1105`).
 - `migrate` converts Buckley swarm JSON losslessly to `.eus` (preserving explicit `false`/`0`/`null`/`[]`/`{}` and lowering `depends_on` to `after` when identifiers permit).
 - `emit --target buckley-swarm-json|eusocia-ir-json|github-actions` lowers `.eus` into canonical Buckley swarm JSON, Eusocia IR JSON, or GitHub Actions YAML.
-- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor with optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`) and records run/step telemetry into embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history` (queryable with `history`, `history search`, `history compare`, `history at`, `history compact`, `history flush`, `history recall`, and `sunset`).
+- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor with Cells sandboxes, durable WAL checkpoints (`.eusocia/runs`), optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`), and telemetry in embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history`. Suspended `approve`/`pause` checkpoints can be inspected and continued asynchronously with `runs`, `approve`, `signal`, and `resume` without holding OS processes.
 
 #### `agent swarm` over `--tailnet`
 

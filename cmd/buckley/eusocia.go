@@ -19,6 +19,7 @@ import (
 	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/compile"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/journal"
 	"github.com/odvcencio/eusocia/target/local"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
@@ -57,6 +58,14 @@ func runEusociaCLI(args []string, stdout, stderr io.Writer) error {
 		return runEusociaSunset(args[1:], stdout)
 	case "run":
 		return runEusociaExec(args[1:], stdout, stderr)
+	case "runs":
+		return runEusociaRuns(args[1:], stdout)
+	case "resume":
+		return runEusociaResume(args[1:], stdout, stderr)
+	case "approve":
+		return runEusociaApprove(args[1:], stdout)
+	case "signal":
+		return runEusociaSignal(args[1:], stdout)
 	default:
 		printEusociaUsage(stderr)
 		return fmt.Errorf("unknown eusocia subcommand %q", args[0])
@@ -81,7 +90,11 @@ Subcommands:
   history recall [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
   cache gc [--dir DIR] [--max-age DUR]
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
-  run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
+  run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
+  runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>
+  approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
+  signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
 `)
 }
 
@@ -1081,9 +1094,198 @@ func runEusociaSunset(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func runEusociaExec(args []string, stdout, stderr io.Writer) error {
+func resolveBuckleyRunsDir(pf eusParsedFlags) string {
+	if r := strings.TrimSpace(pf.get("runs-dir")); r != "" {
+		return r
+	}
+	dir := strings.TrimSpace(pf.get("dir"))
+	if dir == "" {
+		dir = "."
+	}
+	return filepath.Join(dir, ".eusocia", "runs")
+}
+
+func runEusociaRuns(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "status", hasValue: true},
+		{name: "pipeline", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 0 {
+		return fmt.Errorf("usage: buckley eusocia runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err != nil {
+		return err
+	}
+	runs, err := store.ListRuns(journal.ListFilter{
+		Status:     pf.get("status"),
+		PipelineID: pf.get("pipeline"),
+	})
+	if err != nil {
+		return err
+	}
+	if format == "json" {
+		if runs == nil {
+			runs = []journal.RunState{}
+		}
+		data, err := json.MarshalIndent(runs, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(data, '\n'))
+		return err
+	}
+	if len(runs) == 0 {
+		fmt.Fprintln(stdout, "(no runs)")
+		return nil
+	}
+	for _, r := range runs {
+		extra := ""
+		if r.Status == journal.StatusWaiting {
+			extra = fmt.Sprintf("\twaiting=%s(%s)", r.WaitingNodeID, r.WaitKind)
+			if r.WaitSignal != "" {
+				extra += "\tsignal=" + r.WaitSignal
+			}
+			if r.WaitUntil != "" {
+				extra += "\tuntil=" + r.WaitUntil
+			}
+		}
+		fmt.Fprintf(stdout, "%s\tpipeline=%s\tstatus=%s\tresumes=%d%s\n",
+			r.RunID, r.PipelineID, r.Status, r.ResumeCount, extra)
+	}
+	return nil
+}
+
+func runEusociaApprove(args []string, stdout io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "node", hasValue: true},
+		{name: "decision", hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "by", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 1 {
+		return fmt.Errorf("usage: buckley eusocia approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	decision := strings.ToLower(strings.TrimSpace(pf.get("decision")))
+	approved := true
+	switch decision {
+	case "", "approve", "yes", "true":
+		approved = true
+	case "reject", "deny", "no", "false":
+		approved = false
+	default:
+		return fmt.Errorf("invalid --decision %q: want approve or reject", decision)
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err != nil {
+		return err
+	}
+	state, err := store.RecordApproval(pf.positionals[0], pf.get("node"), approved, pf.get("reason"), pf.get("by"))
+	if err != nil {
+		return err
+	}
+	if format == "json" {
+		data, err := json.MarshalIndent(state, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(data, '\n'))
+		return err
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nApproved: %t\nNode: %s\n", state.RunID, approved, state.WaitingNodeID)
+	return nil
+}
+
+func runEusociaSignal(args []string, stdout io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "payload", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 2 {
+		return fmt.Errorf("usage: buckley eusocia signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err != nil {
+		return err
+	}
+	state, err := store.RecordSignal(pf.positionals[0], pf.positionals[1], pf.get("payload"))
+	if err != nil {
+		return err
+	}
+	if format == "json" {
+		data, err := json.MarshalIndent(state, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(data, '\n'))
+		return err
+	}
+	fmt.Fprintf(stdout, "RunID: %s\nSignal: %s\n", state.RunID, pf.positionals[1])
+	return nil
+}
+
+func runEusociaExec(args []string, stdout, stderr io.Writer) error {
+	return runEusociaExecOrResume(args, false, stdout, stderr)
+}
+
+func runEusociaResume(args []string, stdout, stderr io.Writer) error {
+	return runEusociaExecOrResume(args, true, stdout, stderr)
+}
+
+func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
 		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "cache-dir", aliases: []string{"cache_dir"}, hasValue: true},
@@ -1102,8 +1304,18 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 		printEusociaUsage(stdout)
 		return nil
 	}
-	if len(pf.positionals) != 1 {
-		return fmt.Errorf("usage: buckley eusocia run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>")
+	var runID, file string
+	if resume {
+		if len(pf.positionals) != 2 {
+			return fmt.Errorf("usage: buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>")
+		}
+		runID = pf.positionals[0]
+		file = pf.positionals[1]
+	} else {
+		if len(pf.positionals) != 1 {
+			return fmt.Errorf("usage: buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>")
+		}
+		file = pf.positionals[0]
 	}
 	format := pf.get("format")
 	if format == "" {
@@ -1116,7 +1328,6 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	file := pf.positionals[0]
 	ir, diags, err := compile.File(file, compile.Options{
 		Dialects:    []eusocia.Dialect{pkgeusocia.BuckleyDialect()},
 		AllowSunset: pf.bools["allow-sunset"],
@@ -1158,13 +1369,26 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 		RefreshCache:   pf.bools["refresh-cache"],
 		CacheDir:       pf.get("cache-dir"),
 		HistoryBackend: pf.get("backend"),
+		RunsDir:        pf.get("runs-dir"),
 	})
-	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
+	rt := eusocia.Runtime{
 		WorkDir:    workDir,
 		HistoryDir: pf.get("history-dir"),
+		RunsDir:    pf.get("runs-dir"),
 		Cells:      cellRT,
 		Env:        os.Getenv,
-	})
+	}
+	var receipt eusocia.Receipt
+	var execErr error
+	if resume {
+		receipt, execErr = exec.Resume(context.Background(), runID, plan, rt)
+	} else {
+		receipt, execErr = exec.Execute(context.Background(), plan, rt)
+	}
+	return renderBuckleyEusociaReceipt(receipt, execErr, format, stdout)
+}
+
+func renderBuckleyEusociaReceipt(receipt eusocia.Receipt, execErr error, format string, stdout io.Writer) error {
 	if format == "json" && receipt.RunID != "" {
 		data, merr := json.MarshalIndent(receipt, "", "  ")
 		if merr == nil {
@@ -1172,6 +1396,9 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 		}
 		if execErr != nil {
 			return execErr
+		}
+		if receipt.Status == journal.StatusWaiting {
+			return nil
 		}
 		if !receipt.Succeeded {
 			return fmt.Errorf("run %s failed", receipt.RunID)
@@ -1190,6 +1417,22 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "RunID: %s\nTarget: %s\nSucceeded: %t\n", receipt.RunID, receipt.TargetID, receipt.Succeeded)
+	if receipt.Status == journal.StatusWaiting {
+		fmt.Fprintf(stdout, "Status: %s\n", receipt.Status)
+		if receipt.WaitingNodeID != "" {
+			fmt.Fprintf(stdout, "WaitingNode: %s\n", receipt.WaitingNodeID)
+		}
+		if receipt.WaitKind != "" {
+			fmt.Fprintf(stdout, "WaitKind: %s\n", receipt.WaitKind)
+		}
+		if receipt.WaitSignal != "" {
+			fmt.Fprintf(stdout, "WaitSignal: %s\n", receipt.WaitSignal)
+		}
+		if receipt.WaitUntil != "" {
+			fmt.Fprintf(stdout, "WaitUntil: %s\n", receipt.WaitUntil)
+		}
+		return nil
+	}
 	if receipt.Diagnostic != nil {
 		fmt.Fprintf(stdout, "Pipeline: %s\nStatus: %s\nDuration: %dms\n",
 			receipt.Diagnostic.PipelineID, receipt.Diagnostic.Status, receipt.Diagnostic.TotalDurationMS)
