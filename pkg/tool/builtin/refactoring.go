@@ -123,6 +123,10 @@ func (t *RenameSymbolTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
+	// Compile the word-boundary regex once and reuse it for every file.
+	pattern := fmt.Sprintf("\\b%s\\b", regexp.QuoteMeta(oldName))
+	re := regexp.MustCompile(pattern)
+
 	// Perform replacements
 	totalReplacements := 0
 	modifiedFiles := []map[string]any{}
@@ -130,7 +134,7 @@ func (t *RenameSymbolTool) Execute(params map[string]any) (*Result, error) {
 	failedCount := 0
 
 	for _, file := range files {
-		count, err := t.renameInFile(file, oldName, newName, dryRun)
+		count, err := t.renameInFile(file, re, newName, dryRun)
 		if err != nil {
 			failedCount++
 			if len(failedFiles) < renamePreviewFiles {
@@ -241,7 +245,7 @@ func (t *RenameSymbolTool) findFilesWithSymbol(symbol, searchPath, filePattern s
 	return files, nil
 }
 
-func (t *RenameSymbolTool) renameInFile(filepath, oldName, newName string, dryRun bool) (int, error) {
+func (t *RenameSymbolTool) renameInFile(filepath string, re *regexp.Regexp, newName string, dryRun bool) (int, error) {
 	if strings.TrimSpace(t.workDir) != "" {
 		abs, err := resolvePath(t.workDir, filepath)
 		if err != nil {
@@ -253,10 +257,6 @@ func (t *RenameSymbolTool) renameInFile(filepath, oldName, newName string, dryRu
 	if err != nil {
 		return 0, err
 	}
-
-	// Use word boundary regex for safe replacement
-	pattern := fmt.Sprintf(`\b%s\b`, regexp.QuoteMeta(oldName))
-	re := regexp.MustCompile(pattern)
 
 	newContent, count, err := replaceRegexpBoundedMode(re, content, newName, 0, t.mutationFileLimit(), dryRun)
 	if err != nil {

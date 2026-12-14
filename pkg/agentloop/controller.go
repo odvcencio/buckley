@@ -2428,13 +2428,31 @@ func (c *Controller) normalizeCostBoundedOutput(req model.ChatRequest, allowance
 // Catalog context is deliberately not a ceiling on this pricing bound: a stale
 // or understated catalog value must not make an accepted serialized request
 // look cheaper than its own bytes.
+// jsonByteCounter is a counting writer that discards the encoded bytes.
+// It lets conservativeRequestInputTokenBound measure the exact serialized
+// length of a request without retaining a throwaway json.Marshal buffer.
+type jsonByteCounter int
+
+func (c *jsonByteCounter) Write(p []byte) (int, error) {
+	*c += jsonByteCounter(len(p))
+	return len(p), nil
+}
+
 func conservativeRequestInputTokenBound(req model.ChatRequest) (int, error) {
-	encoded, err := json.Marshal(req)
-	if err != nil {
+	var count jsonByteCounter
+	enc := json.NewEncoder(&count)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(req); err != nil {
 		return 0, err
 	}
+	// json.Encoder.Encode appends a trailing '\n' that json.Marshal does
+	// not produce; subtract it so encodedLen == len(json.Marshal(req)).
+	encodedLen := int(count)
+	if encodedLen > 0 {
+		encodedLen--
+	}
 	items := len(req.Messages) + len(req.Tools) + 1
-	bound := len(encoded) + conservativeProviderFramingTokens + items*conservativeProviderFramingTokensPerItem
+	bound := encodedLen + conservativeProviderFramingTokens + items*conservativeProviderFramingTokensPerItem
 	bound = max(bound, model.EstimateRequestTokens(req).Total)
 	return bound, nil
 }

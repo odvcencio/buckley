@@ -42,6 +42,7 @@ type StreamAccumulator struct {
 	reasoningContent bool
 	reasoningDetails []ReasoningDetail
 	toolCalls        []ToolCall
+	toolCallsDirty   bool
 	toolCallBuffers  []*streamToolCallBuffers
 	usage            *Usage
 	role             string
@@ -124,7 +125,7 @@ func (a *StreamAccumulator) accumulateToolCall(delta ToolCallDelta) {
 	// Accumulate ID (usually comes in first chunk for this index)
 	if delta.ID != "" {
 		buffers.id.WriteString(delta.ID)
-		tc.ID = buffers.id.String()
+		a.toolCallsDirty = true
 	}
 
 	// Accumulate type
@@ -136,17 +137,34 @@ func (a *StreamAccumulator) accumulateToolCall(delta ToolCallDelta) {
 	if delta.Function != nil {
 		if delta.Function.Name != "" {
 			buffers.name.WriteString(delta.Function.Name)
-			tc.Function.Name = buffers.name.String()
+			a.toolCallsDirty = true
 		}
 		if delta.Function.Arguments != "" {
 			buffers.arguments.WriteString(delta.Function.Arguments)
-			tc.Function.Arguments = buffers.arguments.String()
+			a.toolCallsDirty = true
 		}
 	}
 }
 
+func (a *StreamAccumulator) materializeToolCalls() {
+	if !a.toolCallsDirty {
+		return
+	}
+	for i := range a.toolCalls {
+		if i >= len(a.toolCallBuffers) || a.toolCallBuffers[i] == nil {
+			continue
+		}
+		buffers := a.toolCallBuffers[i]
+		a.toolCalls[i].ID = buffers.id.String()
+		a.toolCalls[i].Function.Name = buffers.name.String()
+		a.toolCalls[i].Function.Arguments = buffers.arguments.String()
+	}
+	a.toolCallsDirty = false
+}
+
 // Message returns the accumulated message.
 func (a *StreamAccumulator) Message() Message {
+	a.materializeToolCalls()
 	reasoning := a.messageReasoning()
 	return Message{
 		Role:             a.role,
@@ -191,8 +209,43 @@ func NormalizeReasoningText(text string) string {
 	return joinReasoningFragments(text)
 }
 
+type reasoningJoiner struct {
+	b            strings.Builder
+	lastRune     rune
+	lastNonSpace rune
+	endsSpace    bool
+	hasNonSpace  bool
+}
+
+func (j *reasoningJoiner) writeByte(c byte) {
+	r := rune(c)
+	j.lastRune = r
+	j.endsSpace = unicode.IsSpace(r)
+	if r != ' ' && r != '\t' {
+		j.lastNonSpace = r
+		j.hasNonSpace = true
+	}
+	j.b.WriteByte(c)
+}
+
+func (j *reasoningJoiner) writeString(s string) {
+	rest := s
+	for len(rest) > 0 {
+		r, size := utf8.DecodeRuneInString(rest)
+		j.lastRune = r
+		j.endsSpace = unicode.IsSpace(r)
+		if r != ' ' && r != '\t' {
+			j.lastNonSpace = r
+			j.hasNonSpace = true
+		}
+		rest = rest[size:]
+	}
+	j.b.WriteString(s)
+}
+
 func joinReasoningFragments(text string) string {
-	var joined strings.Builder
+	var joined reasoningJoiner
+	joined.b.Grow(len(text))
 	start := 0
 	newlines := 0
 	for start < len(text) {
@@ -210,27 +263,33 @@ func joinReasoningFragments(text string) string {
 			start++
 		}
 	}
-	return joined.String()
+	return joined.b.String()
 }
 
-func writeReasoningFragment(joined *strings.Builder, fragment string, newlines int) {
+func writeReasoningFragment(joined *reasoningJoiner, fragment string, newlines int) {
 	if strings.Trim(fragment, " \t") == "" {
-		if joined.Len() > 0 && !endsWithSpace(joined.String()) {
-			joined.WriteByte(' ')
+		if joined.b.Len() > 0 && !joined.endsSpace {
+			joined.writeByte(' ')
 		}
 		return
 	}
-	if joined.Len() > 0 {
-		if breaks := reasoningStructuralBreak(joined.String(), fragment, newlines); breaks > 0 {
-			joined.WriteString(strings.Repeat("\n", breaks))
-		} else if !startsWithSpace(fragment) && reasoningFragmentNeedsSpace(joined.String(), fragment) {
-			joined.WriteByte(' ')
+	if joined.b.Len() > 0 {
+		previous := joined.lastNonSpace
+		if !joined.hasNonSpace {
+			previous = utf8.RuneError
+		}
+		if breaks := reasoningStructuralBreak(previous, fragment, newlines); breaks > 0 {
+			for i := 0; i < breaks; i++ {
+				joined.writeByte('\n')
+			}
+		} else if !startsWithSpace(fragment) && reasoningFragmentNeedsSpace(joined.lastRune, fragment) {
+			joined.writeByte(' ')
 		}
 	}
-	joined.WriteString(fragment)
+	joined.writeString(fragment)
 }
 
-func reasoningStructuralBreak(joined, next string, newlines int) int {
+func reasoningStructuralBreak(previous rune, next string, newlines int) int {
 	trimmed := strings.TrimLeft(next, " \t")
 	if newlines < 3 && strings.HasPrefix(trimmed, "- ") {
 		return 1
@@ -238,7 +297,6 @@ func reasoningStructuralBreak(joined, next string, newlines int) int {
 	if startsWithSpace(next) {
 		return 0
 	}
-	previous, _ := utf8.DecodeLastRuneInString(strings.TrimRight(joined, " \t"))
 	first, _ := utf8.DecodeRuneInString(trimmed)
 	if newlines < 3 && previous == ':' && unicode.IsDigit(first) {
 		return 2
@@ -260,13 +318,7 @@ func startsWithSpace(text string) bool {
 	return unicode.IsSpace(first)
 }
 
-func endsWithSpace(text string) bool {
-	last, _ := utf8.DecodeLastRuneInString(text)
-	return unicode.IsSpace(last)
-}
-
-func reasoningFragmentNeedsSpace(joined, next string) bool {
-	previous, _ := utf8.DecodeLastRuneInString(joined)
+func reasoningFragmentNeedsSpace(previous rune, next string) bool {
 	first, _ := utf8.DecodeRuneInString(next)
 	if !unicode.IsLetter(first) && !unicode.IsDigit(first) {
 		return false
@@ -313,6 +365,7 @@ func (a *StreamAccumulator) ReasoningDetails() []ReasoningDetail {
 
 // ToolCalls returns the accumulated tool calls.
 func (a *StreamAccumulator) ToolCalls() []ToolCall {
+	a.materializeToolCalls()
 	return a.toolCalls
 }
 
@@ -343,6 +396,7 @@ func (a *StreamAccumulator) Reset() {
 	a.reasoningDetails = nil
 	a.toolCalls = nil
 	a.toolCallBuffers = nil
+	a.toolCallsDirty = false
 	a.usage = nil
 	a.role = ""
 	a.identity = nil
@@ -481,6 +535,7 @@ func extractFunctionName(toolCallID string) string {
 // were received. This handles models like Kimi K2 when the provider doesn't
 // parse the special tokens server-side.
 func (a *StreamAccumulator) FinalizeWithTokenParsing() Message {
+	a.materializeToolCalls()
 	content := string(a.content)
 	toolCalls := a.toolCalls
 

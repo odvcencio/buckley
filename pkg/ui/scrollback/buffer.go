@@ -34,9 +34,10 @@ type Buffer struct {
 	hasSelection bool
 
 	// Search
-	searchQuery   string
-	searchMatches []Position
-	searchIndex   int
+	searchQuery      string
+	searchQueryLower string
+	searchMatches    []Position
+	searchIndex      int
 
 	// Last message tracking for streaming replacement
 	lastMessageStart int
@@ -393,6 +394,10 @@ func (b *Buffer) EndTarget(id uint64) {
 
 // AppendText appends text to the last line (for streaming).
 func (b *Buffer) AppendText(text string) {
+	if text == "" {
+		return
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -465,6 +470,7 @@ func (b *Buffer) Clear() {
 	b.selStart = Position{}
 	b.selEnd = Position{}
 	b.searchQuery = ""
+	b.searchQueryLower = strings.ToLower(b.searchQuery)
 	b.searchMatches = nil
 	b.lastMessageStart = 0
 	b.hasLastMessage = false
@@ -684,6 +690,7 @@ func (b *Buffer) Search(query string) int {
 
 func (b *Buffer) searchLocked(query string) int {
 	b.searchQuery = query
+	b.searchQueryLower = strings.ToLower(b.searchQuery)
 	b.searchMatches = nil
 	b.searchIndex = 0
 
@@ -691,7 +698,7 @@ func (b *Buffer) searchLocked(query string) int {
 		return 0
 	}
 
-	queryLower := strings.ToLower(query)
+	queryLower := b.searchQueryLower
 
 	for i, line := range b.lines {
 		contentLower := strings.ToLower(line.Content)
@@ -817,10 +824,19 @@ func (r visibleRowRange) contains(row int) bool {
 }
 
 func (b *Buffer) visibleLines(rows visibleRowRange) []VisibleLine {
-	var lines []VisibleLine
+	capHint := rows.end - rows.start
+	if capHint < 0 {
+		capHint = 0
+	}
+	lines := make([]VisibleLine, 0, capHint)
 	rowIndex := 0
 
 	for lineIdx, line := range b.lines {
+		n := len(line.Wrapped)
+		if rowIndex+n <= rows.start {
+			rowIndex += n
+			continue
+		}
 		for wrapIdx, wrapped := range line.Wrapped {
 			if rows.contains(rowIndex) {
 				lines = append(lines, b.visibleLine(lineIdx, line, wrapIdx, wrapped, rowIndex-rows.start))
@@ -1100,13 +1116,16 @@ func (b *Buffer) isRowSelected(lineIdx, wrapIdx int, content string) bool {
 }
 
 func (b *Buffer) getSearchHighlights(lineIdx, wrapIdx int, content string) []int {
+	if b.searchQueryLower == "" {
+		return nil
+	}
+
 	var highlights []int
-	queryLower := strings.ToLower(b.searchQuery)
 	contentLower := strings.ToLower(content)
 
 	offset := 0
 	for {
-		idx := strings.Index(contentLower[offset:], queryLower)
+		idx := strings.Index(contentLower[offset:], b.searchQueryLower)
 		if idx == -1 {
 			break
 		}

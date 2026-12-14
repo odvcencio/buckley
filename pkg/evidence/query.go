@@ -7,10 +7,15 @@ import (
 	"strings"
 )
 
-// Query lists ObjectSummary rows matching q. IDs, Kinds and the exact Tree
-// metadata value are filtered in SQL; Since uses an indexed time comparison.
-// Other associations are matched against each candidate's Metadata in Go.
-// Listing never materializes blob contents.
+// objectSummarySelectColumns is the column list for Query listings. It
+// deliberately omits encoding, inline_body, and blob_path so listing never
+// scans stored bodies.
+const objectSummarySelectColumns = "SELECT evidence_id, kind, media_type, content_sha256, byte_count, estimated_tokens, sensitivity, storage_kind, metadata_json, created_at FROM evidence_objects"
+
+// Query lists ObjectSummary rows matching q. IDs, Kinds, Tree, and the
+// SessionID/RunID/TaskID/Path/EntityID metadata associations are filtered
+// in SQL; Since uses an indexed time comparison. Text is matched against
+// each candidate's Metadata in Go. Listing never materializes blob contents.
 func (s *SQLiteStore) Query(ctx context.Context, q Query) ([]ObjectSummary, error) {
 	clauses := []string{"1 = 1"}
 	args := []any{}
@@ -34,8 +39,33 @@ func (s *SQLiteStore) Query(ctx context.Context, q Query) ([]ObjectSummary, erro
 	}
 
 	if q.Tree != "" {
-		clauses = append(clauses, "json_extract(metadata_json, '$.tree') = ?")
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.tree') END = ?")
 		args = append(args, q.Tree)
+	}
+
+	if q.SessionID != "" {
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.session_id') END = ?")
+		args = append(args, q.SessionID)
+	}
+
+	if q.RunID != "" {
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.run_id') END = ?")
+		args = append(args, q.RunID)
+	}
+
+	if q.TaskID != "" {
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.task_id') END = ?")
+		args = append(args, q.TaskID)
+	}
+
+	if q.Path != "" {
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.path') END = ?")
+		args = append(args, q.Path)
+	}
+
+	if q.EntityID != "" {
+		clauses = append(clauses, "CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.entity_id') END = ?")
+		args = append(args, q.EntityID)
 	}
 
 	if !q.Since.IsZero() {
@@ -43,7 +73,11 @@ func (s *SQLiteStore) Query(ctx context.Context, q Query) ([]ObjectSummary, erro
 		args = append(args, sqliteTimestamp(q.Since))
 	}
 
-	query := objectSelectColumns + " WHERE " + strings.Join(clauses, " AND ") + " ORDER BY created_at DESC"
+	query := objectSummarySelectColumns + " WHERE " + strings.Join(clauses, " AND ") + " ORDER BY created_at DESC"
+	if q.Limit > 0 && q.Text == "" {
+		query += " LIMIT ?"
+		args = append(args, q.Limit)
+	}
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -51,27 +85,18 @@ func (s *SQLiteStore) Query(ctx context.Context, q Query) ([]ObjectSummary, erro
 	}
 	defer rows.Close()
 
+	textLower := strings.ToLower(q.Text)
+
 	var results []ObjectSummary
 	for rows.Next() {
-		obj, err := scanObjectRows(rows)
+		summary, err := scanObjectSummaryRows(rows)
 		if err != nil {
 			return nil, err
 		}
-		if !matchesAssociations(obj, q) {
+		if !matchesAssociations(summary, q, textLower) {
 			continue
 		}
-		results = append(results, ObjectSummary{
-			ID:              obj.ID,
-			Kind:            obj.Kind,
-			MediaType:       obj.MediaType,
-			ContentSHA256:   obj.ContentSHA256,
-			ByteCount:       obj.ByteCount,
-			EstimatedTokens: obj.EstimatedTokens,
-			Sensitivity:     obj.Sensitivity,
-			Storage:         obj.Storage,
-			Metadata:        obj.Metadata,
-			CreatedAt:       obj.CreatedAt,
-		})
+		results = append(results, summary)
 		if q.Limit > 0 && len(results) >= q.Limit {
 			break
 		}
@@ -82,23 +107,23 @@ func (s *SQLiteStore) Query(ctx context.Context, q Query) ([]ObjectSummary, erro
 	return results, nil
 }
 
-func matchesAssociations(obj Object, q Query) bool {
-	if q.SessionID != "" && metaString(obj.Metadata, MetaSessionID) != q.SessionID {
+func matchesAssociations(summary ObjectSummary, q Query, textLower string) bool {
+	if q.SessionID != "" && metaString(summary.Metadata, MetaSessionID) != q.SessionID {
 		return false
 	}
-	if q.RunID != "" && metaString(obj.Metadata, MetaRunID) != q.RunID {
+	if q.RunID != "" && metaString(summary.Metadata, MetaRunID) != q.RunID {
 		return false
 	}
-	if q.TaskID != "" && metaString(obj.Metadata, MetaTaskID) != q.TaskID {
+	if q.TaskID != "" && metaString(summary.Metadata, MetaTaskID) != q.TaskID {
 		return false
 	}
-	if q.Path != "" && metaString(obj.Metadata, MetaPath) != q.Path {
+	if q.Path != "" && metaString(summary.Metadata, MetaPath) != q.Path {
 		return false
 	}
-	if q.EntityID != "" && metaString(obj.Metadata, MetaEntityID) != q.EntityID {
+	if q.EntityID != "" && metaString(summary.Metadata, MetaEntityID) != q.EntityID {
 		return false
 	}
-	if q.Text != "" && !metadataContainsText(obj.Metadata, q.Text) {
+	if q.Text != "" && !metadataContainsText(summary.Metadata, textLower) {
 		return false
 	}
 	return true
@@ -116,53 +141,48 @@ func metaString(metadata map[string]any, key string) string {
 	return s
 }
 
-func metadataContainsText(metadata map[string]any, text string) bool {
+func metadataContainsText(metadata map[string]any, textLower string) bool {
 	for _, v := range metadata {
 		s, ok := v.(string)
-		if ok && strings.Contains(strings.ToLower(s), strings.ToLower(text)) {
+		if ok && strings.Contains(strings.ToLower(s), textLower) {
 			return true
 		}
 	}
 	return false
 }
 
-// scanObjectRows scans one row from a *sql.Rows result set produced by a
-// query built on objectSelectColumns, mirroring scanObject's *sql.Row
-// variant.
-func scanObjectRows(rows *sql.Rows) (Object, error) {
+// scanObjectSummaryRows scans one row from a *sql.Rows result set produced
+// by a query built on objectSummarySelectColumns directly into an
+// ObjectSummary. encoding, inline_body, and blob_path are not selected, so
+// summaries never carry stored bodies.
+func scanObjectSummaryRows(rows *sql.Rows) (ObjectSummary, error) {
 	var (
-		obj             Object
+		summary         ObjectSummary
 		kind            string
 		mediaType       sql.NullString
-		encoding        sql.NullString
 		sensitivity     string
 		storageKind     string
-		inlineBody      []byte
-		blobPath        sql.NullString
 		metadataJSON    sql.NullString
 		estimatedTokens sql.NullInt64
 		createdAtRaw    string
 	)
-	if err := rows.Scan(&obj.ID, &kind, &mediaType, &encoding, &obj.ContentSHA256, &obj.ByteCount,
-		&estimatedTokens, &sensitivity, &storageKind, &inlineBody, &blobPath, &metadataJSON, &createdAtRaw); err != nil {
-		return Object{}, fmt.Errorf("evidence: scan object row: %w", err)
+	if err := rows.Scan(&summary.ID, &kind, &mediaType, &summary.ContentSHA256, &summary.ByteCount,
+		&estimatedTokens, &sensitivity, &storageKind, &metadataJSON, &createdAtRaw); err != nil {
+		return ObjectSummary{}, fmt.Errorf("evidence: scan object summary row: %w", err)
 	}
 
-	obj.Kind = Kind(kind)
-	obj.MediaType = mediaType.String
-	obj.Encoding = encoding.String
-	obj.EstimatedTokens = int(estimatedTokens.Int64)
-	obj.Sensitivity = Sensitivity(sensitivity)
-	obj.Storage = Storage(storageKind)
-	obj.InlineBody = inlineBody
-	obj.BlobPath = blobPath.String
-	obj.CreatedAt = parseSQLiteTimestamp(createdAtRaw)
+	summary.Kind = Kind(kind)
+	summary.MediaType = mediaType.String
+	summary.EstimatedTokens = int(estimatedTokens.Int64)
+	summary.Sensitivity = Sensitivity(sensitivity)
+	summary.Storage = Storage(storageKind)
+	summary.CreatedAt = parseSQLiteTimestamp(createdAtRaw)
 
 	metadata, err := unmarshalMetadata(metadataJSON.String)
 	if err != nil {
-		return Object{}, fmt.Errorf("evidence: unmarshal metadata for %s: %w", obj.ID, err)
+		return ObjectSummary{}, fmt.Errorf("evidence: unmarshal metadata for %s: %w", summary.ID, err)
 	}
-	obj.Metadata = metadata
+	summary.Metadata = metadata
 
-	return obj, nil
+	return summary, nil
 }

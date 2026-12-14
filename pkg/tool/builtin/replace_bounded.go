@@ -6,6 +6,7 @@ import (
 	"regexp/syntax"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -16,16 +17,48 @@ type regexpScan struct {
 	position, previousEnd int
 }
 
+// regexpContinuationCache bounds how many compiled continuation patterns
+// are retained. Clearance is all-or-nothing: when the cache is full it is
+// dropped wholesale before inserting the next entry, keeping memory bounded
+// without per-entry eviction bookkeeping.
+const maxRegexpContinuationCacheEntries = 512
+
+var regexpContinuationCache = struct {
+	sync.RWMutex
+	entries map[string]*regexp.Regexp
+}{entries: make(map[string]*regexp.Regexp)}
+
 func newRegexpScan(re *regexp.Regexp, input string) (*regexpScan, error) {
+	key := re.String()
+	// *regexp.Regexp is safe for concurrent use, so a cached continuation
+	// may be shared cleanly by many scans.
+	regexpContinuationCache.RLock()
+	continuation, ok := regexpContinuationCache.entries[key]
+	regexpContinuationCache.RUnlock()
+	if ok {
+		return &regexpScan{re: re, continuation: continuation, input: input, previousEnd: -1}, nil
+	}
+
 	parsed, err := syntax.Parse(re.String(), syntax.Perl)
 	if err != nil {
 		return nil, fmt.Errorf("preparing replacement pattern: %w", err)
 	}
 	// A preceding rune preserves ^, multiline and word-boundary context when
 	// scanning a suffix. The lazy prefix finds the first match after that rune.
-	continuation, err := regexp.Compile(`\A(?s:..*?)(` + parsed.String() + `)`)
+	continuation, err = regexp.Compile(`\A(?s:..*?)(` + parsed.String() + `)`)
 	if err != nil {
 		return nil, fmt.Errorf("preparing bounded replacement scan: %w", err)
+	}
+
+	regexpContinuationCache.Lock()
+	defer regexpContinuationCache.Unlock()
+	if cached, ok := regexpContinuationCache.entries[key]; ok {
+		continuation = cached
+	} else {
+		if len(regexpContinuationCache.entries) >= maxRegexpContinuationCacheEntries {
+			regexpContinuationCache.entries = make(map[string]*regexp.Regexp)
+		}
+		regexpContinuationCache.entries[key] = continuation
 	}
 	return &regexpScan{re: re, continuation: continuation, input: input, previousEnd: -1}, nil
 }

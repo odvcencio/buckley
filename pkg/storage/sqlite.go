@@ -64,7 +64,7 @@ func New(dbPath string) (*Store, error) {
 	// _txlock=immediate acquires the write lock at BEGIN rather than at the
 	// first write statement, avoiding SQLite read->write upgrade SQLITE_BUSY
 	// errors that busy_timeout alone cannot resolve.
-	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-32000)&_pragma=mmap_size(268435456)&_txlock=immediate"
 	if strings.Contains(dbPath, "?") {
 		dbPath += "&" + pragmas
 	} else {
