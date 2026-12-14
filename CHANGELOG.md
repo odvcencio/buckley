@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.15.1] - 2026-12-13
+## [0.16.0] - 2026-12-13
+
+### Added & Improved
+- **In-Process Goroutine Swarm Workers (`pkg/tool/builtin`, `cmd/buckley`)**: Swarm workers now default to `execution_mode: "auto"` (running inside lightweight goroutines sharing one initialized `*model.Manager` and HTTP/TLS connection pool, with `execution_mode: "process"` or `--execution-mode` available for explicit opt-out and automatic fallback for `run_shell`, `exec_program`, `graft_coord`, custom binaries, or profiles). Measured `BenchmarkSwarmInProc` retained heap overhead drops to **66.7–78.5 KB/worker** (`Workers_1`), **7.8–11.2 KB/worker** (`Workers_8`), and **4.08–5.14 KB/worker** (`Workers_16`) vs ~64 MB RSS per forked child process.
+- **Per-Command `bwrap` Verification & Direct Overlay Tool Routing (`pkg/overlay`, `pkg/tool/builtin`)**: Added `Session.ResolveHostPath` / `ReadFile` / `WriteFile` / `HostPathToLive`, `ReadDeclInSession` / `EditDeclInSession` / `DeleteDeclInSession` / `BatchEditDeclsInSession` / `ListFileDeclsInSession`, `workDirAware.SetOverlaySession`, and `ShellCommandTool.SetCommandWrapper`, routing in-process file/declaration edits directly through `overlay.Session` while spawning `bwrap` only around `run_verification` commands.
+- **Zero-Hop Embedded Scratch & Narrowed Entity Presets (`pkg/tool/builtin`)**: Wired `DirectStore` / `DirectRepoStore` / `DirectSignalFn` directly into in-process `scratch_put`, `scratch_query`, `repo_recall`, and `request_scope`; auto-narrowed declaration-scoped (`::decl:`) implementer workers to a 6-tool `entity_editor` toolset with byte-identical static cache-aligned system prompts (`swarm_prompt.go`).
+- **Subprocess Worker Startup Fast-Path (`cmd/buckley`)**: Child workers running on the subprocess fallback path skip duplicate config reloads, setup dependency checks, SQLite session store initialization, `AGENTS.md` / hyphae walks, and skill directory scans when `activate_skill` is not granted.
 
 ### Fixed & Updated
 - **CUDA-Free Linux `cgo` Builds & `go install` (`go.mod`)**: Upgraded `m31labs.dev/corkscrewdb` to `v0.7.1`, gating `m31labs.dev/eos/runtime/backends/cuda` behind `//go:build linux && cgo && cuda` so plain Linux `CGO_ENABLED=1` builds, `-race` suites, `check-deadcode.sh`, and `go install` succeed without CUDA SDK headers.
@@ -963,7 +969,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/odvcencio/buckley/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/odvcencio/buckley/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/odvcencio/buckley/compare/v0.14.2...v0.15.0
 [0.14.2]: https://github.com/odvcencio/buckley/compare/v0.14.1...v0.14.2
