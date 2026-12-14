@@ -1,7 +1,6 @@
 package eusocia
 
 import (
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -31,19 +30,17 @@ type parsedResource struct {
 // CheckClaims statically validates Buckley worker IDs, dependency references,
 // concurrent resource claim overlaps (BUC1001..BUC1103), and concurrent
 // same-package Go file edits (BUC1105).
-func CheckClaims(jsonBytes []byte) []eusocia.Diagnostic {
-	var doc struct {
-		Workers []map[string]any `json:"workers"`
-	}
-	if err := json.Unmarshal(jsonBytes, &doc); err != nil {
+func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
+	if len(rawWorkers) == 0 {
 		return nil
 	}
 
 	var diags []eusocia.Diagnostic
-	workers := make([]claimWorker, 0, len(doc.Workers))
-	idToIdx := make(map[string]int, len(doc.Workers))
+	workers := make([]claimWorker, 0, len(rawWorkers))
+	idToIdx := make(map[string]int, len(rawWorkers))
 
-	for i, w := range doc.Workers {
+	for i, raw := range rawWorkers {
+		w, _ := raw.(map[string]any)
 		cw := claimWorker{index: i}
 		if s, ok := w["id"].(string); ok {
 			cw.id = strings.TrimSpace(s)

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
 
 type swarmBalancingContextKey struct{}
@@ -55,11 +56,16 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 		}
 		weighted := make([]weightedWorker, len(workers))
 		for i := range workers {
-			data, err := json.Marshal(rawWorkers[i])
-			if err != nil {
-				return swarmResult(nil, fmt.Sprintf("marshal worker %d: %v", i, err))
+			cost := 0
+			if wm, ok := rawWorkers[i].(map[string]any); ok {
+				if rendered, rerr := pkgeusocia.RenderWorkerEUS(wm); rerr == nil {
+					cost = len(rendered)
+				}
 			}
-			weighted[i] = weightedWorker{index: i, cost: len(data)}
+			if cost == 0 {
+				cost = len(fmt.Sprint(rawWorkers[i]))
+			}
+			weighted[i] = weightedWorker{index: i, cost: cost}
 		}
 		sort.SliceStable(weighted, func(a, b int) bool { return weighted[a].cost > weighted[b].cost })
 		limits := make([]int, len(peers))
@@ -111,9 +117,9 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 			limit++
 		}
 		cloned["max_concurrency"] = limit
-		data, err := json.Marshal(cloned)
+		data, err := pkgeusocia.RenderSwarmEUS("", cloned)
 		if err != nil {
-			return swarmResult(nil, fmt.Sprintf("peer %s: marshal workers: %v", peers[p], err))
+			return swarmResult(nil, fmt.Sprintf("peer %s: render workers: %v", peers[p], err))
 		}
 		payloads[p] = data
 	}

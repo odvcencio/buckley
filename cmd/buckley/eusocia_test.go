@@ -49,26 +49,49 @@ swarm "demo" {
 		t.Fatalf("fmt --check failed: %v", err)
 	}
 
-	// emit --target buckley-swarm-json
+	// emit --target eusocia-ir-json (and default emit)
 	out.Reset()
 	errBuf.Reset()
-	swarmJSONPath := filepath.Join(tmp, "swarm.json")
-	if err := runEusociaCLI([]string{"emit", "--target", "buckley-swarm-json", "-o", swarmJSONPath, eusPath}, &out, &errBuf); err != nil {
-		t.Fatalf("emit buckley-swarm-json failed: %v (stderr: %s)", err, errBuf.String())
+	irJSONPath := filepath.Join(tmp, "swarm.ir.json")
+	if err := runEusociaCLI([]string{"emit", "--target", "eusocia-ir-json", "-o", irJSONPath, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("emit eusocia-ir-json failed: %v (stderr: %s)", err, errBuf.String())
 	}
-	emittedJSON, err := os.ReadFile(swarmJSONPath)
-	if err != nil || !strings.Contains(string(emittedJSON), `"workers"`) {
-		t.Fatalf("expected emitted swarm JSON, got %q, %v", string(emittedJSON), err)
+	irBytes, err := os.ReadFile(irJSONPath)
+	if err != nil || !strings.Contains(string(irBytes), `"eusocia.ir/v1"`) {
+		t.Fatalf("expected emitted Eusocia IR JSON, got %q, %v", string(irBytes), err)
 	}
 
-	// migrate
-	out.Reset()
-	migratedPath := filepath.Join(tmp, "migrated.eus")
-	if err := runEusociaCLI([]string{"migrate", "-o", migratedPath, swarmJSONPath}, &out, &errBuf); err != nil {
-		t.Fatalf("migrate failed: %v", err)
+	// buckley eusocia run on a dry_run = true swarm .eus file (text & json)
+	drySwarmPath := filepath.Join(tmp, "dry_swarm.eus")
+	drySwarmSrc := `
+swarm "drydemo" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  dry_run = true
+  worker "w1" {
+    resources = ["pkg/a/x.go"]
+    initial_task = "inspect"
+  }
+}
+`
+	if err := os.WriteFile(drySwarmPath, []byte(drySwarmSrc), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if err := runEusociaCLI([]string{"check", migratedPath}, &out, &errBuf); err != nil {
-		t.Fatalf("check migrated failed: %v", err)
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, drySwarmPath}, &out, &errBuf); err != nil {
+		t.Fatalf("eusocia run swarm (text) failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Swarm: drydemo") || !strings.Contains(out.String(), "Succeeded: true") {
+		t.Fatalf("unexpected eusocia run swarm text output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--format", "json", drySwarmPath}, &out, &errBuf); err != nil {
+		t.Fatalf("eusocia run swarm (json) failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"dry_run": true`) {
+		t.Fatalf("expected dry_run JSON result from eusocia run swarm:\n%s", out.String())
 	}
 
 	// emit --target github-actions

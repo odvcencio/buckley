@@ -29,7 +29,7 @@ Key decisions to know before changing architecture:
 | 0014 | Durable execution deployment | PostgreSQL state store, `goal worker` process split, single retry owner, run-lifetime evidence pins |
 | 0015 | Chat autonomy and deterministic facts | Deterministic chat gating and fact projection |
 | 0016 | In-process swarms, overlays & CorkScrewDB | Goroutine workers, per-command bwrap isolation, Canopy ::decl: locks & embedded repo memory |
-| 0017 | Eusocia (.eus) pipeline DSL (proposed) | Universal gotreesitter/grammargen workflow frontend lowering to Buckley IR |
+| 0017 | Eusocia (.eus) pipeline DSL (accepted) | Native gotreesitter/grammargen workflow frontend & sole Buckley swarm/plan representation |
 
 If your change conflicts with a decision, follow it or propose a new one
 as a spore against the space (see the `hyphae` skill).

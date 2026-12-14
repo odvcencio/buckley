@@ -101,7 +101,7 @@ func Lab() gosx.Node {
 		<details>
 			<summary>Distribute a swarm</summary>
 			<p>Send workers to explicitly trusted peers at the same Git commit. Repeat <code>--tailnet</code> once per peer.</p>
-			<pre><code>{"cat <<'JSON' | dist/buckley agent swarm --tailnet alice@peer-one:/path/to/checkout --tailnet bob@peer-two:/path/to/checkout --file -\n{\n  \"model\": \"openrouter/meta/muse-ember-1.1:free\",\n  \"workers\": [\n    {\"initial_task\": \"Read go.mod and identify the required Go version.\", \"allowed_tools\": [\"read_file\"]},\n    {\"initial_task\": \"Run go test ./pkg/version and report its status.\", \"allowed_tools\": [\"run_verification\"]}\n  ],\n  \"max_concurrency\": 2,\n  \"timeout_seconds\": 300\n}\nJSON"}</code></pre>
+			<pre><code>{"cat <<'EUS' | dist/buckley agent swarm --tailnet alice@peer-one:/path/to/checkout --tailnet bob@peer-two:/path/to/checkout --file -\nswarm \"tailnet\" {\n  model = \"openrouter/meta/muse-ember-1.1:free\"\n  concurrency = 2\n  timeout = 5m\n  worker \"mod\" { initial_task = \"Read go.mod and identify the required Go version.\" allowed_tools = [\"read_file\"] }\n  worker \"ver\" { initial_task = \"Run go test ./pkg/version and report its status.\" allowed_tools = [\"run_verification\"] }\n}\nEUS"}</code></pre>
 			<p>For <a href="CLI.html#remote-edits">remote edits</a>, add <code>--tailnet-write</code>, grant <code>edit_file</code> and declare tracked targets. Review the returned patch before applying it.</p>
 		</details>
 		<details>

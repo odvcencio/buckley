@@ -16,6 +16,8 @@ import (
 
 type PlanOptions struct {
 	Model                string
+	Effort               string
+	Isolation            string
 	MaxConcurrency       int
 	MaxFilesPerWorker    int
 	MaxEntitiesPerWorker int
@@ -48,6 +50,8 @@ type PlannedWorker struct {
 type SwarmPlan struct {
 	Action         string          `json:"action"`
 	Model          string          `json:"model,omitempty"`
+	Effort         string          `json:"effort,omitempty"`
+	Isolation      string          `json:"isolation,omitempty"`
 	MaxConcurrency int             `json:"max_concurrency,omitempty"`
 	Overlay        bool            `json:"overlay"`
 	Hydrate        bool            `json:"hydrate"`
@@ -401,11 +405,15 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 		}
 	}
 
+	isolation := strings.TrimSpace(topo.opts.Isolation)
+	overlayEnabled := isolation != "none" && isolation != "shared"
 	return SwarmPlan{
 		Action:         "swarm",
 		Model:          strings.TrimSpace(topo.opts.Model),
+		Effort:         strings.TrimSpace(topo.opts.Effort),
+		Isolation:      isolation,
 		MaxConcurrency: topo.opts.MaxConcurrency,
-		Overlay:        true,
+		Overlay:        overlayEnabled,
 		Hydrate:        true,
 		Workers:        workers,
 		Waves:          waveWorkerIDs,

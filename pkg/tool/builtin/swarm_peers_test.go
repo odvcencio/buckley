@@ -75,7 +75,7 @@ func TestDispatchSwarm_PeersEconomyShardsAndUsage(t *testing.T) {
 	if strings.Contains(seen["a"], "w1") || strings.Contains(seen["b"], "w0") {
 		t.Fatalf("shard leak a=%s b=%s", seen["a"], seen["b"])
 	}
-	if !strings.Contains(seen["a"], `"max_concurrency":2`) || !strings.Contains(seen["b"], `"max_concurrency":1`) {
+	if !strings.Contains(seen["a"], "max_concurrency = 2") || !strings.Contains(seen["b"], "max_concurrency = 1") {
 		t.Fatalf("concurrency a=%s b=%s", seen["a"], seen["b"])
 	}
 	if !r.Success {

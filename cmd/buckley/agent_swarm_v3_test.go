@@ -7,23 +7,27 @@ import (
 	"testing"
 )
 
-func TestParseSwarmParams_V3Fields(t *testing.T) {
-	payload := []byte(`{
-		"max_concurrency": 12,
-		"max_verify_concurrency": 4,
-		"dry_run": true,
-		"scratch": false,
-		"promote_by_initiative": true,
-		"auto_context": "auto",
-		"model_pool": ["m-fast-1", "m-fast-2"],
-		"worker_defaults": {"role": "scout", "max_model_requests": 8},
-		"workers": [
-			{"id": "w1", "initiative": "core", "initial_task": "inspect"}
-		]
-	}`)
-	params, err := parseSwarmParams(payload)
+func TestCompileSwarmRequest_V3Fields(t *testing.T) {
+	payload := []byte(`
+swarm {
+  max_concurrency = 12
+  max_verify_concurrency = 4
+  dry_run = true
+  scratch = false
+  promote_by_initiative = true
+  auto_context = "auto"
+  model_pool = ["m-fast-1", "m-fast-2"]
+  worker_defaults = { role = "scout", max_model_requests = 8 }
+
+  worker "w1" {
+    initiative = "core"
+    initial_task = "inspect"
+  }
+}
+`)
+	params, _, err := compileSwarmRequest("v3.eus", payload, false, "", nil)
 	if err != nil {
-		t.Fatalf("parseSwarmParams: %v", err)
+		t.Fatalf("compileSwarmRequest: %v", err)
 	}
 	if params["dry_run"] != true {
 		t.Fatalf("dry_run = %v, want true", params["dry_run"])
@@ -48,8 +52,16 @@ func TestParseSwarmParams_V3Fields(t *testing.T) {
 		t.Fatalf("worker_defaults = %#v", params["worker_defaults"])
 	}
 
-	bad := []byte(`{"max_verify_concurrency": -1, "workers": [{"model": "m", "initial_task": "x"}]}`)
-	if _, err := parseSwarmParams(bad); err == nil {
+	bad := []byte(`
+swarm {
+  max_verify_concurrency = -1
+  worker "w1" {
+    model = "m"
+    initial_task = "x"
+  }
+}
+`)
+	if _, _, err := compileSwarmRequest("bad.eus", bad, false, "", nil); err == nil {
 		t.Fatal("expected error for negative max_verify_concurrency")
 	}
 }
@@ -67,12 +79,15 @@ func TestIsSwarmControlSubcommand_V3(t *testing.T) {
 
 func TestRunAgentSwarm_DryRunAndNoScratchFlags(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	reqPath := filepath.Join(t.TempDir(), "swarm.json")
-	req := `{
-		"workers": [
-			{"id": "w1", "model": "m1", "initial_task": "task one"}
-		]
-	}`
+	reqPath := filepath.Join(t.TempDir(), "swarm.eus")
+	req := `
+swarm {
+  worker "w1" {
+    model = "m1"
+    initial_task = "task one"
+  }
+}
+`
 	if err := os.WriteFile(reqPath, []byte(req), 0o600); err != nil {
 		t.Fatal(err)
 	}

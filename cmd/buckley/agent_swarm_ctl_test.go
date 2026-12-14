@@ -3,15 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
-	"m31labs.dev/buckley/pkg/overlay"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
@@ -46,31 +48,41 @@ func TestSwarmCtlSubcommandDetectionAndPlan(t *testing.T) {
 	_, _ = buf.ReadFrom(r)
 	_ = r.Close()
 
-	var plan overlay.SwarmPlan
-	if uerr := json.Unmarshal(buf.Bytes(), &plan); uerr != nil {
-		t.Fatalf("unmarshal plan output: %v\n%s", uerr, buf.String())
+	compiled, cerr := pkgeusocia.CompileSwarm("plan.eus", buf.Bytes(), pkgeusocia.CompileOptions{CheckClaims: true})
+	if cerr != nil {
+		t.Fatalf("compile plan .eus output: %v\n%s", cerr, buf.String())
 	}
-	if len(plan.Workers) != 1 || plan.Action != "swarm" {
-		t.Fatalf("unexpected plan: %+v", plan)
+	workers, _ := compiled.Params["workers"].([]any)
+	if len(workers) != 1 || compiled.Params["action"] != "swarm" {
+		t.Fatalf("unexpected compiled plan: %+v", compiled.Params)
 	}
 }
 
 type cliCtrlMock struct {
 	agentcoord.Coordinator
+	seq     atomic.Int64
+	mu      sync.Mutex
 	started chan string
 	finish  map[string]chan struct{}
 }
 
 func (m *cliCtrlMock) Spawn(_ context.Context, _ agentcoord.TaskSpec) (agentcoord.Run, error) {
-	id := "run-cli-1"
-	m.finish[id] = make(chan struct{})
+	n := m.seq.Add(1)
+	id := fmt.Sprintf("run-cli-%d", n)
+	ch := make(chan struct{})
+	m.mu.Lock()
+	m.finish[id] = ch
+	m.mu.Unlock()
 	m.started <- id
 	return agentcoord.Run{ID: id, State: agentcoord.RunRunning}, nil
 }
 
 func (m *cliCtrlMock) Wait(ctx context.Context, id string) (agentcoord.Run, error) {
+	m.mu.Lock()
+	ch := m.finish[id]
+	m.mu.Unlock()
 	select {
-	case <-m.finish[id]:
+	case <-ch:
 		ans := "done"
 		return agentcoord.Run{ID: id, State: agentcoord.RunCompleted, Result: agentcoord.Result{Answer: &ans}}, nil
 	case <-ctx.Done():
@@ -83,7 +95,10 @@ func (m *cliCtrlMock) Steer(_ context.Context, id, content string) (agentcoord.M
 }
 
 func (m *cliCtrlMock) Cancel(_ context.Context, id, reason string) (agentcoord.Run, error) {
-	if ch, ok := m.finish[id]; ok {
+	m.mu.Lock()
+	ch := m.finish[id]
+	m.mu.Unlock()
+	if ch != nil {
 		select {
 		case <-ch:
 		default:
@@ -98,7 +113,7 @@ func TestSwarmCtlLiveControlRoundTrip(t *testing.T) {
 	t.Setenv(builtin.DelegationDepthEnvVar, "0")
 
 	dir := t.TempDir()
-	coord := &cliCtrlMock{started: make(chan string, 1), finish: make(map[string]chan struct{})}
+	coord := &cliCtrlMock{started: make(chan string, 4), finish: make(map[string]chan struct{})}
 	st := &builtin.SubagentTool{}
 	st.SetWorkDir(dir)
 	st.SetCoordinator(coord)
@@ -115,9 +130,9 @@ func TestSwarmCtlLiveControlRoundTrip(t *testing.T) {
 		done <- err
 	}()
 
+	var firstID string
 	select {
-	case rid := <-coord.started:
-		_ = rid
+	case firstID = <-coord.started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for worker start")
 	}
@@ -136,10 +151,48 @@ func TestSwarmCtlLiveControlRoundTrip(t *testing.T) {
 	if err := runSwarmCtlSteer(dir, []string{"cli_live", "--target", "w1", "--message", "keep going"}); err != nil {
 		t.Fatalf("runSwarmCtlSteer: %v", err)
 	}
+
+	// Test `agent swarm add --file workers.eus`.
+	soloAddEUS := filepath.Join(t.TempDir(), "solo_add.eus")
+	if err := os.WriteFile(soloAddEUS, []byte(`
+worker "w2" {
+  model = "m1"
+  initial_task = "added via eus"
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSwarmCtlAdd(dir, []string{"cli_live", "--file", soloAddEUS}); err != nil {
+		t.Fatalf("runSwarmCtlAdd(.eus): %v", err)
+	}
 	if err := runSwarmCtlResume(dir, []string{"cli_live"}); err != nil {
 		t.Fatalf("runSwarmCtlResume: %v", err)
 	}
-	close(coord.finish["run-cli-1"])
+	coord.mu.Lock()
+	if ch := coord.finish[firstID]; ch != nil {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	coord.mu.Unlock()
+
+	var secondID string
+	select {
+	case secondID = <-coord.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for added worker w2 start")
+	}
+	coord.mu.Lock()
+	if ch := coord.finish[secondID]; ch != nil {
+		select {
+		case <-ch:
+		default:
+			close(ch)
+		}
+	}
+	coord.mu.Unlock()
 	if err := <-done; err != nil {
 		t.Fatalf("swarm error: %v", err)
 	}
@@ -147,6 +200,9 @@ func TestSwarmCtlLiveControlRoundTrip(t *testing.T) {
 	items, err := builtin.ListSwarms(dir, true)
 	if err != nil || len(items) != 1 || items[0].SwarmID != "cli_live" {
 		t.Fatalf("ListSwarms = %+v, %v", items, err)
+	}
+	if items[0].Workers != 2 {
+		t.Fatalf("workers count = %d, want 2", items[0].Workers)
 	}
 	if !strings.EqualFold(items[0].State, "completed") {
 		t.Fatalf("final state = %q, want completed", items[0].State)

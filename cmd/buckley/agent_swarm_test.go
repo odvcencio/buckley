@@ -10,8 +10,24 @@ import (
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
-func TestParseSwarmParams_ExplicitEmptyListsPropagated(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"action":"swarm","workers":[{"model":"m","initial_task":"t","allowed_tools":[],"resources":[]}],"timeout_seconds":5}`))
+func compileTestSwarm(t *testing.T, src string) (map[string]any, error) {
+	t.Helper()
+	params, _, err := compileSwarmRequest("test.eus", []byte(src), false, "", nil)
+	return params, err
+}
+
+func TestCompileSwarmRequest_ExplicitEmptyListsPropagated(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  timeout_seconds = 5
+  worker {
+    model = "m"
+    initial_task = "t"
+    allowed_tools = []
+    resources = []
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,8 +44,18 @@ func TestParseSwarmParams_ExplicitEmptyListsPropagated(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_Valid(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"workers":[{"model":"openrouter/meta/muse-ember-1.1:free","initial_task":"Review auth","effort":"minimal","max_model_requests":2}],"timeout_seconds":120}`))
+func TestCompileSwarmRequest_Valid(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  timeout_seconds = 120
+  worker {
+    model = "openrouter/meta/muse-ember-1.1:free"
+    initial_task = "Review auth"
+    effort = "minimal"
+    max_model_requests = 2
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +75,19 @@ func TestParseSwarmParams_Valid(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_TopLevelControlsPassthroughAndDefaults(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"action":"swarm","workers":[{"model":"m","initial_task":"t"}],"timeout_seconds":120,"max_concurrency":2,"economy":true}`))
+func TestCompileSwarmRequest_TopLevelControlsPassthroughAndDefaults(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  action = "swarm"
+  timeout_seconds = 120
+  max_concurrency = 2
+  economy = true
+  worker {
+    model = "m"
+    initial_task = "t"
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +97,14 @@ func TestParseSwarmParams_TopLevelControlsPassthroughAndDefaults(t *testing.T) {
 	if params["economy"] != true {
 		t.Fatalf("economy = %#v, want true", params["economy"])
 	}
-	params, err = parseSwarmParams([]byte(`{"workers":[{"model":"m","initial_task":"t"}]}`))
+	params, err = compileTestSwarm(t, `
+swarm {
+  worker {
+    model = "m"
+    initial_task = "t"
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +116,22 @@ func TestParseSwarmParams_TopLevelControlsPassthroughAndDefaults(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_SharedModelAndEffortForwardedWithoutModifyingWorkers(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"action":"swarm","model":"openrouter/meta/muse-ember-1.1:free","effort":"minimal","workers":[{"initial_task":"one"},{"initial_task":"two","model":"other","effort":"high"}]}`))
+func TestCompileSwarmRequest_SharedModelAndEffortForwardedWithoutModifyingWorkers(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  action = "swarm"
+  model = "openrouter/meta/muse-ember-1.1:free"
+  effort = "minimal"
+  worker "one" {
+    initial_task = "one"
+  }
+  worker "two" {
+    initial_task = "two"
+    model = "other"
+    effort = "high"
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,8 +155,15 @@ func TestParseSwarmParams_SharedModelAndEffortForwardedWithoutModifyingWorkers(t
 	}
 }
 
-func TestParseSwarmParams_SharedModelAndEffortAbsentStayAbsent(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"workers":[{"initial_task":"t","model":"m"}]}`))
+func TestCompileSwarmRequest_SharedModelAndEffortAbsentStayAbsent(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  worker {
+    initial_task = "t"
+    model = "m"
+  }
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,38 +175,43 @@ func TestParseSwarmParams_SharedModelAndEffortAbsentStayAbsent(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_RejectsSharedModelAndEffort(t *testing.T) {
+func TestCompileSwarmRequest_RejectsSharedModelAndEffort(t *testing.T) {
 	for name, input := range map[string]string{
-		"model_blank":   `{"workers":[],"model":"   "}`,
-		"model_empty":   `{"workers":[],"model":""}`,
-		"model_null":    `{"workers":[],"model":null}`,
-		"model_number":  `{"workers":[],"model":1}`,
-		"model_bool":    `{"workers":[],"model":true}`,
-		"model_dup":     `{"workers":[],"model":"a","model":"b"}`,
-		"effort_blank":  `{"workers":[],"effort":"\t "}`,
-		"effort_empty":  `{"workers":[],"effort":""}`,
-		"effort_null":   `{"workers":[],"effort":null}`,
-		"effort_number": `{"workers":[],"effort":1}`,
-		"effort_bool":   `{"workers":[],"effort":true}`,
-		"effort_dup":    `{"workers":[],"effort":"a","effort":"b"}`,
+		"model_blank":   `swarm { workers = [] model = "   " }`,
+		"model_empty":   `swarm { workers = [] model = "" }`,
+		"model_null":    `swarm { workers = [] model = null }`,
+		"model_number":  `swarm { workers = [] model = 1 }`,
+		"model_bool":    `swarm { workers = [] model = true }`,
+		"model_dup":     `swarm { workers = [] model = "a" model = "b" }`,
+		"effort_blank":  `swarm { workers = [] effort = "\t " }`,
+		"effort_empty":  `swarm { workers = [] effort = "" }`,
+		"effort_null":   `swarm { workers = [] effort = null }`,
+		"effort_number": `swarm { workers = [] effort = 1 }`,
+		"effort_bool":   `swarm { workers = [] effort = true }`,
+		"effort_dup":    `swarm { workers = [] effort = "a" effort = "b" }`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseSwarmParams([]byte(input)); err == nil {
+			if _, err := compileTestSwarm(t, input); err == nil {
 				t.Fatal("expected error")
 			}
 		})
 	}
 }
 
-func TestParseSwarmParams_VerificationCommand(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"workers":[],"verification_command":"  go test ./...  "}`))
+func TestCompileSwarmRequest_VerificationCommand(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  workers = []
+  verification_command = "  go test ./...  "
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := params["verification_command"]; got != "go test ./..." {
 		t.Fatalf("verification_command = %#v, want %q", got, "go test ./...")
 	}
-	params, err = parseSwarmParams([]byte(`{"workers":[]}`))
+	params, err = compileTestSwarm(t, `swarm { workers = [] }`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,61 +219,61 @@ func TestParseSwarmParams_VerificationCommand(t *testing.T) {
 		t.Fatalf("absent verification_command must stay absent: %#v", params)
 	}
 	for name, input := range map[string]string{
-		"blank":     `{"workers":[],"verification_command":"   "}`,
-		"empty":     `{"workers":[],"verification_command":""}`,
-		"null":      `{"workers":[],"verification_command":null}`,
-		"number":    `{"workers":[],"verification_command":1}`,
-		"bool":      `{"workers":[],"verification_command":true}`,
-		"duplicate": `{"workers":[],"verification_command":"a","verification_command":"b"}`,
+		"blank":     `swarm { workers = [] verification_command = "   " }`,
+		"empty":     `swarm { workers = [] verification_command = "" }`,
+		"null":      `swarm { workers = [] verification_command = null }`,
+		"number":    `swarm { workers = [] verification_command = 1 }`,
+		"bool":      `swarm { workers = [] verification_command = true }`,
+		"duplicate": `swarm { workers = [] verification_command = "a" verification_command = "b" }`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseSwarmParams([]byte(input)); err == nil {
+			if _, err := compileTestSwarm(t, input); err == nil {
 				t.Fatal("expected error")
 			}
 		})
 	}
 }
 
-func TestParseSwarmParams_Rejects(t *testing.T) {
+func TestCompileSwarmRequest_Rejects(t *testing.T) {
 	for name, input := range map[string]string{
-		"trailing":               `{"workers":[]} {}`,
-		"unknown":                `{"workers":[],"bogus":1}`,
-		"action":                 `{"action":"run","workers":[]}`,
-		"array":                  `[]`,
-		"dup_top":                `{"workers":[],"workers":[]}`,
-		"dup_model":              `{"workers":[{"model":"a","model":"b","initial_task":"t"}]}`,
-		"dup_timeout":            `{"workers":[],"timeout_seconds":1,"timeout_seconds":2}`,
-		"dup_escaped":            "{\"workers\":[{\"model\":\"a\",\"mod\\u0065l\":\"b\",\"initial_task\":\"t\"}]}",
-		"dup_nested_resources":   `{"workers":[{"initial_task":"t","model":"m","resources":[{"a":1,"a":2}]}]}`,
-		"dup_cap":                `{"workers":[{"initial_task":"t","model":"m","max_model_requests":1,"max_model_requests":2}]}`,
-		"dup_tools":              `{"workers":[{"initial_task":"t","model":"m","allowed_tools":[],"allowed_tools":["x"]}]}`,
-		"action_null":            `{"action":null,"workers":[]}`,
-		"action_number":          `{"action":1,"workers":[]}`,
-		"workers_null":           `{"workers":null}`,
-		"workers_not_objects":    `{"workers":[1]}`,
-		"timeout_string":         `{"workers":[],"timeout_seconds":"120"}`,
-		"max_concurrency_string": `{"workers":[],"max_concurrency":"2"}`,
-		"max_concurrency_null":   `{"workers":[],"max_concurrency":null}`,
-		"max_concurrency_bool":   `{"workers":[],"max_concurrency":true}`,
-		"max_concurrency_dup":    `{"workers":[],"max_concurrency":1,"max_concurrency":2}`,
-		"economy_string":         `{"workers":[],"economy":"true"}`,
-		"economy_null":           `{"workers":[],"economy":null}`,
-		"economy_number":         `{"workers":[],"economy":1}`,
-		"economy_dup":            `{"workers":[],"economy":true,"economy":false}`,
-		"timeout_null":           `{"workers":[],"timeout_seconds":null}`,
-		"wrong_case":             `{"Workers":[{"model":"m","initial_task":"t"}]}`,
-		"workers_wrong_case":     `{"Workers":[]}`,
+		"json_object":            `{"workers":[]}`,
+		"no_swarm_block":         `pipeline "p" { shell "s" { command = "true" } }`,
+		"unknown":                `swarm { workers = [] bogus = 1 }`,
+		"action":                 `swarm { action = "run" workers = [] }`,
+		"dup_timeout":            `swarm { workers = [] timeout_seconds = 1 timeout_seconds = 2 }`,
+		"dup_model":              `swarm { worker { model = "a" model = "b" initial_task = "t" } }`,
+		"action_null":            `swarm { action = null workers = [] }`,
+		"action_number":          `swarm { action = 1 workers = [] }`,
+		"workers_null":           `swarm { workers = null }`,
+		"workers_not_objects":    `swarm { workers = [1] }`,
+		"timeout_string":         `swarm { workers = [] timeout_seconds = "120" }`,
+		"max_concurrency_string": `swarm { workers = [] max_concurrency = "2" }`,
+		"max_concurrency_null":   `swarm { workers = [] max_concurrency = null }`,
+		"max_concurrency_bool":   `swarm { workers = [] max_concurrency = true }`,
+		"max_concurrency_dup":    `swarm { workers = [] max_concurrency = 1 max_concurrency = 2 }`,
+		"economy_string":         `swarm { workers = [] economy = "true" }`,
+		"economy_null":           `swarm { workers = [] economy = null }`,
+		"economy_number":         `swarm { workers = [] economy = 1 }`,
+		"economy_dup":            `swarm { workers = [] economy = true economy = false }`,
+		"timeout_null":           `swarm { workers = [] timeout_seconds = null }`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseSwarmParams([]byte(input)); err == nil {
+			if _, err := compileTestSwarm(t, input); err == nil {
 				t.Fatal("expected error")
 			}
 		})
 	}
 }
 
-func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{"workers":[],"overlay":true,"isolation":" overlay ","verification_wrapper":"local-heavy"}`))
+func TestCompileSwarmRequest_OverlayIsolationVerificationWrapper(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  workers = []
+  overlay = true
+  isolation = " overlay "
+  verification_wrapper = "local-heavy"
+}
+`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -217,12 +287,12 @@ func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
 		t.Fatalf("verification_wrapper = %#v, want %q", params["verification_wrapper"], "local-heavy")
 	}
 	for input, want := range map[string]any{
-		`{"workers":[],"overlay":false}`:    false,
-		`{"workers":[],"overlay":"auto"}`:   "auto",
-		`{"workers":[],"overlay":" AUTO "}`: "auto",
-		`{"workers":[],"overlay":"Auto"}`:   "auto",
+		`swarm { workers = [] overlay = false }`:    false,
+		`swarm { workers = [] overlay = "auto" }`:   "auto",
+		`swarm { workers = [] overlay = " AUTO " }`: "auto",
+		`swarm { workers = [] overlay = "Auto" }`:   "auto",
 	} {
-		params, err := parseSwarmParams([]byte(input))
+		params, err := compileTestSwarm(t, input)
 		if err != nil {
 			t.Fatalf("%s: %v", input, err)
 		}
@@ -230,8 +300,8 @@ func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
 			t.Fatalf("%s overlay = %#v, want %#v", input, params["overlay"], want)
 		}
 	}
-	for _, mode := range []string{"none", "shared", "overlay"} {
-		params, err := parseSwarmParams([]byte(`{"workers":[],"isolation":"` + mode + `"}`))
+	for _, mode := range []string{"none", "shared", "overlay", "cell"} {
+		params, err := compileTestSwarm(t, `swarm { workers = [] isolation = "`+mode+`" }`)
 		if err != nil {
 			t.Fatalf("isolation %q: %v", mode, err)
 		}
@@ -239,14 +309,14 @@ func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
 			t.Fatalf("isolation = %#v, want %q", params["isolation"], mode)
 		}
 	}
-	params, err = parseSwarmParams([]byte(`{"workers":[],"verification_wrapper":""}`))
+	params, err = compileTestSwarm(t, `swarm { workers = [] verification_wrapper = "" }`)
 	if err != nil {
 		t.Fatalf("empty verification_wrapper (valid per ValidateVerificationWrapper): %v", err)
 	}
 	if got, present := params["verification_wrapper"]; !present || got != "" {
 		t.Fatalf("empty verification_wrapper = %#v present=%v, want present empty string", got, present)
 	}
-	params, err = parseSwarmParams([]byte(`{"workers":[]}`))
+	params, err = compileTestSwarm(t, `swarm { workers = [] }`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,29 +327,29 @@ func TestParseSwarmParams_OverlayIsolationVerificationWrapper(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_RejectsOverlayIsolationVerificationWrapper(t *testing.T) {
+func TestCompileSwarmRequest_RejectsOverlayIsolationVerificationWrapper(t *testing.T) {
 	for name, input := range map[string]string{
-		"overlay_string_yes":          `{"workers":[],"overlay":"yes"}`,
-		"overlay_string_true":         `{"workers":[],"overlay":"true"}`,
-		"overlay_string_empty":        `{"workers":[],"overlay":""}`,
-		"overlay_number":              `{"workers":[],"overlay":1}`,
-		"overlay_null":                `{"workers":[],"overlay":null}`,
-		"overlay_dup":                 `{"workers":[],"overlay":true,"overlay":false}`,
-		"isolation_empty":             `{"workers":[],"isolation":""}`,
-		"isolation_blank":             `{"workers":[],"isolation":"   "}`,
-		"isolation_bogus":             `{"workers":[],"isolation":"bogus"}`,
-		"isolation_number":            `{"workers":[],"isolation":1}`,
-		"isolation_null":              `{"workers":[],"isolation":null}`,
-		"isolation_bool":              `{"workers":[],"isolation":true}`,
-		"isolation_dup":               `{"workers":[],"isolation":"none","isolation":"shared"}`,
-		"verification_wrapper_bogus":  `{"workers":[],"verification_wrapper":"bogus-wrapper"}`,
-		"verification_wrapper_number": `{"workers":[],"verification_wrapper":1}`,
-		"verification_wrapper_null":   `{"workers":[],"verification_wrapper":null}`,
-		"verification_wrapper_bool":   `{"workers":[],"verification_wrapper":true}`,
-		"verification_wrapper_dup":    `{"workers":[],"verification_wrapper":"local-heavy","verification_wrapper":"local-heavy"}`,
+		"overlay_string_yes":          `swarm { workers = [] overlay = "yes" }`,
+		"overlay_string_true":         `swarm { workers = [] overlay = "true" }`,
+		"overlay_string_empty":        `swarm { workers = [] overlay = "" }`,
+		"overlay_number":              `swarm { workers = [] overlay = 1 }`,
+		"overlay_null":                `swarm { workers = [] overlay = null }`,
+		"overlay_dup":                 `swarm { workers = [] overlay = true overlay = false }`,
+		"isolation_empty":             `swarm { workers = [] isolation = "" }`,
+		"isolation_blank":             `swarm { workers = [] isolation = "   " }`,
+		"isolation_bogus":             `swarm { workers = [] isolation = "bogus" }`,
+		"isolation_number":            `swarm { workers = [] isolation = 1 }`,
+		"isolation_null":              `swarm { workers = [] isolation = null }`,
+		"isolation_bool":              `swarm { workers = [] isolation = true }`,
+		"isolation_dup":               `swarm { workers = [] isolation = "none" isolation = "shared" }`,
+		"verification_wrapper_bogus":  `swarm { workers = [] verification_wrapper = "bogus-wrapper" }`,
+		"verification_wrapper_number": `swarm { workers = [] verification_wrapper = 1 }`,
+		"verification_wrapper_null":   `swarm { workers = [] verification_wrapper = null }`,
+		"verification_wrapper_bool":   `swarm { workers = [] verification_wrapper = true }`,
+		"verification_wrapper_dup":    `swarm { workers = [] verification_wrapper = "local-heavy" verification_wrapper = "local-heavy" }`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := parseSwarmParams([]byte(input)); err == nil {
+			if _, err := compileTestSwarm(t, input); err == nil {
 				t.Fatal("expected error")
 			}
 		})
@@ -319,7 +389,7 @@ func TestAgentSwarm_OverlayFlagConflicts(t *testing.T) {
 }
 
 func TestAgentSwarm_VerificationWrapperFlagParsing(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "missing.json")
+	missing := filepath.Join(t.TempDir(), "missing.eus")
 	for name, args := range map[string][]string{
 		"verification_wrapper_equals":   {"--verification-wrapper=local-heavy", "--file", missing},
 		"verification_wrapper_separate": {"--verification-wrapper", "local-heavy", "--file", missing},
@@ -327,6 +397,7 @@ func TestAgentSwarm_VerificationWrapperFlagParsing(t *testing.T) {
 		"isolation_separate":            {"--isolation", "shared", "--file", missing},
 		"overlay":                       {"--overlay", "--file", missing},
 		"no_overlay":                    {"--no-overlay", "--file", missing},
+		"positional_file":               {"--isolation=cell", missing},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := runAgentSwarm(args)
@@ -350,27 +421,27 @@ func TestACPToolRisk_DeclaredVerificationCommand(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_Hydrate(t *testing.T) {
+func TestCompileSwarmRequest_Hydrate(t *testing.T) {
 	for name, tc := range map[string]struct {
 		input string
 		want  any
 	}{
-		"true":         {`{"workers":[],"hydrate":true}`, true},
-		"false":        {`{"workers":[],"hydrate":false}`, false},
-		"auto_upper":   {`{"workers":[],"hydrate":"AUTO"}`, "auto"},
-		"auto_trimmed": {`{"workers":[],"hydrate":" Auto "}`, "auto"},
+		"true":         {`swarm { workers = [] hydrate = true }`, true},
+		"false":        {`swarm { workers = [] hydrate = false }`, false},
+		"auto_upper":   {`swarm { workers = [] hydrate = "AUTO" }`, "auto"},
+		"auto_trimmed": {`swarm { workers = [] hydrate = " Auto " }`, "auto"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			params, err := parseSwarmParams([]byte(tc.input))
+			params, err := compileTestSwarm(t, tc.input)
 			if err != nil {
-				t.Fatalf("parseSwarmParams(%s): %v", tc.input, err)
+				t.Fatalf("compileTestSwarm(%s): %v", tc.input, err)
 			}
 			if params["hydrate"] != tc.want {
 				t.Fatalf("hydrate = %v, want %v", params["hydrate"], tc.want)
 			}
 		})
 	}
-	if _, err := parseSwarmParams([]byte(`{"workers":[],"hydrate":"yes"}`)); err == nil {
+	if _, err := compileTestSwarm(t, `swarm { workers = [] hydrate = "yes" }`); err == nil {
 		t.Fatal("expected error for hydrate \"yes\"")
 	}
 }
@@ -397,25 +468,27 @@ func TestAgentSwarm_HydrateFlagConflicts(t *testing.T) {
 	}
 }
 
-func TestParseSwarmParams_V2Fields(t *testing.T) {
-	params, err := parseSwarmParams([]byte(`{
-		"workers": [],
-		"swarm_id": "sw_v2",
-		"verification_command": "auto",
-		"handoff": true,
-		"max_retries": 2,
-		"fallback_model": "strong-model",
-		"auto_repair": true,
-		"repair_model": "repair-model",
-		"max_repair_attempts": 1,
-		"commit_policy": "COMPLETED",
-		"pause_after": ["stage1"],
-		"progress": true,
-		"auto_commit": true,
-		"commit_push": false
-	}`))
+func TestCompileSwarmRequest_V2Fields(t *testing.T) {
+	params, err := compileTestSwarm(t, `
+swarm {
+  workers = []
+  swarm_id = "sw_v2"
+  verification_command = "auto"
+  handoff = true
+  max_retries = 2
+  fallback_model = "strong-model"
+  auto_repair = true
+  repair_model = "repair-model"
+  max_repair_attempts = 1
+  commit_policy = "COMPLETED"
+  pause_after = ["stage1"]
+  progress = true
+  auto_commit = true
+  commit_push = false
+}
+`)
 	if err != nil {
-		t.Fatalf("parseSwarmParams v2: %v", err)
+		t.Fatalf("compileTestSwarm v2: %v", err)
 	}
 	if params["swarm_id"] != "sw_v2" || params["verification_command"] != "auto" || params["commit_policy"] != "completed" {
 		t.Fatalf("unexpected v2 normalized params: %+v", params)
@@ -425,14 +498,14 @@ func TestParseSwarmParams_V2Fields(t *testing.T) {
 	}
 
 	for _, bad := range []string{
-		`{"workers":[],"commit_policy":"bogus"}`,
-		`{"workers":[],"max_retries":9}`,
-		`{"workers":[],"auto_commit":"yes"}`,
-		`{"workers":[],"max_repair_attempts":5}`,
-		`{"workers":[],"pause_after":[""]}`,
+		`swarm { workers = [] commit_policy = "bogus" }`,
+		`swarm { workers = [] max_retries = 9 }`,
+		`swarm { workers = [] auto_commit = "yes" }`,
+		`swarm { workers = [] max_repair_attempts = 5 }`,
+		`swarm { workers = [] pause_after = [""] }`,
 	} {
-		if _, err := parseSwarmParams([]byte(bad)); err == nil {
-			t.Errorf("expected parseSwarmParams(%s) error", bad)
+		if _, err := compileTestSwarm(t, bad); err == nil {
+			t.Errorf("expected compileTestSwarm(%s) error", bad)
 		}
 	}
 }
@@ -445,7 +518,7 @@ func TestAgentSwarm_V2FlagConflicts(t *testing.T) {
 		{"auto_commit_conflict", []string{"--auto-commit", "--no-auto-commit"}},
 		{"detach_resume_conflict", []string{"--detach", "--resume", "sw1"}},
 		{"detach_entities_conflict", []string{"--detach", "--entities", "foo.go"}},
-		{"resume_file_conflict", []string{"--resume", "sw1", "--file", "req.json"}},
+		{"resume_file_conflict", []string{"--resume", "sw1", "--file", "req.eus"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -458,15 +531,15 @@ func TestAgentSwarm_V2FlagConflicts(t *testing.T) {
 
 func TestAgentSwarm_ExecutionModeFlagAndEnvelope(t *testing.T) {
 	for _, mode := range []string{"auto", "INPROC", "process"} {
-		params, err := parseSwarmParams([]byte(`{"execution_mode":"` + mode + `","workers":[]}`))
+		params, err := compileTestSwarm(t, `swarm { execution_mode = "`+mode+`" workers = [] }`)
 		if err != nil {
-			t.Fatalf("parseSwarmParams(%q): %v", mode, err)
+			t.Fatalf("compileTestSwarm(%q): %v", mode, err)
 		}
 		if got, _ := params["execution_mode"].(string); got != strings.ToLower(mode) {
 			t.Fatalf("execution_mode = %q, want %q", got, strings.ToLower(mode))
 		}
 	}
-	if _, err := parseSwarmParams([]byte(`{"execution_mode":"bogus","workers":[]}`)); err == nil {
+	if _, err := compileTestSwarm(t, `swarm { execution_mode = "bogus" workers = [] }`); err == nil {
 		t.Fatal("expected error for bogus execution_mode")
 	}
 	if err := runAgentSwarm([]string{"--execution-mode", "bogus"}); err == nil {

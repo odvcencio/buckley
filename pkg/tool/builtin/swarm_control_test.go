@@ -14,6 +14,7 @@ import (
 	"github.com/odvcencio/graft/pkg/repo"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
 
 type controllableSwarmFake struct {
@@ -367,6 +368,13 @@ func TestSubagentTool_SwarmControl_ToolActionsAndColdResume(t *testing.T) {
 	})
 	if err != nil || !planRes.Success {
 		t.Fatalf("swarm_plan failed: res=%+v err=%v", planRes, err)
+	}
+	planEUS, _ := planRes.Data["eus"].(string)
+	if !strings.Contains(planEUS, "swarm \"plan\"") {
+		t.Fatalf("expected swarm_plan .eus source, got %+v", planRes.Data)
+	}
+	if _, cerr := pkgeusocia.CompileSwarm("plan.eus", []byte(planEUS), pkgeusocia.CompileOptions{CheckClaims: true}); cerr != nil {
+		t.Fatalf("swarm_plan produced invalid .eus: %v\n%s", cerr, planEUS)
 	}
 
 	// Test cold resume from failed second worker using PrepareResumeParams + snapshot overlay.

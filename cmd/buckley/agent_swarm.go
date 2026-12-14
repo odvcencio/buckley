@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,30 +23,70 @@ import (
 	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
-	"m31labs.dev/buckley/pkg/toolargs"
 )
 
 const maxSwarmRequestSize = 1 << 20
 
-// parseSwarmParams validates the envelope only; the swarm core validates workers.
-func parseSwarmParams(data []byte) (map[string]any, error) {
-	if len(data) == 0 {
+func swarmEnvelopeInt(v any) (int, bool) {
+	switch tv := v.(type) {
+	case int:
+		return tv, true
+	case int64:
+		return int(tv), true
+	case float64:
+		if tv != float64(int(tv)) {
+			return 0, false
+		}
+		return int(tv), true
+	default:
+		return 0, false
+	}
+}
+
+func swarmEnvelopeNumber(v any) (float64, bool) {
+	switch tv := v.(type) {
+	case int:
+		return float64(tv), true
+	case int64:
+		return float64(tv), true
+	case float64:
+		return tv, true
+	default:
+		return 0, false
+	}
+}
+
+func swarmEnvelopeStringSlice(v any, field string) ([]string, error) {
+	switch arr := v.(type) {
+	case []string:
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			if strings.TrimSpace(item) == "" {
+				return nil, fmt.Errorf("parse swarm request %s: entries must be nonempty strings", field)
+			}
+			out = append(out, strings.TrimSpace(item))
+		}
+		return out, nil
+	case []any:
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("parse swarm request %s: entries must be nonempty strings", field)
+			}
+			out = append(out, strings.TrimSpace(s))
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("parse swarm request %s: %s must be an array of strings", field, field)
+	}
+}
+
+// validateSwarmEnvelope validates the top-level swarm envelope keys and types;
+// the swarm core validates per-worker fields.
+func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
+	if envelope == nil {
 		return nil, fmt.Errorf("swarm request is empty")
-	}
-	if len(data) > maxSwarmRequestSize {
-		return nil, fmt.Errorf("swarm request exceeds %d bytes", maxSwarmRequestSize)
-	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, fmt.Errorf("swarm request must be a single JSON object")
-	}
-	normalized, err := toolargs.NormalizeObject(string(data))
-	if err != nil {
-		return nil, fmt.Errorf("parse swarm request: %w", err)
-	}
-	var envelope map[string]any
-	if err := json.Unmarshal(normalized, &envelope); err != nil {
-		return nil, fmt.Errorf("parse swarm request: %w", err)
 	}
 	for k := range envelope {
 		switch k {
@@ -69,28 +108,40 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	if !present || rawWorkersVal == nil {
 		return nil, fmt.Errorf("swarm request requires workers")
 	}
-	rawWorkers, ok := rawWorkersVal.([]any)
-	if !ok {
+	var rawWorkers []any
+	switch ws := rawWorkersVal.(type) {
+	case []any:
+		for i, w := range ws {
+			if _, ok := w.(map[string]any); !ok {
+				return nil, fmt.Errorf("parse swarm request workers: workers[%d] must be an object", i)
+			}
+		}
+		rawWorkers = ws
+	case []map[string]any:
+		rawWorkers = make([]any, len(ws))
+		for i, w := range ws {
+			if w == nil {
+				return nil, fmt.Errorf("parse swarm request workers: workers[%d] must be an object", i)
+			}
+			rawWorkers[i] = w
+		}
+	default:
 		return nil, fmt.Errorf("parse swarm request workers: workers must be an array")
 	}
-	for i, w := range rawWorkers {
-		if _, ok := w.(map[string]any); !ok {
-			return nil, fmt.Errorf("parse swarm request workers: workers[%d] must be an object", i)
-		}
-	}
+
 	params := map[string]any{
 		"action":  "swarm",
 		"workers": rawWorkers,
 	}
 	if v, present := envelope["timeout_seconds"]; present {
-		timeout, ok := v.(float64)
+		timeout, ok := swarmEnvelopeNumber(v)
 		if !ok {
 			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a number")
 		}
 		params["timeout_seconds"] = timeout
 	}
 	if v, present := envelope["max_concurrency"]; present {
-		maxConcurrency, ok := v.(float64)
+		maxConcurrency, ok := swarmEnvelopeNumber(v)
 		if !ok {
 			return nil, fmt.Errorf("parse swarm request max_concurrency: max_concurrency must be a number")
 		}
@@ -104,11 +155,11 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		params["economy"] = economy
 	}
 	if v, present := envelope["model"]; present {
-		model, ok := v.(string)
-		if !ok || strings.TrimSpace(model) == "" {
+		m, ok := v.(string)
+		if !ok || strings.TrimSpace(m) == "" {
 			return nil, fmt.Errorf("parse swarm request model: model must be a nonempty string")
 		}
-		params["model"] = model
+		params["model"] = m
 	}
 	if v, present := envelope["effort"]; present {
 		effort, ok := v.(string)
@@ -215,11 +266,11 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		{"max_repair_attempts", 2},
 	} {
 		if v, present := envelope[intBound.key]; present {
-			n, ok := v.(float64)
-			if !ok || n != float64(int(n)) || int(n) < 0 || int(n) > intBound.max {
+			n, ok := swarmEnvelopeInt(v)
+			if !ok || n < 0 || n > intBound.max {
 				return nil, fmt.Errorf("parse swarm request %s: %s must be an integer between 0 and %d", intBound.key, intBound.key, intBound.max)
 			}
-			params[intBound.key] = int(n)
+			params[intBound.key] = n
 		}
 	}
 	for _, strKey := range []string{"fallback_model", "repair_model"} {
@@ -243,17 +294,9 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		params["commit_policy"] = trimmed
 	}
 	if v, present := envelope["pause_after"]; present {
-		arr, ok := v.([]any)
-		if !ok {
-			return nil, fmt.Errorf("parse swarm request pause_after: pause_after must be an array of strings")
-		}
-		out := make([]string, 0, len(arr))
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return nil, fmt.Errorf("parse swarm request pause_after: entries must be nonempty strings")
-			}
-			out = append(out, strings.TrimSpace(s))
+		out, err := swarmEnvelopeStringSlice(v, "pause_after")
+		if err != nil {
+			return nil, err
 		}
 		params["pause_after"] = out
 	}
@@ -281,24 +324,16 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 		params["quality_gates"] = arr
 	}
 	if v, present := envelope["max_verify_concurrency"]; present {
-		n, ok := v.(float64)
-		if !ok || n != float64(int(n)) || int(n) < 0 {
+		n, ok := swarmEnvelopeInt(v)
+		if !ok || n < 0 {
 			return nil, fmt.Errorf("parse swarm request max_verify_concurrency: max_verify_concurrency must be a non-negative integer")
 		}
-		params["max_verify_concurrency"] = int(n)
+		params["max_verify_concurrency"] = n
 	}
 	if v, present := envelope["model_pool"]; present {
-		arr, ok := v.([]any)
-		if !ok {
-			return nil, fmt.Errorf("parse swarm request model_pool: model_pool must be an array of strings")
-		}
-		pool := make([]string, 0, len(arr))
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return nil, fmt.Errorf("parse swarm request model_pool: entries must be nonempty strings")
-			}
-			pool = append(pool, strings.TrimSpace(s))
+		pool, err := swarmEnvelopeStringSlice(v, "model_pool")
+		if err != nil {
+			return nil, err
 		}
 		params["model_pool"] = pool
 	}
@@ -409,8 +444,7 @@ func runAgentSwarm(args []string) error {
 	receiveSet := false
 	fileSet := false
 	file := "-"
-	inputFormat := "auto"
-	inputFormatSet := false
+	var rawParams []string
 	allowSunset := false
 	for i := 0; i < len(args); i++ {
 		switch {
@@ -698,38 +732,22 @@ func runAgentSwarm(args []string) error {
 			}
 			maxVerifyConcurrency = n
 			maxVerifyConcurrencySet = true
-		case args[i] == "--input-format":
-			if inputFormatSet {
-				return fmt.Errorf("duplicate --input-format flag")
-			}
+		case args[i] == "--param":
 			if i+1 >= len(args) {
-				return fmt.Errorf("usage: buckley agent swarm --input-format auto|json|eus")
+				return fmt.Errorf("usage: buckley agent swarm --param KEY=VALUE")
 			}
 			i++
-			v := strings.ToLower(strings.TrimSpace(args[i]))
-			if v != "auto" && v != "json" && v != "eus" {
-				return fmt.Errorf("invalid --input-format %q: must be auto, json, or eus", args[i])
-			}
-			inputFormat = v
-			inputFormatSet = true
-		case strings.HasPrefix(args[i], "--input-format="):
-			if inputFormatSet {
-				return fmt.Errorf("duplicate --input-format flag")
-			}
-			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[i], "--input-format=")))
-			if v != "auto" && v != "json" && v != "eus" {
-				return fmt.Errorf("invalid --input-format %q: must be auto, json, or eus", v)
-			}
-			inputFormat = v
-			inputFormatSet = true
+			rawParams = append(rawParams, args[i])
+		case strings.HasPrefix(args[i], "--param="):
+			rawParams = append(rawParams, strings.TrimPrefix(args[i], "--param="))
 		case args[i] == "--allow-sunset":
 			allowSunset = true
 		case args[i] == "-h" || args[i] == "--help":
-			fmt.Println("usage: buckley agent swarm [--compact] --file PATH")
+			fmt.Println("usage: buckley agent swarm [--compact] [--file PATH | PATH]")
 			fmt.Println("usage: buckley agent swarm --entities PATH")
 			fmt.Println("Example: buckley agent swarm --entities pkg/example/example.go")
-			fmt.Println("Reads one JSON or Eusocia (.eus) swarm request from PATH, or stdin when PATH is - or omitted.")
-			fmt.Println("Eusocia flags: --input-format auto|json|eus (default auto), --allow-sunset.")
+			fmt.Println("Reads one Eusocia (.eus) swarm definition from PATH, or stdin when PATH is - or omitted.")
+			fmt.Println("Eusocia flags: --param K=V (repeatable), --allow-sunset.")
 			fmt.Println("Edits lock the changed declarations automatically. Other changes lock the file.")
 			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks. Set top-level verification_command for a shared verification command.")
 			fmt.Println("Inspect running workers and locks with buckley agent coord status --json.")
@@ -747,7 +765,7 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--no-overlay disables the overlay workspace for swarm workers.")
 			fmt.Println("--hydrate enables hydration for swarm workers, or set hydrate to true, false, or \"auto\" in the swarm request.")
 			fmt.Println("--no-hydrate disables hydration for swarm workers.")
-			fmt.Println("Workers may set id and depends_on to declare dependencies on other workers.")
+			fmt.Println("Workers may set id and depends_on (or `after`) to declare dependencies on other workers.")
 			fmt.Println("--isolation MODE selects worker isolation: none, shared, overlay, or cell. Use --isolation=MODE or --isolation MODE.")
 			fmt.Println("--execution-mode MODE selects worker runtime: auto (default in-process goroutines when safe), inproc, or process. Use --execution-mode=MODE or --execution-mode MODE.")
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
@@ -757,7 +775,12 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("Control/resilience flags: --swarm-id ID, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-verify-concurrency N, --promote-by-initiative.")
 			return nil
 		default:
-			return fmt.Errorf("usage: buckley agent swarm --file PATH")
+			if (!strings.HasPrefix(args[i], "-") || args[i] == "-") && !fileSet {
+				fileSet = true
+				file = args[i]
+				continue
+			}
+			return fmt.Errorf("usage: buckley agent swarm [--file PATH | PATH]")
 		}
 	}
 	if overlaySet && noOverlaySet {
@@ -784,12 +807,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || inputFormatSet || allowSunset) {
+	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || inputFormatSet || allowSunset {
+			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -852,7 +875,7 @@ func runAgentSwarm(args []string) error {
 		signal.Ignore(syscall.SIGHUP)
 	}
 	var params map[string]any
-	var loweredResult *pkgeusocia.LowerResult
+	var compiledResult *pkgeusocia.CompileResult
 	var swarmSourceName string
 	if resumeSet {
 		overrides := map[string]any{}
@@ -926,7 +949,11 @@ func runAgentSwarm(args []string) error {
 		if fileSet && file != "-" {
 			swarmSourceName = file
 		}
-		params, loweredResult, err = loadSwarmRequestParams(swarmSourceName, inputFormat, data, allowSunset, workDir)
+		eusParams, err := parseEusParams(rawParams)
+		if err != nil {
+			return err
+		}
+		params, compiledResult, err = compileSwarmRequest(swarmSourceName, data, allowSunset, workDir, eusParams)
 		if err != nil {
 			return err
 		}
@@ -1082,8 +1109,8 @@ func runAgentSwarm(args []string) error {
 	swarmStart := time.Now()
 	result, execErr := executeLocalSwarmParams(ctx, workDir, stores, params)
 	swarmEnd := time.Now()
-	if dryRun, _ := params["dry_run"].(bool); !dryRun && loweredResult != nil && loweredResult.IR != nil {
-		if hErr := recordSwarmEusociaHistory(workDir, swarmSourceName, loweredResult.IR, result, execErr, swarmStart, swarmEnd); hErr != nil {
+	if dryRun, _ := params["dry_run"].(bool); !dryRun && compiledResult != nil && compiledResult.IR != nil {
+		if hErr := recordSwarmEusociaHistory(workDir, swarmSourceName, compiledResult.IR, result, execErr, swarmStart, swarmEnd); hErr != nil {
 			fmt.Fprintf(os.Stderr, "warning: record eusocia history: %v\n", hErr)
 		}
 	}
@@ -1213,45 +1240,41 @@ func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalSt
 	return registry.ExecuteWithContext(ctx, "spawn_subagent", params)
 }
 
-func loadSwarmRequestParams(sourceName, explicitFormat string, data []byte, allowSunset bool, workDir string) (map[string]any, *pkgeusocia.LowerResult, error) {
-	format, err := pkgeusocia.DetectFormat(sourceName, explicitFormat, data)
+func compileSwarmRequest(sourceName string, data []byte, allowSunset bool, workDir string, eusParams map[string]eusocia.Value) (map[string]any, *pkgeusocia.CompileResult, error) {
+	if len(data) == 0 {
+		return nil, nil, fmt.Errorf("swarm request is empty")
+	}
+	if len(data) > maxSwarmRequestSize {
+		return nil, nil, fmt.Errorf("swarm request exceeds %d bytes", maxSwarmRequestSize)
+	}
+	res, err := pkgeusocia.CompileSwarm(sourceName, data, pkgeusocia.CompileOptions{
+		AllowSunset: allowSunset,
+		CheckClaims: true,
+		WorkDir:     workDir,
+		Params:      eusParams,
+	})
 	if err != nil {
-		if strings.TrimSpace(explicitFormat) == "" || strings.EqualFold(strings.TrimSpace(explicitFormat), "auto") {
-			params, pErr := parseSwarmParams(data)
-			if pErr != nil {
-				return nil, nil, pErr
-			}
-			return params, nil, nil
-		}
-		return nil, nil, err
+		return nil, &res, err
 	}
-	if format == pkgeusocia.FormatEUS {
-		res, err := pkgeusocia.LowerEUSToJSON(sourceName, data, pkgeusocia.LowerOptions{
-			AllowSunset: allowSunset,
-			CheckClaims: true,
-			WorkDir:     workDir,
-		})
-		if err != nil {
-			return nil, &res, err
-		}
-		params, err := parseSwarmParams(res.JSON)
-		if err != nil {
-			return nil, &res, err
-		}
-		return params, &res, nil
-	}
-	params, err := parseSwarmParams(data)
+	params, err := validateSwarmEnvelope(res.Params)
 	if err != nil {
-		return nil, nil, err
+		return nil, &res, err
 	}
-	return params, nil, nil
+	return params, &res, nil
 }
 
 func recordSwarmEusociaHistory(workDir, sourcePath string, ir *eusocia.IR, result *builtin.Result, execErr error, startedAt, finishedAt time.Time) error {
+	return recordSwarmEusociaHistoryTo(workDir, "", "", "", sourcePath, ir, result, execErr, startedAt, finishedAt)
+}
+
+func recordSwarmEusociaHistoryTo(workDir, histDir, backend, pipelineOverride, sourcePath string, ir *eusocia.IR, result *builtin.Result, execErr error, startedAt, finishedAt time.Time) error {
 	if ir == nil {
 		return nil
 	}
-	pipelineID := pkgeusocia.PipelineName(ir, sourcePath)
+	pipelineID := strings.TrimSpace(pipelineOverride)
+	if pipelineID == "" {
+		pipelineID = pkgeusocia.PipelineName(ir, sourcePath)
+	}
 	planHash, _ := ir.SemanticHash()
 	configVersion := ir.Version
 	lifecycleStatus := eusocia.LifecycleActive
@@ -1299,7 +1322,10 @@ func recordSwarmEusociaHistory(workDir, sourcePath string, ir *eusocia.IR, resul
 		Tags:             tags,
 	}
 
-	store, err := history.NewStore(filepath.Join(workDir, ".eusocia", "history"))
+	if strings.TrimSpace(histDir) == "" {
+		histDir = filepath.Join(workDir, ".eusocia", "history")
+	}
+	store, err := history.NewStoreWithBackend(histDir, history.BackendKind(strings.TrimSpace(backend)))
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}

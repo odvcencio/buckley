@@ -8,7 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"m31labs.dev/buckley/pkg/overlay"
+	"github.com/odvcencio/eusocia/compile"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
 
 func TestAgentSwarmV4_PlanEntitySlicesAndFileSlicesFlag(t *testing.T) {
@@ -21,36 +22,50 @@ func TestAgentSwarmV4_PlanEntitySlicesAndFileSlicesFlag(t *testing.T) {
 
 	t.Chdir(dir)
 
-	// Default `agent swarm --plan` emits ::decl: entity slices.
+	// Default `agent swarm --plan` emits ::decl: entity slices in canonical .eus format.
 	out, err := captureSwarmStdout(t, func() error {
-		return runAgentSwarm([]string{"--plan", "--goal", "entity refactor", "--targets", "pkg/core/core.go", "--max-entities", "1"})
+		return runAgentSwarm([]string{"--plan", "--goal", "entity refactor", "--targets", "pkg/core/core.go", "--max-entities", "1", "--isolation", "cell", "--effort", "off"})
 	})
 	if err != nil {
 		t.Fatalf("agent swarm --plan failed: %v", err)
 	}
-	var plan overlay.SwarmPlan
-	if err := json.Unmarshal([]byte(out), &plan); err != nil {
-		t.Fatalf("unmarshal plan: %v\n%s", err, out)
+	if formatted, ferr := compile.CheckFormat([]byte(out)); ferr != nil || !formatted {
+		t.Fatalf("plan output not canonically formatted (%v, formatted=%v):\n%s", ferr, formatted, out)
 	}
-	if len(plan.Workers) != 2 {
-		t.Fatalf("entity plan workers = %d, want 2 (%+v)", len(plan.Workers), plan.Workers)
+	compiled, err := pkgeusocia.CompileSwarm("plan.eus", []byte(out), pkgeusocia.CompileOptions{CheckClaims: true})
+	if err != nil {
+		t.Fatalf("compile plan .eus: %v\n%s", err, out)
+	}
+	if compiled.Params["isolation"] != "cell" || compiled.Params["effort"] != "off" {
+		t.Fatalf("expected isolation=cell effort=off, got %#v", compiled.Params)
+	}
+	workers := compiled.Params["workers"].([]any)
+	if len(workers) != 2 {
+		t.Fatalf("entity plan workers = %d, want 2 (%+v)", len(workers), workers)
 	}
 	if !strings.Contains(out, "::decl:") {
 		t.Fatalf("expected ::decl: entity locks in default plan output:\n%s", out)
 	}
 
-	// `agent swarm plan --file-slices` falls back to whole-file slices.
-	outFiles, err := captureSwarmStdout(t, func() error {
-		return runAgentSwarm([]string{"plan", "--file-slices", "--goal", "file refactor", "--targets", "pkg/core/core.go"})
+	// `agent swarm plan --file-slices -o FILE` falls back to whole-file slices and writes .eus to disk.
+	planFile := filepath.Join(t.TempDir(), "wave.eus")
+	_, err = captureSwarmStdout(t, func() error {
+		return runAgentSwarm([]string{"plan", "--file-slices", "--goal", "file refactor", "--targets", "pkg/core/core.go", "-o", planFile})
 	})
 	if err != nil {
 		t.Fatalf("agent swarm plan --file-slices failed: %v", err)
 	}
-	var filePlan overlay.SwarmPlan
-	if err := json.Unmarshal([]byte(outFiles), &filePlan); err != nil {
-		t.Fatalf("unmarshal file plan: %v\n%s", err, outFiles)
+	outBytes, rerr := os.ReadFile(planFile)
+	if rerr != nil {
+		t.Fatalf("read plan file: %v", rerr)
 	}
-	if len(filePlan.Workers) != 1 || strings.Contains(outFiles, "::decl:") {
+	outFiles := string(outBytes)
+	fileCompiled, err := pkgeusocia.CompileSwarm(planFile, outBytes, pkgeusocia.CompileOptions{CheckClaims: true})
+	if err != nil {
+		t.Fatalf("compile file plan .eus: %v\n%s", err, outFiles)
+	}
+	fileWorkers := fileCompiled.Params["workers"].([]any)
+	if len(fileWorkers) != 1 || strings.Contains(outFiles, "::decl:") {
 		t.Fatalf("expected single whole-file worker without ::decl:, got:\n%s", outFiles)
 	}
 }

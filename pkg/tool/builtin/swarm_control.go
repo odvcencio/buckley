@@ -22,6 +22,7 @@ import (
 	"github.com/google/uuid"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/scratch"
 )
@@ -2018,10 +2019,10 @@ func (c *swarmController) Add(req SwarmAddRequest) (SwarmControlActionResult, er
 		if w.fallbackModel == "" && c.defaultFallbackModel != "" {
 			w.fallbackModel = c.defaultFallbackModel
 		}
-		if c.overlayEnabled && w.isolation == "" && workerIsWritable(w, c.economy) {
-			w.isolation = overlay.ModeOverlay
-		} else if c.topIsolation != "" && c.topIsolation != overlay.ModeOverlay && w.isolation == "" && workerIsWritable(w, c.economy) {
+		if c.topIsolation != "" && w.isolation == "" && workerIsWritable(w, c.economy) {
 			w.isolation = c.topIsolation
+		} else if c.overlayEnabled && w.isolation == "" && workerIsWritable(w, c.economy) {
+			w.isolation = overlay.ModeOverlay
 		}
 		candidate = append(candidate, w)
 	}
@@ -2156,7 +2157,7 @@ func (c *swarmController) canLaunchLocked(idx int) bool {
 			return false
 		}
 	}
-	if c.overlayEnabled && c.workers[idx].isolation == overlay.ModeOverlay {
+	if c.overlayEnabled && (c.workers[idx].isolation == overlay.ModeOverlay || c.workers[idx].isolation == overlay.ModeCell) {
 		return true
 	}
 	for _, pkg := range c.workerPkgs[idx] {
@@ -2227,20 +2228,41 @@ func (t *SubagentTool) executeSwarmControlAction(ctx context.Context, action str
 		if raw, ok := params["auto_verify"]; ok {
 			autoVerify = parseBoolParam(raw, true)
 		}
-		plan, err := overlay.PlanSwarmDAG(workDir, goal, targets, overlay.PlanOptions{
-			Model:             delegateStringParam(params, "model"),
-			MaxConcurrency:    parseInt(params["max_concurrency"], 0),
-			MaxFilesPerWorker: parseInt(params["max_files_per_worker"], 0),
-			AutoVerify:        autoVerify,
-		})
+		fileSlices := parseBoolParam(params["file_slices"], false)
+		opts := overlay.PlanOptions{
+			Model:                delegateStringParam(params, "model"),
+			Effort:               delegateStringParam(params, "effort"),
+			Isolation:            delegateStringParam(params, "isolation"),
+			MaxConcurrency:       parseInt(params["max_concurrency"], 0),
+			MaxFilesPerWorker:    parseInt(params["max_files_per_worker"], 0),
+			MaxEntitiesPerWorker: parseInt(params["max_entities_per_worker"], 0),
+			AutoVerify:           autoVerify,
+		}
+		var (
+			plan overlay.SwarmPlan
+			err  error
+		)
+		if fileSlices {
+			plan, err = overlay.PlanSwarmDAG(workDir, goal, targets, opts)
+		} else {
+			plan, err = overlay.PlanEntitySlices(workDir, goal, targets, opts)
+		}
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		eusBytes, err := pkgeusocia.RenderPlanEUS(plan)
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
 		return &Result{
 			Success: true,
-			Data:    map[string]any{"plan": plan},
+			Data: map[string]any{
+				"eus":     string(eusBytes),
+				"workers": len(plan.Workers),
+				"waves":   plan.Waves,
+			},
 			DisplayData: map[string]any{
-				"summary": fmt.Sprintf("planned %d workers across %d waves", len(plan.Workers), len(plan.Waves)),
+				"summary": fmt.Sprintf("planned %d workers across %d waves (.eus)", len(plan.Workers), len(plan.Waves)),
 			},
 		}, nil
 	}
@@ -2327,12 +2349,25 @@ func (t *SubagentTool) executeSwarmControlAction(ctx context.Context, action str
 		}
 		return &Result{Success: true, Data: map[string]any{"control": res}}, nil
 	case "swarm_add":
-		rawWorkers, _ := params["workers"].([]any)
-		added := make([]map[string]any, 0, len(rawWorkers))
-		for _, rw := range rawWorkers {
-			if m, ok := rw.(map[string]any); ok {
-				added = append(added, m)
+		var added []map[string]any
+		if rawWorkers, ok := params["workers"].([]any); ok && len(rawWorkers) > 0 {
+			added = make([]map[string]any, 0, len(rawWorkers))
+			for _, rw := range rawWorkers {
+				if m, ok := rw.(map[string]any); ok {
+					added = append(added, m)
+				}
 			}
+		} else if eusSrc := delegateStringParam(params, "eus"); eusSrc != "" {
+			allowSunset := parseBoolParam(params["allow_sunset"], false)
+			compiled, _, _, cerr := pkgeusocia.CompileWorkers("inline.eus", []byte(eusSrc), pkgeusocia.CompileOptions{
+				AllowSunset: allowSunset,
+				CheckClaims: true,
+				WorkDir:     workDir,
+			})
+			if cerr != nil {
+				return &Result{Success: false, Error: cerr.Error()}, nil
+			}
+			added = compiled
 		}
 		res, err := cli.Add(ctx, SwarmAddRequest{Workers: added})
 		if err != nil {

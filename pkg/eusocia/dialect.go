@@ -1,6 +1,6 @@
-// Package eusocia provides Buckley's Eusocia (.eus) dialect, presence-preserving
-// JSON AST, lossless JSON <-> .eus migration/lowering, format detection, and
-// static worker resource-claim conflict validation.
+// Package eusocia provides Buckley's Eusocia (.eus) dialect, native compilation
+// into swarm/worker execution parameters, canonical .eus rendering, and static
+// worker resource-claim conflict validation.
 package eusocia
 
 import (

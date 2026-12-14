@@ -1432,10 +1432,9 @@ Available since v0.11.7. Run `buckley agent context --query TEXT [--bytes N]` wi
 
 #### `agent swarm`
 
-Run a swarm from one JSON object or Eusocia (`.eus`) configuration. The input limit is 1 MiB.
+Run a swarm from one Eusocia (`.eus`) definition. The input limit is 1 MiB.
 No parent model call is needed. The CLI reads stdin by default.
-Use `--file PATH` to read a file instead (auto-detected by `.eus`/`.json` extension or content, overridable with `--input-format auto|json|eus`). Use `--file -` to
-read stdin. Pass `--allow-sunset` to permit running `.eus` files marked `lifecycle { status = "sunset" }`. Non-dry-run `.eus` swarms record run and step diagnostics into `.eusocia/history`.
+Pass a `.eus` path positionally or with `--file PATH` (use `--file -` or omit PATH to read stdin). Use `--param K=V` (repeatable) to bind top-level `param` declarations, and pass `--allow-sunset` to permit running `.eus` files marked `lifecycle { status = "sunset" }`. Non-dry-run `.eus` swarms record run and step diagnostics into `.eusocia/history`.
 
 A root group has 1 to 128 workers. Workers appear in request
 order in the result. The default active limit is 4 workers.
@@ -1466,22 +1465,21 @@ Economy mode rejects a nonempty tool list and a worker
 `max_model_requests` above 1.
 
 ```bash
-cat <<'JSON' | buckley agent swarm --file -
-{
-  "model": "openrouter/meta/muse-ember-1.1:free",
-  "workers": [
-    {
-      "initial_task": "A client waits for the first chunk from an HTTP stream and times out after 2 seconds near startup under load. Chunk reads then succeed once data starts arriving. Identify the likely cause and a production fix."
-    },
-    {
-      "initial_task": "A worker rearms a 10 second timer after handling a message and then fires immediately on an old deadline. Identify the likely cause and a production fix."
-    }
-  ],
-  "economy": true,
-  "max_concurrency": 2,
-  "timeout_seconds": 120
+cat <<'EUS' | buckley agent swarm --file -
+swarm "investigate" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  economy = true
+  concurrency = 2
+  timeout = 120s
+
+  worker "stream_stall" {
+    initial_task = "A client waits for the first chunk from an HTTP stream and times out after 2 seconds near startup under load. Chunk reads then succeed once data starts arriving. Identify the likely cause and a production fix."
+  }
+  worker "timer_race" {
+    initial_task = "A worker rearms a 10 second timer after handling a message and then fires immediately on an old deadline. Identify the likely cause and a production fix."
+  }
 }
-JSON
+EUS
 ```
 
 Duplicate keys anywhere in the request are rejected.
@@ -1503,7 +1501,7 @@ parent session.
 - `--overlay` / `--no-overlay`, `--isolation none|shared|overlay|cell`, `--hydrate` / `--no-hydrate` — Control copy-on-write workspace overlays (or Cells CoW + Landlock/namespace sandboxes with `cell`) and incremental promotion.
 - `resources` entries support Canopy declaration slices (`pkg/file.go::decl:Symbol`), unlocking minimal `entity_editor` tools (`read_decl`, `edit_decl`, `edit_decls`).
 - `--verification-wrapper WRAPPER` — Wrap `run_verification` commands cleanly; per-command Linux `bwrap` sandboxing isolates shell checks when enabled.
-- Swarm v4 request fields & CLI flags: `quality_gates`, `bisect_on_verify_failure`, `model_pool`, `race_models`, `allow_self_spawn`, `worker_defaults`, `auto_context`, `promote_by_initiative`, `--swarm-id ID`, `--detach`, `--resume ID`, `--plan`, `--dry-run`, `--no-scratch`, `--max-verify-concurrency N`, `--promote-by-initiative`, `--auto-repair`, `--repair-model MODEL`, `--max-retries N`, `--fallback-model MODEL`, `--commit-policy all|completed`, `--auto-commit` / `--no-auto-commit`, `--commit-push`, `--progress`, and `--no-handoff`.
+- Swarm v4 request fields & CLI flags: `quality_gates`, `bisect_on_verify_failure`, `model_pool`, `race_models`, `allow_self_spawn`, `worker_defaults`, `auto_context`, `promote_by_initiative`, `--swarm-id ID`, `--detach`, `--resume ID`, `--plan` / `plan [--isolation MODE] [--effort LEVEL] [-o FILE]`, `--param K=V`, `--dry-run`, `--no-scratch`, `--max-verify-concurrency N`, `--promote-by-initiative`, `--auto-repair`, `--repair-model MODEL`, `--max-retries N`, `--fallback-model MODEL`, `--commit-policy all|completed`, `--auto-commit` / `--no-auto-commit`, `--commit-push`, `--progress`, and `--no-handoff`.
 
 ##### Live control subcommands
 
@@ -1514,13 +1512,12 @@ Attach to or steer a running swarm via `buckley agent swarm <subcommand> [flags]
 
 ### `eusocia`
 
-Manage, validate, migrate, emit, run, and inspect [Eusocia](https://github.com/odvcencio/eusocia) (`.eus`) pipeline and swarm definitions using the built-in `buckley` dialect.
+Manage, validate, emit, run, and inspect [Eusocia](https://github.com/odvcencio/eusocia) (`.eus`) pipeline and swarm definitions using the built-in `buckley` dialect.
 
 ```bash
 buckley eusocia check [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
 buckley eusocia fmt [--check|-w] <file.eus>
-buckley eusocia migrate [-o|--output FILE] <file.json>
-buckley eusocia emit [--target buckley-swarm-json|eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus>
+buckley eusocia emit [--target eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus>
 buckley eusocia explain [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
 buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
 buckley eusocia runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
@@ -1539,9 +1536,8 @@ buckley eusocia sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] 
 ```
 
 - `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`), binds typed `--param K=V` values, and runs dependency/resource claim checks (`BUC1001`–`BUC1105`).
-- `migrate` converts Buckley swarm JSON losslessly to `.eus` (preserving explicit `false`/`0`/`null`/`[]`/`{}` and lowering `depends_on` to `after` when identifiers permit).
-- `emit --target buckley-swarm-json|eusocia-ir-json|github-actions` lowers `.eus` into canonical Buckley swarm JSON, Eusocia IR JSON, or GitHub Actions YAML.
-- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor with Cells sandboxes, durable WAL checkpoints (`.eusocia/runs`), optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`), and telemetry in embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history`. Suspended `approve`/`pause` checkpoints can be inspected and continued asynchronously with `runs`, `approve`, `signal`, and `resume` without holding OS processes.
+- `emit --target eusocia-ir-json|github-actions` lowers `.eus` into canonical Eusocia IR JSON or GitHub Actions YAML.
+- `run` executes a `swarm` `.eus` definition natively through Buckley's swarm engine or executes a local `pipeline` `.eus` workflow via Eusocia's `local-shell` executor with Cells sandboxes, durable WAL checkpoints (`.eusocia/runs`), optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`), and telemetry in embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history`. Suspended `approve`/`pause` checkpoints can be inspected and continued asynchronously with `runs`, `approve`, `signal`, and `resume` without holding OS processes.
 
 #### `agent swarm` over `--tailnet`
 
@@ -1550,17 +1546,22 @@ Available since v0.11.7.
 Repeat `--tailnet` once per peer. The caller distributes workers over the listed peers.
 
 ```bash
-cat <<'JSON' | buckley agent swarm --tailnet alice@peer-one:/path/to/checkout --tailnet bob@peer-two:/path/to/checkout --file -
-{
-  "model": "openrouter/meta/muse-ember-1.1:free",
-  "workers": [
-    {"initial_task": "Read go.mod and identify the required Go version.", "allowed_tools": ["read_file"]},
-    {"initial_task": "Run go test ./pkg/version and report its status.", "allowed_tools": ["run_verification"]}
-  ],
-  "max_concurrency": 2,
-  "timeout_seconds": 300
+cat <<'EUS' | buckley agent swarm --tailnet alice@peer-one:/path/to/checkout --tailnet bob@peer-two:/path/to/checkout --file -
+swarm "tailnet" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  concurrency = 2
+  timeout = 5m
+
+  worker "mod" {
+    allowed_tools = ["read_file"]
+    initial_task = "Read go.mod and identify the required Go version."
+  }
+  worker "ver" {
+    allowed_tools = ["run_verification"]
+    initial_task = "Run go test ./pkg/version and report its status."
+  }
 }
-JSON
+EUS
 ```
 
 - Use explicitly trusted checkouts at the same Git commit with no tracked changes on the caller and every peer. Files that are untracked or ignored stay local to each host and are not synced.

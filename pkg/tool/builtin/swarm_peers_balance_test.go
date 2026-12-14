@@ -9,14 +9,15 @@ import (
 	"testing"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
 
 func TestDispatchPeerWorkers_BalancedUnevenWorkers(t *testing.T) {
 	large := strings.Repeat("x", 5000)
 	params := map[string]any{"workers": []any{
-		map[string]any{"prompt": "a"},
-		map[string]any{"prompt": large},
-		map[string]any{"prompt": "b"},
+		map[string]any{"initial_task": "a"},
+		map[string]any{"initial_task": large},
+		map[string]any{"initial_task": "b"},
 	}}
 	workers := []swarmWorker{
 		{index: 0, model: "m", allowedTools: []string{}},
@@ -26,19 +27,18 @@ func TestDispatchPeerWorkers_BalancedUnevenWorkers(t *testing.T) {
 	var mu sync.Mutex
 	captured := map[string][]string{}
 	send := func(_ context.Context, peer string, payload []byte) ([]byte, error) {
-		var decoded struct {
-			Workers []struct {
-				Prompt string `json:"prompt"`
-			} `json:"workers"`
-		}
-		if err := json.Unmarshal(payload, &decoded); err != nil {
+		compiled, err := pkgeusocia.CompileSwarm("peer.eus", payload, pkgeusocia.CompileOptions{})
+		if err != nil {
 			return nil, err
 		}
-		results := make([]map[string]any, len(decoded.Workers))
+		rawWorkers, _ := compiled.Params["workers"].([]any)
+		results := make([]map[string]any, len(rawWorkers))
 		mu.Lock()
 		defer mu.Unlock()
-		for i, w := range decoded.Workers {
-			captured[peer] = append(captured[peer], w.Prompt)
+		for i, rw := range rawWorkers {
+			w, _ := rw.(map[string]any)
+			task, _ := w["initial_task"].(string)
+			captured[peer] = append(captured[peer], task)
 			results[i] = map[string]any{"index": i, "model": "m", "state": string(agentcoord.RunCompleted), "run_id": fmt.Sprintf("run-%s-%d", peer, i)}
 		}
 		data, err := json.Marshal(map[string]any{"success": true, "data": map[string]any{"workers": results}})

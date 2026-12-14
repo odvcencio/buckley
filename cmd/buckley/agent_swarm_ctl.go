@@ -16,6 +16,7 @@ import (
 
 	"github.com/oklog/ulid/v2"
 
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -729,7 +730,7 @@ func runSwarmCtlAdd(workDir string, args []string) error {
 	var filePath, id, task, dependsCSV, resourcesCSV, model, role, verifyCmd string
 	var maxReq int
 	swarmID, err := parseCtlFlagSet("add", args, func(fs *flag.FlagSet) {
-		fs.StringVar(&filePath, "file", "", "JSON worker spec or array file")
+		fs.StringVar(&filePath, "file", "", "Eusocia (.eus) worker definition file")
 		fs.StringVar(&id, "id", "", "worker id")
 		fs.StringVar(&task, "task", "", "worker initial_task")
 		fs.StringVar(&dependsCSV, "depends-on", "", "comma-separated dependency ids")
@@ -748,14 +749,14 @@ func runSwarmCtlAdd(workDir string, args []string) error {
 		if rerr != nil {
 			return fmt.Errorf("read worker file %q: %w", filePath, rerr)
 		}
-		var one map[string]any
-		if json.Unmarshal(raw, &one) == nil && one != nil {
-			workers = []map[string]any{one}
-		} else {
-			if jerr := json.Unmarshal(raw, &workers); jerr != nil {
-				return fmt.Errorf("parse worker file %q: %w", filePath, jerr)
-			}
+		compiled, _, _, cerr := pkgeusocia.CompileWorkers(filePath, raw, pkgeusocia.CompileOptions{
+			CheckClaims: true,
+			WorkDir:     workDir,
+		})
+		if cerr != nil {
+			return fmt.Errorf("compile worker file %q: %w", filePath, cerr)
 		}
+		workers = compiled
 	} else {
 		if strings.TrimSpace(task) == "" {
 			return fmt.Errorf("agent swarm add requires --file or --task")
@@ -833,11 +834,16 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	targetsCSV := fs.String("targets", "", "comma-separated target files/directories")
 	goal := fs.String("goal", "", "goal description")
 	model := fs.String("model", "", "worker model")
+	effort := fs.String("effort", "", "reasoning effort level (for example off, minimal, low, medium, high)")
+	isolation := fs.String("isolation", "", "worker workspace isolation mode (none, shared, overlay, cell)")
 	maxConc := fs.Int("max-concurrency", 0, "max concurrency (1..8)")
 	maxFiles := fs.Int("max-files-per-worker", 0, "max files per worker (default 3)")
 	maxEntities := fs.Int("max-entities", 0, "max entity slices per worker (default 3)")
 	fileSlices := fs.Bool("file-slices", false, "plan whole-file slices instead of entity-level ::decl slices")
 	noAutoVerify := fs.Bool("no-auto-verify", false, "omit automatic verification commands")
+	var outPath string
+	fs.StringVar(&outPath, "output", "", "write planned .eus output to FILE")
+	fs.StringVar(&outPath, "o", "", "write planned .eus output to FILE")
 	execute := fs.Bool("execute", false, "execute the generated plan immediately")
 	compact := fs.Bool("compact", false, "compact result JSON when using --execute")
 	if err := fs.Parse(args); err != nil {
@@ -855,6 +861,8 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	}
 	opts := overlay.PlanOptions{
 		Model:                *model,
+		Effort:               *effort,
+		Isolation:            *isolation,
 		MaxConcurrency:       *maxConc,
 		MaxFilesPerWorker:    *maxFiles,
 		MaxEntitiesPerWorker: *maxEntities,
@@ -872,29 +880,18 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !*execute {
-		return encodeCtlJSON(plan)
-	}
-	execEnvelope := struct {
-		Action         string                  `json:"action"`
-		Model          string                  `json:"model,omitempty"`
-		MaxConcurrency int                     `json:"max_concurrency,omitempty"`
-		Overlay        bool                    `json:"overlay"`
-		Hydrate        bool                    `json:"hydrate"`
-		Workers        []overlay.PlannedWorker `json:"workers"`
-	}{
-		Action:         plan.Action,
-		Model:          plan.Model,
-		MaxConcurrency: plan.MaxConcurrency,
-		Overlay:        plan.Overlay,
-		Hydrate:        plan.Hydrate,
-		Workers:        plan.Workers,
-	}
-	reqBytes, err := json.Marshal(execEnvelope)
+	eusBytes, err := pkgeusocia.RenderPlanEUS(plan)
 	if err != nil {
-		return fmt.Errorf("marshal planned swarm request: %w", err)
+		return err
 	}
-	params, err := parseSwarmParams(reqBytes)
+	if !*execute {
+		if strings.TrimSpace(outPath) != "" {
+			return os.WriteFile(outPath, eusBytes, 0o644)
+		}
+		_, err = os.Stdout.Write(eusBytes)
+		return err
+	}
+	params, compiled, err := compileSwarmRequest("plan.eus", eusBytes, false, *dirFlag, nil)
 	if err != nil {
 		return err
 	}
@@ -905,7 +902,14 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 		return fmt.Errorf("swarm storage failure: %w", err)
 	}
 	defer closeStores()
+	started := time.Now()
 	result, execErr := executeLocalSwarmParams(ctx, *dirFlag, stores, params)
+	finished := time.Now()
+	if compiled != nil && compiled.IR != nil {
+		if hErr := recordSwarmEusociaHistory(*dirFlag, outPath, compiled.IR, result, execErr, started, finished); hErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: record eusocia history: %v\n", hErr)
+		}
+	}
 	return emitSwarmResult(result, *compact, execErr)
 }
 
@@ -922,11 +926,11 @@ func launchDetachedSwarm(workDir, swarmID string, params map[string]any, compact
 	if err := os.MkdirAll(controlDir, 0o700); err != nil {
 		return fmt.Errorf("create detached control dir: %w", err)
 	}
-	reqBytes, err := json.MarshalIndent(params, "", "  ")
+	reqBytes, err := pkgeusocia.RenderSwarmEUS(swarmID, params)
 	if err != nil {
-		return fmt.Errorf("marshal detached request: %w", err)
+		return fmt.Errorf("render detached request: %w", err)
 	}
-	reqPath := filepath.Join(controlDir, "request.json")
+	reqPath := filepath.Join(controlDir, "request.eus")
 	if err := os.WriteFile(reqPath, reqBytes, 0o600); err != nil {
 		return fmt.Errorf("write detached request: %w", err)
 	}

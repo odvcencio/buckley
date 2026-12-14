@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	eusocia "github.com/odvcencio/eusocia"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/config"
@@ -442,13 +443,13 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 	if v, present := m["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, or overlay", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, or cell", index)
 		}
 		switch strings.TrimSpace(s) {
-		case "", overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay:
+		case "", overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell:
 			w.isolation = strings.TrimSpace(s)
 		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, or overlay", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, or cell", index)
 		}
 	}
 	return w, nil
@@ -880,54 +881,160 @@ func expandSwarmSource(params map[string]any, workDir string) (map[string]any, e
 	if params == nil {
 		return nil, nil
 	}
-	rawSource, present := params["source"]
-	if !present || rawSource == nil {
+	rawEUS, hasEUS := params["eus"]
+	rawSource, hasSource := params["source"]
+	if (!hasEUS || rawEUS == nil) && (!hasSource || rawSource == nil) {
 		return params, nil
 	}
-	sourceMap, ok := rawSource.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("source must be an object with format and text")
+	if hasEUS && rawEUS != nil && hasSource && rawSource != nil {
+		return nil, fmt.Errorf("specify either eus or source, not both")
 	}
-	formatRaw, _ := sourceMap["format"].(string)
-	format := strings.ToLower(strings.TrimSpace(formatRaw))
-	if format != "eus" && format != "json" {
-		return nil, fmt.Errorf("source.format must be \"eus\" or \"json\"")
-	}
-	text, ok := sourceMap["text"].(string)
-	if !ok || strings.TrimSpace(text) == "" {
-		return nil, fmt.Errorf("source.text must be a non-empty string")
-	}
-	allowSunset, _ := sourceMap["allow_sunset"].(bool)
 
-	var loweredJSON []byte
-	if format == "eus" {
-		res, err := pkgeusocia.LowerEUSToJSON("inline.eus", []byte(text), pkgeusocia.LowerOptions{
-			AllowSunset: allowSunset,
-			CheckClaims: true,
-			WorkDir:     workDir,
-		})
-		if err != nil {
-			return nil, err
+	var text string
+	allowSunset, _ := params["allow_sunset"].(bool)
+	rawParams := params["params"]
+
+	if hasEUS && rawEUS != nil {
+		s, ok := rawEUS.(string)
+		if !ok || strings.TrimSpace(s) == "" {
+			return nil, fmt.Errorf("eus must be a non-empty Eusocia source string")
 		}
-		loweredJSON = res.JSON
+		text = s
 	} else {
-		loweredJSON = []byte(text)
+		switch src := rawSource.(type) {
+		case string:
+			if strings.TrimSpace(src) == "" {
+				return nil, fmt.Errorf("source must be a non-empty Eusocia source string")
+			}
+			text = src
+		case map[string]any:
+			if formatRaw, hasFormat := src["format"]; hasFormat && formatRaw != nil {
+				fmtStr, ok := formatRaw.(string)
+				format := strings.ToLower(strings.TrimSpace(fmtStr))
+				if !ok || format != "eus" {
+					return nil, fmt.Errorf("source.format must be \"eus\" (JSON swarm definitions are no longer supported)")
+				}
+			}
+			s, ok := src["text"].(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("source.text must be a non-empty string")
+			}
+			text = s
+			if b, ok := src["allow_sunset"].(bool); ok {
+				allowSunset = b
+			}
+			if p, ok := src["params"]; ok && p != nil {
+				rawParams = p
+			}
+		default:
+			return nil, fmt.Errorf("source must be an Eusocia source string or object with text")
+		}
 	}
 
-	var expanded map[string]any
-	if err := json.Unmarshal(loweredJSON, &expanded); err != nil {
-		return nil, fmt.Errorf("decode lowered source: %w", err)
+	eusParams, err := anyMapToEusParams(rawParams)
+	if err != nil {
+		return nil, fmt.Errorf("eus params: %w", err)
 	}
+	compiled, err := pkgeusocia.CompileSwarm("inline.eus", []byte(text), pkgeusocia.CompileOptions{
+		AllowSunset: allowSunset,
+		CheckClaims: true,
+		WorkDir:     workDir,
+		Params:      eusParams,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	expanded := maps.Clone(compiled.Params)
 	if expanded == nil {
 		expanded = make(map[string]any)
 	}
 	for k, v := range params {
-		if k == "source" {
+		if k == "source" || k == "eus" || k == "allow_sunset" || k == "params" {
 			continue
 		}
 		expanded[k] = v
 	}
 	return expanded, nil
+}
+
+func anyMapToEusParams(raw any) (map[string]eusocia.Value, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("params must be an object")
+	}
+	if len(m) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]eusocia.Value, len(m))
+	for k, v := range m {
+		ev, err := anyToEusValue(v)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", k, err)
+		}
+		out[k] = ev
+	}
+	return out, nil
+}
+
+func anyToEusValue(v any) (eusocia.Value, error) {
+	switch tv := v.(type) {
+	case nil:
+		return eusocia.Value{Kind: eusocia.ValueString, String: ""}, nil
+	case bool:
+		return eusocia.Value{Kind: eusocia.ValueBool, Bool: tv}, nil
+	case int:
+		return eusocia.Value{Kind: eusocia.ValueInt, Int: int64(tv)}, nil
+	case int64:
+		return eusocia.Value{Kind: eusocia.ValueInt, Int: tv}, nil
+	case float64:
+		if math.IsNaN(tv) || math.IsInf(tv, 0) {
+			return eusocia.Value{}, fmt.Errorf("non-finite number")
+		}
+		if tv == math.Trunc(tv) && tv >= float64(math.MinInt64) && tv < float64(math.MaxInt64) {
+			return eusocia.Value{Kind: eusocia.ValueInt, Int: int64(tv)}, nil
+		}
+		return eusocia.Value{Kind: eusocia.ValueDecimal, Decimal: fmt.Sprintf("%g", tv)}, nil
+	case json.Number:
+		s := tv.String()
+		if n, err := tv.Int64(); err == nil {
+			return eusocia.Value{Kind: eusocia.ValueInt, Int: n}, nil
+		}
+		return eusocia.Value{Kind: eusocia.ValueDecimal, Decimal: s}, nil
+	case string:
+		return eusocia.Value{Kind: eusocia.ValueString, String: tv}, nil
+	case []string:
+		list := make([]eusocia.Value, len(tv))
+		for i, s := range tv {
+			list[i] = eusocia.Value{Kind: eusocia.ValueString, String: s}
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: list}, nil
+	case []any:
+		list := make([]eusocia.Value, 0, len(tv))
+		for _, elem := range tv {
+			ev, err := anyToEusValue(elem)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			list = append(list, ev)
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: list}, nil
+	case map[string]any:
+		m := make(map[string]eusocia.Value, len(tv))
+		for k, elem := range tv {
+			ev, err := anyToEusValue(elem)
+			if err != nil {
+				return eusocia.Value{}, err
+			}
+			m[k] = ev
+		}
+		return eusocia.Value{Kind: eusocia.ValueMap, Map: m}, nil
+	default:
+		return eusocia.Value{}, fmt.Errorf("unsupported parameter type %T", v)
+	}
 }
 
 func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool) (*Result, error) {
@@ -1035,13 +1142,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if v, present := params["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmResult(nil, "isolation must be none, shared, or overlay"), nil
+			return swarmResult(nil, "isolation must be none, shared, overlay, or cell"), nil
 		}
 		switch strings.TrimSpace(s) {
-		case overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay:
+		case overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell:
 			topIsolation = strings.TrimSpace(s)
 		default:
-			return swarmResult(nil, "isolation must be none, shared, or overlay"), nil
+			return swarmResult(nil, "isolation must be none, shared, overlay, or cell"), nil
 		}
 	}
 	overlayExplicitTrue := false
@@ -1065,7 +1172,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if overlayExplicitTrue && (topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared) {
 		return swarmResult(nil, fmt.Sprintf("overlay: true conflicts with isolation: %s", topIsolation)), nil
 	}
-	if overlayExplicitFalse && topIsolation == overlay.ModeOverlay {
+	if overlayExplicitFalse && (topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell) {
 		return swarmResult(nil, fmt.Sprintf("overlay: false conflicts with isolation: %s", topIsolation)), nil
 	}
 	economy := false
@@ -1386,7 +1493,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	var overlayEnabled bool
-	if overlayExplicitTrue || topIsolation == overlay.ModeOverlay {
+	if overlayExplicitTrue || topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell {
 		overlayEnabled = !economy && send == nil
 	} else if overlayExplicitFalse || topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared {
 		overlayEnabled = false
@@ -1399,17 +1506,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		overlayEnabled = !economy && send == nil && overlayCapable && overlay.DetectBwrap() && ((concurrency > 1 && writableClaimed >= 2) || (hasDAG && writableClaimed >= 1))
 	}
-	if overlayEnabled {
-		for i := range workers {
-			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
-				workers[i].isolation = overlay.ModeOverlay
-			}
-		}
-	}
-	if topIsolation != "" && topIsolation != overlay.ModeOverlay {
+	if topIsolation != "" {
 		for i := range workers {
 			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
 				workers[i].isolation = topIsolation
+			}
+		}
+	} else if overlayEnabled {
+		for i := range workers {
+			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
+				workers[i].isolation = overlay.ModeOverlay
 			}
 		}
 	}
