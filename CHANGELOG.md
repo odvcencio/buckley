@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-13
+
+### Performance & Improvements
+- **Pure-Go Scope Guard, Cached Tool Schemas, Prompt Caching & Zero-Spool In-Process Capture (`pkg/tool/builtin`)**: Skipped per-worker on-disk `graft.BeginWorker` blob compression/`fsync` cycles for in-process workers (replacing them with in-memory `inProcScopeGuard`), cached normalized OpenAI function definitions (`inProcToolDefCache`), hoisted route resolution, enabled `PromptCache` + shared `PromptCacheKey` across same-role workers, and kept bounded answers (`<=256 KB`) in memory with `SpoolPath == ""`. Measured `BenchmarkSwarmInProc` (`-count=3`) gains vs `v0.16.0`: `Workers_1` `271.6–300.7 ms → 37.6–48.3 ms` (`855 KB` vs `7.75 MB` allocated), `Workers_8` `1.84–2.14 s → 90.1–95.9 ms` (`5.23 MB` vs `60.4 MB`), `Workers_16` `3.88–4.23 s → 145.3–155.0 ms` (`10.4 MB` vs `121.7 MB`).
+- **Scoped Model Initialization (`pkg/model`, `cmd/buckley`)**: Added `Manager.InitializeForModels` and `extractSwarmModels` so swarm startup fetches catalogs only for providers referenced by the swarm's models.
+- **SQLite WAL Pragmas & Debounced State Snapshots (`pkg/evidence`, `pkg/tool/builtin`)**: Enabled `synchronous=NORMAL`, `temp_store=MEMORY`, and `cache_size=-16000` on evidence/ledger DBs; coalesced rapid non-terminal `state.json` rewrites to `100ms` intervals while flushing paused/terminal snapshots immediately.
+- **Overlay `bwrap` Prefix Caching & Seed Path Fix (`pkg/overlay`)**: Cached immutable `WrapCommand` prefix args, used `fs.DirEntry.Type()` before falling back to `Lstat`, and aligned seeded read-only resolution in `ResolveHostPath` with the `"seeds"` directory.
+
 ## [0.16.0] - 2026-12-13
 
 ### Added & Improved
@@ -969,7 +977,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/odvcencio/buckley/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/odvcencio/buckley/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/odvcencio/buckley/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/odvcencio/buckley/compare/v0.14.2...v0.15.0

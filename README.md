@@ -38,7 +38,7 @@ See [context selection and token budgets](docs/context-economy.md) for small-mod
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.16.0
+go install m31labs.dev/buckley/cmd/buckley@v0.16.1
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```
