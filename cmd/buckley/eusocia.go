@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/eusocia/journal"
 	"github.com/odvcencio/eusocia/target/local"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
+	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 func runEusociaCommand(args []string) error {
@@ -58,6 +59,12 @@ func runEusociaCLI(args []string, stdout, stderr io.Writer) error {
 		return runEusociaExec(args[1:], stdout, stderr)
 	case "runs":
 		return runEusociaRuns(args[1:], stdout)
+	case "status":
+		return runEusociaStatus(args[1:], stdout)
+	case "pause":
+		return runEusociaPause(args[1:], stdout)
+	case "stop", "cancel":
+		return runEusociaStop(args[1:], stdout)
 	case "resume":
 		return runEusociaResume(args[1:], stdout, stderr)
 	case "approve":
@@ -89,7 +96,11 @@ Subcommands:
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
-  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>
+  status [--dir DIR] [--runs-dir DIR] [--events] [--format text|json] <run-or-swarm-id>
+  pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+  stop [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+  cancel [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+  resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-or-swarm-id> [file.eus]
   approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
   signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
 `)
@@ -1218,6 +1229,303 @@ func runEusociaSignal(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func runEusociaStatus(args []string, stdout io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "events"},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 1 {
+		return fmt.Errorf("usage: buckley eusocia status [--dir DIR] [--runs-dir DIR] [--events] [--format text|json] <run-or-swarm-id>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	id := strings.TrimSpace(pf.positionals[0])
+	workDir := strings.TrimSpace(pf.get("dir"))
+	if workDir == "" {
+		workDir = "."
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err == nil {
+		if state, serr := store.LoadState(id); serr == nil {
+			var events []journal.Event
+			if pf.bools["events"] {
+				events, err = store.ReadEvents(id)
+				if err != nil {
+					return err
+				}
+			}
+			if format == "json" {
+				var payload any = state
+				if pf.bools["events"] {
+					payload = struct {
+						journal.RunState
+						Events []journal.Event `json:"events,omitempty"`
+					}{RunState: state, Events: events}
+				}
+				data, merr := json.MarshalIndent(payload, "", "  ")
+				if merr != nil {
+					return merr
+				}
+				_, werr := stdout.Write(append(data, '\n'))
+				return werr
+			}
+			fmt.Fprintf(stdout, "RunID: %s\nPipeline: %s\nStatus: %s\nResumes: %d\n", state.RunID, state.PipelineID, state.Status, state.ResumeCount)
+			if state.SourcePath != "" {
+				fmt.Fprintf(stdout, "Source: %s\n", state.SourcePath)
+			}
+			if state.ActivePID > 0 {
+				fmt.Fprintf(stdout, "ActivePID: %d\n", state.ActivePID)
+			}
+			if state.PauseRequested {
+				fmt.Fprintf(stdout, "PauseRequested: true (%s)\n", state.PauseReason)
+			}
+			if state.CancelRequested {
+				fmt.Fprintf(stdout, "CancelRequested: true (%s)\n", state.CancelReason)
+			}
+			if state.WaitingNodeID != "" {
+				fmt.Fprintf(stdout, "WaitingNode: %s (%s)\n", state.WaitingNodeID, state.WaitKind)
+			}
+			if len(state.Completed) > 0 {
+				fmt.Fprintf(stdout, "CompletedNodes: %d\n", len(state.Completed))
+			}
+			for _, ev := range events {
+				fmt.Fprintf(stdout, "  #%d\t%s\t%s\n", ev.Seq, ev.Kind, ev.At)
+			}
+			return nil
+		}
+	}
+
+	dir, dErr := builtin.ResolveSwarmDir(workDir, id)
+	if dErr != nil {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("run or swarm %q not found: %w", id, dErr)
+	}
+	var snap builtin.SwarmStateSnapshot
+	if cli, cerr := builtin.NewSwarmControlClient(dir); cerr == nil {
+		if live, lerr := cli.Status(context.Background()); lerr == nil {
+			snap = live
+		} else {
+			snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+			if err != nil {
+				return err
+			}
+		}
+	} else {
+		snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			return err
+		}
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(snap, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		_, werr := stdout.Write(append(data, '\n'))
+		return werr
+	}
+	fmt.Fprintf(stdout, "SwarmID: %s\nStatus: %s\nPaused: %t\nWorkers: %d\nPID: %d\n", snap.SwarmID, snap.State, snap.Paused, len(snap.Workers), snap.PID)
+	if usd, known := swarmSnapshotCostUSD(snap); known || usd > 0 {
+		fmt.Fprintf(stdout, "Cost: $%.6f\n", usd)
+	}
+	for _, w := range snap.Workers {
+		label := w.ID
+		if label == "" {
+			label = fmt.Sprintf("#%d", w.Index)
+		}
+		costSuffix := ""
+		if w.Usage != nil {
+			costSuffix = swarmWorkerCostSuffix(w.Usage)
+		}
+		fmt.Fprintf(stdout, "  worker %s\tstate=%s\tmodel=%s%s\n", label, w.State, w.Model, costSuffix)
+	}
+	return nil
+}
+
+func runEusociaPause(args []string, stdout io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 1 {
+		return fmt.Errorf("usage: buckley eusocia pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	id := strings.TrimSpace(pf.positionals[0])
+	reason := pf.get("reason")
+	workDir := strings.TrimSpace(pf.get("dir"))
+	if workDir == "" {
+		workDir = "."
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err == nil {
+		if _, lerr := store.LoadState(id); lerr == nil {
+			state, perr := store.RecordPause(id, reason)
+			if perr != nil {
+				return perr
+			}
+			if format == "json" {
+				data, merr := json.MarshalIndent(state, "", "  ")
+				if merr != nil {
+					return merr
+				}
+				_, werr := stdout.Write(append(data, '\n'))
+				return werr
+			}
+			fmt.Fprintf(stdout, "RunID: %s\nStatus: %s\nPauseRequested: %t\n", state.RunID, state.Status, state.PauseRequested)
+			if state.PauseReason != "" {
+				fmt.Fprintf(stdout, "Reason: %s\n", state.PauseReason)
+			}
+			return nil
+		}
+	}
+
+	dir, dErr := builtin.ResolveSwarmDir(workDir, id)
+	if dErr != nil {
+		return fmt.Errorf("run or swarm %q not found: %w", id, dErr)
+	}
+	cli, cerr := builtin.NewSwarmControlClient(dir)
+	if cerr != nil {
+		return cerr
+	}
+	res, perr := cli.Pause(context.Background(), builtin.SwarmPauseRequest{Reason: reason})
+	if perr != nil {
+		return perr
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(res, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		_, werr := stdout.Write(append(data, '\n'))
+		return werr
+	}
+	fmt.Fprintf(stdout, "SwarmID: %s\nPaused: %t\n", res.SwarmID, res.Paused)
+	return nil
+}
+
+func runEusociaStop(args []string, stdout io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "runs-dir", aliases: []string{"runs_dir"}, hasValue: true},
+		{name: "reason", hasValue: true},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if pf.help {
+		printEusociaUsage(stdout)
+		return nil
+	}
+	if len(pf.positionals) != 1 {
+		return fmt.Errorf("usage: buckley eusocia stop [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	id := strings.TrimSpace(pf.positionals[0])
+	reason := pf.get("reason")
+	workDir := strings.TrimSpace(pf.get("dir"))
+	if workDir == "" {
+		workDir = "."
+	}
+	store, err := journal.NewStore(resolveBuckleyRunsDir(pf))
+	if err == nil {
+		if prev, lerr := store.LoadState(id); lerr == nil {
+			state, cerr := store.RecordCancel(id, reason)
+			if cerr != nil {
+				return cerr
+			}
+			signaled := false
+			if prev.ActivePID > 0 {
+				signaled, _ = signalEusociaProcess(prev.ActivePID)
+			}
+			if format == "json" {
+				payload := struct {
+					journal.RunState
+					SignaledPID int `json:"signaled_pid,omitempty"`
+				}{RunState: state}
+				if signaled {
+					payload.SignaledPID = prev.ActivePID
+				}
+				data, merr := json.MarshalIndent(payload, "", "  ")
+				if merr != nil {
+					return merr
+				}
+				_, werr := stdout.Write(append(data, '\n'))
+				return werr
+			}
+			fmt.Fprintf(stdout, "RunID: %s\nStatus: %s\nCanceled: %t\n", state.RunID, state.Status, state.CancelRequested)
+			if signaled {
+				fmt.Fprintf(stdout, "SignaledPID: %d\n", prev.ActivePID)
+			}
+			if state.CancelReason != "" {
+				fmt.Fprintf(stdout, "Reason: %s\n", state.CancelReason)
+			}
+			return nil
+		}
+	}
+
+	dir, dErr := builtin.ResolveSwarmDir(workDir, id)
+	if dErr != nil {
+		return fmt.Errorf("run or swarm %q not found: %w", id, dErr)
+	}
+	cli, cerr := builtin.NewSwarmControlClient(dir)
+	if cerr != nil {
+		return cerr
+	}
+	res, aerr := cli.Abort(context.Background(), builtin.SwarmAbortRequest{Reason: reason})
+	if aerr != nil {
+		return aerr
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(res, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		_, werr := stdout.Write(append(data, '\n'))
+		return werr
+	}
+	fmt.Fprintf(stdout, "SwarmID: %s\nCanceled: %t\n", res.SwarmID, res.Success)
+	return nil
+}
+
 func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 	return runEusociaExecOrResume(args, false, stdout, stderr)
 }
@@ -1249,17 +1557,9 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 		return nil
 	}
 	var runID, file string
-	if resume {
-		if len(pf.positionals) != 2 {
-			return fmt.Errorf("usage: buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>")
-		}
-		runID = pf.positionals[0]
-		file = pf.positionals[1]
-	} else {
-		if len(pf.positionals) != 1 {
-			return fmt.Errorf("usage: buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>")
-		}
-		file = pf.positionals[0]
+	workDir := pf.get("dir")
+	if workDir == "" {
+		workDir = "."
 	}
 	format := pf.get("format")
 	if format == "" {
@@ -1272,9 +1572,86 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 	if err != nil {
 		return err
 	}
-	workDir := pf.get("dir")
-	if workDir == "" {
-		workDir = "."
+	if resume {
+		if len(pf.positionals) < 1 || len(pf.positionals) > 2 {
+			return fmt.Errorf("usage: buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-or-swarm-id> [file.eus]")
+		}
+		runID = strings.TrimSpace(pf.positionals[0])
+		if len(pf.positionals) == 2 {
+			file = pf.positionals[1]
+		} else {
+			if store, serr := journal.NewStore(resolveBuckleyRunsDir(pf)); serr == nil {
+				if st, lerr := store.LoadState(runID); lerr == nil {
+					file = strings.TrimSpace(st.SourcePath)
+					if file == "" {
+						return fmt.Errorf("run %s has no recorded source path; pass <file.eus> explicitly", runID)
+					}
+					if !filepath.IsAbs(file) {
+						if _, stErr := os.Stat(file); stErr != nil {
+							cand := filepath.Join(workDir, file)
+							if _, cErr := os.Stat(cand); cErr == nil {
+								file = cand
+							}
+						}
+					}
+					if len(st.Params) > 0 {
+						merged := make(map[string]eusocia.Value, len(st.Params)+len(params))
+						for k, v := range st.Params {
+							merged[k] = v
+						}
+						for k, v := range params {
+							merged[k] = v
+						}
+						params = merged
+					}
+				}
+			}
+			if file == "" {
+				if dir, derr := builtin.ResolveSwarmDir(workDir, runID); derr == nil {
+					if cli, cerr := builtin.NewSwarmControlClient(dir); cerr == nil {
+						if liveRes, rerr := cli.Resume(context.Background()); rerr == nil {
+							if format == "json" {
+								data, merr := json.MarshalIndent(liveRes, "", "  ")
+								if merr != nil {
+									return merr
+								}
+								_, werr := stdout.Write(append(data, '\n'))
+								return werr
+							}
+							fmt.Fprintf(stdout, "SwarmID: %s\nResumed: %t\n", liveRes.SwarmID, liveRes.Success)
+							return nil
+						}
+					}
+					resumeParams, perr := builtin.PrepareResumeParams(workDir, runID, nil)
+					if perr != nil {
+						return perr
+					}
+					res, execErr := eusociaSwarmRunner(context.Background(), workDir, resumeParams)
+					if format == "json" && res != nil {
+						data, merr := json.MarshalIndent(res, "", "  ")
+						if merr != nil {
+							return merr
+						}
+						_, _ = stdout.Write(append(data, '\n'))
+					} else if res != nil {
+						fmt.Fprintf(stdout, "SwarmID: %s\nSucceeded: %t\n", runID, res.Success && execErr == nil)
+					}
+					if execErr != nil {
+						return execErr
+					}
+					if res == nil || !res.Success {
+						return fmt.Errorf("resume swarm %s failed", runID)
+					}
+					return nil
+				}
+				return fmt.Errorf("run or swarm %q not found", runID)
+			}
+		}
+	} else {
+		if len(pf.positionals) != 1 {
+			return fmt.Errorf("usage: buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>")
+		}
+		file = pf.positionals[0]
 	}
 
 	if !resume {
@@ -1292,7 +1669,7 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 			writeEusDiags(stderr, compiled.Diagnostics)
 			return cerr
 		}
-		if compiled.HasSwarm {
+		if compiled.HasSwarm && !compiled.HasPipelineNodes {
 			writeEusDiags(stderr, compiled.Diagnostics)
 			validatedParams, verr := validateSwarmEnvelope(compiled.Params)
 			if verr != nil {
@@ -1343,6 +1720,11 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 				workerCount = len(rawWorkers)
 			}
 			succeeded := result != nil && result.Success && execErr == nil
+			if result != nil {
+				if usd, known := swarmDataCostUSD(result.Data); known || usd > 0 {
+					fmt.Fprintf(stdout, "Cost: $%.6f\n", usd)
+				}
+			}
 			fmt.Fprintf(stdout, "Swarm: %s\nSucceeded: %t\nWorkers: %d\n", pipelineID, succeeded, workerCount)
 			if execErr != nil {
 				return fmt.Errorf("run swarm: %w", execErr)
@@ -1388,6 +1770,7 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 	}
 	defer cellRT.Close()
 
+	swarmHandler := newBuckleySwarmNodeHandler(workDir, eusociaSwarmRunner, pf.bools["allow-sunset"])
 	exec := local.NewExecutor(local.LocalOptions{
 		PipelineID:     pipelineID,
 		SourcePath:     file,
@@ -1398,6 +1781,7 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 		CacheDir:       pf.get("cache-dir"),
 		HistoryBackend: pf.get("backend"),
 		RunsDir:        pf.get("runs-dir"),
+		KindHandlers:   map[string]local.NodeHandler{"swarm": swarmHandler, "buckley.swarm": swarmHandler},
 	})
 	rt := eusocia.Runtime{
 		WorkDir:    workDir,

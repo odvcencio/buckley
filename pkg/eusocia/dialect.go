@@ -39,6 +39,7 @@ func BuckleyDialect() eusocia.Dialect {
 		"scratch", "max_verify_concurrency", "model_pool",
 		"promote_by_initiative", "auto_context", "quality_gates",
 		"bisect_on_verify_failure", "allow_self_spawn",
+		"artifact", "evidence", "inputs", "outputs",
 		// Native Eusocia / control aliases
 		"control_dir", "timeout", "retry", "budget", "concurrency", "description",
 	)
@@ -50,6 +51,7 @@ func BuckleyDialect() eusocia.Dialect {
 		"id", "depends_on", "hydrate", "role", "gate", "handoff",
 		"max_retries", "fallback_model", "pause_before", "auto_commit",
 		"initiative", "auto_context", "race_models",
+		"artifact", "evidence", "inputs", "outputs",
 		// Native Eusocia / control aliases
 		"after", "timeout", "retry", "budget", "description",
 	)
@@ -61,6 +63,23 @@ func BuckleyDialect() eusocia.Dialect {
 		Condition: true,
 	}
 
+	stringListType := func() eusocia.Type {
+		return eusocia.Type{Kind: eusocia.TypeList, Elem: &eusocia.Type{Kind: eusocia.TypeString}}
+	}
+	commonOutputs := func() []eusocia.PortSpec {
+		return []eusocia.PortSpec{
+			{Name: "ok", Type: eusocia.Type{Kind: eusocia.TypeBool}},
+			{Name: "summary", Type: eusocia.Type{Kind: eusocia.TypeString}},
+			{Name: "changed_files", Type: stringListType()},
+			{Name: "artifact", Type: eusocia.Type{Kind: eusocia.TypeArtifact}},
+			{Name: "evidence", Type: eusocia.Type{Kind: eusocia.TypeEvidence}},
+		}
+	}
+	swarmOutputs := append(commonOutputs(), eusocia.PortSpec{
+		Name: "workers",
+		Type: eusocia.Type{Kind: eusocia.TypeList, Elem: &eusocia.Type{Kind: eusocia.TypeKind("any")}},
+	})
+
 	return buckleyDialect{
 		ref: eusocia.DialectRef{Name: "buckley", Version: "1"},
 		schema: eusocia.Schema{
@@ -69,11 +88,13 @@ func BuckleyDialect() eusocia.Dialect {
 					Description: "Buckley swarm execution configuration",
 					Attributes:  swarmAttrs,
 					Controls:    genericControls,
+					Outputs:     swarmOutputs,
 				},
 				"worker": {
 					Description: "Buckley swarm worker unit",
 					Attributes:  workerAttrs,
 					Controls:    genericControls,
+					Outputs:     commonOutputs(),
 				},
 				"agent": {
 					Description: "Generic Buckley agent invocation",

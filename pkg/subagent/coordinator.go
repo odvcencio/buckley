@@ -2294,18 +2294,57 @@ func workerUsageFromOutcome(outcome map[string]any) *agentcoord.WorkerUsage {
 		if raw == nil {
 			return nil
 		}
-		usage := *raw
-		return &usage
+		return raw.Clone()
 	case agentcoord.WorkerUsage:
 		usage := raw
-		return &usage
+		return usage.Clone()
 	case map[string]any:
 		if raw == nil {
 			return nil
 		}
 		get := func(k string) int { return mapInt(raw, k) }
 		tb := func(k string) bool { b, _ := raw[k].(bool); return b }
-		return &agentcoord.WorkerUsage{InputTokens: get("input_tokens"), OutputTokens: get("output_tokens"), ModelRequests: get("model_requests"), StreamRetries: get("stream_retries"), ToolCalls: get("tool_calls"), Estimated: tb("estimated"), Missing: tb("missing")}
+		mapFloat := func(k string) float64 {
+			switch v := raw[k].(type) {
+			case float64:
+				return v
+			case float32:
+				return float64(v)
+			case int:
+				return float64(v)
+			case int64:
+				return float64(v)
+			default:
+				return 0
+			}
+		}
+		mapOptFloat := func(k string) *float64 {
+			v, ok := raw[k]
+			if !ok || v == nil {
+				return nil
+			}
+			f := mapFloat(k)
+			return &f
+		}
+		str := func(k string) string { s, _ := raw[k].(string); return s }
+		return &agentcoord.WorkerUsage{
+			InputTokens:      get("input_tokens"),
+			OutputTokens:     get("output_tokens"),
+			CacheReadTokens:  get("cache_read_tokens"),
+			CacheWriteTokens: get("cache_write_tokens"),
+			ThinkingTokens:   get("thinking_tokens"),
+			ModelRequests:    get("model_requests"),
+			StreamRetries:    get("stream_retries"),
+			ToolCalls:        get("tool_calls"),
+			CostUSD:          mapFloat("cost_usd"),
+			EstimatedCostUSD: mapFloat("estimated_cost_usd"),
+			ProviderCostUSD:  mapOptFloat("provider_cost_usd"),
+			CostKnown:        tb("cost_known"),
+			CostSource:       str("cost_source"),
+			BilledTo:         str("billed_to"),
+			Estimated:        tb("estimated"),
+			Missing:          tb("missing"),
+		}
 	default:
 		return nil
 	}

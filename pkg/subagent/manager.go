@@ -1068,11 +1068,7 @@ func (m *Manager) observe(snapshot Snapshot) {
 }
 
 func cloneWorkerUsage(u *agentcoord.WorkerUsage) *agentcoord.WorkerUsage {
-	if u == nil {
-		return nil
-	}
-	c := *u
-	return &c
+	return u.Clone()
 }
 
 func cloneSnapshot(snapshot Snapshot) Snapshot {

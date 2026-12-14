@@ -804,6 +804,7 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 	recs := make([]swarmRecord, len(c.records))
 	copy(recs, c.records)
 	usage := computeSwarmUsage(recs)
+	cost := buildSwarmCostSummary(recs, usage)
 
 	state := "running"
 	if c.aborted {
@@ -849,6 +850,7 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 		Error:          c.groupErr,
 		Workers:        recs,
 		Usage:          usage,
+		Cost:           &cost,
 		Overlay:        overlayCopy,
 		Commits:        commitsCopy,
 	}
@@ -986,25 +988,11 @@ func mapsCloneAny(src map[string]any) map[string]any {
 }
 
 func computeSwarmUsage(records []swarmRecord) agentcoord.WorkerUsage {
-	var usage agentcoord.WorkerUsage
-	for _, r := range records {
-		if r.Usage == nil {
-			usage.Missing = true
-			continue
-		}
-		usage.InputTokens += r.Usage.InputTokens
-		usage.OutputTokens += r.Usage.OutputTokens
-		usage.ModelRequests += r.Usage.ModelRequests
-		usage.StreamRetries += r.Usage.StreamRetries
-		usage.ToolCalls += r.Usage.ToolCalls
-		if r.Usage.Estimated {
-			usage.Estimated = true
-		}
-		if r.Usage.Missing {
-			usage.Missing = true
-		}
+	items := make([]*agentcoord.WorkerUsage, len(records))
+	for i, r := range records {
+		items[i] = r.Usage
 	}
-	return usage
+	return agentcoord.SumWorkerUsage(items)
 }
 
 func (c *swarmController) resolveTargetsLocked(target string) ([]int, error) {

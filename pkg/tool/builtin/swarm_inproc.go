@@ -900,6 +900,7 @@ func (r *buckleySubagentRunner) runInProcess(
 			ToolCalls:     res.ToolCalls,
 			Estimated:     res.Usage.Estimated,
 		}
+		PopulateWorkerUsageCost(usage, mgr, request.Model, res)
 	}
 
 	var capture subagent.CapturedOutput

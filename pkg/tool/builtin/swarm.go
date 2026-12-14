@@ -685,9 +685,18 @@ func (r *swarmRecord) applyRun(run agentcoord.Run) {
 	if len(run.Result.EvidenceRefs) > 0 {
 		r.EvidenceRefs = run.Result.EvidenceRefs
 	}
-	if run.Result.Usage != nil {
-		u := *run.Result.Usage
-		r.Usage = &u
+	if run.Result.Usage != nil || len(r.RetryHistory) > 0 {
+		if len(r.RetryHistory) == 0 {
+			r.Usage = run.Result.Usage.Clone()
+		} else {
+			items := make([]*agentcoord.WorkerUsage, 0, len(r.RetryHistory)+1)
+			for _, a := range r.RetryHistory {
+				items = append(items, a.Usage)
+			}
+			items = append(items, run.Result.Usage)
+			sum := agentcoord.SumWorkerUsage(items)
+			r.Usage = &sum
+		}
 	}
 }
 
@@ -719,6 +728,9 @@ func CompactSwarmData(data map[string]any, brief bool) map[string]any {
 			list := make([]map[string]any, len(workers))
 			for i, r := range workers {
 				list[i] = briefSwarmWorker(r.Index, r.RunID, r.State, r.EvidenceRefs)
+				if r.Usage != nil && (r.Usage.CostKnown || r.Usage.CostUSD > 0) {
+					list[i]["cost_usd"] = r.Usage.CostUSD
+				}
 			}
 			out["workers"] = list
 			out["compact"] = true
@@ -754,6 +766,13 @@ func CompactSwarmData(data map[string]any, brief bool) map[string]any {
 			for i, item := range workers {
 				m, _ := item.(map[string]any)
 				list[i] = briefSwarmWorker(swarmAnyInt(m["index"]), swarmAnyString(m["run_id"]), swarmAnyString(m["state"]), swarmAnyRefs(m["evidence_refs"]))
+				if costUSD, known, ok := swarmAnyCostUSD(m["usage"]); ok && (known || costUSD > 0) {
+					list[i]["cost_usd"] = costUSD
+				} else if !ok {
+					if costUSD, known2, ok2 := swarmAnyCostUSD(m); ok2 && (known2 || costUSD > 0) {
+						list[i]["cost_usd"] = costUSD
+					}
+				}
 			}
 			out["workers"] = list
 			out["compact"] = true
@@ -813,6 +832,42 @@ func swarmAnyRefs(v any) []string {
 	return nil
 }
 
+func swarmAnyFloat64(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+func swarmAnyCostUSD(v any) (float64, bool, bool) {
+	switch u := v.(type) {
+	case *agentcoord.WorkerUsage:
+		if u == nil {
+			return 0, false, false
+		}
+		return u.CostUSD, u.CostKnown, true
+	case agentcoord.WorkerUsage:
+		return u.CostUSD, u.CostKnown, true
+	case map[string]any:
+		cost, ok := swarmAnyFloat64(u["cost_usd"])
+		if !ok {
+			return 0, false, false
+		}
+		known, _ := u["cost_known"].(bool)
+		return cost, known, true
+	}
+	return 0, false, false
+}
+
 func briefSwarmWorker(index int, runID, state string, refs []string) map[string]any {
 	m := map[string]any{"index": index, "run_id": runID, "state": state}
 	if len(refs) > 0 {
@@ -823,33 +878,57 @@ func briefSwarmWorker(index int, runID, state string, refs []string) map[string]
 	return m
 }
 
+func cloneSwarmCostPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	out := *v
+	return &out
+}
+
+func buildSwarmCostSummary(records []swarmRecord, total agentcoord.WorkerUsage) SwarmCostSummary {
+	workers := make([]WorkerCostSummary, len(records))
+	for i, r := range records {
+		wc := WorkerCostSummary{Index: r.Index, ID: r.ID, Model: r.Model, Attempts: r.Attempts, CostSource: "unknown"}
+		if r.Usage != nil {
+			wc.CostUSD = r.Usage.CostUSD
+			wc.EstimatedCostUSD = r.Usage.EstimatedCostUSD
+			wc.ProviderCostUSD = cloneSwarmCostPtr(r.Usage.ProviderCostUSD)
+			wc.CostKnown = r.Usage.CostKnown
+			wc.CostSource = r.Usage.CostSource
+			if wc.CostSource == "" {
+				wc.CostSource = "unknown"
+			}
+			wc.BilledTo = r.Usage.BilledTo
+		}
+		workers[i] = wc
+	}
+	return SwarmCostSummary{
+		TotalCostUSD:          total.CostUSD,
+		TotalEstimatedCostUSD: total.EstimatedCostUSD,
+		TotalProviderCostUSD:  cloneSwarmCostPtr(total.ProviderCostUSD),
+		CostKnown:             total.CostKnown,
+		CostSource:            total.CostSource,
+		BilledTo:              total.BilledTo,
+		Workers:               workers,
+	}
+}
+
 func swarmResult(records []swarmRecord, groupErr string) *Result {
 	summary := groupErr
+	usage := computeSwarmUsage(records)
+	cost := buildSwarmCostSummary(records, usage)
 	if groupErr == "" {
-		summary = fmt.Sprintf("swarm completed (%d workers)", len(records))
-	}
-	usage := agentcoord.WorkerUsage{}
-	for _, r := range records {
-		if r.Usage == nil {
-			usage.Missing = true
-			continue
-		}
-		usage.InputTokens += r.Usage.InputTokens
-		usage.OutputTokens += r.Usage.OutputTokens
-		usage.ModelRequests += r.Usage.ModelRequests
-		usage.StreamRetries += r.Usage.StreamRetries
-		usage.ToolCalls += r.Usage.ToolCalls
-		if r.Usage.Estimated {
-			usage.Estimated = true
-		}
-		if r.Usage.Missing {
-			usage.Missing = true
+		if cost.CostKnown || cost.TotalCostUSD > 0 {
+			summary = fmt.Sprintf("swarm completed (%d workers, $%.6f)", len(records), cost.TotalCostUSD)
+		} else {
+			summary = fmt.Sprintf("swarm completed (%d workers)", len(records))
 		}
 	}
 	return &Result{
 		Success:     groupErr == "",
 		Error:       groupErr,
-		Data:        map[string]any{"workers": records, "usage": usage},
+		Data:        map[string]any{"workers": records, "usage": usage, "cost": cost},
 		DisplayData: map[string]any{"summary": summary},
 	}
 }
@@ -2164,6 +2243,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			canRetry := !runOK && !ctrl.recalled[c.index] && !ctrl.aborted && waitCtx.Err() == nil && attempt <= maxRetries
 			if canRetry {
+				var attemptUsage *agentcoord.WorkerUsage
+				if c.run.Result.Usage != nil {
+					attemptUsage = c.run.Result.Usage.Clone()
+				}
 				ctrl.records[c.index].RetryHistory = append(ctrl.records[c.index].RetryHistory, swarmAttemptRecord{
 					Attempt:    attempt,
 					RunID:      ctrl.records[c.index].RunID,
@@ -2171,6 +2254,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 					State:      ctrl.records[c.index].State,
 					Error:      ctrl.records[c.index].Error,
 					DurationMS: durMS,
+					Usage:      attemptUsage,
 				})
 				prevRunID := ctrl.records[c.index].RunID
 				ctrl.retryFeedback[c.index] = formatRetryFeedback(attempt, maxRetries, ctrl.records[c.index].Error, ctrl.records[c.index].Summary, ctrl.records[c.index].Answer)
@@ -2228,16 +2312,36 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			label := ctrl.workerIDOrIndex(c.index)
 			doneNow := ctrl.done[c.index]
 			errMsg := ctrl.records[c.index].Error
+			var workerCostUSD float64
+			var hasWorkerCost bool
+			if u := ctrl.records[c.index].Usage; u != nil && (u.CostKnown || u.CostUSD > 0) {
+				workerCostUSD = u.CostUSD
+				hasWorkerCost = true
+			}
 			ctrl.mu.Unlock()
 
 			if doneNow {
 				if overlayEnabled && c.run.ID != "" {
 					releaseCoordinatorClaims(context.Background(), coordinator, c.run.ID, "overlay worker completed")
 				}
+				evMsg := "completed"
+				var evData map[string]any
+				if hasWorkerCost {
+					evMsg = fmt.Sprintf("completed (cost=$%.6f)", workerCostUSD)
+					evData = map[string]any{"cost_usd": workerCostUSD, "cost": workerCostUSD}
+				}
 				if runOK {
-					ctrl.emitEvent("worker.completed", label, c.index, c.run.ID, "completed", nil)
+					ctrl.emitEvent("worker.completed", label, c.index, c.run.ID, evMsg, evData)
 				} else {
-					ctrl.emitEvent("worker.failed", label, c.index, c.run.ID, errMsg, nil)
+					failMsg := errMsg
+					if hasWorkerCost {
+						if failMsg != "" {
+							failMsg = fmt.Sprintf("%s (cost=$%.6f)", failMsg, workerCostUSD)
+						} else {
+							failMsg = fmt.Sprintf("cost=$%.6f", workerCostUSD)
+						}
+					}
+					ctrl.emitEvent("worker.failed", label, c.index, c.run.ID, failMsg, evData)
 				}
 				emitRecord(c.index)
 			}
@@ -2534,7 +2638,20 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		releaseCoordinatorClaims(context.Background(), coordinator, rec.RunID, "swarm finished")
 	}
 	ctrl.writeResumeSnapshot(groupErr)
-	ctrl.emitEvent("swarm.completed", "", -1, "", groupErr, map[string]any{"success": groupErr == ""})
+	swarmUsage := computeSwarmUsage(finalRecsOut)
+	swarmCost := buildSwarmCostSummary(finalRecsOut, swarmUsage)
+	swarmMsg := groupErr
+	swarmData := map[string]any{"success": groupErr == ""}
+	if swarmCost.CostKnown || swarmCost.TotalCostUSD > 0 {
+		swarmData["cost_usd"] = swarmCost.TotalCostUSD
+		swarmData["cost"] = swarmCost.TotalCostUSD
+		if swarmMsg != "" {
+			swarmMsg = fmt.Sprintf("%s (cost=$%.6f)", swarmMsg, swarmCost.TotalCostUSD)
+		} else {
+			swarmMsg = fmt.Sprintf("cost=$%.6f", swarmCost.TotalCostUSD)
+		}
+	}
+	ctrl.emitEvent("swarm.completed", "", -1, "", swarmMsg, swarmData)
 
 	for i := range finalRecsOut {
 		emitRecord(i)

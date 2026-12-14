@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,5 +207,92 @@ worker "w2" {
 	}
 	if !strings.EqualFold(items[0].State, "completed") {
 		t.Fatalf("final state = %q, want completed", items[0].State)
+	}
+}
+
+func TestSwarmCtlStatusAndDashboardDisplayCost(t *testing.T) {
+	workDir := t.TempDir()
+	swarmRoot := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", swarmRoot)
+
+	swarmDir := filepath.Join(swarmRoot, "cost_snap_1")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapJSON := `{
+  "swarm_id": "cost_snap_1",
+  "work_dir": "` + filepath.ToSlash(workDir) + `",
+  "state": "completed",
+  "paused": false,
+  "pid": 4321,
+  "workers": [
+    {
+      "index": 0,
+      "id": "w1",
+      "state": "completed",
+      "model": "m1",
+      "attempts": 1,
+      "usage": {"input_tokens": 100, "output_tokens": 20, "cost_usd": 0.0015, "cost_known": true}
+    },
+    {
+      "index": 1,
+      "id": "w2",
+      "state": "completed",
+      "model": "m2",
+      "attempts": 2,
+      "usage": {"input_tokens": 200, "output_tokens": 40, "cost_usd": 0.0027, "cost_known": true}
+    }
+  ],
+  "usage": {"input_tokens": 300, "output_tokens": 60, "cost_usd": 0.0042, "cost_known": true},
+  "cost": {
+    "total_cost_usd": 0.0042,
+    "cost_known": true,
+    "cost_source": "provider",
+    "workers": [
+      {"index": 0, "id": "w1", "model": "m1", "cost_usd": 0.0015, "cost_known": true},
+      {"index": 1, "id": "w2", "model": "m2", "cost_usd": 0.0027, "cost_known": true}
+    ]
+  }
+}`
+	if err := os.WriteFile(filepath.Join(swarmDir, "state.json"), []byte(snapJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	captureStdout := func(fn func() error) string {
+		t.Helper()
+		orig := os.Stdout
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = w
+		runErr := fn()
+		_ = w.Close()
+		os.Stdout = orig
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		_ = r.Close()
+		if runErr != nil {
+			t.Fatalf("command failed: %v", runErr)
+		}
+		return buf.String()
+	}
+
+	statusOut := captureStdout(func() error {
+		return runSwarmCtlStatus(workDir, []string{"cost_snap_1"})
+	})
+	for _, want := range []string{"cost=$0.004200", "cost=$0.001500", "cost=$0.002700"} {
+		if !strings.Contains(statusOut, want) {
+			t.Fatalf("status output missing %q:\n%s", want, statusOut)
+		}
+	}
+
+	dashOut := captureStdout(func() error {
+		return runSwarmCtlDashboard(workDir, []string{"cost_snap_1"})
+	})
+	for _, want := range []string{"cost=$0.004200", "cost=$0.001500", "cost=$0.002700"} {
+		if !strings.Contains(dashOut, want) {
+			t.Fatalf("dashboard output missing %q:\n%s", want, dashOut)
+		}
 	}
 }

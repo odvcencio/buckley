@@ -8,12 +8,38 @@ import (
 )
 
 type swarmAttemptRecord struct {
-	Attempt    int    `json:"attempt"`
-	RunID      string `json:"run_id,omitempty"`
-	Model      string `json:"model"`
-	State      string `json:"state,omitempty"`
-	Error      string `json:"error,omitempty"`
-	DurationMS int64  `json:"duration_ms,omitempty"`
+	Attempt    int                     `json:"attempt"`
+	RunID      string                  `json:"run_id,omitempty"`
+	Model      string                  `json:"model"`
+	State      string                  `json:"state,omitempty"`
+	Error      string                  `json:"error,omitempty"`
+	DurationMS int64                   `json:"duration_ms,omitempty"`
+	Usage      *agentcoord.WorkerUsage `json:"usage,omitempty"`
+}
+
+// WorkerCostSummary is the per-worker USD cost aggregation across all attempts.
+type WorkerCostSummary struct {
+	Index            int      `json:"index"`
+	ID               string   `json:"id,omitempty"`
+	Model            string   `json:"model"`
+	Attempts         int      `json:"attempts"`
+	CostUSD          float64  `json:"cost_usd"`
+	EstimatedCostUSD float64  `json:"estimated_cost_usd"`
+	ProviderCostUSD  *float64 `json:"provider_cost_usd,omitempty"`
+	CostKnown        bool     `json:"cost_known"`
+	CostSource       string   `json:"cost_source"`
+	BilledTo         string   `json:"billed_to,omitempty"`
+}
+
+// SwarmCostSummary aggregates USD costs across all workers in a swarm.
+type SwarmCostSummary struct {
+	TotalCostUSD          float64             `json:"total_cost_usd"`
+	TotalEstimatedCostUSD float64             `json:"total_estimated_cost_usd"`
+	TotalProviderCostUSD  *float64            `json:"total_provider_cost_usd,omitempty"`
+	CostKnown             bool                `json:"cost_known"`
+	CostSource            string              `json:"cost_source"`
+	BilledTo              string              `json:"billed_to,omitempty"`
+	Workers               []WorkerCostSummary `json:"workers"`
 }
 
 type swarmCommitSummary struct {
@@ -67,6 +93,7 @@ type SwarmStateSnapshot struct {
 	Error          string                  `json:"error,omitempty"`
 	Workers        []swarmRecord           `json:"workers"`
 	Usage          agentcoord.WorkerUsage  `json:"usage"`
+	Cost           *SwarmCostSummary       `json:"cost,omitempty"`
 	Overlay        *overlay.OverlayReceipt `json:"overlay,omitempty"`
 	Commits        []swarmCommitSummary    `json:"commits,omitempty"`
 }

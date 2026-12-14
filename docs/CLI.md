@@ -1521,7 +1521,11 @@ buckley eusocia emit [--target eusocia-ir-json|github-actions] [--allow-sunset] 
 buckley eusocia explain [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
 buckley eusocia run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
 buckley eusocia runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
-buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-id> <file.eus>
+buckley eusocia status [--dir DIR] [--runs-dir DIR] [--events] [--format text|json] <run-or-swarm-id>
+buckley eusocia pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+buckley eusocia stop [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+buckley eusocia cancel [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
+buckley eusocia resume [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <run-or-swarm-id> [file.eus]
 buckley eusocia approve [--dir DIR] [--runs-dir DIR] [--node ID] [--decision approve|reject] [--reason TEXT] [--by NAME] [--format text|json] <run-id>
 buckley eusocia signal [--dir DIR] [--runs-dir DIR] [--payload TEXT] [--format text|json] <run-id> <signal-name>
 buckley eusocia history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
@@ -1537,7 +1541,7 @@ buckley eusocia sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] 
 
 - `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`), binds typed `--param K=V` values, and runs dependency/resource claim checks (`BUC1001`–`BUC1105`).
 - `emit --target eusocia-ir-json|github-actions` lowers `.eus` into canonical Eusocia IR JSON or GitHub Actions YAML.
-- `run` executes a `swarm` `.eus` definition natively through Buckley's swarm engine or executes a local `pipeline` `.eus` workflow via Eusocia's `local-shell` executor with Cells sandboxes, durable WAL checkpoints (`.eusocia/runs`), optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`), and telemetry in embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history`. Suspended `approve`/`pause` checkpoints can be inspected and continued asynchronously with `runs`, `approve`, `signal`, and `resume` without holding OS processes.
+- `run` executes a `swarm` `.eus` definition natively through Buckley's swarm engine (lowering `race`, bounded `loop`, bounded `scatter`, and inline `approve`/`pause`), or executes a `pipeline` `.eus` workflow—including mixed `cell` + `swarm` + `approve` + `shell` graphs—via Eusocia's `local-shell` executor inside a single durable WAL run (`.eusocia/runs`), optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`), and telemetry in embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history`. Suspended or running executions can be inspected and controlled uniformly across both durable WAL runs and Buckley swarms with `runs`, `status [--events]`, `pause`, `stop`/`cancel`, `approve`, `signal`, and `resume <id> [file.eus]`.
 
 #### `agent swarm` over `--tailnet`
 

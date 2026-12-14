@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,9 @@ import (
 	"time"
 
 	"github.com/odvcencio/eusocia/history"
+	"m31labs.dev/buckley/pkg/agentcoord"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
+	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
 func TestEusociaCLISubcommands(t *testing.T) {
@@ -370,5 +374,333 @@ pipeline "release" {
 	}
 	if got, _ := os.ReadFile(filepath.Join(tmp, "deployed.txt")); string(got) != "done:alice:v1" {
 		t.Fatalf("deployed.txt = %q, want done:alice:v1", string(got))
+	}
+}
+
+func TestEusociaMixedPipelineSwarmApproveResume(t *testing.T) {
+	tmp := t.TempDir()
+	runsDir := filepath.Join(tmp, ".eusocia", "runs")
+	histDir := filepath.Join(tmp, ".eusocia", "history")
+	eusPath := filepath.Join(tmp, "mixed.eus")
+	src := `
+pipeline "mixed" {
+  shell "prep" {
+    command = "printf x >> prep.count && echo ready"
+  }
+  swarm "impl" {
+    after prep
+    model = "openrouter/meta/muse-ember-1.1:free"
+    worker "w1" {
+      resources = ["impl.go"]
+      initial_task = "do impl"
+    }
+  }
+  approve "ship" {
+    after impl
+    message = "Approve ship?"
+  }
+  shell "post" {
+    after ship
+    env = { S = impl.summary, OK = impl.ok, EV = impl.evidence }
+    command = "printf '%s|%s|%s' \"$S\" \"$OK\" \"$EV\" > post.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevRunner := eusociaSwarmRunner
+	t.Cleanup(func() { eusociaSwarmRunner = prevRunner })
+	calls := 0
+	eusociaSwarmRunner = func(ctx context.Context, workDir string, params map[string]any) (*builtin.Result, error) {
+		calls++
+		return &builtin.Result{
+			Success: true,
+			Data: map[string]any{
+				"workers":       []any{map[string]any{"id": "w1", "state": "ok"}},
+				"changed_files": []string{"impl.go"},
+				"evidence_refs": []string{"ev-123"},
+				"summary":       "impl done",
+			},
+		}, nil
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run 1 failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	var r1 struct {
+		RunID  string `json:"run_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.RunID == "" || r1.Status != "waiting" {
+		t.Fatalf("run 1 = (%+v, %v)", r1, err)
+	}
+	if calls != 1 {
+		t.Fatalf("swarm calls after run 1 = %d, want 1", calls)
+	}
+	if cnt, _ := os.ReadFile(filepath.Join(tmp, "prep.count")); string(cnt) != "x" {
+		t.Fatalf("prep.count = %q, want x", string(cnt))
+	}
+	if _, serr := os.Stat(filepath.Join(tmp, "post.txt")); !os.IsNotExist(serr) {
+		t.Fatalf("post.txt exists before approve/resume (stat err: %v)", serr)
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"approve", "--runs-dir", runsDir, "--by", "alice", "--reason", "ok", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("approve failed: %v (stderr: %s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"resume", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", r1.RunID, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("resume failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"succeeded": true`) {
+		t.Fatalf("expected succeeded resume: %s", out.String())
+	}
+	if calls != 1 {
+		t.Fatalf("swarm calls after resume = %d, want 1 (swarm must replay without re-running)", calls)
+	}
+	if cnt, _ := os.ReadFile(filepath.Join(tmp, "prep.count")); string(cnt) != "x" {
+		t.Fatalf("prep step re-executed: count=%q, want x", string(cnt))
+	}
+	if got, _ := os.ReadFile(filepath.Join(tmp, "post.txt")); string(got) != "impl done|true|ev-123" {
+		t.Fatalf("post.txt = %q, want %q", string(got), "impl done|true|ev-123")
+	}
+}
+
+func TestEusociaPauseStopCancelStatusAndImplicitResume(t *testing.T) {
+	tmp := t.TempDir()
+	runsDir := filepath.Join(tmp, ".eusocia", "runs")
+	histDir := filepath.Join(tmp, ".eusocia", "history")
+	eusPath := filepath.Join(tmp, "paramflow.eus")
+	src := `
+param tag: string = "default"
+pipeline "paramflow" {
+  shell "prep" {
+    command = "printf ready > prep.txt"
+  }
+  approve "gate" {
+    after prep
+    message = "proceed?"
+  }
+  shell "finish" {
+    after gate
+    env = { TAG = tag }
+    command = "printf '%s' \"$TAG\" > finish.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--param", "tag=release-v05", "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	var r1 struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &r1); err != nil || r1.RunID == "" {
+		t.Fatalf("unmarshal run_id: %v (%s)", err, out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"status", "--dir", tmp, "--runs-dir", runsDir, "--events", "--format", "json", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("status json failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"run_started"`) || !strings.Contains(out.String(), `"node_waiting"`) {
+		t.Fatalf("expected events in status json: %s", out.String())
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"status", "--dir", tmp, "--runs-dir", runsDir, "--events", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("status text failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "WaitingNode:") || !strings.Contains(out.String(), "run_started") {
+		t.Fatalf("unexpected status text output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"pause", "--dir", tmp, "--runs-dir", runsDir, "--reason", "check", "--format", "json", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("pause failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"pause_requested": true`) {
+		t.Fatalf("expected pause_requested true: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"approve", "--runs-dir", runsDir, "--by", "draco", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+
+	// Implicit resume WITHOUT <file.eus> or --param preserves source path & saved param!
+	out.Reset()
+	if err := runEusociaCLI([]string{"resume", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", r1.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("implicit resume failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"succeeded": true`) {
+		t.Fatalf("expected succeeded implicit resume: %s", out.String())
+	}
+	if got, _ := os.ReadFile(filepath.Join(tmp, "finish.txt")); string(got) != "release-v05" {
+		t.Fatalf("finish.txt = %q, want release-v05 (saved param lost)", string(got))
+	}
+
+	// Test stop / cancel alias on a second waiting run
+	out.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--runs-dir", runsDir, "--history-dir", histDir, "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run 2 failed: %v", err)
+	}
+	var r2 struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &r2); err != nil || r2.RunID == "" {
+		t.Fatalf("unmarshal r2: %v", err)
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"stop", "--dir", tmp, "--runs-dir", runsDir, "--reason", "abort", "--format", "json", r2.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("stop failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"status": "canceled"`) {
+		t.Fatalf("expected canceled status after stop: %s", out.String())
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"cancel", "--dir", tmp, "--runs-dir", runsDir, r2.RunID}, &out, &errBuf); err != nil {
+		t.Fatalf("cancel alias failed: %v", err)
+	}
+
+	// Test Buckley swarm fallback status via BUCKLEY_SWARM_CONTROL_DIR
+	swarmRoot := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", swarmRoot)
+	swarmDir := filepath.Join(swarmRoot, "swarm_demo_ctl")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapJSON := `{"swarm_id":"swarm_demo_ctl","work_dir":"` + filepath.ToSlash(tmp) + `","state":"running","paused":false,"pid":1234,"workers":[{"index":0,"id":"w1","state":"running","model":"m"}]}`
+	if err := os.WriteFile(filepath.Join(swarmDir, "state.json"), []byte(snapJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"status", "--dir", tmp, "--runs-dir", runsDir, "swarm_demo_ctl"}, &out, &errBuf); err != nil {
+		t.Fatalf("swarm fallback status failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "SwarmID: swarm_demo_ctl") || !strings.Contains(out.String(), "worker w1") {
+		t.Fatalf("unexpected swarm fallback status output:\n%s", out.String())
+	}
+}
+
+func TestEusociaSwarmCostMicrosHistoryAndStatusFallback(t *testing.T) {
+	gotMicros := eusSwarmCostMicros(map[string]any{
+		"cost": builtin.SwarmCostSummary{
+			TotalCostUSD: 0.0042,
+			CostKnown:    true,
+			CostSource:   "provider",
+		},
+	})
+	if gotMicros != 4200 {
+		t.Fatalf("eusSwarmCostMicros(0.0042) = %d, want 4200", gotMicros)
+	}
+
+	tmp := t.TempDir()
+	histDir := filepath.Join(tmp, "hist")
+	eusPath := filepath.Join(tmp, "cost_swarm.eus")
+	src := `
+swarm "costed" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  worker "w1" {
+    resources = ["a.go"]
+    initial_task = "work"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := &builtin.Result{
+		Success: true,
+		Data: map[string]any{
+			"workers": []map[string]any{
+				{
+					"index": 0,
+					"id":    "w1",
+					"state": "completed",
+					"usage": agentcoord.WorkerUsage{
+						InputTokens: 100,
+						CostUSD:     0.0015,
+						CostKnown:   true,
+						CostSource:  "provider",
+					},
+				},
+				{
+					"index": 1,
+					"id":    "w2",
+					"state": "completed",
+					"usage": agentcoord.WorkerUsage{
+						InputTokens: 200,
+						CostUSD:     0.0027,
+						CostKnown:   true,
+						CostSource:  "provider",
+					},
+				},
+			},
+			"usage": agentcoord.WorkerUsage{
+				InputTokens: 300,
+				CostUSD:     0.0042,
+				CostKnown:   true,
+				CostSource:  "provider",
+			},
+			"cost": builtin.SwarmCostSummary{
+				TotalCostUSD: 0.0042,
+				CostKnown:    true,
+				CostSource:   "provider",
+			},
+		},
+	}
+	t0 := time.Now().UTC().Add(-time.Second)
+	t1 := t0.Add(time.Second)
+	if err := recordSwarmEusociaHistoryTo(tmp, histDir, "json", "costed", eusPath, nil, res, nil, t0, t1); err == nil {
+		// nil IR is a no-op; test with compiled IR next
+	}
+	var out, errBuf bytes.Buffer
+	compiled, err := pkgeusocia.CompileEUS(eusPath, []byte(src), pkgeusocia.CompileOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recordSwarmEusociaHistoryTo(tmp, histDir, "json", "costed", eusPath, compiled.IR, res, nil, t0, t1); err != nil {
+		t.Fatalf("recordSwarmEusociaHistoryTo: %v", err)
+	}
+	store, err := history.NewStoreWithBackend(histDir, history.BackendJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q, err := store.Query(history.QueryFilter{PipelineID: "costed"})
+	if err != nil || len(q.DetailedRuns) != 1 {
+		t.Fatalf("Query = (%+v, %v)", q, err)
+	}
+	if q.TotalCostMicrosUSD != 4200 || q.DetailedRuns[0].TotalCostMicrosUSD != 4200 {
+		t.Fatalf("TotalCostMicrosUSD = (agg=%d run=%d), want 4200", q.TotalCostMicrosUSD, q.DetailedRuns[0].TotalCostMicrosUSD)
+	}
+	if len(q.DetailedRuns[0].Steps) != 2 || q.DetailedRuns[0].Steps[0].CostMicrosUSD != 1500 || q.DetailedRuns[0].Steps[1].CostMicrosUSD != 2700 {
+		t.Fatalf("step costs = %+v, want [1500, 2700]", q.DetailedRuns[0].Steps)
+	}
+
+	swarmRoot := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", swarmRoot)
+	swarmDir := filepath.Join(swarmRoot, "swarm_cost_cli")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapJSON := `{"swarm_id":"swarm_cost_cli","work_dir":"` + filepath.ToSlash(tmp) + `","state":"completed","paused":false,"pid":1234,"workers":[{"index":0,"id":"w1","state":"completed","model":"m","usage":{"cost_usd":0.0042,"cost_known":true}}],"usage":{"cost_usd":0.0042,"cost_known":true},"cost":{"total_cost_usd":0.0042,"cost_known":true}}`
+	if err := os.WriteFile(filepath.Join(swarmDir, "state.json"), []byte(snapJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"status", "--dir", tmp, "swarm_cost_cli"}, &out, &errBuf); err != nil {
+		t.Fatalf("eusocia status swarm cost fallback failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Cost: $0.004200") || !strings.Contains(out.String(), "cost=$0.004200") {
+		t.Fatalf("expected swarm status cost lines, got:\n%s", out.String())
 	}
 }

@@ -619,6 +619,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 				usage.ToolCalls = result.ToolCalls
 				usage.Estimated = result.Usage.Estimated
 				usage.Missing = result.Usage.PromptTokens == 0 && result.Usage.CompletionTokens == 0
+				builtin.PopulateWorkerUsageCost(usage, mgr, resolvedModel, result)
 			}
 			_ = writeChildUsage(childUsagePath, usage)
 		}

@@ -125,30 +125,30 @@ func anySliceEqual(va []any, b any) bool {
 
 func TestRenderAndCompileSwarmRoundTripAllFieldsAndEdgeCases(t *testing.T) {
 	want := map[string]any{
-		"action":                 "swarm",
-		"timeout_seconds":        int64(600),
-		"max_concurrency":        int64(3),
-		"economy":                false,
-		"model":                  "openrouter/meta/muse-ember-1.1:free",
-		"effort":                 "medium",
-		"verification_command":   "go test ./...",
-		"overlay":                true,
-		"hydrate":                "auto",
-		"isolation":              "cell",
-		"execution_mode":         "inproc",
-		"verification_wrapper":   "local-heavy",
-		"swarm_id":               "swarm_test_roundtrip",
-		"handoff":                true,
-		"max_retries":            int64(0),
-		"fallback_model":         "openrouter/qwen/qwen3-coder:free",
-		"auto_repair":            false,
-		"repair_model":           "openrouter/meta/muse-ember-1.1:free",
-		"max_repair_attempts":    int64(1),
-		"commit_policy":          "completed",
-		"pause_after":            []any{"alpha"},
-		"progress":               true,
-		"auto_commit":            false,
-		"commit_push":            false,
+		"action":               "swarm",
+		"timeout_seconds":      int64(600),
+		"max_concurrency":      int64(3),
+		"economy":              false,
+		"model":                "openrouter/meta/muse-ember-1.1:free",
+		"effort":               "medium",
+		"verification_command": "go test ./...",
+		"overlay":              true,
+		"hydrate":              "auto",
+		"isolation":            "cell",
+		"execution_mode":       "inproc",
+		"verification_wrapper": "local-heavy",
+		"swarm_id":             "swarm_test_roundtrip",
+		"handoff":              true,
+		"max_retries":          int64(0),
+		"fallback_model":       "openrouter/qwen/qwen3-coder:free",
+		"auto_repair":          false,
+		"repair_model":         "openrouter/meta/muse-ember-1.1:free",
+		"max_repair_attempts":  int64(1),
+		"commit_policy":        "completed",
+		"pause_after":          []any{"alpha"},
+		"progress":             true,
+		"auto_commit":          false,
+		"commit_push":          false,
 		"worker_defaults": map[string]any{
 			"model":              "openrouter/meta/muse-ember-1.1:free",
 			"effort":             "low",
@@ -538,5 +538,340 @@ func TestRenderWorkerEUS(t *testing.T) {
 	}
 	if !strings.Contains(string(b), `worker "w1"`) || !strings.Contains(string(b), `initial_task = "update alpha"`) {
 		t.Fatalf("unexpected RenderWorkerEUS:\n%s", string(b))
+	}
+}
+
+func TestCompileSwarmRaceModels(t *testing.T) {
+	src := `
+swarm "s" {
+  race "r" {
+    worker "a" {
+      model = "m1"
+      initial_task = "task a"
+      resources = ["a.go"]
+      verification_command = "go test ./..."
+      isolation = "cell"
+    }
+    worker "b" {
+      model = "m2"
+      initial_task = "task b"
+      resources = ["b.go"]
+    }
+  }
+}
+`
+	res, err := CompileSwarm("race.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm race: %v", err)
+	}
+	if res.HasPipelineNodes {
+		t.Fatalf("standalone race swarm must not be a pipeline")
+	}
+	workers, ok := res.Params["workers"].([]any)
+	if !ok || len(workers) != 1 {
+		t.Fatalf("workers = %#v, want one collapsed race worker", res.Params["workers"])
+	}
+	w := workers[0].(map[string]any)
+	if w["id"] != "r" {
+		t.Fatalf("race worker id = %v, want r", w["id"])
+	}
+	models, ok := w["race_models"].([]any)
+	if !ok || len(models) != 2 || models[0] != "m1" || models[1] != "m2" {
+		t.Fatalf("race_models = %#v, want [m1 m2]", w["race_models"])
+	}
+	if w["initial_task"] != "task a" || w["verification_command"] != "go test ./..." || w["isolation"] != "cell" {
+		t.Fatalf("race worker must inherit first worker fields: %#v", w)
+	}
+	if resRes := w["resources"].([]any); len(resRes) != 1 || resRes[0] != "a.go" {
+		t.Fatalf("race worker resources = %#v, want first worker resources", w["resources"])
+	}
+}
+
+func TestCompileSwarmLoopAutoRepair(t *testing.T) {
+	src := `
+swarm "s" {
+  loop "l"(max = 2) {
+    verify "v" {
+      command = "go test ./..."
+    }
+    worker "fix" {
+      initial_task = "fix it"
+      resources = ["x.go"]
+    }
+  } until state.ok
+}
+`
+	res, err := CompileSwarm("loop.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm loop: %v", err)
+	}
+	if res.HasPipelineNodes {
+		t.Fatalf("loop inside a standalone swarm must not be a pipeline: %#v", res.Params)
+	}
+	if res.Params["auto_repair"] != true {
+		t.Fatalf("auto_repair = %v, want true: %#v", res.Params["auto_repair"], res.Params)
+	}
+	if got, ok := res.Params["max_repair_attempts"].(int64); !ok || got != 2 {
+		t.Fatalf("max_repair_attempts = %#v, want int64(2)", res.Params["max_repair_attempts"])
+	}
+	workers := res.Params["workers"].([]any)
+	if len(workers) != 1 {
+		t.Fatalf("workers = %#v, want the loop worker only", workers)
+	}
+	w := workers[0].(map[string]any)
+	if w["id"] != "fix" {
+		t.Fatalf("worker id = %v, want fix", w["id"])
+	}
+	if w["verification_command"] != "go test ./..." {
+		t.Fatalf("worker verification_command = %v, want verify inheritance", w["verification_command"])
+	}
+}
+
+func TestCompileSwarmScatterExpansion(t *testing.T) {
+	src := `
+swarm "s" {
+  scatter "sc"(max = 3, from = ["a.go", "b.go"]) {
+    worker "w" {
+      initial_task = item
+      model = "m1"
+    }
+  }
+}
+`
+	res, err := CompileSwarm("scatter.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm scatter: %v", err)
+	}
+	if res.HasPipelineNodes {
+		t.Fatalf("scatter inside a standalone swarm must not be a pipeline")
+	}
+	workers := res.Params["workers"].([]any)
+	if len(workers) != 2 {
+		t.Fatalf("workers = %#v, want 2 expanded workers", workers)
+	}
+	for i, wantTask := range []string{"a.go", "b.go"} {
+		w := workers[i].(map[string]any)
+		wantID := fmt.Sprintf("w-%d", i+1)
+		if w["id"] != wantID {
+			t.Fatalf("workers[%d].id = %v, want %s", i, w["id"], wantID)
+		}
+		if w["initial_task"] != wantTask {
+			t.Fatalf("workers[%d].initial_task = %v, want %s", i, w["initial_task"], wantTask)
+		}
+	}
+	overflow := `
+swarm "s" {
+  scatter "sc"(max = 1, from = ["a.go", "b.go"]) {
+    worker "w" {
+      initial_task = item
+    }
+  }
+}
+`
+	if _, err := CompileSwarm("scatter-overflow.eus", []byte(overflow), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "EUS1405") {
+		t.Fatalf("expected EUS1405 overflow error, got %v", err)
+	}
+}
+
+func TestCompileSwarmInlineApprovePauseBefore(t *testing.T) {
+	src := `
+swarm "s" {
+  worker "a" {
+    initial_task = "first"
+    resources = ["a.go"]
+  }
+  approve "gate" {
+    after a
+  }
+  worker "b" {
+    after gate
+    initial_task = "second"
+    resources = ["b.go"]
+  }
+  pause "hold" {
+    after b
+  }
+  worker "c" {
+    after hold
+    initial_task = "third"
+    resources = ["c.go"]
+  }
+}
+`
+	res, err := CompileSwarm("gate.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm approve/pause: %v", err)
+	}
+	if res.HasPipelineNodes {
+		t.Fatalf("inline approve/pause inside a standalone swarm must not be a pipeline")
+	}
+	workers := res.Params["workers"].([]any)
+	if len(workers) != 3 {
+		t.Fatalf("workers = %#v, want a, b, c without gate workers", workers)
+	}
+	byID := make(map[string]map[string]any, len(workers))
+	for _, raw := range workers {
+		wm := raw.(map[string]any)
+		byID[wm["id"].(string)] = wm
+	}
+	b := byID["b"]
+	if b["pause_before"] != true {
+		t.Fatalf("b.pause_before = %v, want true: %#v", b["pause_before"], b)
+	}
+	if deps := b["depends_on"]; deps == nil {
+		t.Fatalf("b.depends_on missing, want transitive dep a: %#v", b)
+	} else if depList, ok := deps.([]any); !ok || len(depList) != 1 || depList[0] != "a" {
+		t.Fatalf("b.depends_on = %#v, want [a] propagated through gate", deps)
+	}
+	c := byID["c"]
+	if c["pause_before"] != true {
+		t.Fatalf("c.pause_before = %v, want true: %#v", c["pause_before"], c)
+	}
+	if deps, ok := c["depends_on"].([]any); !ok || len(deps) != 1 || deps[0] != "b" {
+		t.Fatalf("c.depends_on = %#v, want [b] propagated through hold", c["depends_on"])
+	}
+}
+
+func TestCompileSwarmNodeExprPortOutputs(t *testing.T) {
+	src := `
+swarm "s" {
+  worker "w" {
+    initial_task = "placeholder"
+    resources = ["w.go"]
+  }
+}
+`
+	res, err := CompileEUS("node.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileEUS: %v", err)
+	}
+	var swarmNode *eusocia.Node
+	var workerNode eusocia.Node
+	foundWorker := false
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		for i := range r.Nodes {
+			n := &r.Nodes[i]
+			if n.Kind.Name == "swarm" && swarmNode == nil {
+				swarmNode = n
+			}
+			if n.Kind.Name == "worker" && !foundWorker {
+				workerNode = *n
+				foundWorker = true
+			}
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+		}
+	}
+	walk(&res.IR.Root)
+	if swarmNode == nil || !foundWorker {
+		t.Fatalf("expected swarm and worker nodes in IR")
+	}
+	portExpr := func(port string) eusocia.Expr {
+		return eusocia.Expr{Kind: eusocia.ExprPort, Ident: "prep", Port: port}
+	}
+	litExpr := eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueString, String: "pre-"}}
+	summaryExpr := portExpr("summary")
+	binaryExpr := eusocia.Expr{Kind: eusocia.ExprBinary, Op: "+", Left: &litExpr, Right: &summaryExpr}
+	resLit := eusocia.Value{Kind: eusocia.ValueString, String: "w.go"}
+	resourcesExpr := eusocia.Expr{Kind: eusocia.ExprList, List: []eusocia.Expr{{Kind: eusocia.ExprLiteral, Literal: &resLit}}}
+	workerNode.Config = []eusocia.Attribute{
+		{Name: "initial_task", Value: portExpr("summary")},
+		{Name: "artifact", Value: portExpr("artifact")},
+		{Name: "evidence", Value: portExpr("evidence")},
+		{Name: "stdout", Value: portExpr("stdout")},
+		{Name: "role", Value: binaryExpr},
+		{Name: "fallback_model", Value: eusocia.Expr{Kind: eusocia.ExprPort, Ident: "missing", Port: "summary"}},
+		{Name: "resources", Value: resourcesExpr},
+	}
+	upstream := map[string]map[string]eusocia.Value{
+		"root.p.prep": {
+			"summary":  {Kind: eusocia.ValueString, String: "prep done"},
+			"artifact": {Kind: eusocia.ValueArtifactRef, ArtifactRef: "art-123"},
+			"evidence": {Kind: eusocia.ValueArtifactRef, ArtifactRef: "ev-456"},
+			"stdout":   {Kind: eusocia.ValueString, String: "ok output"},
+		},
+	}
+	out, err := CompileSwarmNode(swarmNode, []eusocia.Node{workerNode}, nil, nil, nil, upstream, CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarmNode: %v", err)
+	}
+	if out["action"] != "swarm" {
+		t.Fatalf("action = %v, want swarm", out["action"])
+	}
+	workers := out["workers"].([]any)
+	if len(workers) != 1 {
+		t.Fatalf("workers = %#v, want 1", workers)
+	}
+	w := workers[0].(map[string]any)
+	want := map[string]any{
+		"initial_task":   "prep done",
+		"artifact":       "art-123",
+		"evidence":       "ev-456",
+		"stdout":         "ok output",
+		"role":           "pre-prep done",
+		"fallback_model": "missing.summary",
+	}
+	for key, wantVal := range want {
+		if w[key] != wantVal {
+			t.Errorf("%s = %#v, want %#v", key, w[key], wantVal)
+		}
+	}
+}
+
+func TestCompileEUSPipelineNodesAndDownstreamPorts(t *testing.T) {
+	src := `
+pipeline "p" {
+  shell "prep" {}
+  swarm "swarm" {
+    worker "a" {
+      initial_task = "work"
+      resources = ["a.go"]
+    }
+  }
+  swarm "next" {
+    worker "b" {
+      initial_task = swarm.summary
+      artifact = swarm.artifact
+      evidence = swarm.evidence
+      gate = swarm.ok
+      resources = ["b.go"]
+    }
+  }
+  shell "after" {}
+}
+`
+	res, err := CompileEUS("pipeline.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileEUS pipeline: %v", err)
+	}
+	if !res.HasSwarm {
+		t.Fatalf("expected HasSwarm for pipeline file")
+	}
+	if !res.HasPipelineNodes {
+		t.Fatalf("expected HasPipelineNodes for pipeline with shell and multiple swarms")
+	}
+	workers := res.Params["workers"].([]any)
+	var downstream map[string]any
+	for _, raw := range workers {
+		wm := raw.(map[string]any)
+		if wm["id"] == "b" {
+			downstream = wm
+		}
+	}
+	if downstream == nil {
+		t.Fatalf("downstream worker b missing: %#v", workers)
+	}
+	want := map[string]any{
+		"initial_task": "swarm.summary",
+		"artifact":     "swarm.artifact",
+		"evidence":     "swarm.evidence",
+		"gate":         "swarm.ok",
+	}
+	for key, wantVal := range want {
+		if downstream[key] != wantVal {
+			t.Errorf("%s = %#v, want %s", key, downstream[key], wantVal)
+		}
 	}
 }

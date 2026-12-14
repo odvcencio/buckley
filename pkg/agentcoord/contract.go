@@ -85,13 +85,119 @@ type TaskSpec struct {
 
 // WorkerUsage is structured token and request usage for one child attempt.
 type WorkerUsage struct {
-	InputTokens   int  `json:"input_tokens"`
-	OutputTokens  int  `json:"output_tokens"`
-	ModelRequests int  `json:"model_requests"`
-	StreamRetries int  `json:"stream_retries"`
-	ToolCalls     int  `json:"tool_calls"`
-	Estimated     bool `json:"estimated"`
-	Missing       bool `json:"missing"`
+	InputTokens      int      `json:"input_tokens"`
+	OutputTokens     int      `json:"output_tokens"`
+	ModelRequests    int      `json:"model_requests"`
+	StreamRetries    int      `json:"stream_retries"`
+	ToolCalls        int      `json:"tool_calls"`
+	Estimated        bool     `json:"estimated"`
+	Missing          bool     `json:"missing"`
+	CacheReadTokens  int      `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int      `json:"cache_write_tokens,omitempty"`
+	ThinkingTokens   int      `json:"thinking_tokens,omitempty"`
+	CostUSD          float64  `json:"cost_usd"`
+	EstimatedCostUSD float64  `json:"estimated_cost_usd,omitempty"`
+	ProviderCostUSD  *float64 `json:"provider_cost_usd,omitempty"`
+	CostKnown        bool     `json:"cost_known,omitempty"`
+	CostSource       string   `json:"cost_source,omitempty"`
+	BilledTo         string   `json:"billed_to,omitempty"`
+}
+
+// Clone returns a deep copy of u, or nil if u is nil.
+func (u *WorkerUsage) Clone() *WorkerUsage {
+	if u == nil {
+		return nil
+	}
+	c := *u
+	if u.ProviderCostUSD != nil {
+		v := *u.ProviderCostUSD
+		c.ProviderCostUSD = &v
+	}
+	return &c
+}
+
+// SumWorkerUsage sums usage across items, treating nil or Missing items
+// as missing and propagating estimated/cost-known semantics.
+func SumWorkerUsage(items []*WorkerUsage) WorkerUsage {
+	var sum WorkerUsage
+	var providerSum float64
+	hasProvider := false
+	anyCostKnown := false
+	allCostKnown := len(items) > 0
+	costSources := map[string]struct{}{}
+	billedToValues := map[string]struct{}{}
+	for _, item := range items {
+		if item == nil {
+			sum.Missing = true
+			allCostKnown = false
+			continue
+		}
+		sum.InputTokens += item.InputTokens
+		sum.OutputTokens += item.OutputTokens
+		sum.CacheReadTokens += item.CacheReadTokens
+		sum.CacheWriteTokens += item.CacheWriteTokens
+		sum.ThinkingTokens += item.ThinkingTokens
+		sum.ModelRequests += item.ModelRequests
+		sum.StreamRetries += item.StreamRetries
+		sum.ToolCalls += item.ToolCalls
+		sum.CostUSD += item.CostUSD
+		sum.EstimatedCostUSD += item.EstimatedCostUSD
+		if item.ProviderCostUSD != nil {
+			providerSum += *item.ProviderCostUSD
+			hasProvider = true
+		}
+		if item.Missing {
+			sum.Missing = true
+		}
+		if item.Estimated {
+			sum.Estimated = true
+		}
+		if item.CostKnown {
+			anyCostKnown = true
+		} else {
+			allCostKnown = false
+		}
+		if item.CostSource != "" {
+			costSources[item.CostSource] = struct{}{}
+		}
+		if item.BilledTo != "" {
+			billedToValues[item.BilledTo] = struct{}{}
+		}
+	}
+	if hasProvider {
+		sum.ProviderCostUSD = &providerSum
+	}
+	switch {
+	case len(items) > 0 && allCostKnown:
+		sum.CostKnown = true
+		switch {
+		case len(costSources) == 0:
+			sum.CostSource = ""
+		case len(costSources) == 1:
+			for s := range costSources {
+				sum.CostSource = s
+			}
+		default:
+			sum.CostSource = "mixed"
+		}
+	case anyCostKnown:
+		sum.CostKnown = false
+		sum.CostSource = "partial"
+	default:
+		sum.CostKnown = false
+		sum.CostSource = "unknown"
+	}
+	switch len(billedToValues) {
+	case 0:
+		sum.BilledTo = ""
+	case 1:
+		for s := range billedToValues {
+			sum.BilledTo = s
+		}
+	default:
+		sum.BilledTo = "mixed"
+	}
+	return sum
 }
 
 // Result is the structured terminal result of one child attempt. Output stays

@@ -142,6 +142,43 @@ func runSwarmCtlList(workDir string, args []string) error {
 	return nil
 }
 
+func swarmSnapshotCostUSD(snap builtin.SwarmStateSnapshot) (float64, bool) {
+	if snap.Cost != nil {
+		if usd, known := swarmCostFromAny(snap.Cost); known || usd > 0 {
+			return usd, known
+		}
+	}
+	if usd, known := swarmCostFromAny(snap.Usage); known || usd > 0 {
+		return usd, known
+	}
+	if snap.Cost != nil {
+		return swarmCostFromAny(snap.Cost)
+	}
+	return swarmCostFromAny(snap.Usage)
+}
+
+func swarmSnapshotCostSuffix(snap builtin.SwarmStateSnapshot) string {
+	usd, known := swarmSnapshotCostUSD(snap)
+	if known || usd > 0 {
+		return fmt.Sprintf(" cost=$%.6f", usd)
+	}
+	if len(snap.Workers) > 0 {
+		return " cost=unknown"
+	}
+	return ""
+}
+
+func swarmWorkerCostSuffix(usage any) string {
+	if usage == nil {
+		return ""
+	}
+	usd, known := swarmCostFromAny(usage)
+	if known || usd > 0 {
+		return fmt.Sprintf(" cost=$%.6f", usd)
+	}
+	return " cost=unknown"
+}
+
 func runSwarmCtlStatus(workDir string, args []string) error {
 	var jsonFlag bool
 	swarmID, err := parseCtlFlagSet("status", args, func(fs *flag.FlagSet) {
@@ -173,7 +210,7 @@ func runSwarmCtlStatus(workDir string, args []string) error {
 	if jsonFlag {
 		return encodeCtlJSON(snap)
 	}
-	fmt.Printf("Swarm %s: state=%s paused=%v workers=%d pid=%d\n", snap.SwarmID, snap.State, snap.Paused, len(snap.Workers), snap.PID)
+	fmt.Printf("Swarm %s: state=%s paused=%v workers=%d pid=%d%s\n", snap.SwarmID, snap.State, snap.Paused, len(snap.Workers), snap.PID, swarmSnapshotCostSuffix(snap))
 	for _, w := range snap.Workers {
 		label := w.ID
 		if label == "" {
@@ -188,6 +225,9 @@ func runSwarmCtlStatus(workDir string, args []string) error {
 		}
 		if w.Error != "" {
 			extra += fmt.Sprintf(" err=%q", w.Error)
+		}
+		if w.Usage != nil {
+			extra += swarmWorkerCostSuffix(w.Usage)
 		}
 		fmt.Printf("  - %s\tstate=%s\tmodel=%s\tattempts=%d%s\n", label, w.State, w.Model, w.Attempts, extra)
 	}
@@ -250,7 +290,7 @@ func runSwarmCtlDashboard(workDir string, args []string) error {
 			"events":  events,
 		})
 	}
-	fmt.Printf("Dashboard: %s  state=%s  paused=%v  pid=%d\n", snap.SwarmID, snap.State, snap.Paused, snap.PID)
+	fmt.Printf("Dashboard: %s  state=%s  paused=%v  pid=%d%s\n", snap.SwarmID, snap.State, snap.Paused, snap.PID, swarmSnapshotCostSuffix(snap))
 	fmt.Printf("Workers: total=%d completed=%d running=%d pending=%d failed=%d skipped=%d\n",
 		counts["total"], counts["completed"], counts["running"], counts["pending"], counts["failed"], counts["skipped"])
 	for _, w := range snap.Workers {
@@ -258,7 +298,11 @@ func runSwarmCtlDashboard(workDir string, args []string) error {
 		if label == "" {
 			label = fmt.Sprintf("#%d", w.Index)
 		}
-		fmt.Printf("  %-24s state=%-10s attempts=%d model=%s\n", label, w.State, w.Attempts, w.Model)
+		costStr := ""
+		if w.Usage != nil {
+			costStr = swarmWorkerCostSuffix(w.Usage)
+		}
+		fmt.Printf("  %-24s state=%-10s attempts=%d model=%s%s\n", label, w.State, w.Attempts, w.Model, costStr)
 	}
 	if len(events) > 0 {
 		fmt.Println("Recent Events:")

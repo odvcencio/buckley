@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/compile"
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 // CompileOptions configures compilation of Eusocia (.eus) source under BuckleyDialect.
@@ -21,10 +23,11 @@ type CompileOptions struct {
 
 // CompileResult holds compiled Buckley parameters, canonical IR, and diagnostics.
 type CompileResult struct {
-	Params      map[string]any
-	IR          *eusocia.IR
-	Diagnostics []eusocia.Diagnostic
-	HasSwarm    bool
+	Params           map[string]any
+	IR               *eusocia.IR
+	Diagnostics      []eusocia.Diagnostic
+	HasSwarm         bool
+	HasPipelineNodes bool
 }
 
 // PipelineName chooses a stable pipeline identifier from IR and fallback source path.
@@ -138,6 +141,42 @@ func CompileWorkers(filename string, src []byte, opts CompileOptions) ([]map[str
 	return workers, res.IR, res.Diagnostics, nil
 }
 
+// CompileSwarmNode lowers a single swarm node together with its child nodes,
+// regions, and edges into a Buckley swarm map. It is the per-swarm entry point
+// for pipeline-shaped IR where several non-swarm nodes surround the swarm;
+// upstreamOutputs resolves ExprPort expressions by (node ID, port).
+func CompileSwarmNode(node *eusocia.Node, childNodes []eusocia.Node, childRegions []eusocia.Region, childEdges []eusocia.Edge, vars map[string]eusocia.Value, upstreamOutputs map[string]map[string]eusocia.Value, opts CompileOptions) (map[string]any, error) {
+	paramEnv := swarmCloneValueEnv(vars)
+	for k, v := range opts.Params {
+		paramEnv[k] = v
+	}
+	var swarmConfig []eusocia.Attribute
+	var swarmControls eusocia.Controls
+	if node != nil {
+		swarmConfig = node.Config
+		swarmControls = node.Controls
+	}
+	swarmObj, workers, err := lowerSwarmScope(swarmConfig, swarmControls, childNodes, childRegions, childEdges, paramEnv, upstreamOutputs, opts)
+	if err != nil {
+		return nil, err
+	}
+	if swarmObj == nil {
+		swarmObj = make(map[string]any)
+	}
+	swarmObj["action"] = "swarm"
+	if workers == nil {
+		workers = []any{}
+	}
+	swarmObj["workers"] = workers
+	if opts.CheckClaims {
+		claimDiags := CheckClaims(workers)
+		if eusocia.HasErrors(claimDiags) {
+			return nil, fmt.Errorf("compile eus: %s", formatDiagnosticsSummary(claimDiags))
+		}
+	}
+	return swarmObj, nil
+}
+
 func compileEUSInternal(filename string, src []byte, opts CompileOptions) (CompileResult, []map[string]any, error) {
 	filename = defaultEUSFilename(filename)
 	ir, diags, err := compile.Source(filename, src, compile.Options{
@@ -167,6 +206,7 @@ func compileEUSInternal(filename string, src []byte, opts CompileOptions) (Compi
 
 	_, hasExplicitWorkers := swarmObj["workers"]
 	res.HasSwarm = foundSwarm || hasExplicitWorkers
+	res.HasPipelineNodes = hasPipelineNodes(ir)
 
 	workerMaps := make([]map[string]any, 0, len(workers))
 	for _, w := range workers {
@@ -234,89 +274,767 @@ func buildParamEnv(ir *eusocia.IR, overrides map[string]eusocia.Value) map[strin
 }
 
 func extractSwarmAndWorkers(ir *eusocia.IR, paramEnv map[string]eusocia.Value) (map[string]any, []any, bool, error) {
-	var swarmConfig []eusocia.Attribute
-	var swarmControls eusocia.Controls
-	var foundSwarm bool
-
-	type collectedWorker struct {
-		node   eusocia.Node
-		fields map[string]any
-		id     string
+	if ir == nil {
+		return make(map[string]any), []any{}, false, nil
 	}
-	var workerList []*collectedWorker
-	nodeIDToWorker := make(map[string]*collectedWorker)
-	var allEdges []eusocia.Edge
-
-	var walkRegion func(r *eusocia.Region) error
-	walkRegion = func(r *eusocia.Region) error {
-		allEdges = append(allEdges, r.Edges...)
-		for _, n := range r.Nodes {
-			switch n.Kind.Name {
-			case "swarm":
-				if !foundSwarm {
-					foundSwarm = true
-					swarmConfig = n.Config
-					swarmControls = n.Controls
-				}
-			case "worker":
-				m, err := compileConfigAndControls(n.Config, n.Controls, true, paramEnv)
-				if err != nil {
-					return err
-				}
-				id, _ := m["id"].(string)
-				if id == "" && n.Label != "" {
-					id = n.Label
-					m["id"] = id
-				}
-				cw := &collectedWorker{
-					node:   n,
-					fields: m,
-					id:     id,
-				}
-				workerList = append(workerList, cw)
-				nodeIDToWorker[n.ID] = cw
-			}
-		}
-		for i := range r.Children {
-			ch := &r.Children[i]
-			if !foundSwarm && len(ch.Config) > 0 && ch.Kind == eusocia.RegionGraph {
-				foundSwarm = true
-				swarmConfig = ch.Config
-				swarmControls = ch.Controls
-			}
-			if err := walkRegion(ch); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := walkRegion(&ir.Root); err != nil {
-		return nil, nil, false, err
-	}
-
-	swarmObj, err := compileConfigAndControls(swarmConfig, swarmControls, false, paramEnv)
+	swarmConfig, swarmControls, foundSwarm := findFirstSwarmEnvelope(ir)
+	swarmObj, workers, err := lowerSwarmScope(swarmConfig, swarmControls, ir.Root.Nodes, ir.Root.Children, swarmCollectAllEdges(ir), paramEnv, nil, CompileOptions{})
 	if err != nil {
 		return nil, nil, foundSwarm, err
 	}
+	return swarmObj, workers, foundSwarm, nil
+}
 
-	// Merge `after` edges (`EdgeRequiresSuccess`) into `depends_on`.
-	for _, e := range allEdges {
+func findFirstSwarmEnvelope(ir *eusocia.IR) ([]eusocia.Attribute, eusocia.Controls, bool) {
+	var config []eusocia.Attribute
+	var controls eusocia.Controls
+	found := false
+	var visit func(r *eusocia.Region)
+	visit = func(r *eusocia.Region) {
+		if found || r == nil {
+			return
+		}
+		for _, n := range r.Nodes {
+			if n.Kind.Name == "swarm" {
+				config = n.Config
+				controls = n.Controls
+				found = true
+				return
+			}
+		}
+		for i := range r.Children {
+			if found {
+				return
+			}
+			ch := &r.Children[i]
+			if len(ch.Config) > 0 && ch.Kind == eusocia.RegionGraph {
+				config = ch.Config
+				controls = ch.Controls
+				found = true
+				return
+			}
+			visit(ch)
+		}
+	}
+	if ir != nil {
+		visit(&ir.Root)
+	}
+	return config, controls, found
+}
+
+func swarmCollectAllEdges(ir *eusocia.IR) []eusocia.Edge {
+	var edges []eusocia.Edge
+	var visit func(r *eusocia.Region)
+	visit = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		edges = append(edges, r.Edges...)
+		for i := range r.Children {
+			visit(&r.Children[i])
+		}
+	}
+	if ir != nil {
+		visit(&ir.Root)
+	}
+	return edges
+}
+
+func hasPipelineNodes(ir *eusocia.IR) bool {
+	if ir == nil {
+		return false
+	}
+	var allNodes []eusocia.Node
+	var swarmIDs []string
+	swarmCount := 0
+	var visit func(r *eusocia.Region)
+	visit = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		for _, n := range r.Nodes {
+			allNodes = append(allNodes, n)
+			if n.Kind.Name == "swarm" {
+				swarmCount++
+				if strings.TrimSpace(n.ID) != "" {
+					swarmIDs = append(swarmIDs, n.ID)
+				}
+			}
+		}
+		for i := range r.Children {
+			visit(&r.Children[i])
+		}
+	}
+	visit(&ir.Root)
+	if swarmCount > 1 {
+		return true
+	}
+	for _, n := range allNodes {
+		name := n.Kind.Name
+		if name == "" || name == "swarm" || name == "worker" {
+			continue
+		}
+		inside := false
+		for _, sid := range swarmIDs {
+			if strings.HasPrefix(n.ID, sid+".") {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			return true
+		}
+	}
+	return false
+}
+
+type collectedWorker struct {
+	node   eusocia.Node
+	fields map[string]any
+	id     string
+}
+
+type swarmLowerer struct {
+	paramEnv  map[string]eusocia.Value
+	upstream  map[string]map[string]eusocia.Value
+	opts      CompileOptions
+	swarmObj  map[string]any
+	workers   []*collectedWorker
+	byNodeID  map[string][]*collectedWorker
+	nodeKinds map[string]string
+	edges     []eusocia.Edge
+	edgeSeen  map[string]bool
+	usedIDs   map[string]bool
+}
+
+func lowerSwarmScope(swarmConfig []eusocia.Attribute, swarmControls eusocia.Controls, nodes []eusocia.Node, regions []eusocia.Region, edges []eusocia.Edge, paramEnv map[string]eusocia.Value, upstream map[string]map[string]eusocia.Value, opts CompileOptions) (map[string]any, []any, error) {
+	if paramEnv == nil {
+		paramEnv = make(map[string]eusocia.Value)
+	}
+	swarmObj, err := compileConfigAndControls(swarmConfig, swarmControls, false, paramEnv, upstream)
+	if err != nil {
+		return nil, nil, err
+	}
+	l := &swarmLowerer{
+		paramEnv:  paramEnv,
+		upstream:  upstream,
+		opts:      opts,
+		swarmObj:  swarmObj,
+		byNodeID:  make(map[string][]*collectedWorker),
+		nodeKinds: make(map[string]string),
+		edgeSeen:  make(map[string]bool),
+		usedIDs:   make(map[string]bool),
+	}
+	l.registerEdges(edges)
+	if err := l.processScope(nodes, regions, ""); err != nil {
+		return nil, nil, err
+	}
+	l.processEdges()
+	workersOut := make([]any, 0, len(l.workers))
+	for _, cw := range l.workers {
+		workersOut = append(workersOut, cw.fields)
+	}
+	return swarmObj, workersOut, nil
+}
+
+func (l *swarmLowerer) registerEdge(e eusocia.Edge) {
+	key := fmt.Sprintf("%s\x00%s\x00%v", e.From.Node, e.To.Node, e.Kind)
+	if l.edgeSeen[key] {
+		return
+	}
+	l.edgeSeen[key] = true
+	l.edges = append(l.edges, e)
+}
+
+func (l *swarmLowerer) registerEdges(edges []eusocia.Edge) {
+	for _, e := range edges {
+		l.registerEdge(e)
+	}
+}
+
+func (l *swarmLowerer) addWorker(node eusocia.Node, fields map[string]any, sourceIDs ...string) *collectedWorker {
+	id, _ := fields["id"].(string)
+	id = strings.TrimSpace(id)
+	if id != "" {
+		unique := id
+		for n := 2; l.usedIDs[unique]; n++ {
+			unique = fmt.Sprintf("%s-%d", id, n)
+		}
+		if unique != id {
+			fields["id"] = unique
+			id = unique
+		}
+		l.usedIDs[id] = true
+	}
+	cw := &collectedWorker{node: node, fields: fields, id: id}
+	l.workers = append(l.workers, cw)
+	seen := make(map[string]bool)
+	ids := append([]string{}, sourceIDs...)
+	if node.ID != "" {
+		ids = append(ids, node.ID)
+	}
+	for _, mid := range ids {
+		if mid == "" || seen[mid] {
+			continue
+		}
+		seen[mid] = true
+		l.byNodeID[mid] = append(l.byNodeID[mid], cw)
+	}
+	if node.ID != "" {
+		l.nodeKinds[node.ID] = node.Kind.Name
+	}
+	return cw
+}
+
+func (l *swarmLowerer) compileWorkerFields(node eusocia.Node, env map[string]eusocia.Value, defaultVerify string) (map[string]any, error) {
+	m, err := compileConfigAndControls(node.Config, node.Controls, true, env, l.upstream)
+	if err != nil {
+		return nil, err
+	}
+	if id, _ := m["id"].(string); strings.TrimSpace(id) == "" && node.Label != "" {
+		m["id"] = node.Label
+	}
+	if defaultVerify != "" {
+		cur, _ := m["verification_command"].(string)
+		if _, ok := m["verification_command"]; !ok || strings.TrimSpace(cur) == "" {
+			m["verification_command"] = defaultVerify
+		}
+	}
+	if node.ID != "" {
+		l.nodeKinds[node.ID] = node.Kind.Name
+	}
+	return m, nil
+}
+
+func (l *swarmLowerer) compileWorker(node eusocia.Node, env map[string]eusocia.Value, defaultVerify string) (*collectedWorker, error) {
+	m, err := l.compileWorkerFields(node, env, defaultVerify)
+	if err != nil {
+		return nil, err
+	}
+	return l.addWorker(node, m, node.ID), nil
+}
+
+func swarmIsHandledRegionKind(kind eusocia.RegionKind) bool {
+	return kind == eusocia.RegionRace || kind == eusocia.RegionLoop || kind == eusocia.RegionScatter
+}
+
+func (l *swarmLowerer) collectHandledRegions(regions []eusocia.Region) (map[string]bool, map[string]bool) {
+	handledNodes := make(map[string]bool)
+	handledRegions := make(map[string]bool)
+	var markSubtree func(r *eusocia.Region)
+	markSubtree = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		if r.ID != "" {
+			handledRegions[r.ID] = true
+		}
+		l.registerEdges(r.Edges)
+		for _, n := range r.Nodes {
+			if n.ID != "" {
+				handledNodes[n.ID] = true
+				l.nodeKinds[n.ID] = n.Kind.Name
+			}
+		}
+		for i := range r.Children {
+			markSubtree(&r.Children[i])
+		}
+	}
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		if swarmIsHandledRegionKind(r.Kind) {
+			markSubtree(r)
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+		}
+	}
+	for i := range regions {
+		walk(&regions[i])
+	}
+	return handledNodes, handledRegions
+}
+
+func swarmNodeIsHandled(n eusocia.Node, handledNodes, handledRegions map[string]bool) bool {
+	if n.ID != "" && handledNodes[n.ID] {
+		return true
+	}
+	if n.RegionID != "" && handledRegions[n.RegionID] {
+		return true
+	}
+	if n.ID != "" {
+		for rid := range handledRegions {
+			if strings.HasPrefix(n.ID, rid+".") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (l *swarmLowerer) processScope(nodes []eusocia.Node, regions []eusocia.Region, defaultVerify string) error {
+	handledNodes, handledRegions := l.collectHandledRegions(regions)
+	for _, n := range nodes {
+		if swarmNodeIsHandled(n, handledNodes, handledRegions) {
+			continue
+		}
+		if n.ID != "" {
+			l.nodeKinds[n.ID] = n.Kind.Name
+		}
+		if n.Kind.Name != "worker" {
+			continue
+		}
+		if _, err := l.compileWorker(n, l.paramEnv, defaultVerify); err != nil {
+			return err
+		}
+	}
+	for i := range regions {
+		reg := &regions[i]
+		switch reg.Kind {
+		case eusocia.RegionRace:
+			if err := l.handleRaceRegion(reg, defaultVerify); err != nil {
+				return err
+			}
+		case eusocia.RegionLoop:
+			if err := l.handleLoopRegion(reg, defaultVerify); err != nil {
+				return err
+			}
+		case eusocia.RegionScatter:
+			if err := l.handleScatterRegion(reg, defaultVerify); err != nil {
+				return err
+			}
+		default:
+			l.registerEdges(reg.Edges)
+			if err := l.processScope(reg.Nodes, reg.Children, defaultVerify); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func swarmRegionWorkerNodes(reg *eusocia.Region) []eusocia.Node {
+	var out []eusocia.Node
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		for _, n := range r.Nodes {
+			if n.Kind.Name == "worker" {
+				out = append(out, n)
+			}
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+		}
+	}
+	if reg != nil {
+		walk(reg)
+	}
+	return out
+}
+
+func (l *swarmLowerer) handleRaceRegion(reg *eusocia.Region, defaultVerify string) error {
+	workerNodes := swarmRegionWorkerNodes(reg)
+	if len(workerNodes) == 0 {
+		return nil
+	}
+	type tmpWorker struct {
+		node   eusocia.Node
+		fields map[string]any
+	}
+	tmps := make([]tmpWorker, 0, len(workerNodes))
+	for _, n := range workerNodes {
+		fields, err := l.compileWorkerFields(n, l.paramEnv, defaultVerify)
+		if err != nil {
+			return err
+		}
+		tmps = append(tmps, tmpWorker{node: n, fields: fields})
+	}
+	var models []string
+	seenModel := make(map[string]bool)
+	for _, t := range tmps {
+		model, _ := t.fields["model"].(string)
+		model = strings.TrimSpace(model)
+		if model == "" || seenModel[model] {
+			continue
+		}
+		seenModel[model] = true
+		models = append(models, model)
+	}
+	if len(models) >= 2 {
+		fields := swarmCloneMap(tmps[0].fields)
+		raceID := strings.TrimSpace(reg.Label)
+		if raceID == "" {
+			raceID = swarmLastIDSegment(reg.ID)
+		}
+		if raceID != "" {
+			fields["id"] = raceID
+		}
+		modelsAny := make([]any, 0, len(models))
+		for _, m := range models {
+			modelsAny = append(modelsAny, m)
+		}
+		fields["race_models"] = modelsAny
+		if cur, _ := fields["model"].(string); strings.TrimSpace(cur) == "" {
+			fields["model"] = models[0]
+		}
+		ids := []string{reg.ID}
+		for _, t := range tmps {
+			ids = append(ids, t.node.ID)
+		}
+		l.addWorker(tmps[0].node, fields, ids...)
+		return nil
+	}
+	for _, t := range tmps {
+		l.addWorker(t.node, t.fields, t.node.ID)
+	}
+	return nil
+}
+
+func (l *swarmLowerer) nodeAttrString(node eusocia.Node, names ...string) (string, bool) {
+	want := make(map[string]bool, len(names))
+	for _, name := range names {
+		want[name] = true
+	}
+	for _, attr := range node.Config {
+		if !want[attr.Name] {
+			continue
+		}
+		v, err := exprToGoValue(attr.Value, attr.Name, l.paramEnv, l.upstream)
+		if err != nil {
+			continue
+		}
+		if s, ok := v.(string); ok {
+			return s, true
+		}
+		return fmt.Sprint(v), true
+	}
+	return "", false
+}
+
+func (l *swarmLowerer) findVerifyCommand(reg *eusocia.Region) string {
+	found := ""
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil || found != "" {
+			return
+		}
+		for _, n := range r.Nodes {
+			if n.Kind.Name != "verify" {
+				continue
+			}
+			if s, ok := l.nodeAttrString(n, "command", "verification_command"); ok && strings.TrimSpace(s) != "" {
+				found = s
+				return
+			}
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+			if found != "" {
+				return
+			}
+		}
+	}
+	walk(reg)
+	return found
+}
+
+func (l *swarmLowerer) handleLoopRegion(reg *eusocia.Region, defaultVerify string) error {
+	if reg.MaxBound > 0 {
+		if _, ok := l.swarmObj["auto_repair"]; !ok {
+			l.swarmObj["auto_repair"] = true
+		}
+		if _, ok := l.swarmObj["max_repair_attempts"]; !ok {
+			l.swarmObj["max_repair_attempts"] = int64(reg.MaxBound)
+		}
+	}
+	effectiveVerify := defaultVerify
+	if cmd := l.findVerifyCommand(reg); strings.TrimSpace(cmd) != "" {
+		effectiveVerify = cmd
+	}
+	before := len(l.workers)
+	if err := l.processScope(reg.Nodes, reg.Children, effectiveVerify); err != nil {
+		return err
+	}
+	if reg.ID != "" && len(l.workers) > before {
+		l.byNodeID[reg.ID] = append(l.byNodeID[reg.ID], l.workers[before:]...)
+	}
+	return nil
+}
+
+func swarmFindRegionNode(reg *eusocia.Region, kindName string) *eusocia.Node {
+	var found *eusocia.Node
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil || found != nil {
+			return
+		}
+		for i := range r.Nodes {
+			if r.Nodes[i].Kind.Name == kindName {
+				found = &r.Nodes[i]
+				return
+			}
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+			if found != nil {
+				return
+			}
+		}
+	}
+	walk(reg)
+	return found
+}
+
+func (l *swarmLowerer) plannedWorkersForScatter(planNode *eusocia.Node, reg *eusocia.Region) ([]overlay.PlannedWorker, error) {
+	fields, err := compileConfigAndControls(planNode.Config, planNode.Controls, false, l.paramEnv, l.upstream)
+	if err != nil {
+		return nil, err
+	}
+	targets := swarmStringList(fields["targets"])
+	if len(targets) == 0 {
+		targets = swarmStringList(fields["path"])
+	}
+	if len(targets) == 0 {
+		targets = swarmStringList(fields["entities"])
+	}
+	if len(targets) == 0 {
+		targets = swarmStringList(fields["plan"])
+	}
+	goal := ""
+	if s, ok := fields["description"].(string); ok {
+		goal = strings.TrimSpace(s)
+	}
+	if goal == "" {
+		goal = strings.TrimSpace(planNode.Label)
+	}
+	if goal == "" && reg != nil {
+		goal = strings.TrimSpace(reg.Label)
+	}
+	if goal == "" {
+		goal = "scatter"
+	}
+	plan, err := overlay.PlanSwarmDAG(l.opts.WorkDir, goal, targets, overlay.PlanOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("canopy.plan scatter: %w", err)
+	}
+	return plan.Workers, nil
+}
+
+func (l *swarmLowerer) handleScatterRegion(reg *eusocia.Region, defaultVerify string) error {
+	label := strings.TrimSpace(reg.Label)
+	if label == "" {
+		label = swarmLastIDSegment(reg.ID)
+	}
+	if reg.MaxBound <= 0 {
+		return fmt.Errorf("EUS1405: scatter %q requires a positive max bound", label)
+	}
+	maxBound := int(reg.MaxBound)
+	planNode := swarmFindRegionNode(reg, "canopy.plan")
+	var items []any
+	if reg.Collection != nil {
+		v, err := exprToGoValue(*reg.Collection, "from", l.paramEnv, l.upstream)
+		if err != nil {
+			if planNode == nil {
+				return fmt.Errorf("scatter %q collection: %w", label, err)
+			}
+		} else {
+			items = swarmGoValueToItems(v)
+		}
+	}
+	var plannedWorkers []overlay.PlannedWorker
+	havePlan := false
+	if len(items) == 0 && planNode != nil && l.opts.WorkDir != "" {
+		pws, err := l.plannedWorkersForScatter(planNode, reg)
+		if err != nil {
+			return err
+		}
+		plannedWorkers = pws
+		havePlan = true
+	}
+	if havePlan {
+		if len(plannedWorkers) > maxBound {
+			return fmt.Errorf("EUS1405: scatter %q planned %d items exceeds max bound %d", label, len(plannedWorkers), maxBound)
+		}
+	} else if len(items) > maxBound {
+		return fmt.Errorf("EUS1405: scatter %q collection has %d items, exceeding max bound %d", label, len(items), maxBound)
+	}
+	templates := swarmRegionWorkerNodes(reg)
+	if havePlan && len(templates) == 0 {
+		for _, pw := range plannedWorkers {
+			l.addWorker(*planNode, swarmPlannedWorkerFields(pw), reg.ID)
+		}
+		return nil
+	}
+	if havePlan {
+		items = make([]any, 0, len(plannedWorkers))
+		for _, pw := range plannedWorkers {
+			item := pw.InitialTask
+			if item == "" {
+				item = pw.ID
+			}
+			items = append(items, item)
+		}
+	}
+	before := len(l.workers)
+	for idx, itemAny := range items {
+		envClone := swarmCloneValueEnv(l.paramEnv)
+		envClone["item"] = swarmAnyToEusociaValue(itemAny)
+		envClone["index"] = eusocia.Value{Kind: eusocia.ValueInt, Int: int64(idx)}
+		for _, tn := range templates {
+			fields, err := l.compileWorkerFields(tn, envClone, defaultVerify)
+			if err != nil {
+				return err
+			}
+			baseID, _ := fields["id"].(string)
+			baseID = strings.TrimSpace(baseID)
+			if baseID == "" {
+				baseID = strings.TrimSpace(tn.Label)
+			}
+			if baseID == "" {
+				baseID = label
+			}
+			if baseID == "" {
+				baseID = "worker"
+			}
+			fields["id"] = fmt.Sprintf("%s-%d", baseID, idx+1)
+			cw := l.addWorker(tn, fields, tn.ID)
+			if havePlan {
+				swarmMergePlannedWorker(cw.fields, plannedWorkers[idx])
+			}
+		}
+	}
+	if reg.ID != "" && len(l.workers) > before {
+		l.byNodeID[reg.ID] = append(l.byNodeID[reg.ID], l.workers[before:]...)
+	}
+	return nil
+}
+
+func swarmPlannedWorkerFields(pw overlay.PlannedWorker) map[string]any {
+	fields := make(map[string]any)
+	if strings.TrimSpace(pw.ID) != "" {
+		fields["id"] = pw.ID
+	}
+	if pw.InitialTask != "" {
+		fields["initial_task"] = pw.InitialTask
+	}
+	if len(pw.Resources) > 0 {
+		fields["resources"] = swarmAnyStringSlice(pw.Resources)
+	}
+	if pw.VerificationCommand != "" {
+		fields["verification_command"] = pw.VerificationCommand
+	}
+	if pw.Hydrate {
+		fields["hydrate"] = true
+	}
+	if len(pw.DependsOn) > 0 {
+		fields["depends_on"] = swarmAnyStringSlice(pw.DependsOn)
+	}
+	return fields
+}
+
+func swarmMergePlannedWorker(fields map[string]any, pw overlay.PlannedWorker) {
+	if _, ok := fields["resources"]; !ok && len(pw.Resources) > 0 {
+		fields["resources"] = swarmAnyStringSlice(pw.Resources)
+	}
+	if cur, _ := fields["verification_command"].(string); strings.TrimSpace(cur) == "" && pw.VerificationCommand != "" {
+		if _, ok := fields["verification_command"]; !ok || strings.TrimSpace(cur) == "" {
+			fields["verification_command"] = pw.VerificationCommand
+		}
+	}
+	if _, ok := fields["hydrate"]; !ok && pw.Hydrate {
+		fields["hydrate"] = true
+	}
+	if cur, _ := fields["initial_task"].(string); strings.TrimSpace(cur) == "" && pw.InitialTask != "" {
+		fields["initial_task"] = pw.InitialTask
+	}
+}
+
+func (l *swarmLowerer) processEdges() {
+	preds := make(map[string][]string)
+	for _, e := range l.edges {
 		if e.Kind != eusocia.EdgeRequiresSuccess {
 			continue
 		}
-		fromW, okFrom := nodeIDToWorker[e.From.Node]
-		toW, okTo := nodeIDToWorker[e.To.Node]
-		if !okFrom || !okTo || fromW.id == "" {
+		list := preds[e.To.Node]
+		seen := false
+		for _, p := range list {
+			if p == e.From.Node {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			preds[e.To.Node] = append(list, e.From.Node)
+		}
+	}
+	for _, e := range l.edges {
+		if e.Kind != eusocia.EdgeRequiresSuccess {
 			continue
 		}
-		appendDep(toW.fields, fromW.id)
+		toWorkers := l.byNodeID[e.To.Node]
+		if len(toWorkers) == 0 {
+			continue
+		}
+		if swarmIsGateKind(l.nodeKinds[e.From.Node]) {
+			for _, tw := range toWorkers {
+				tw.fields["pause_before"] = true
+				for _, depID := range l.transitiveWorkerDeps(e.From.Node, preds) {
+					if depID != "" && depID != tw.id {
+						appendDep(tw.fields, depID)
+					}
+				}
+			}
+			continue
+		}
+		fromWorkers := l.byNodeID[e.From.Node]
+		if len(fromWorkers) == 0 {
+			continue
+		}
+		for _, tw := range toWorkers {
+			for _, fw := range fromWorkers {
+				if fw.id != "" && fw.id != tw.id {
+					appendDep(tw.fields, fw.id)
+				}
+			}
+		}
 	}
+}
 
-	workersOut := make([]any, 0, len(workerList))
-	for _, cw := range workerList {
-		workersOut = append(workersOut, cw.fields)
+func swarmIsGateKind(name string) bool {
+	return name == "approve" || name == "pause" || name == "gate"
+}
+
+func (l *swarmLowerer) transitiveWorkerDeps(start string, preds map[string][]string) []string {
+	var result []string
+	seenID := make(map[string]bool)
+	visited := map[string]bool{start: true}
+	var visit func(id string)
+	visit = func(id string) {
+		for _, pred := range preds[id] {
+			if visited[pred] {
+				continue
+			}
+			visited[pred] = true
+			if ws, ok := l.byNodeID[pred]; ok && len(ws) > 0 {
+				for _, w := range ws {
+					if w.id != "" && !seenID[w.id] {
+						seenID[w.id] = true
+						result = append(result, w.id)
+					}
+				}
+				continue
+			}
+			visit(pred)
+		}
 	}
-	return swarmObj, workersOut, foundSwarm, nil
+	visit(start)
+	return result
 }
 
 func appendDep(workerMap map[string]any, depID string) {
@@ -336,7 +1054,7 @@ func appendDep(workerMap map[string]any, depID string) {
 	workerMap["depends_on"] = deps
 }
 
-func compileConfigAndControls(attrs []eusocia.Attribute, controls eusocia.Controls, isWorker bool, paramEnv map[string]eusocia.Value) (map[string]any, error) {
+func compileConfigAndControls(attrs []eusocia.Attribute, controls eusocia.Controls, isWorker bool, paramEnv map[string]eusocia.Value, upstreamOutputs map[string]map[string]eusocia.Value) (map[string]any, error) {
 	out := make(map[string]any)
 	explicit := make(map[string]bool)
 	var aliasTimeout any
@@ -349,7 +1067,7 @@ func compileConfigAndControls(attrs []eusocia.Attribute, controls eusocia.Contro
 	hasAliasConcurrency := false
 
 	for _, attr := range attrs {
-		val, err := exprToGoValue(attr.Value, attr.Name, paramEnv)
+		val, err := exprToGoValue(attr.Value, attr.Name, paramEnv, upstreamOutputs)
 		if err != nil {
 			return nil, fmt.Errorf("attribute %q: %w", attr.Name, err)
 		}
@@ -441,7 +1159,7 @@ func durationSecondsValue(d interface{ Seconds() float64 }) any {
 	return secs
 }
 
-func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.Value) (any, error) {
+func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.Value, upstreamOutputs map[string]map[string]eusocia.Value) (any, error) {
 	switch e.Kind {
 	case eusocia.ExprLiteral:
 		if e.Literal == nil {
@@ -456,7 +1174,7 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 	case eusocia.ExprList:
 		out := make([]any, 0, len(e.List))
 		for _, el := range e.List {
-			v, err := exprToGoValue(el, "", paramEnv)
+			v, err := exprToGoValue(el, "", paramEnv, upstreamOutputs)
 			if err != nil {
 				return nil, err
 			}
@@ -466,16 +1184,38 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 	case eusocia.ExprRecord:
 		out := make(map[string]any, len(e.Record))
 		for k, rv := range e.Record {
-			v, err := exprToGoValue(rv, k, paramEnv)
+			v, err := exprToGoValue(rv, k, paramEnv, upstreamOutputs)
 			if err != nil {
 				return nil, err
 			}
 			out[k] = v
 		}
 		return out, nil
+	case eusocia.ExprPort:
+		if v, ok := swarmLookupPort(e.Ident, e.Port, upstreamOutputs); ok {
+			return valueToGoValue(v, attrName)
+		}
+		if e.Ident == "" {
+			return e.Port, nil
+		}
+		if e.Port == "" {
+			return e.Ident, nil
+		}
+		return e.Ident + "." + e.Port, nil
 	case eusocia.ExprBinary:
+		if e.Op == "+" && e.Left != nil && e.Right != nil {
+			left, err := exprToGoValue(*e.Left, attrName, paramEnv, upstreamOutputs)
+			if err != nil {
+				return nil, err
+			}
+			right, err := exprToGoValue(*e.Right, attrName, paramEnv, upstreamOutputs)
+			if err != nil {
+				return nil, err
+			}
+			return swarmSprintValue(left) + swarmSprintValue(right), nil
+		}
 		if e.Op == "-" && e.Left != nil && e.Right == nil {
-			inner, err := exprToGoValue(*e.Left, attrName, paramEnv)
+			inner, err := exprToGoValue(*e.Left, attrName, paramEnv, upstreamOutputs)
 			if err != nil {
 				return nil, err
 			}
@@ -490,6 +1230,41 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 	default:
 		return nil, fmt.Errorf("unsupported expression kind %q in Buckley swarm config", e.Kind)
 	}
+}
+
+func swarmLookupPort(ident, port string, upstreamOutputs map[string]map[string]eusocia.Value) (eusocia.Value, bool) {
+	if len(upstreamOutputs) == 0 || ident == "" || port == "" {
+		return eusocia.Value{}, false
+	}
+	if outputs, ok := upstreamOutputs[ident]; ok {
+		if v, ok := outputs[port]; ok {
+			return v, true
+		}
+	}
+	var keys []string
+	suffix := "." + ident
+	for key := range upstreamOutputs {
+		if strings.HasSuffix(key, suffix) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if v, ok := upstreamOutputs[key][port]; ok {
+			return v, true
+		}
+	}
+	return eusocia.Value{}, false
+}
+
+func swarmSprintValue(v any) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprint(v)
 }
 
 func valueToGoValue(v eusocia.Value, attrName string) (any, error) {
@@ -521,6 +1296,8 @@ func valueToGoValue(v eusocia.Value, attrName string) (any, error) {
 		return v.Duration.String(), nil
 	case eusocia.ValueMoney:
 		return float64(v.Money.Micros) / 1_000_000.0, nil
+	case eusocia.ValueArtifactRef:
+		return v.ArtifactRef, nil
 	case eusocia.ValueList:
 		out := make([]any, 0, len(v.List))
 		for _, el := range v.List {
@@ -544,6 +1321,113 @@ func valueToGoValue(v eusocia.Value, attrName string) (any, error) {
 	default:
 		return nil, fmt.Errorf("unsupported literal value kind %q", v.Kind)
 	}
+}
+
+func swarmCloneValueEnv(env map[string]eusocia.Value) map[string]eusocia.Value {
+	out := make(map[string]eusocia.Value, len(env))
+	for k, v := range env {
+		out[k] = v
+	}
+	return out
+}
+
+func swarmCloneMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func swarmLastIDSegment(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	parts := strings.Split(id, ".")
+	return parts[len(parts)-1]
+}
+
+func swarmGoValueToItems(v any) []any {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case []any:
+		return t
+	case []string:
+		out := make([]any, 0, len(t))
+		for _, s := range t {
+			out = append(out, s)
+		}
+		return out
+	default:
+		return []any{v}
+	}
+}
+
+func swarmAnyToEusociaValue(v any) eusocia.Value {
+	switch t := v.(type) {
+	case nil:
+		return eusocia.Value{Kind: eusocia.ValueNull}
+	case eusocia.Value:
+		return t
+	case string:
+		return eusocia.Value{Kind: eusocia.ValueString, String: t}
+	case bool:
+		return eusocia.Value{Kind: eusocia.ValueBool, Bool: t}
+	case int:
+		return eusocia.Value{Kind: eusocia.ValueInt, Int: int64(t)}
+	case int64:
+		return eusocia.Value{Kind: eusocia.ValueInt, Int: t}
+	case float64:
+		return eusocia.Value{Kind: eusocia.ValueDecimal, Decimal: strconv.FormatFloat(t, 'f', -1, 64)}
+	case []any:
+		list := make([]eusocia.Value, 0, len(t))
+		for _, el := range t {
+			list = append(list, swarmAnyToEusociaValue(el))
+		}
+		return eusocia.Value{Kind: eusocia.ValueList, List: list}
+	case map[string]any:
+		m := make(map[string]eusocia.Value, len(t))
+		for k, mv := range t {
+			m[k] = swarmAnyToEusociaValue(mv)
+		}
+		return eusocia.Value{Kind: eusocia.ValueMap, Map: m}
+	default:
+		return eusocia.Value{Kind: eusocia.ValueString, String: fmt.Sprint(v)}
+	}
+}
+
+func swarmStringList(v any) []string {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case string:
+		if strings.TrimSpace(t) == "" {
+			return nil
+		}
+		return []string{t}
+	case []string:
+		return append([]string{}, t...)
+	case []any:
+		var out []string
+		for _, el := range t {
+			if s, ok := el.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return []string{fmt.Sprint(v)}
+	}
+}
+
+func swarmAnyStringSlice(values []string) []any {
+	out := make([]any, 0, len(values))
+	for _, s := range values {
+		out = append(out, s)
+	}
+	return out
 }
 
 func formatDiagnosticsSummary(diags []eusocia.Diagnostic) string {

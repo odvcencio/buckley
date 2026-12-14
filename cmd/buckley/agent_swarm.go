@@ -1298,6 +1298,17 @@ func recordSwarmEusociaHistoryTo(workDir, histDir, backend, pipelineOverride, so
 	}
 
 	steps := extractSwarmStepDiagnostics(result, startedAt, finishedAt, totalDur)
+	totalCostMicrosUSD := int64(0)
+	if result != nil {
+		if usd, known := swarmDataCostUSD(result.Data); known || usd > 0 {
+			totalCostMicrosUSD = eusSwarmUSDToMicros(usd)
+		}
+	}
+	if totalCostMicrosUSD == 0 {
+		for _, step := range steps {
+			totalCostMicrosUSD += step.CostMicrosUSD
+		}
+	}
 	var tags map[string]string
 	if ir.Telemetry != nil && len(ir.Telemetry.Tags) > 0 {
 		tags = make(map[string]string, len(ir.Telemetry.Tags))
@@ -1307,19 +1318,20 @@ func recordSwarmEusociaHistoryTo(workDir, histDir, backend, pipelineOverride, so
 	}
 
 	diag := eusocia.RunDiagnostic{
-		PipelineID:       pipelineID,
-		SourcePath:       sourcePath,
-		SourceDigest:     ir.Metadata.SourceDigest,
-		SemanticPlanHash: planHash,
-		ConfigVersion:    configVersion,
-		LifecycleStatus:  lifecycleStatus,
-		Environment:      history.CaptureEnvironment(workDir, "buckley-swarm", nil),
-		StartedAt:        startedAt.UTC().Format(time.RFC3339Nano),
-		FinishedAt:       finishedAt.UTC().Format(time.RFC3339Nano),
-		TotalDurationMS:  totalDur,
-		Status:           status,
-		Steps:            steps,
-		Tags:             tags,
+		PipelineID:         pipelineID,
+		SourcePath:         sourcePath,
+		SourceDigest:       ir.Metadata.SourceDigest,
+		SemanticPlanHash:   planHash,
+		ConfigVersion:      configVersion,
+		LifecycleStatus:    lifecycleStatus,
+		Environment:        history.CaptureEnvironment(workDir, "buckley-swarm", nil),
+		StartedAt:          startedAt.UTC().Format(time.RFC3339Nano),
+		FinishedAt:         finishedAt.UTC().Format(time.RFC3339Nano),
+		TotalDurationMS:    totalDur,
+		TotalCostMicrosUSD: totalCostMicrosUSD,
+		Status:             status,
+		Steps:              steps,
+		Tags:               tags,
 	}
 
 	if strings.TrimSpace(histDir) == "" {
@@ -1383,6 +1395,10 @@ func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt t
 				}
 			}
 		}
+		costMicrosUSD := swarmUsageCostMicros(w["usage"])
+		if costMicrosUSD == 0 {
+			costMicrosUSD = swarmUsageCostMicros(w)
+		}
 		steps = append(steps, eusocia.StepDiagnostic{
 			NodeID:          nodeID,
 			Kind:            "buckley.worker",
@@ -1391,6 +1407,7 @@ func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt t
 			StartedAt:       startStr,
 			FinishedAt:      endStr,
 			DurationMS:      runDurMS,
+			CostMicrosUSD:   costMicrosUSD,
 			EvidenceDigests: evRefs,
 		})
 	}

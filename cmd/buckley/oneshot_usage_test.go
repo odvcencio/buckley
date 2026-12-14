@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
@@ -40,6 +41,41 @@ func TestChildUsageTransport_WriteToPrecreatedFileAndUnset(t *testing.T) {
 	}
 	if got != *want {
 		t.Fatalf("usage = %+v, want %+v", got, *want)
+	}
+
+	providerCost := 0.25
+	wantCostFields := &agentcoord.WorkerUsage{
+		InputTokens:      5,
+		OutputTokens:     3,
+		ModelRequests:    1,
+		StreamRetries:    2,
+		ToolCalls:        4,
+		CacheReadTokens:  2,
+		CacheWriteTokens: 1,
+		ThinkingTokens:   3,
+		CostUSD:          0.25,
+		EstimatedCostUSD: 0.3,
+		ProviderCostUSD:  &providerCost,
+		CostKnown:        true,
+		CostSource:       "provider",
+		BilledTo:         "openrouter",
+	}
+	if err := writeChildUsage(path, wantCostFields); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotCost agentcoord.WorkerUsage
+	if err := json.Unmarshal(data, &gotCost); err != nil {
+		t.Fatal(err)
+	}
+	if wantCostFields.ProviderCostUSD != nil && !reflect.DeepEqual(gotCost, *wantCostFields) {
+		t.Fatalf("cost usage = %+v, want %+v", gotCost, *wantCostFields)
+	}
+	if gotCost.ProviderCostUSD == nil || *gotCost.ProviderCostUSD != providerCost {
+		t.Fatalf("provider cost = %v, want %v", gotCost.ProviderCostUSD, providerCost)
 	}
 }
 
