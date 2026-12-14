@@ -399,6 +399,11 @@ func (p *AnthropicProvider) toAnthropicRequest(req ChatRequest, stream bool) (*a
 				switch effort {
 				case "low", "medium", "high", "xhigh", "max":
 					anthReq.OutputConfig = &anthropicOutputConfig{Effort: effort}
+				case "off", "none":
+					if !rule.canDisableThinking {
+						return nil, fmt.Errorf("anthropic: %s cannot disable thinking; select a lower effort", rule.name)
+					}
+					anthReq.Thinking = &anthropicThinkingConfig{Type: "disabled"}
 				default:
 					return nil, fmt.Errorf("anthropic: unsupported effort %q", effort)
 				}
@@ -524,6 +529,7 @@ const anthropicThinkingBindingBeta = "thinking-binding-controls-2026-08-01"
 type anthropicThinkingConfig struct {
 	Type         string                 `json:"type,omitempty"`
 	BlockBinding *anthropicBlockBinding `json:"block_binding,omitempty"`
+	synthesized  bool
 }
 
 type anthropicBlockBinding struct {
@@ -533,16 +539,23 @@ type anthropicBlockBinding struct {
 // bindThinking asks the API to drop replayed thinking whose signature is bound
 // to a different prefix, as resumed or compacted history can shift it.
 func (r *anthropicRequest) bindThinking() {
+	if r.Thinking != nil && r.Thinking.Type == "disabled" {
+		r.Thinking.BlockBinding = nil
+		return
+	}
 	if replaysThinking(r.Messages) {
 		if r.Thinking == nil {
-			r.Thinking = &anthropicThinkingConfig{}
+			r.Thinking = &anthropicThinkingConfig{Type: "adaptive", synthesized: true}
+		} else if r.Thinking.Type == "" {
+			r.Thinking.Type = "adaptive"
+			r.Thinking.synthesized = true
 		}
 		r.Thinking.BlockBinding = &anthropicBlockBinding{PrefixMismatchBehavior: "drop_block"}
 		return
 	}
 	if r.Thinking != nil {
 		r.Thinking.BlockBinding = nil
-		if r.Thinking.Type == "" {
+		if r.Thinking.Type == "" || r.Thinking.synthesized {
 			r.Thinking = nil
 		}
 	}

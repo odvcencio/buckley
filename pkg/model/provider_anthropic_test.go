@@ -373,6 +373,9 @@ func TestAnthropicProvider_ChatCompletion_ThinkingBindingControls(t *testing.T) 
 				t.Fatalf("thinking = %#v, anthropic-beta = %q, want controls %v", body["thinking"], beta, tt.want)
 			}
 			if tt.want {
+				if thinking["type"] != "adaptive" {
+					t.Fatalf("thinking.type = %#v, want adaptive", thinking["type"])
+				}
 				binding, _ := thinking["block_binding"].(map[string]any)
 				if binding["prefix_mismatch_behavior"] != "drop_block" {
 					t.Fatalf("block_binding = %#v, want drop_block", thinking["block_binding"])
@@ -400,11 +403,13 @@ func TestAnthropicRequest_BindThinking(t *testing.T) {
 		req      anthropicRequest
 		wantBind bool
 		wantNil  bool
+		wantType string
 	}{
-		{name: "thinking without config", req: anthropicRequest{Messages: thinking}, wantBind: true},
+		{name: "thinking without config", req: anthropicRequest{Messages: thinking}, wantBind: true, wantType: "adaptive"},
 		{name: "no thinking without config", req: anthropicRequest{Messages: plain}, wantNil: true},
 		{name: "binding cleared after drop", req: anthropicRequest{Messages: plain, Thinking: bound()}, wantNil: true},
-		{name: "disabled kept after drop", req: anthropicRequest{Messages: plain, Thinking: &anthropicThinkingConfig{Type: "disabled", BlockBinding: &anthropicBlockBinding{}}}},
+		{name: "disabled kept with thinking messages", req: anthropicRequest{Messages: thinking, Thinking: &anthropicThinkingConfig{Type: "disabled"}}, wantBind: false, wantType: "disabled"},
+		{name: "disabled kept after drop", req: anthropicRequest{Messages: plain, Thinking: &anthropicThinkingConfig{Type: "disabled", BlockBinding: &anthropicBlockBinding{}}}, wantType: "disabled"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -412,8 +417,168 @@ func TestAnthropicRequest_BindThinking(t *testing.T) {
 			if tt.wantNil != (tt.req.Thinking == nil) {
 				t.Fatalf("Thinking = %#v, want nil %v", tt.req.Thinking, tt.wantNil)
 			}
-			if tt.req.Thinking != nil && (tt.req.Thinking.BlockBinding != nil) != tt.wantBind {
-				t.Fatalf("BlockBinding = %#v, want bound %v", tt.req.Thinking.BlockBinding, tt.wantBind)
+			if tt.req.Thinking != nil {
+				if (tt.req.Thinking.BlockBinding != nil) != tt.wantBind {
+					t.Fatalf("BlockBinding = %#v, want bound %v", tt.req.Thinking.BlockBinding, tt.wantBind)
+				}
+				if tt.wantType != "" && tt.req.Thinking.Type != tt.wantType {
+					t.Fatalf("Thinking.Type = %q, want %q", tt.req.Thinking.Type, tt.wantType)
+				}
+			}
+		})
+	}
+
+	// Synthesized adaptive+binding is cleared once thinking blocks are dropped.
+	roundTrip := anthropicRequest{Messages: thinking}
+	roundTrip.bindThinking()
+	if roundTrip.Thinking == nil || roundTrip.Thinking.Type != "adaptive" {
+		t.Fatalf("first bindThinking = %#v, want adaptive", roundTrip.Thinking)
+	}
+	roundTrip.Messages = plain
+	roundTrip.bindThinking()
+	if roundTrip.Thinking != nil {
+		t.Fatalf("second bindThinking after dropping thinking = %#v, want nil", roundTrip.Thinking)
+	}
+}
+
+func TestAnthropicProvider_HaikuTurn2ReplayedThinkingIncludesAdaptiveType(t *testing.T) {
+	tools := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "read_file",
+			"description": "Read a file",
+			"parameters":  map[string]any{"type": "object"},
+		},
+	}}
+
+	for _, streamMode := range []bool{false, true} {
+		name := "non_stream"
+		if streamMode {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			var turn2Body map[string]any
+			var turn2Beta string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := calls.Add(1)
+				var rawBody map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&rawBody); err != nil {
+					t.Fatalf("decode request %d: %v", n, err)
+				}
+				if rawThinking, ok := rawBody["thinking"]; ok {
+					tm, _ := rawThinking.(map[string]any)
+					typ, _ := tm["type"].(string)
+					if typ == "" {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"thinking.type: Field required"}}`)
+						return
+					}
+				}
+				if n == 2 {
+					turn2Body = rawBody
+					turn2Beta = r.Header.Get("anthropic-beta")
+				}
+
+				if n == 1 {
+					if streamMode {
+						w.Header().Set("Content-Type", "text/event-stream")
+						events := []string{
+							`{"type":"message_start","message":{"id":"msg_1","model":"claude-haiku-5-5","usage":{"input_tokens":10,"output_tokens":0}}}`,
+							`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`,
+							`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
+							`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_1"}}`,
+							`{"type":"content_block_stop","index":0}`,
+							`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}`,
+							`{"type":"content_block_stop","index":1}`,
+							`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`,
+							`{"type":"message_stop"}`,
+						}
+						for _, ev := range events {
+							_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
+						}
+						return
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"msg_1","model":"claude-haiku-5-5","content":[{"type":"thinking","thinking":"plan","signature":"sig_1"},{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}`)
+					return
+				}
+
+				if streamMode {
+					w.Header().Set("Content-Type", "text/event-stream")
+					events := []string{
+						`{"type":"message_start","message":{"id":"msg_2","model":"claude-haiku-5-5","usage":{"input_tokens":20,"output_tokens":0}}}`,
+						`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+						`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}`,
+						`{"type":"content_block_stop","index":0}`,
+						`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`,
+						`{"type":"message_stop"}`,
+					}
+					for _, ev := range events {
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", ev)
+					}
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"msg_2","model":"claude-haiku-5-5","content":[{"type":"text","text":"done"}],"stop_reason":"end_turn","usage":{"input_tokens":20,"output_tokens":2}}`)
+			}))
+			defer server.Close()
+
+			provider := NewAnthropicProvider("test-key", server.URL, false)
+			provider.httpClient = server.Client()
+
+			runTurn := func(msgs []Message) Message {
+				req := ChatRequest{
+					Model:    "anthropic/claude-haiku-5-5",
+					Tools:    tools,
+					Messages: msgs,
+				}
+				if !streamMode {
+					resp, err := provider.ChatCompletion(context.Background(), req)
+					if err != nil {
+						t.Fatalf("ChatCompletion() error = %v", err)
+					}
+					return resp.Choices[0].Message
+				}
+				ch, errCh := provider.ChatCompletionStream(context.Background(), req)
+				acc := NewStreamAccumulator()
+				for c := range ch {
+					acc.Add(c)
+				}
+				if err := <-errCh; err != nil {
+					t.Fatalf("ChatCompletionStream() error = %v", err)
+				}
+				return Message{
+					Role:             "assistant",
+					Content:          acc.Content(),
+					Reasoning:        acc.Reasoning(),
+					ReasoningDetails: acc.ReasoningDetails(),
+					ToolCalls:        acc.ToolCalls(),
+				}
+			}
+
+			turn1Msgs := []Message{{Role: "user", Content: "check repo"}}
+			turn1Msg := runTurn(turn1Msgs)
+			if len(turn1Msg.ReasoningDetails) == 0 || len(turn1Msg.ToolCalls) != 1 {
+				t.Fatalf("turn 1 unexpected msg = %#v", turn1Msg)
+			}
+
+			turn2Msgs := append(turn1Msgs, turn1Msg, Message{
+				Role:       "tool",
+				ToolCallID: turn1Msg.ToolCalls[0].ID,
+				Content:    "ok",
+			})
+			turn2Msg := runTurn(turn2Msgs)
+			if got := messageContentToText(turn2Msg.Content); got != "done" {
+				t.Fatalf("turn 2 content = %q, want done", got)
+			}
+			thinking, _ := turn2Body["thinking"].(map[string]any)
+			if thinking["type"] != "adaptive" {
+				t.Fatalf("turn 2 thinking = %#v, want type=adaptive", turn2Body["thinking"])
+			}
+			binding, _ := thinking["block_binding"].(map[string]any)
+			if binding["prefix_mismatch_behavior"] != "drop_block" || turn2Beta != anthropicThinkingBindingBeta {
+				t.Fatalf("turn 2 binding=%#v beta=%q", thinking["block_binding"], turn2Beta)
 			}
 		})
 	}

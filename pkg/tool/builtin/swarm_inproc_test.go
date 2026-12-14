@@ -590,3 +590,22 @@ func BenchmarkSwarmInProc(b *testing.B) {
 		})
 	}
 }
+
+func TestInProcReasoningConfig_EffortModes(t *testing.T) {
+	if got := inProcReasoningConfig(""); got != nil {
+		t.Fatalf("empty = %#v, want nil", got)
+	}
+	if got := inProcReasoningConfig("auto"); got != nil {
+		t.Fatalf("auto = %#v, want nil", got)
+	}
+	for _, off := range []string{"off", "none", " OFF "} {
+		got := inProcReasoningConfig(off)
+		if got == nil || got.Enabled == nil || *got.Enabled || got.Effort != "" {
+			t.Fatalf("inProcReasoningConfig(%q) = %#v, want Enabled=false", off, got)
+		}
+	}
+	got := inProcReasoningConfig("low")
+	if got == nil || got.Effort != "low" || got.Enabled != nil {
+		t.Fatalf("low = %#v, want Effort=low", got)
+	}
+}

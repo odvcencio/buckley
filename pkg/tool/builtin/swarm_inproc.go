@@ -774,10 +774,7 @@ func (r *buckleySubagentRunner) runInProcess(
 		completionContract = cc
 	}
 
-	var reasoningCfg *model.ReasoningConfig
-	if effort := strings.TrimSpace(request.Effort); effort != "" {
-		reasoningCfg = &model.ReasoningConfig{Effort: effort}
-	}
+	reasoningCfg := inProcReasoningConfig(request.Effort)
 
 	drainCommands := func() {
 		if commands == nil {
@@ -1006,6 +1003,18 @@ func dispatchInProcToolCall(ctx context.Context, tools map[string]inProcTool, tc
 		outcome.StateChanged = success
 	}
 	return outcome
+}
+
+func inProcReasoningConfig(effort string) *model.ReasoningConfig {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "", "auto":
+		return nil
+	case "off", "none":
+		disabled := false
+		return &model.ReasoningConfig{Enabled: &disabled}
+	default:
+		return &model.ReasoningConfig{Effort: strings.TrimSpace(effort)}
+	}
 }
 
 func inProcEffectClass(name string) string {

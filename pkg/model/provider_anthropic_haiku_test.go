@@ -8,7 +8,7 @@ import (
 
 func TestAnthropicProvider_HaikuEffortAndDisabledThinking(t *testing.T) {
 	disabled := false
-	for _, reasoning := range []*ReasoningConfig{{Effort: "low"}, {Enabled: &disabled}} {
+	for _, reasoning := range []*ReasoningConfig{{Effort: "low"}, {Enabled: &disabled}, {Effort: "off"}} {
 		req, err := (&AnthropicProvider{}).toAnthropicRequest(ChatRequest{Model: "anthropic/claude-haiku-5-5", Temperature: 0.7, MaxTokens: 2048, Reasoning: reasoning}, false)
 		if err != nil {
 			t.Fatal(err)
@@ -19,11 +19,11 @@ func TestAnthropicProvider_HaikuEffortAndDisabledThinking(t *testing.T) {
 		if _, ok := wire["temperature"]; ok {
 			t.Fatal("Haiku rejects sampling parameters")
 		}
-		if reasoning.Effort != "" && req.OutputConfig.Effort != "low" {
+		if reasoning.Effort == "low" && req.OutputConfig.Effort != "low" {
 			t.Fatal("lost low-effort request")
 		}
-		if reasoning.Enabled != nil && (req.Thinking == nil || req.Thinking.Type != "disabled") {
-			t.Fatal("lost disabled-thinking request")
+		if (reasoning.Enabled != nil || reasoning.Effort == "off") && (req.Thinking == nil || req.Thinking.Type != "disabled") {
+			t.Fatalf("lost disabled-thinking request for %#v: got %#v", reasoning, req.Thinking)
 		}
 		if req.MaxTokens != 2048 {
 			t.Fatal("lost output-token cap")
