@@ -78,6 +78,13 @@ type ShellCommandTool struct {
 	sandboxEnabled   bool
 	outputEvidence   evidence.Store
 	outputSessionID  string
+	commandWrapper   func(bin string, args []string) (string, []string, string)
+}
+
+func (t *ShellCommandTool) SetCommandWrapper(fn func(bin string, args []string) (string, []string, string)) {
+	if t != nil {
+		t.commandWrapper = fn
+	}
 }
 
 // SetOutputEvidence configures durable capture for shell output beyond the preview.
@@ -254,8 +261,20 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	if t.containerEnabled {
 		remote, err = t.runContainerCommand(ctx, cmd, out, diagnostic)
 	} else {
-		command := exec.CommandContext(ctx, "bash", "-lc", cmd)
-		command.Dir = strings.TrimSpace(t.workDir)
+		bin, args := "bash", []string{"-lc", cmd}
+		dir := strings.TrimSpace(t.workDir)
+		if t.commandWrapper != nil {
+			wBin, wArgs, wDir := t.commandWrapper(bin, args)
+			if wBin != "" {
+				bin = wBin
+				args = wArgs
+			}
+			if wDir != "" {
+				dir = wDir
+			}
+		}
+		command := exec.CommandContext(ctx, bin, args...)
+		command.Dir = dir
 		configureCommandCancellation(command)
 		command.Env = mergeEnv(command.Env, t.env)
 		command.Stdout, command.Stderr = out, diagnostic

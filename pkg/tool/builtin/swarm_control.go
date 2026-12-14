@@ -788,11 +788,16 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 	if len(c.commits) > 0 {
 		commitsCopy = append([]swarmCommitSummary(nil), c.commits...)
 	}
+	executionMode := ""
+	if c.batch != nil {
+		executionMode = c.batch.executionMode
+	}
 
 	return SwarmStateSnapshot{
 		SwarmID:        c.swarmID,
 		WorkDir:        c.workDir,
 		ControlDir:     c.controlDir,
+		ExecutionMode:  executionMode,
 		ScratchBackend: c.scratchStoreBackend(),
 		SocketPath:     c.socketPath,
 		State:          state,

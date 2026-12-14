@@ -1045,6 +1045,146 @@ func (s *Session) Root() string {
 	return s.absRoot
 }
 
+// HostPathToLive maps a host path resolved by this session back to its live
+// workspace path under s.absRoot so edit guards track workspace-relative claims.
+func (s *Session) HostPathToLive(hostPath string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	clean := filepath.Clean(strings.TrimSpace(hostPath))
+	if clean == "" {
+		return "", false
+	}
+	if s.absRoot != "" {
+		if rel, err := filepath.Rel(s.absRoot, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return clean, true
+		}
+	}
+	switch s.backend {
+	case BackendSnapshotDir:
+		if s.snapshotTree != "" {
+			if rel, err := filepath.Rel(s.snapshotTree, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return filepath.Join(s.absRoot, rel), true
+			}
+		}
+	case BackendFuseBwrap:
+		if s.fuseMerged != "" {
+			if rel, err := filepath.Rel(s.fuseMerged, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return filepath.Join(s.absRoot, rel), true
+			}
+		}
+	case BackendBwrapDirs:
+		for _, sd := range s.shadowDirs {
+			if rel, err := filepath.Rel(sd.shadowDir, clean); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if sd.relDir == "." {
+					return filepath.Join(s.absRoot, rel), true
+				}
+				return filepath.Join(s.absRoot, filepath.FromSlash(sd.relDir), rel), true
+			}
+		}
+	}
+	return "", false
+}
+
+// ResolveHostPath translates a workspace-relative path to the host path
+// backing the session view for that file. The writable result reports
+// whether writes through that path stay inside the session overlay
+// rather than landing on the live workdir.
+func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
+	if s == nil {
+		return "", false, fmt.Errorf("overlay: nil session")
+	}
+	rel = cleanOverlayRel(stripDeclSuffix(rel))
+	if err := ValidateRelPath(rel); err != nil {
+		return "", false, fmt.Errorf("overlay: invalid path %q: %w", rel, err)
+	}
+	switch s.backend {
+	case BackendSnapshotDir:
+		return joinRel(s.snapshotTree, rel), true, nil
+	case BackendFuseBwrap:
+		return joinRel(s.fuseMerged, rel), true, nil
+	case BackendBwrapDirs:
+		if s.seededReadOnlySet[rel] {
+			return filepath.Join(s.scratchDir, "seed", dirKey(rel)), false, nil
+		}
+		liveHost := joinRel(s.absRoot, rel)
+		for _, sd := range s.shadowDirs {
+			for _, b := range sd.binds {
+				if !b.rw && (liveHost == b.dst || strings.HasPrefix(liveHost, b.dst+string(filepath.Separator))) {
+					return liveHost, false, nil
+				}
+			}
+		}
+		for _, sd := range s.shadowDirs {
+			if sd.relDir == "." {
+				if len(s.claimedSet) == 0 || sessionClaimCovers(s.claimedSet, rel) {
+					return s.writablePathFor(rel), true, nil
+				}
+				continue
+			}
+			if rel == sd.relDir || strings.HasPrefix(rel, sd.relDir+"/") {
+				return s.writablePathFor(rel), true, nil
+			}
+		}
+		return liveHost, false, nil
+	default:
+		return joinRel(s.absRoot, rel), false, nil
+	}
+}
+
+func sessionClaimCovers(claimed map[string]bool, rel string) bool {
+	if claimed[rel] {
+		return true
+	}
+	for cur := path.Dir(rel); cur != "." && cur != "/" && cur != ""; cur = path.Dir(cur) {
+		if claimed[cur] {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadFile reads rel through the session view: claimed files come from
+// the writable overlay layer and unclaimed files from the live workdir.
+func (s *Session) ReadFile(rel string) ([]byte, error) {
+	absPath, _, err := s.ResolveHostPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: read %q: %w", rel, err)
+	}
+	return data, nil
+}
+
+// WriteFile writes data to rel through the session view. It refuses
+// paths that resolve outside the claimed, writable layer so unclaimed
+// files on the live workdir stay read-only.
+func (s *Session) WriteFile(rel string, data []byte, perm os.FileMode) error {
+	absPath, writable, err := s.ResolveHostPath(rel)
+	if err != nil {
+		return err
+	}
+	if !writable {
+		return fmt.Errorf("overlay: refusing write to read-only path %q outside claimed resources", rel)
+	}
+	mode := perm.Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return fmt.Errorf("overlay: create parent dir for %q: %w", rel, err)
+	}
+	if err := os.WriteFile(absPath, data, mode); err != nil {
+		return fmt.Errorf("overlay: write %q: %w", rel, err)
+	}
+	if err := os.Chmod(absPath, mode); err != nil {
+		return fmt.Errorf("overlay: chmod %q: %w", rel, err)
+	}
+	return nil
+}
+
 func (s *Session) bwrapBaseArgs() []string {
 	return []string{"--dev-bind", "/", "/", "--proc", "/proc", "--die-with-parent"}
 }

@@ -1,0 +1,484 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"m31labs.dev/buckley/pkg/agentcoord"
+	"m31labs.dev/buckley/pkg/agentloop"
+	"m31labs.dev/buckley/pkg/evidence"
+	"m31labs.dev/buckley/pkg/model"
+	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/subagent"
+)
+
+func resetDelegationGuardForTest() {
+	g := GetDelegationGuard()
+	g.mu.Lock()
+	g.delegationTimes = nil
+	g.lastDelegation = make(map[string]time.Time)
+	g.mu.Unlock()
+}
+
+type scriptedInProcCaller struct {
+	mu      sync.Mutex
+	calls   int
+	onCall  func(ctx context.Context, callIdx int, req model.ChatRequest) (*model.ChatResponse, error)
+	reqs    []model.ChatRequest
+	seenMsg []string
+}
+
+func (s *scriptedInProcCaller) Call(ctx context.Context, req model.ChatRequest, _ bool) (*model.ChatResponse, error) {
+	s.mu.Lock()
+	idx := s.calls
+	s.calls++
+	s.reqs = append(s.reqs, req)
+	for _, m := range req.Messages {
+		s.seenMsg = append(s.seenMsg, m.Role+":"+modelMessageText(m.Content))
+	}
+	fn := s.onCall
+	s.mu.Unlock()
+	return fn(ctx, idx, req)
+}
+
+func inProcToolCallResponse(id, name string, args map[string]any, finish string, pt, ct int) *model.ChatResponse {
+	rawArgs, _ := json.Marshal(args)
+	return &model.ChatResponse{
+		ID:    "resp-" + id,
+		Model: "test-model",
+		Choices: []model.Choice{{
+			Index:        0,
+			FinishReason: finish,
+			Message: model.Message{
+				Role: "assistant",
+				ToolCalls: []model.ToolCall{{
+					ID:   id,
+					Type: "function",
+					Function: model.FunctionCall{
+						Name:      name,
+						Arguments: string(rawArgs),
+					},
+				}},
+			},
+		}},
+		Usage:        model.Usage{PromptTokens: pt, CompletionTokens: ct, TotalTokens: pt + ct},
+		UsagePresent: true,
+	}
+}
+
+func inProcFinalResponse(content string, pt, ct int) *model.ChatResponse {
+	return &model.ChatResponse{
+		ID:    "resp-final",
+		Model: "test-model",
+		Choices: []model.Choice{{
+			Index:        0,
+			FinishReason: "stop",
+			Message: model.Message{
+				Role:    "assistant",
+				Content: content,
+			},
+		}},
+		Usage:        model.Usage{PromptTokens: pt, CompletionTokens: ct, TotalTokens: pt + ct},
+		UsagePresent: true,
+	}
+}
+
+func initTestGoModule(t testing.TB, dir string) {
+	t.Helper()
+	files := map[string]string{
+		"go.mod":          "module example.com/thin\n\ngo 1.22\n",
+		"pkg/a/a.go":      "package a\n\nfunc Alpha() string {\n\treturn \"old-a\"\n}\n",
+		"pkg/b/b.go":      "package b\n\nfunc Beta() string {\n\treturn \"old-b\"\n}\n",
+		"pkg/a/a_test.go": "package a\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {\n\tif got := Alpha(); got == \"\" {\n\t\tt.Fatal(\"empty\")\n\t}\n}\n",
+		"pkg/b/b_test.go": "package b\n\nimport \"testing\"\n\nfunc TestBeta(t *testing.T) {\n\tif got := Beta(); got == \"\" {\n\t\tt.Fatal(\"empty\")\n\t}\n}\n",
+	}
+	for rel, body := range files {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+}
+
+func newTestSwarmSubagentTool(t testing.TB, workDir string, factory func(string) agentloop.ModelCaller) *SubagentTool {
+	t.Helper()
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "1")
+	ledgerPath := filepath.Join(t.TempDir(), "ledger.db")
+	ev, err := evidence.New(ledgerPath)
+	if err != nil {
+		t.Fatalf("evidence.New: %v", err)
+	}
+	t.Cleanup(func() { _ = ev.Close() })
+	ledger, err := runledger.NewWithDB(ev.DB())
+	if err != nil {
+		t.Fatalf("runledger.NewWithDB: %v", err)
+	}
+	st := &SubagentTool{modelCallerFactory: factory}
+	st.SetWorkDir(workDir)
+	st.SetTelemetry(nil, "test-swarm-session")
+	st.SetDurability(ledger, ev)
+	resetDelegationGuardForTest()
+	return st
+}
+
+func TestShouldRunInProcess(t *testing.T) {
+	entityTools := entityEditorAllowedTools([]string{"a.go::decl:Foo"})
+	cases := []struct {
+		name      string
+		mode      string
+		req       subagent.Request
+		customCmd string
+		want      bool
+	}{
+		{
+			name: "auto entity editor runs inproc",
+			mode: executionModeAuto,
+			req:  subagent.Request{AllowedTools: entityTools},
+			want: true,
+		},
+		{
+			name: "empty mode defaults auto inproc",
+			mode: "",
+			req:  subagent.Request{AllowedTools: []string{"read_file", "edit_file", "run_verification"}},
+			want: true,
+		},
+		{
+			name: "explicit process disables inproc",
+			mode: executionModeProcess,
+			req:  subagent.Request{AllowedTools: entityTools},
+			want: false,
+		},
+		{
+			name: "run_shell falls back to process",
+			mode: executionModeAuto,
+			req:  subagent.Request{AllowedTools: []string{"read_file", "run_shell"}},
+			want: false,
+		},
+		{
+			name: "exec_program falls back to process",
+			mode: executionModeAuto,
+			req:  subagent.Request{AllowedTools: []string{"exec_program"}},
+			want: false,
+		},
+		{
+			name: "graft_coord falls back to process",
+			mode: executionModeAuto,
+			req:  subagent.Request{AllowedTools: []string{"graft_coord", "edit_file"}},
+			want: false,
+		},
+		{
+			name:      "custom command falls back to process",
+			mode:      executionModeAuto,
+			req:       subagent.Request{AllowedTools: entityTools},
+			customCmd: "/usr/local/bin/custom-buckley",
+			want:      false,
+		},
+		{
+			name: "agent profile falls back to process",
+			mode: executionModeAuto,
+			req:  subagent.Request{Agent: "architect", AllowedTools: entityTools},
+			want: false,
+		},
+		{
+			name: "nil allowed tools under auto falls back to process",
+			mode: executionModeAuto,
+			req:  subagent.Request{AllowedTools: nil},
+			want: false,
+		},
+		{
+			name: "nil allowed tools under forced inproc runs inproc",
+			mode: executionModeInProc,
+			req:  subagent.Request{AllowedTools: nil},
+			want: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRunInProcess(tc.mode, tc.req, tc.customCmd); got != tc.want {
+				t.Fatalf("shouldRunInProcess(%q) = %v, want %v", tc.mode, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSwarmInProc_OverlayEditAndVerify(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+
+	var seenLock sync.Mutex
+	seenTools := map[string][]string{}
+
+	factory := func(modelID string) agentloop.ModelCaller {
+		return &scriptedInProcCaller{
+			onCall: func(_ context.Context, callIdx int, req model.ChatRequest) (*model.ChatResponse, error) {
+				var names []string
+				for _, td := range req.Tools {
+					if fn, ok := td["function"].(map[string]any); ok {
+						if name, ok := fn["name"].(string); ok {
+							names = append(names, name)
+						}
+					}
+				}
+				seenLock.Lock()
+				seenTools[modelID] = names
+				seenLock.Unlock()
+
+				targetPath, pkgPath, sym, repl := "pkg/a/a.go", "./pkg/a", "Alpha", "func Alpha() string {\n\treturn \"new-a\"\n}"
+				if strings.Contains(modelID, "beta") {
+					targetPath, pkgPath, sym, repl = "pkg/b/b.go", "./pkg/b", "Beta", "func Beta() string {\n\treturn \"new-b\"\n}"
+				}
+				switch callIdx {
+				case 0:
+					return inProcToolCallResponse("tc1", "edit_decl", map[string]any{
+						"path":        targetPath,
+						"symbol":      sym,
+						"replacement": repl,
+					}, "tool_calls", 100, 20), nil
+				case 1:
+					return inProcToolCallResponse("tc2", "run_verification", map[string]any{
+						"command": "go test " + pkgPath,
+					}, "tool_calls", 120, 15), nil
+				default:
+					return inProcFinalResponse("updated "+sym, 140, 10), nil
+				}
+			},
+		}
+	}
+
+	st := newTestSwarmSubagentTool(t, workDir, factory)
+	defer func() { _ = st.Close() }()
+
+	res, err := st.Execute(map[string]any{
+		"action":          "swarm",
+		"execution_mode":  "inproc",
+		"overlay":         true,
+		"max_concurrency": 2,
+		"worker_defaults": map[string]any{
+			"role":               "implementer",
+			"max_model_requests": 8,
+		},
+		"workers": []any{
+			map[string]any{
+				"id":           "w_alpha",
+				"model":        "mock/alpha",
+				"resources":    []any{"pkg/a/a.go::decl:function_declaration::Alpha:0"},
+				"initial_task": "Update Alpha",
+			},
+			map[string]any{
+				"id":           "w_beta",
+				"model":        "mock/beta",
+				"resources":    []any{"pkg/b/b.go::decl:function_declaration::Beta:0"},
+				"initial_task": "Update Beta",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Execute swarm err: %v", err)
+	}
+	if !res.Success {
+		t.Fatalf("swarm failed: %s (data=%#v)", res.Error, res.Data)
+	}
+
+	rawWorkers, _ := res.Data["workers"].([]swarmRecord)
+	if len(rawWorkers) != 2 {
+		t.Fatalf("worker count = %d, want 2", len(rawWorkers))
+	}
+	for _, rec := range rawWorkers {
+		if rec.ExecutionMode != executionModeInProc {
+			t.Fatalf("worker %s execution_mode = %q, want %q", rec.ID, rec.ExecutionMode, executionModeInProc)
+		}
+		if rec.Usage == nil || rec.Usage.ModelRequests == 0 || rec.Usage.ToolCalls != 2 {
+			t.Fatalf("worker %s unexpected usage: %+v", rec.ID, rec.Usage)
+		}
+	}
+
+	// Both edits must be promoted to live disk.
+	gotA, _ := os.ReadFile(filepath.Join(workDir, "pkg/a/a.go"))
+	gotB, _ := os.ReadFile(filepath.Join(workDir, "pkg/b/b.go"))
+	if !strings.Contains(string(gotA), `"new-a"`) || !strings.Contains(string(gotB), `"new-b"`) {
+		t.Fatalf("promoted files missing updates:\na.go:\n%s\nb.go:\n%s", gotA, gotB)
+	}
+	// Narrowed 6-tool entity_editor schema only.
+	if got := seenTools["mock/alpha"]; len(got) != 6 {
+		t.Fatalf("entity_editor tools = %v (len %d), want 6", got, len(got))
+	}
+}
+
+func TestSwarmInProc_LiveSteerCommand(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+
+	cmdCh := make(chan subagent.CommandDelivery, 1)
+	r1Started := make(chan struct{})
+	r1Release := make(chan struct{})
+	var gotSteer bool
+	runner := &buckleySubagentRunner{
+		workDir:       workDir,
+		executionMode: executionModeInProc,
+		modelCallerFactory: func(_ string) agentloop.ModelCaller {
+			return &scriptedInProcCaller{
+				onCall: func(_ context.Context, callIdx int, req model.ChatRequest) (*model.ChatResponse, error) {
+					if callIdx == 0 {
+						close(r1Started)
+						<-r1Release
+						return inProcToolCallResponse("s1", "read_decl", map[string]any{"path": "pkg/a/a.go", "symbol": "Alpha"}, "tool_calls", 40, 10), nil
+					}
+					for _, m := range req.Messages {
+						if strings.Contains(modelMessageText(m.Content), "STEER_DIRECTIVE_42") {
+							gotSteer = true
+						}
+					}
+					return inProcFinalResponse("ok", 50, 10), nil
+				},
+			}
+		},
+	}
+
+	var out subagent.CapturedOutput
+	var runErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := subagent.Request{
+			ID:              "run-steer-1",
+			ParentSessionID: "sess-1",
+			Model:           "mock/steer",
+			Task:            "Inspect Alpha",
+			AllowedTools:    []string{"read_decl"},
+			Budget:          agentcoord.Budget{MaxModelRequests: 5},
+		}
+		out, runErr = runner.runInProcess(context.Background(), req, subagent.ChildContractFromRequest(req), workDir, nil, nil, nil, nil, nil, nil, cmdCh)
+	}()
+
+	<-r1Started
+	cmdCh <- subagent.CommandDelivery{
+		Message: agentcoord.Message{Kind: "steer", Content: "STEER_DIRECTIVE_42"},
+	}
+	close(r1Release)
+	wg.Wait()
+	if out.SpoolPath != "" {
+		_ = os.Remove(out.SpoolPath)
+	}
+	if runErr != nil {
+		t.Fatalf("runInProcess steer err: %v", runErr)
+	}
+	if !gotSteer {
+		t.Fatal("expected round 2 request to include STEER_DIRECTIVE_42")
+	}
+}
+
+func TestSwarmInProc_CompletionContractBlocksUnverifiedEdit(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+
+	runner := &buckleySubagentRunner{
+		workDir:       workDir,
+		executionMode: executionModeInProc,
+		modelCallerFactory: func(_ string) agentloop.ModelCaller {
+			return &scriptedInProcCaller{
+				onCall: func(_ context.Context, callIdx int, _ model.ChatRequest) (*model.ChatResponse, error) {
+					switch callIdx {
+					case 0:
+						return inProcToolCallResponse("e1", "edit_decl", map[string]any{
+							"path":        "pkg/a/a.go",
+							"symbol":      "Alpha",
+							"replacement": "func Alpha() string {\n\treturn \"unverified\"\n}",
+						}, "tool_calls", 50, 15), nil
+					default:
+						// Claims done without calling run_verification; repair pass also refuses to verify.
+						return inProcFinalResponse("done without verify", 60, 10), nil
+					}
+				},
+			}
+		},
+	}
+
+	req := subagent.Request{
+		ID:              "run-unverified",
+		ParentSessionID: "sess-unverified",
+		Model:           "mock/unverified",
+		Task:            "Edit Alpha without verifying",
+		AllowedTools:    []string{"edit_decl", "run_verification"},
+		WorkspaceClaims: []string{"pkg/a/a.go::decl:Alpha"},
+		Budget:          agentcoord.Budget{MaxModelRequests: 5},
+	}
+	out, err := runner.runInProcess(context.Background(), req, subagent.ChildContractFromRequest(req), workDir, nil, nil, nil, nil, nil, nil, nil)
+	if out.SpoolPath != "" {
+		_ = os.Remove(out.SpoolPath)
+	}
+	if err == nil {
+		t.Fatalf("expected completion contract failure when edit is unverified, got nil error (answer=%v)", out.Preview)
+	}
+}
+
+func BenchmarkSwarmInProc(b *testing.B) {
+	for _, nWorkers := range []int{1, 8, 16} {
+		b.Run(func() string {
+			return map[int]string{1: "Workers_1", 8: "Workers_8", 16: "Workers_16"}[nWorkers]
+		}(), func(b *testing.B) {
+			workDir := b.TempDir()
+			initTestGoModule(b, workDir)
+
+			factory := func(modelID string) agentloop.ModelCaller {
+				return &scriptedInProcCaller{
+					onCall: func(_ context.Context, _ int, _ model.ChatRequest) (*model.ChatResponse, error) {
+						return inProcFinalResponse("ok-"+modelID, 50, 10), nil
+					},
+				}
+			}
+
+			b.ReportAllocs()
+			runtime.GC()
+			var msBefore, msAfter runtime.MemStats
+			runtime.ReadMemStats(&msBefore)
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				resetDelegationGuardForTest()
+				st := newTestSwarmSubagentTool(b, workDir, factory)
+				workers := make([]any, nWorkers)
+				for w := 0; w < nWorkers; w++ {
+					workers[w] = map[string]any{
+						"id":                 func(k int) string { return "w" + string(rune('a'+k%26)) }(w),
+						"model":              "mock/bench",
+						"role":               "entity_editor",
+						"resources":          []any{"pkg/a/a.go::decl:function_declaration::Alpha:0"},
+						"max_model_requests": 4,
+						"initial_task":       "Inspect Alpha",
+					}
+				}
+				res, err := st.Execute(map[string]any{
+					"action":          "swarm",
+					"execution_mode":  "inproc",
+					"overlay":         false,
+					"max_concurrency": nWorkers,
+					"workers":         workers,
+				})
+				_ = st.Close()
+				if err != nil || !res.Success {
+					b.Fatalf("bench swarm failed: err=%v res=%#v", err, res)
+				}
+			}
+			b.StopTimer()
+
+			runtime.GC()
+			runtime.ReadMemStats(&msAfter)
+			delta := int64(msAfter.HeapAlloc) - int64(msBefore.HeapAlloc)
+			if delta < 0 {
+				delta = 0
+			}
+			b.ReportMetric(float64(delta)/float64(nWorkers)/1024.0, "heap_KB/worker")
+		})
+	}
+}

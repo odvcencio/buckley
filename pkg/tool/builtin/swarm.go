@@ -62,31 +62,32 @@ type swarmWorker struct {
 }
 
 type swarmRecord struct {
-	Index        int                     `json:"index"`
-	Model        string                  `json:"model"`
-	Peer         string                  `json:"peer,omitempty"`
-	RunID        string                  `json:"run_id,omitempty"`
-	ID           string                  `json:"id,omitempty"`
-	Initiative   string                  `json:"initiative,omitempty"`
-	Promoted     bool                    `json:"promoted,omitempty"`
-	DependsOn    []string                `json:"depends_on,omitempty"`
-	Role         string                  `json:"role,omitempty"`
-	State        string                  `json:"state,omitempty"`
-	Answer       string                  `json:"answer,omitempty"`
-	Summary      string                  `json:"summary,omitempty"`
-	Error        string                  `json:"error,omitempty"`
-	Skipped      bool                    `json:"skipped,omitempty"`
-	Recalled     bool                    `json:"recalled,omitempty"`
-	Attempts     int                     `json:"attempts,omitempty"`
-	GatePassed   *bool                   `json:"gate_passed,omitempty"`
-	SteerCount   int                     `json:"steer_count,omitempty"`
-	CommitSHA    string                  `json:"commit_sha,omitempty"`
-	CommitError  string                  `json:"commit_error,omitempty"`
-	RetryHistory []swarmAttemptRecord    `json:"retry_history,omitempty"`
-	EvidenceRefs []string                `json:"evidence_refs,omitempty"`
-	Usage        *agentcoord.WorkerUsage `json:"usage,omitempty"`
-	Overlay      *overlay.OverlayReceipt `json:"overlay,omitempty"`
-	PartialFiles []string                `json:"partial_files,omitempty"`
+	Index         int                     `json:"index"`
+	Model         string                  `json:"model"`
+	Peer          string                  `json:"peer,omitempty"`
+	RunID         string                  `json:"run_id,omitempty"`
+	ID            string                  `json:"id,omitempty"`
+	Initiative    string                  `json:"initiative,omitempty"`
+	Promoted      bool                    `json:"promoted,omitempty"`
+	DependsOn     []string                `json:"depends_on,omitempty"`
+	Role          string                  `json:"role,omitempty"`
+	ExecutionMode string                  `json:"execution_mode,omitempty"`
+	State         string                  `json:"state,omitempty"`
+	Answer        string                  `json:"answer,omitempty"`
+	Summary       string                  `json:"summary,omitempty"`
+	Error         string                  `json:"error,omitempty"`
+	Skipped       bool                    `json:"skipped,omitempty"`
+	Recalled      bool                    `json:"recalled,omitempty"`
+	Attempts      int                     `json:"attempts,omitempty"`
+	GatePassed    *bool                   `json:"gate_passed,omitempty"`
+	SteerCount    int                     `json:"steer_count,omitempty"`
+	CommitSHA     string                  `json:"commit_sha,omitempty"`
+	CommitError   string                  `json:"commit_error,omitempty"`
+	RetryHistory  []swarmAttemptRecord    `json:"retry_history,omitempty"`
+	EvidenceRefs  []string                `json:"evidence_refs,omitempty"`
+	Usage         *agentcoord.WorkerUsage `json:"usage,omitempty"`
+	Overlay       *overlay.OverlayReceipt `json:"overlay,omitempty"`
+	PartialFiles  []string                `json:"partial_files,omitempty"`
 }
 
 type swarmReceiptContextKey struct{}
@@ -272,10 +273,10 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			return swarmWorker{}, fmt.Errorf("workers[%d].role must be a string", index)
 		}
 		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "", "worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "verifier":
+		case "", "worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "entity_editor", "verifier":
 			w.role = strings.ToLower(strings.TrimSpace(s))
 		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, reviewer, repair, repairer, implementer, or verifier", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, reviewer, repair, repairer, implementer, entity_editor, or verifier", index)
 		}
 	}
 	if v, present := m["gate"]; present {
@@ -958,6 +959,18 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			verificationWrapper = envVW
 		}
 	}
+	executionMode := executionModeAuto
+	if v, present := params["execution_mode"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "execution_mode must be a string"), nil
+		}
+		parsed, err := normalizeExecutionMode(s)
+		if err != nil {
+			return swarmResult(nil, err.Error()), nil
+		}
+		executionMode = parsed
+	}
 	topIsolation := ""
 	if v, present := params["isolation"]; present {
 		s, ok := v.(string)
@@ -1345,11 +1358,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		groupTimeout = deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, depIndices)
 	}
 	if dryRun {
+		runnerCmd := ""
+		if runner != nil {
+			runnerCmd = runner.command
+		}
 		return &Result{
 			Success: true,
 			Data: buildSwarmDryRunPreview(
 				workDir, workers, depIndices, concurrency, maxVerifyConcurrency,
 				overlayEnabled, scratchEnabled, autoContextDefault, promoteByInitiative,
+				executionMode, runnerCmd,
 			),
 		}, nil
 	}
@@ -1367,8 +1385,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
-	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair) {
-		batch = &swarmOverlayBatch{verificationWrapper: verificationWrapper, workerReceipts: make(map[string]overlay.OverlayReceipt)}
+	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess) {
+		batch = &swarmOverlayBatch{
+			verificationWrapper: verificationWrapper,
+			executionMode:       executionMode,
+			swarmID:             swarmID,
+			workerReceipts:      make(map[string]overlay.OverlayReceipt),
+		}
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {
@@ -1404,6 +1427,24 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	defer ctrl.close()
 	if !scratchEnabled {
 		_ = ctrl.SetScratchDisabled(true)
+	}
+	if batch != nil {
+		batch.mu.Lock()
+		batch.swarmID = ctrl.swarmID
+		if scratchEnabled {
+			batch.scratchStore = ctrl.scratchStore
+		} else {
+			batch.scratchStore = nil
+		}
+		batch.signalFn = func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error) {
+			return ctrl.WorkerSignal(ctx, SwarmWorkerSignalRequest{
+				WorkerID:  workerID,
+				Action:    action,
+				Message:   message,
+				Resources: resources,
+			})
+		}
+		batch.mu.Unlock()
 	}
 
 	// Restore completed workers & staged overlay changes when resuming.
@@ -1849,6 +1890,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				if wr, ok := batch.workerReceipts[c.run.ID]; ok {
 					wrCopy := wr
 					ctrl.records[c.index].Overlay = &wrCopy
+				}
+				if wm, ok := batch.workerModes[c.run.ID]; ok && wm != "" {
+					ctrl.records[c.index].ExecutionMode = wm
 				}
 				batch.mu.Unlock()
 			}

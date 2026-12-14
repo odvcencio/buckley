@@ -18,6 +18,32 @@ func TestIsVerificationCommand_AcceptedAndRejected(t *testing.T) {
 	}
 }
 
+func TestWorkspaceVerificationTool_SetCommandWrapper(t *testing.T) {
+	tool := NewWorkspaceVerificationTool(&ShellCommandTool{})
+	var gotBin string
+	var gotArgs []string
+	calls := 0
+	tool.SetCommandWrapper(func(bin string, args []string) (string, []string, string) {
+		calls++
+		gotBin = bin
+		gotArgs = append([]string(nil), args...)
+		return "bash", []string{"-lc", "true"}, t.TempDir()
+	})
+	result, err := tool.ExecuteWithContext(context.Background(), map[string]any{"command": "go test ./..."})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("wrapper calls = %d, want 1", calls)
+	}
+	if gotBin != "bash" || len(gotArgs) != 2 || gotArgs[0] != "-lc" || gotArgs[1] != "go test ./..." {
+		t.Fatalf("wrapper saw bin=%q args=%v, want bash [-lc go test ./...]", gotBin, gotArgs)
+	}
+	if result == nil || !result.Success {
+		t.Fatalf("wrapped verification did not succeed cleanly: %+v", result)
+	}
+}
+
 func TestWorkspaceVerificationTool_RejectsNoOpAndInteractive(t *testing.T) {
 	tool := NewWorkspaceVerificationTool(&ShellCommandTool{})
 	for _, params := range []map[string]any{{"command": "true"}, {"command": "go test ./...", "interactive": true}, {"command": "go test ./...", "interactive": "yes"}, {"command": "go test ./...", "interactive": "1"}} {

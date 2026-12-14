@@ -51,16 +51,21 @@ func (t *ReadDeclTool) Execute(params map[string]any) (*Result, error) {
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
-	abs, rel, err := resolveRelPath(root, path)
+	hostPath, rel, err := resolveOverlayReadTarget(&t.workDirAware, root, path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
-	if err := t.readDeniedError(abs); err != nil {
+	if err := t.readDeniedError(hostPath); err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
 
 	if symbol == "" || symbol == "*" {
-		decls, err := overlay.ListFileDecls(root, rel)
+		var decls []overlay.DeclSpan
+		if t.overlaySession != nil {
+			decls, err = overlay.ListFileDeclsInSession(t.overlaySession, rel)
+		} else {
+			decls, err = overlay.ListFileDecls(root, rel)
+		}
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
@@ -82,7 +87,12 @@ func (t *ReadDeclTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	span, err := overlay.ReadDecl(root, rel, symbol)
+	var span overlay.DeclSpan
+	if t.overlaySession != nil {
+		span, err = overlay.ReadDeclInSession(t.overlaySession, rel, symbol)
+	} else {
+		span, err = overlay.ReadDecl(root, rel, symbol)
+	}
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
@@ -159,17 +169,17 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
-	abs, rel, err := resolveRelPath(root, path)
+	hostPath, rel, err := resolveOverlayWriteTarget(&t.workDirAware, root, path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
 
 	if guard := t.effectiveGuard(); guard != nil {
-		beforeBytes, err := os.ReadFile(abs)
+		beforeBytes, err := os.ReadFile(hostPath)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("failed to read file: %v", err)}, nil
 		}
-		unlock, err := guard.LockEdit(abs)
+		unlock, err := guard.LockEdit(hostPath)
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
@@ -178,14 +188,19 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 				_ = unlock()
 			}
 		}()
-		currentBytes, err := os.ReadFile(abs)
+		currentBytes, err := os.ReadFile(hostPath)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("failed to read file: %v", err)}, nil
 		}
 		if string(currentBytes) != string(beforeBytes) {
-			return &Result{Success: false, Error: fmt.Sprintf("file changed since it was read (stale edit): %s", abs)}, nil
+			return &Result{Success: false, Error: fmt.Sprintf("file changed since it was read (stale edit): %s", hostPath)}, nil
 		}
-		span, err := overlay.ReadDecl(root, rel, symbol)
+		var span overlay.DeclSpan
+		if t.overlaySession != nil {
+			span, err = overlay.ReadDeclInSession(t.overlaySession, rel, symbol)
+		} else {
+			span, err = overlay.ReadDecl(root, rel, symbol)
+		}
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
@@ -198,15 +213,20 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
-		if err := guard.ValidateEdit(abs, string(beforeBytes), after); err != nil {
+		if err := guard.ValidateEdit(hostPath, string(beforeBytes), after); err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
 	}
 
 	var result overlay.DeclEditResult
-	if deleteMode {
+	switch {
+	case t.overlaySession != nil && deleteMode:
+		result, err = overlay.DeleteDeclInSession(t.overlaySession, rel, symbol)
+	case t.overlaySession != nil:
+		result, err = overlay.EditDeclInSession(t.overlaySession, rel, symbol, replacement)
+	case deleteMode:
 		result, err = overlay.DeleteDecl(root, rel, symbol)
-	} else {
+	default:
 		result, err = overlay.EditDecl(root, rel, symbol, replacement)
 	}
 	if err != nil {
@@ -245,6 +265,39 @@ func declRoot(workDir string) (string, error) {
 		return "", fmt.Errorf("failed to determine workdir: %w", err)
 	}
 	return root, nil
+}
+
+func resolveOverlayReadTarget(w *workDirAware, root, rawPath string) (string, string, error) {
+	abs, rel, err := resolveRelPath(root, rawPath)
+	if err != nil {
+		return "", "", err
+	}
+	if w != nil && w.overlaySession != nil {
+		hostPath, _, err := w.overlaySession.ResolveHostPath(rel)
+		if err != nil {
+			return "", "", err
+		}
+		return hostPath, rel, nil
+	}
+	return abs, rel, nil
+}
+
+func resolveOverlayWriteTarget(w *workDirAware, root, rawPath string) (string, string, error) {
+	abs, rel, err := resolveRelPath(root, rawPath)
+	if err != nil {
+		return "", "", err
+	}
+	if w != nil && w.overlaySession != nil {
+		hostPath, writable, err := w.overlaySession.ResolveHostPath(rel)
+		if err != nil {
+			return "", "", err
+		}
+		if !writable {
+			return "", "", fmt.Errorf("overlay: refusing write to read-only path %q outside claimed resources", rel)
+		}
+		return hostPath, rel, nil
+	}
+	return abs, rel, nil
 }
 
 // spliceDeclReplacement builds the full prospective file content after
@@ -359,13 +412,13 @@ func (t *BatchEditDeclsTool) Execute(params map[string]any) (*Result, error) {
 		if !delVal && strings.TrimSpace(replVal) == "" {
 			return &Result{Success: false, Error: fmt.Sprintf("edits[%d]: replacement is required unless delete is true", i)}, nil
 		}
-		abs, rel, err := resolveRelPath(root, pathVal)
+		hostPath, rel, err := resolveOverlayWriteTarget(&t.workDirAware, root, pathVal)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("edits[%d]: %v", i, err)}, nil
 		}
-		if !seenAbs[abs] {
-			seenAbs[abs] = true
-			absTargets = append(absTargets, abs)
+		if !seenAbs[hostPath] {
+			seenAbs[hostPath] = true
+			absTargets = append(absTargets, hostPath)
 		}
 		batchEdits = append(batchEdits, overlay.DeclBatchEdit{
 			RelPath:     rel,
@@ -417,7 +470,12 @@ func (t *BatchEditDeclsTool) Execute(params map[string]any) (*Result, error) {
 			}
 		}
 
-		results, err := overlay.BatchEditDecls(root, batchEdits)
+		var results []overlay.DeclEditResult
+		if t.overlaySession != nil {
+			results, err = overlay.BatchEditDeclsInSession(t.overlaySession, batchEdits)
+		} else {
+			results, err = overlay.BatchEditDecls(root, batchEdits)
+		}
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
@@ -439,7 +497,12 @@ func (t *BatchEditDeclsTool) Execute(params map[string]any) (*Result, error) {
 		return formatBatchDeclResult(results), nil
 	}
 
-	results, err := overlay.BatchEditDecls(root, batchEdits)
+	var results []overlay.DeclEditResult
+	if t.overlaySession != nil {
+		results, err = overlay.BatchEditDeclsInSession(t.overlaySession, batchEdits)
+	} else {
+		results, err = overlay.BatchEditDecls(root, batchEdits)
+	}
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}

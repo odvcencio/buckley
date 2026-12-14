@@ -87,7 +87,7 @@ func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
 		}
 	}
 
-	absPath, err := resolvePath(t.workDir, path)
+	absPath, err := t.resolveOverlayWritePath(path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
@@ -199,7 +199,7 @@ func (t *EditFileTool) commitEdit(path, absPath string, edits []any, failed *Res
 			}
 		}()
 
-		resolved, resolveErr := resolvePath(t.workDir, path)
+		resolved, resolveErr := t.resolveOverlayWritePath(path)
 		if resolveErr != nil {
 			return &Result{Error: resolveErr.Error()}, nil
 		}
@@ -403,7 +403,7 @@ func (t *InsertTextTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	absPath, err := resolvePath(t.workDir, path)
+	absPath, err := t.resolveOverlayWritePath(path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
@@ -542,7 +542,7 @@ func (t *DeleteLinesTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	absPath, err := resolvePath(t.workDir, path)
+	absPath, err := t.resolveOverlayWritePath(path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}

@@ -15,6 +15,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/graft"
+	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -45,7 +46,7 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "verification_wrapper",
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
 			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn":
@@ -160,6 +161,19 @@ func parseSwarmParams(data []byte) (map[string]any, error) {
 			params["isolation"] = trimmed
 		default:
 			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", or \"overlay\"")
+		}
+	}
+	if v, present := envelope["execution_mode"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request execution_mode: execution_mode must be one of \"auto\", \"inproc\", or \"process\"")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		switch trimmed {
+		case "auto", "inproc", "process":
+			params["execution_mode"] = trimmed
+		default:
+			return nil, fmt.Errorf("parse swarm request execution_mode: execution_mode must be one of \"auto\", \"inproc\", or \"process\"")
 		}
 	}
 	if v, present := envelope["verification_wrapper"]; present {
@@ -356,6 +370,8 @@ func runAgentSwarm(args []string) error {
 	hydrateFalse := false
 	isolation := ""
 	isolationSet := false
+	executionMode := ""
+	executionModeSet := false
 	verificationWrapper := ""
 	verificationWrapperSet := false
 	swarmID := ""
@@ -499,6 +515,28 @@ func runAgentSwarm(args []string) error {
 			isolation = strings.TrimSpace(strings.TrimPrefix(args[i], "--isolation="))
 			if isolation != "none" && isolation != "shared" && isolation != "overlay" {
 				return fmt.Errorf("invalid --isolation %q: must be none, shared, or overlay", isolation)
+			}
+		case args[i] == "--execution-mode":
+			if executionModeSet {
+				return fmt.Errorf("duplicate --execution-mode flag")
+			}
+			if i+1 >= len(args) || args[i+1] == "" {
+				return fmt.Errorf("usage: buckley agent swarm --execution-mode MODE")
+			}
+			executionModeSet = true
+			i++
+			executionMode = strings.ToLower(strings.TrimSpace(args[i]))
+			if executionMode != "auto" && executionMode != "inproc" && executionMode != "process" {
+				return fmt.Errorf("invalid --execution-mode %q: must be auto, inproc, or process", args[i])
+			}
+		case strings.HasPrefix(args[i], "--execution-mode="):
+			if executionModeSet {
+				return fmt.Errorf("duplicate --execution-mode flag")
+			}
+			executionModeSet = true
+			executionMode = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[i], "--execution-mode=")))
+			if executionMode != "auto" && executionMode != "inproc" && executionMode != "process" {
+				return fmt.Errorf("invalid --execution-mode %q: must be auto, inproc, or process", executionMode)
 			}
 		case args[i] == "--verification-wrapper":
 			if verificationWrapperSet {
@@ -676,6 +714,7 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--no-hydrate disables hydration for swarm workers.")
 			fmt.Println("Workers may set id and depends_on to declare dependencies on other workers.")
 			fmt.Println("--isolation MODE selects worker isolation: none, shared, or overlay. Use --isolation=MODE or --isolation MODE.")
+			fmt.Println("--execution-mode MODE selects worker runtime: auto (default in-process goroutines when safe), inproc, or process. Use --execution-mode=MODE or --execution-mode MODE.")
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
 			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
@@ -695,8 +734,8 @@ func runAgentSwarm(args []string) error {
 	if (hydrateTrue || hydrateFalse) && entitiesSet {
 		return fmt.Errorf("--hydrate and --no-hydrate cannot be combined with --entities")
 	}
-	if (overlaySet || noOverlaySet || isolationSet || verificationWrapperSet) && entitiesSet {
-		return fmt.Errorf("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --entities")
+	if (overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet) && entitiesSet {
+		return fmt.Errorf("--overlay, --no-overlay, --isolation, --execution-mode, and --verification-wrapper cannot be combined with --entities")
 	}
 	if autoCommitTrue && autoCommitFalse {
 		return fmt.Errorf("--auto-commit and --no-auto-commit cannot be combined")
@@ -714,7 +753,7 @@ func runAgentSwarm(args []string) error {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
-		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
+		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
 			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
@@ -793,6 +832,9 @@ func runAgentSwarm(args []string) error {
 		if isolationSet {
 			overrides["isolation"] = isolation
 		}
+		if executionModeSet {
+			overrides["execution_mode"] = executionMode
+		}
 		if verificationWrapperSet {
 			overrides["verification_wrapper"] = verificationWrapper
 		}
@@ -864,6 +906,9 @@ func runAgentSwarm(args []string) error {
 		}
 		if isolationSet {
 			params["isolation"] = isolation
+		}
+		if executionModeSet {
+			params["execution_mode"] = executionMode
 		}
 		if verificationWrapperSet {
 			params["verification_wrapper"] = verificationWrapper
@@ -1034,6 +1079,18 @@ func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalSt
 	sessionID := ulid.Make().String()
 	subagentTool.SetTelemetry(nil, sessionID)
 	subagentTool.SetDurability(stores.ledger, stores.evidence)
+	if dryRun, _ := params["dry_run"].(bool); !dryRun {
+		mode, _ := params["execution_mode"].(string)
+		if !strings.EqualFold(strings.TrimSpace(mode), "process") {
+			if cfg, err := config.Load(); err == nil && cfg != nil && cfg.Providers.HasReadyProvider() {
+				if mgr, err := model.NewManager(cfg); err == nil {
+					if initErr := mgr.Initialize(); initErr == nil {
+						subagentTool.SetModelManager(cfg, mgr)
+					}
+				}
+			}
+		}
+	}
 	registry.Register(subagentTool)
 	registry.SetWorkDir(workDir)
 	return registry.ExecuteWithContext(ctx, "spawn_subagent", params)

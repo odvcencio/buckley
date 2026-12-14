@@ -503,7 +503,7 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	absPath, err := resolvePath(t.workDir, path)
+	absPath, err := t.resolveOverlayWritePath(path)
 	if err != nil {
 		return &Result{
 			Success: false,
@@ -727,9 +727,15 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 			args = append(args, "--dry-run")
 		}
 
-		cmd := exec.CommandContext(ctx, "patch", args...)
-		if strings.TrimSpace(t.workDir) != "" {
-			cmd.Dir = strings.TrimSpace(t.workDir)
+		execBin := "patch"
+		execArgs := args
+		execDir := strings.TrimSpace(t.workDir)
+		if t.overlaySession != nil {
+			execBin, execArgs, execDir = t.overlaySession.WrapCommand("patch", args)
+		}
+		cmd := exec.CommandContext(ctx, execBin, execArgs...)
+		if execDir != "" {
+			cmd.Dir = execDir
 		}
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader(rawPatch)
@@ -792,7 +798,7 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 				if !ok {
 					return &Result{Success: false, Error: "patch contains an unsafe file path"}, nil
 				}
-				resolved, err := resolvePath(t.workDir, filepath.FromSlash(stripped))
+				resolved, err := t.resolveOverlayWritePath(filepath.FromSlash(stripped))
 				if err != nil {
 					return &Result{Success: false, Error: err.Error()}, nil
 				}

@@ -233,3 +233,67 @@ func TestBatchEditDecls_AtomicRollbackAndMultiDecl(t *testing.T) {
 		t.Fatalf("unexpected remaining decls: %+v", decls)
 	}
 }
+
+func TestDeclInSession_EditsShadowWithoutTouchingLiveDisk(t *testing.T) {
+	workDir := t.TempDir()
+	shadowDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(workDir, "claimed"), 0o755)
+	_ = os.MkdirAll(filepath.Join(workDir, "other"), 0o755)
+	origClaimed := "package sample\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n"
+	origUnclaimed := "package other\n\nfunc Keep() int {\n\treturn 7\n}\n"
+	writeHydrateTestFile(t, workDir, "claimed/a.go", origClaimed)
+	writeHydrateTestFile(t, shadowDir, "a.go", origClaimed)
+	writeHydrateTestFile(t, workDir, "other/b.go", origUnclaimed)
+
+	sess := &Session{
+		absRoot:    workDir,
+		backend:    BackendBwrapDirs,
+		shadowDirs: []shadowDirSpec{{relDir: "claimed", shadowDir: shadowDir}},
+	}
+
+	// Read and list through session.
+	span, err := ReadDeclInSession(sess, "claimed/a.go", "One")
+	if err != nil || !strings.Contains(span.Text, "return 1") {
+		t.Fatalf("ReadDeclInSession = (%+v, %v)", span, err)
+	}
+	decls, err := ListFileDeclsInSession(sess, "claimed/a.go")
+	if err != nil || len(decls) != 2 {
+		t.Fatalf("ListFileDeclsInSession = (%+v, %v)", decls, err)
+	}
+
+	// Single edit lands only in shadow.
+	if _, err := EditDeclInSession(sess, "claimed/a.go", "One", "func One() int {\n\treturn 11\n}"); err != nil {
+		t.Fatalf("EditDeclInSession: %v", err)
+	}
+	liveData, _ := os.ReadFile(filepath.Join(workDir, "claimed/a.go"))
+	if string(liveData) != origClaimed {
+		t.Fatalf("live claimed file was mutated: %q", string(liveData))
+	}
+	shadowData, _ := os.ReadFile(filepath.Join(shadowDir, "a.go"))
+	if !strings.Contains(string(shadowData), "return 11") {
+		t.Fatalf("shadow file missing edit: %q", string(shadowData))
+	}
+
+	// Batch edit + delete in shadow leaves live untouched.
+	if _, err := BatchEditDeclsInSession(sess, []DeclBatchEdit{
+		{RelPath: "claimed/a.go", Symbol: "One", Replacement: "func One() int {\n\treturn 111\n}"},
+		{RelPath: "claimed/a.go", Symbol: "Two", Delete: true},
+	}); err != nil {
+		t.Fatalf("BatchEditDeclsInSession: %v", err)
+	}
+	afterDecls, err := ListFileDeclsInSession(sess, "claimed/a.go")
+	if err != nil || len(afterDecls) != 1 || afterDecls[0].Symbol != "One" {
+		t.Fatalf("ListFileDeclsInSession after batch = (%+v, %v)", afterDecls, err)
+	}
+
+	// Writes outside claimed shadowDirs are refused cleanly.
+	if _, err := EditDeclInSession(sess, "other/b.go", "Keep", "func Keep() int {\n\treturn 9\n}"); err == nil {
+		t.Fatal("expected unclaimed EditDeclInSession to fail")
+	}
+	if _, err := DeleteDeclInSession(sess, "other/b.go", "Keep"); err == nil {
+		t.Fatal("expected unclaimed DeleteDeclInSession to fail")
+	}
+	if _, err := BatchEditDeclsInSession(sess, []DeclBatchEdit{{RelPath: "other/b.go", Symbol: "Keep", Delete: true}}); err == nil {
+		t.Fatal("expected unclaimed BatchEditDeclsInSession to fail")
+	}
+}

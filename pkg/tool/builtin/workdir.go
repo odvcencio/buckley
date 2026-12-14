@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 type workDirAware struct {
@@ -18,6 +20,7 @@ type workDirAware struct {
 	maxFileSizeBytes int64
 	maxOutputBytes   int
 	maxExecTime      time.Duration
+	overlaySession   *overlay.Session
 }
 
 func (w *workDirAware) SetEditGuard(g EditGuard) {
@@ -32,6 +35,40 @@ func (w *workDirAware) SetWorkDir(dir string) {
 		return
 	}
 	w.workDir = strings.TrimSpace(dir)
+}
+
+// SetOverlaySession routes read/write path resolution through the overlay
+// session when one is configured; a nil session restores live-disk behavior.
+func (w *workDirAware) SetOverlaySession(s *overlay.Session) {
+	if w == nil {
+		return
+	}
+	w.overlaySession = s
+}
+
+// resolveOverlayWritePath resolves raw for a write: through the overlay
+// session's host path when a session is configured (refusing read-only
+// paths outside claimed resources), otherwise the live workspace path.
+func (w *workDirAware) resolveOverlayWritePath(raw string) (string, error) {
+	if w == nil || w.overlaySession == nil {
+		workDir := ""
+		if w != nil {
+			workDir = w.workDir
+		}
+		return resolvePath(workDir, raw)
+	}
+	_, rel, err := resolveRelPath(w.workDir, raw)
+	if err != nil {
+		return "", err
+	}
+	hostPath, writable, err := w.overlaySession.ResolveHostPath(rel)
+	if err != nil {
+		return "", err
+	}
+	if !writable {
+		return "", fmt.Errorf("overlay: refusing write to read-only path %q outside claimed resources", rel)
+	}
+	return hostPath, nil
 }
 
 func (w *workDirAware) SetEnv(env map[string]string) {

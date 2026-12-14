@@ -454,3 +454,24 @@ func TestAgentSwarm_V2FlagConflicts(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentSwarm_ExecutionModeFlagAndEnvelope(t *testing.T) {
+	for _, mode := range []string{"auto", "INPROC", "process"} {
+		params, err := parseSwarmParams([]byte(`{"execution_mode":"` + mode + `","workers":[]}`))
+		if err != nil {
+			t.Fatalf("parseSwarmParams(%q): %v", mode, err)
+		}
+		if got, _ := params["execution_mode"].(string); got != strings.ToLower(mode) {
+			t.Fatalf("execution_mode = %q, want %q", got, strings.ToLower(mode))
+		}
+	}
+	if _, err := parseSwarmParams([]byte(`{"execution_mode":"bogus","workers":[]}`)); err == nil {
+		t.Fatal("expected error for bogus execution_mode")
+	}
+	if err := runAgentSwarm([]string{"--execution-mode", "bogus"}); err == nil {
+		t.Fatal("expected CLI error for invalid --execution-mode")
+	}
+	if err := runAgentSwarm([]string{"--execution-mode=inproc", "--entities", "foo.go"}); err == nil {
+		t.Fatal("expected CLI error combining --execution-mode and --entities")
+	}
+}

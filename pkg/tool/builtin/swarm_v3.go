@@ -80,7 +80,13 @@ func applySwarmRolePreset(w *swarmWorker) {
 	if w == nil || w.allowedTools != nil {
 		return
 	}
+	if (w.role == "" || w.role == "implementer") && allResourcesAreDecls(w.resources) {
+		w.allowedTools = entityEditorAllowedTools(w.resources)
+		return
+	}
 	switch w.role {
+	case "entity_editor":
+		w.allowedTools = entityEditorAllowedTools(w.resources)
 	case "scout":
 		w.allowedTools = []string{
 			"read_file", "read_decl", "search_text", "find_files", "list_directory",
@@ -117,6 +123,8 @@ func buildSwarmDryRunPreview(
 	scratchEnabled bool,
 	autoContextDefault bool,
 	promoteByInitiative bool,
+	executionMode string,
+	customCommand string,
 ) map[string]any {
 	n := len(workers)
 	waveOf := make([]int, n)
@@ -166,11 +174,22 @@ func buildSwarmDryRunPreview(
 			}
 		}
 		pkgs, verifies := workerGoPackageConflicts(w, false)
+		workerExecMode := executionModeProcess
+		reqPreview := subagent.Request{
+			AllowedTools:        w.allowedTools,
+			VerificationCommand: resolvedVC,
+			WorkspaceClaims:     w.resources,
+		}
+		if shouldRunInProcess(executionMode, reqPreview, customCommand) {
+			workerExecMode = executionModeInProc
+		}
 		workerPreviews = append(workerPreviews, map[string]any{
 			"index":                w.index,
 			"id":                   label,
 			"model":                w.model,
 			"role":                 w.role,
+			"execution_mode":       workerExecMode,
+			"allowed_tools":        w.allowedTools,
 			"initiative":           w.initiative,
 			"wave":                 waveOf[i],
 			"depends_on":           w.dependsOn,
@@ -192,6 +211,7 @@ func buildSwarmDryRunPreview(
 
 	return map[string]any{
 		"dry_run":                true,
+		"execution_mode":         executionMode,
 		"worker_count":           n,
 		"max_concurrency":        concurrency,
 		"max_verify_concurrency": verifyConcurrency,

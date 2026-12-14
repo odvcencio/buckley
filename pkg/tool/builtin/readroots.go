@@ -49,6 +49,16 @@ func (w *workDirAware) resolveRead(raw string) (string, error) {
 		if err := w.readDeniedError(abs); err != nil {
 			return "", err
 		}
+		if w != nil && w.overlaySession != nil {
+			if _, rel, rerr := resolveRelPath(w.workDir, raw); rerr == nil {
+				if hostPath, _, oerr := w.overlaySession.ResolveHostPath(rel); oerr == nil {
+					if err := w.readDeniedError(hostPath); err != nil {
+						return "", err
+					}
+					return hostPath, nil
+				}
+			}
+		}
 		return abs, nil
 	}
 	if len(w.readRoots) == 0 || !filepath.IsAbs(raw) {

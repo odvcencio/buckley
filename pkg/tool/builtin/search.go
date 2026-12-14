@@ -423,7 +423,7 @@ func (t *SearchReplaceTool) Execute(params map[string]any) (*Result, error) {
 	caseSensitive := parseBool(params["case_sensitive"], true)
 	maxReplacements := parseInt(params["max_replacements"], 0)
 
-	absPath, err := resolvePath(t.workDir, path)
+	absPath, err := t.resolveOverlayWritePath(path)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}

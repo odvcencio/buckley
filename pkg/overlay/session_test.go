@@ -560,3 +560,149 @@ test "$(cat new_dir/created.txt)" = "brand new upstream" || { echo "new_dir/crea
 		})
 	}
 }
+
+func TestSession_ResolveHostPath_IsolationAndReadOnlyBoundary(t *testing.T) {
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "claimed.txt"), "original claimed\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "other.txt"), "original other\n", 0o644)
+
+	// buildBwrapDirs layers each claimed directory into a shadow dir;
+	// mirror that layout so the read-only boundary is deterministic
+	// without depending on host bwrap availability.
+	shadowDir := filepath.Join(t.TempDir(), "sub")
+	mustWriteOverlayTestFile(t, filepath.Join(shadowDir, "claimed.txt"), "original claimed\n", 0o644)
+	s := &Session{
+		absRoot:      root,
+		backend:      BackendBwrapDirs,
+		claimedFiles: []string{"sub/claimed.txt"},
+		claimedSet:   map[string]bool{"sub/claimed.txt": true},
+		shadowDirs: []shadowDirSpec{{
+			relDir:    "sub",
+			hostDir:   filepath.Join(root, "sub"),
+			shadowDir: shadowDir,
+		}},
+	}
+
+	claimedPath, writable, err := s.ResolveHostPath("sub/claimed.txt")
+	if err != nil {
+		t.Fatalf("ResolveHostPath claimed: %v", err)
+	}
+	if !writable {
+		t.Fatalf("ResolveHostPath claimed writable = false, want true")
+	}
+	if want := filepath.Join(shadowDir, "claimed.txt"); claimedPath != want {
+		t.Fatalf("ResolveHostPath claimed = %q, want %q", claimedPath, want)
+	}
+	declPath, writable, err := s.ResolveHostPath("sub/claimed.txt::decl:Example")
+	if err != nil || !writable || declPath != claimedPath {
+		t.Fatalf("ResolveHostPath decl suffix = (%q, %v, %v), want (%q, true, nil)", declPath, writable, err, claimedPath)
+	}
+
+	otherPath, writable, err := s.ResolveHostPath("other.txt")
+	if err != nil {
+		t.Fatalf("ResolveHostPath unclaimed: %v", err)
+	}
+	if writable {
+		t.Fatalf("ResolveHostPath unclaimed writable = true, want false")
+	}
+	if want := filepath.Join(root, "other.txt"); otherPath != want {
+		t.Fatalf("ResolveHostPath unclaimed = %q, want live path %q", otherPath, want)
+	}
+	if _, writable, err := s.ResolveHostPath("sub2/file.txt"); err != nil || writable {
+		t.Fatalf("ResolveHostPath sub2 = writable %v err %v, want false, nil", writable, err)
+	}
+
+	data, err := s.ReadFile("other.txt")
+	if err != nil {
+		t.Fatalf("ReadFile unclaimed: %v", err)
+	}
+	if string(data) != "original other\n" {
+		t.Fatalf("ReadFile unclaimed = %q, want original", data)
+	}
+
+	if err := s.WriteFile("sub/claimed.txt", []byte("edited claimed\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile claimed: %v", err)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "sub", "claimed.txt")); got != "original claimed\n" {
+		t.Fatalf("host claimed.txt = %q, want original unchanged", got)
+	}
+	if got := readOverlayTestFile(t, claimedPath); got != "edited claimed\n" {
+		t.Fatalf("shadow claimed.txt = %q, want edited", got)
+	}
+	data, err = s.ReadFile("sub/claimed.txt")
+	if err != nil || string(data) != "edited claimed\n" {
+		t.Fatalf("ReadFile claimed after write = (%q, %v), want edited", data, err)
+	}
+
+	if err := s.WriteFile("sub/nested/new.txt", []byte("new claimed\n"), 0); err != nil {
+		t.Fatalf("WriteFile new claimed: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(shadowDir, "nested", "new.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("new claimed mode = %o, want 0644 default", info.Mode().Perm())
+	}
+	if _, err := os.Stat(filepath.Join(root, "sub", "nested", "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("host sub/nested/new.txt should not exist, stat err = %v", err)
+	}
+
+	if err := s.WriteFile("other.txt", []byte("hacked\n"), 0o644); err == nil {
+		t.Fatal("WriteFile unclaimed = nil error, want read-only rejection")
+	} else if !strings.Contains(err.Error(), "outside claimed resources") {
+		t.Fatalf("WriteFile unclaimed error = %v, want outside claimed resources", err)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "other.txt")); got != "original other\n" {
+		t.Fatalf("host other.txt = %q, want original unchanged", got)
+	}
+	if err := s.WriteFile("outside/new.txt", []byte("hacked\n"), 0o644); err == nil {
+		t.Fatal("WriteFile unclaimed new path = nil error, want rejection")
+	}
+	if _, err := os.Stat(filepath.Join(root, "outside", "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("host outside/new.txt should not exist, stat err = %v", err)
+	}
+
+	if _, _, err := s.ResolveHostPath("../escape.txt"); err == nil {
+		t.Fatal("ResolveHostPath ../escape.txt = nil error, want validation error")
+	}
+	if err := s.WriteFile("../escape.txt", []byte("hacked\n"), 0o644); err == nil {
+		t.Fatal("WriteFile ../escape.txt = nil error, want validation error")
+	}
+	var nilSession *Session
+	if _, _, err := nilSession.ResolveHostPath("sub/claimed.txt"); err == nil {
+		t.Fatal("nil ResolveHostPath = nil error, want error")
+	}
+	if _, err := nilSession.ReadFile("sub/claimed.txt"); err == nil {
+		t.Fatal("nil ReadFile = nil error, want error")
+	}
+	if err := nilSession.WriteFile("sub/claimed.txt", []byte("x\n"), 0o644); err == nil {
+		t.Fatal("nil WriteFile = nil error, want error")
+	}
+
+	prevForce := forceSnapshotBackend
+	forceSnapshotBackend = true
+	t.Cleanup(func() { forceSnapshotBackend = prevForce })
+	snapshotSession, err := PrepareSession(root, []string{"sub/claimed.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = snapshotSession.Close() })
+	snapPath, writable, err := snapshotSession.ResolveHostPath("sub/claimed.txt")
+	if err != nil || !writable {
+		t.Fatalf("snapshot ResolveHostPath = writable %v err %v, want true, nil", writable, err)
+	}
+	if want := filepath.Join(snapshotSession.snapshotTree, "sub", "claimed.txt"); snapPath != want {
+		t.Fatalf("snapshot ResolveHostPath = %q, want %q", snapPath, want)
+	}
+	if err := snapshotSession.WriteFile("sub/claimed.txt", []byte("snapshot edit\n"), 0o644); err != nil {
+		t.Fatalf("snapshot WriteFile claimed: %v", err)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "sub", "claimed.txt")); got != "original claimed\n" {
+		t.Fatalf("host claimed.txt after snapshot write = %q, want original unchanged", got)
+	}
+	data, err = snapshotSession.ReadFile("sub/claimed.txt")
+	if err != nil || string(data) != "snapshot edit\n" {
+		t.Fatalf("snapshot ReadFile claimed = (%q, %v), want snapshot edit", data, err)
+	}
+}

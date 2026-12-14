@@ -1,0 +1,179 @@
+package builtin
+
+import (
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestSwarmPrompt_AllResourcesAreDecls(t *testing.T) {
+	tests := []struct {
+		name      string
+		resources []string
+		want      bool
+	}{
+		{name: "nil", resources: nil, want: false},
+		{name: "empty", resources: []string{}, want: false},
+		{name: "single decl", resources: []string{"sample.go::decl:Hello"}, want: true},
+		{name: "multiple decls", resources: []string{"a.go::decl:Foo", "pkg/b.go::decl:Bar"}, want: true},
+		{name: "decls with empty entry", resources: []string{"", "a.go::decl:Foo"}, want: true},
+		{name: "whole file", resources: []string{"sample.go"}, want: false},
+		{name: "mixed decl and whole file", resources: []string{"a.go::decl:Foo", "b.go"}, want: false},
+		{name: "only empty entry", resources: []string{""}, want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := allResourcesAreDecls(tc.resources); got != tc.want {
+				t.Fatalf("allResourcesAreDecls(%q) = %v, want %v", tc.resources, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSwarmPrompt_EntityEditorAllowedTools(t *testing.T) {
+	declTools := []string{"read_decl", "edit_decl", "edit_decls", "run_verification", "scratch_query", "request_scope"}
+
+	tests := []struct {
+		name      string
+		resources []string
+		want      []string
+	}{
+		{
+			name:      "all decls gets six tools",
+			resources: []string{"a.go::decl:Foo", "b.go::decl:Bar"},
+			want:      declTools,
+		},
+		{
+			name:      "mixed resources append read_file",
+			resources: []string{"a.go::decl:Foo", "b.go"},
+			want:      append(slices.Clone(declTools), "read_file"),
+		},
+		{
+			name:      "no resources append read_file",
+			resources: nil,
+			want:      append(slices.Clone(declTools), "read_file"),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := entityEditorAllowedTools(tc.resources)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("entityEditorAllowedTools(%q) = %q, want %q", tc.resources, got, tc.want)
+			}
+		})
+	}
+
+	if got := entityEditorAllowedTools([]string{"a.go::decl:Foo"}); len(got) != 6 {
+		t.Fatalf("all-decl tools = %d, want 6: %q", len(got), got)
+	}
+	if got := entityEditorAllowedTools([]string{"a.go::decl:Foo", "b.go"}); len(got) != 7 || !slices.Contains(got, "read_file") {
+		t.Fatalf("mixed tools = %q, want 7 tools including read_file", got)
+	}
+}
+
+func TestSwarmPrompt_ApplySwarmRolePreset_NarrowsDeclWorkers(t *testing.T) {
+	decls := []string{"a.go::decl:Foo", "b.go::decl:Bar"}
+	wholeFiles := []string{"a.go", "b.go"}
+
+	tests := []struct {
+		name      string
+		role      string
+		resources []string
+		wantLen   int
+		wantTools []string
+		wantNil   bool
+	}{
+		{name: "implementer with decls narrows to six", role: "implementer", resources: decls, wantLen: 6},
+		{name: "empty role with decls narrows to six", role: "", resources: decls, wantLen: 6},
+		{name: "implementer with whole files keeps seventeen", role: "implementer", resources: wholeFiles, wantLen: 17},
+		{name: "implementer without resources keeps seventeen", role: "implementer", resources: nil, wantLen: 17},
+		{name: "entity_editor with decls gets six", role: "entity_editor", resources: decls, wantLen: 6, wantTools: entityEditorAllowedTools(decls)},
+		{name: "entity_editor with whole files gets seven", role: "entity_editor", resources: wholeFiles, wantLen: 7, wantTools: entityEditorAllowedTools(wholeFiles)},
+		{name: "empty role with whole files stays unset", role: "", resources: wholeFiles, wantNil: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &swarmWorker{role: tc.role, resources: slices.Clone(tc.resources)}
+			applySwarmRolePreset(w)
+			if tc.wantNil {
+				if w.allowedTools != nil {
+					t.Fatalf("allowedTools = %q, want nil", w.allowedTools)
+				}
+				return
+			}
+			if len(w.allowedTools) != tc.wantLen {
+				t.Fatalf("allowedTools = %q (%d tools), want %d tools", w.allowedTools, len(w.allowedTools), tc.wantLen)
+			}
+			if tc.wantTools != nil && !slices.Equal(w.allowedTools, tc.wantTools) {
+				t.Fatalf("allowedTools = %q, want %q", w.allowedTools, tc.wantTools)
+			}
+		})
+	}
+
+	// A worker with explicit tools is never narrowed by the preset.
+	w := &swarmWorker{role: "implementer", resources: decls, allowedTools: []string{"read_file"}}
+	applySwarmRolePreset(w)
+	if !slices.Equal(w.allowedTools, []string{"read_file"}) {
+		t.Fatalf("explicit allowedTools = %q, want unchanged", w.allowedTools)
+	}
+}
+
+func TestSwarmPrompt_BuildCompactWorkerSystemPrompt_DeterministicAndBounded(t *testing.T) {
+	roles := []string{"", "implementer", "entity_editor", "scout", "reviewer", "verifier"}
+	for _, role := range roles {
+		for _, entityMode := range []bool{false, true} {
+			first := buildCompactWorkerSystemPrompt(role, entityMode)
+			if len(first) == 0 {
+				t.Fatalf("role %q entityMode %v: empty prompt", role, entityMode)
+			}
+			if len(first) > 1200 {
+				t.Fatalf("role %q entityMode %v: prompt is %d bytes, want <= 1200", role, entityMode, len(first))
+			}
+			for i := 0; i < 5; i++ {
+				if got := buildCompactWorkerSystemPrompt(role, entityMode); got != first {
+					t.Fatalf("role %q entityMode %v: prompt not deterministic on call %d", role, entityMode, i)
+				}
+			}
+			if entityMode {
+				for _, tool := range []string{"read_decl", "edit_decl", "edit_decls", "run_verification"} {
+					if !strings.Contains(first, tool) {
+						t.Fatalf("entity prompt (role %q) missing %q:\n%s", role, tool, first)
+					}
+				}
+			}
+		}
+	}
+
+	// Entity-mode prompts are identical for every worker sharing the mode.
+	if a, b := buildCompactWorkerSystemPrompt("implementer", true), buildCompactWorkerSystemPrompt("implementer", true); a != b {
+		t.Fatalf("entity prompts differ:\n%q\n%q", a, b)
+	}
+}
+
+func TestSwarmPrompt_BuildCacheAlignedWorkerPrompt_Ordering(t *testing.T) {
+	tests := []struct {
+		name         string
+		sharedPrefix string
+		workerCtx    string
+		task         string
+		want         string
+	}{
+		{name: "all parts", sharedPrefix: "SHARED", workerCtx: "WORKER", task: "TASK", want: "SHARED\n\nWORKER\n\nTASK"},
+		{name: "empty worker context skipped", sharedPrefix: "SHARED", workerCtx: "", task: "TASK", want: "SHARED\n\nTASK"},
+		{name: "empty shared prefix skipped", sharedPrefix: "", workerCtx: "WORKER", task: "TASK", want: "WORKER\n\nTASK"},
+		{name: "empty task skipped", sharedPrefix: "SHARED", workerCtx: "WORKER", task: "", want: "SHARED\n\nWORKER"},
+		{name: "all empty", sharedPrefix: "", workerCtx: "", task: "", want: ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := buildCacheAlignedWorkerPrompt(tc.sharedPrefix, tc.workerCtx, tc.task); got != tc.want {
+				t.Fatalf("buildCacheAlignedWorkerPrompt = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	got := buildCacheAlignedWorkerPrompt("SHARED", "WORKER", "TASK")
+	if strings.Index(got, "SHARED") > strings.Index(got, "WORKER") || strings.Index(got, "WORKER") > strings.Index(got, "TASK") {
+		t.Fatalf("prompt ordering wrong: %q", got)
+	}
+}

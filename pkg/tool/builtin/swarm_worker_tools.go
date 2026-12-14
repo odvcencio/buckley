@@ -14,7 +14,16 @@ import (
 // ScratchPutTool stores a note in the swarm scratch space. When a parent
 // swarm control socket is configured the entry is forwarded to the parent;
 // otherwise it is written to the local CorkScrewDB-backed scratch store.
-type ScratchPutTool struct{ workDirAware }
+type ScratchPutTool struct {
+	workDirAware
+
+	// DirectStore, when non-nil, is used in-process: Put is called directly
+	// on it (and it is never closed by the tool), bypassing the swarm
+	// control socket, gRPC endpoint, and local store opening.
+	DirectStore    scratch.Store
+	DirectSwarmID  string
+	DirectWorkerID string
+}
 
 // NewScratchPutTool returns a ScratchPutTool rooted at workDir (or the
 // current working directory when omitted).
@@ -90,7 +99,14 @@ func (t *ScratchPutTool) Parameters() ParameterSchema {
 }
 
 func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
-	if scratch.IsDisabledByEnv() {
+	var directStore scratch.Store
+	var directSwarmID, directWorkerID string
+	if t != nil {
+		directStore = t.DirectStore
+		directSwarmID = t.DirectSwarmID
+		directWorkerID = t.DirectWorkerID
+	}
+	if directStore == nil && scratch.IsDisabledByEnv() {
 		return &Result{Success: true, Data: map[string]any{"disabled": true}}, nil
 	}
 	text, _ := params["text"].(string)
@@ -99,8 +115,8 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 	}
 	entry := scratch.Entry{
 		ID:       strings.TrimSpace(swarmStringParam(params, "id")),
-		SwarmID:  swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), os.Getenv("BUCKLEY_SWARM_ID")),
-		WorkerID: swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), os.Getenv("BUCKLEY_WORKER_ID")),
+		SwarmID:  swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID, os.Getenv("BUCKLEY_SWARM_ID")),
+		WorkerID: swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), directWorkerID, os.Getenv("BUCKLEY_WORKER_ID")),
 		Kind:     strings.TrimSpace(swarmStringParam(params, "kind")),
 		Symbol:   strings.TrimSpace(swarmStringParam(params, "symbol")),
 		File:     strings.TrimSpace(swarmStringParam(params, "file")),
@@ -110,6 +126,20 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 
 	ctx, cancel := swarmExecContext(t)
 	defer cancel()
+
+	if directStore != nil {
+		saved, err := directStore.Put(ctx, entry)
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_put: %v", err)}, nil
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"entry":   saved,
+				"backend": directStore.Backend(),
+			},
+		}, nil
+	}
 
 	if sock := swarmControlSocket(); sock != "" {
 		cli, err := NewSwarmControlClientFromSocket(sock)
@@ -165,7 +195,15 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 
 // ScratchQueryTool searches the swarm scratch space, forwarding to the
 // parent swarm via the control socket when configured.
-type ScratchQueryTool struct{ workDirAware }
+type ScratchQueryTool struct {
+	workDirAware
+
+	// DirectStore, when non-nil, is queried in-process (and never closed by
+	// the tool), bypassing the swarm control socket, gRPC endpoint, and
+	// local store opening. DirectSwarmID defaults the swarm_id filter.
+	DirectStore   scratch.Store
+	DirectSwarmID string
+}
 
 // NewScratchQueryTool returns a ScratchQueryTool rooted at workDir (or the
 // current working directory when omitted).
@@ -227,7 +265,13 @@ func (t *ScratchQueryTool) Parameters() ParameterSchema {
 }
 
 func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
-	if scratch.IsDisabledByEnv() {
+	var directStore scratch.Store
+	var directSwarmID string
+	if t != nil {
+		directStore = t.DirectStore
+		directSwarmID = t.DirectSwarmID
+	}
+	if directStore == nil && scratch.IsDisabledByEnv() {
 		return &Result{Success: true, Data: map[string]any{"disabled": true}}, nil
 	}
 	query, _ := params["query"].(string)
@@ -236,7 +280,7 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 	}
 	opts := scratch.QueryOptions{
 		Query:       query,
-		SwarmID:     strings.TrimSpace(swarmStringParam(params, "swarm_id")),
+		SwarmID:     swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID),
 		WorkerID:    strings.TrimSpace(swarmStringParam(params, "worker_id")),
 		Kind:        strings.TrimSpace(swarmStringParam(params, "kind")),
 		Symbol:      strings.TrimSpace(swarmStringParam(params, "symbol")),
@@ -247,6 +291,24 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 
 	ctx, cancel := swarmExecContext(t)
 	defer cancel()
+
+	if directStore != nil {
+		hits, err := directStore.Query(ctx, opts)
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("scratch_query: %v", err)}, nil
+		}
+		if hits == nil {
+			hits = []scratch.Hit{}
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"hits":    hits,
+				"count":   len(hits),
+				"backend": directStore.Backend(),
+			},
+		}, nil
+	}
 
 	if sock := swarmControlSocket(); sock != "" {
 		cli, err := NewSwarmControlClientFromSocket(sock)
@@ -315,7 +377,14 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 
 // RequestScopeTool signals the parent swarm that a worker needs to expand
 // its scope, ask the parent/operator something, or is blocked.
-type RequestScopeTool struct{ workDirAware }
+type RequestScopeTool struct {
+	workDirAware
+
+	// DirectSignalFn, when non-nil, is invoked in-process instead of via the
+	// swarm control socket. DirectWorkerID defaults the worker_id.
+	DirectWorkerID string
+	DirectSignalFn func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+}
 
 // NewRequestScopeTool returns a RequestScopeTool rooted at workDir (or the
 // current working directory when omitted).
@@ -369,6 +438,30 @@ func (t *RequestScopeTool) Execute(params map[string]any) (*Result, error) {
 	}
 	resources := swarmResourcesParam(params["resources"])
 
+	var directWorkerID string
+	var directSignalFn func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+	if t != nil {
+		directWorkerID = t.DirectWorkerID
+		directSignalFn = t.DirectSignalFn
+	}
+	workerID := swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), directWorkerID, os.Getenv("BUCKLEY_WORKER_ID"))
+
+	if directSignalFn != nil {
+		ctx, cancel := swarmExecContext(t)
+		defer cancel()
+		resp, err := directSignalFn(ctx, workerID, action, message, resources)
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("request_scope: %v", err)}, nil
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"sent":     true,
+				"response": resp,
+			},
+		}, nil
+	}
+
 	sock := swarmControlSocket()
 	if sock == "" {
 		return &Result{
@@ -388,7 +481,7 @@ func (t *RequestScopeTool) Execute(params map[string]any) (*Result, error) {
 		return &Result{Success: false, Error: fmt.Sprintf("request_scope via swarm control socket: %v", err)}, nil
 	}
 	resp, err := cli.WorkerSignal(ctx, SwarmWorkerSignalRequest{
-		WorkerID:  os.Getenv("BUCKLEY_WORKER_ID"),
+		WorkerID:  workerID,
 		Action:    action,
 		Message:   message,
 		Resources: resources,
@@ -417,7 +510,14 @@ func swarmScratchGRPCAddr() string {
 
 // RepoRecallTool searches or records persistent repository memories and
 // gotchas in <workDir>/.buckley/repo.csdb.
-type RepoRecallTool struct{ workDirAware }
+type RepoRecallTool struct {
+	workDirAware
+
+	// DirectRepoStore, when non-nil, is used in-process for gotcha puts and
+	// queries (and never closed by the tool), bypassing opening/closing
+	// <workDir>/.buckley/repo.csdb and the on-disk existence check.
+	DirectRepoStore scratch.Store
+}
 
 // NewRepoRecallTool returns a RepoRecallTool rooted at workDir (or cwd).
 func NewRepoRecallTool(workDir ...string) *RepoRecallTool {
@@ -478,7 +578,11 @@ func (t *RepoRecallTool) Parameters() ParameterSchema {
 }
 
 func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
-	if scratch.IsDisabledByEnv() {
+	var directStore scratch.Store
+	if t != nil {
+		directStore = t.DirectRepoStore
+	}
+	if directStore == nil && scratch.IsDisabledByEnv() {
 		return &Result{Success: true, Data: map[string]any{"disabled": true}}, nil
 	}
 	root := swarmToolRoot(t)
@@ -495,11 +599,17 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 		if text == "" {
 			return &Result{Success: false, Error: "text parameter is required when storing a gotcha"}, nil
 		}
-		store, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+		store := directStore
+		var err error
+		if store == nil {
+			var opened scratch.Store
+			opened, err = scratch.OpenRepoMemory(root, configuredScratchOptions())
+			if err != nil {
+				return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+			}
+			defer opened.Close()
+			store = opened
 		}
-		defer store.Close()
 
 		var saved scratch.Entry
 		if kind == "" || kind == "gotcha" {
@@ -524,7 +634,7 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	if !scratch.RepoMemoryExists(root) {
+	if directStore == nil && !scratch.RepoMemoryExists(root) {
 		return &Result{
 			Success: true,
 			Data: map[string]any{
@@ -535,11 +645,15 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	store, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
-	if err != nil {
-		return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+	store := directStore
+	if store == nil {
+		opened, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
+		}
+		defer opened.Close()
+		store = opened
 	}
-	defer store.Close()
 
 	query := strings.TrimSpace(swarmStringParam(params, "query"))
 	if query == "" {

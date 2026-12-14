@@ -49,6 +49,7 @@ import (
 	"m31labs.dev/buckley/pkg/runledger"
 	"m31labs.dev/buckley/pkg/setup"
 	"m31labs.dev/buckley/pkg/storage"
+	"m31labs.dev/buckley/pkg/subagent"
 	"m31labs.dev/buckley/pkg/telemetry"
 	"m31labs.dev/buckley/pkg/terminal"
 	"m31labs.dev/buckley/pkg/tool"
@@ -235,6 +236,7 @@ func main() {
 	}
 	promptFlag := opts.prompt
 	args := opts.args
+	isChildFastPath := promptFlag != "" && strings.TrimSpace(os.Getenv(subagent.ChildContractEnv)) != ""
 
 	// Load configuration before setup checks so a configured provider can satisfy model setup without invoking the legacy OpenRouter wizard.
 	cfg, err := loadConfiguredConfig()
@@ -243,21 +245,23 @@ func main() {
 		os.Exit(2)
 	}
 
-	// Check core dependencies
-	checker := setup.NewChecker()
-	if cfg.Providers.HasReadyProvider() {
-		checker = setup.NewCheckerForReadyProvider()
-	}
-	if err := resolveDependencies(checker); err != nil {
-		fmt.Fprintf(os.Stderr, "Setup error: %v\n", err)
-		os.Exit(1)
-	}
+	if !isChildFastPath {
+		// Check core dependencies
+		checker := setup.NewChecker()
+		if cfg.Providers.HasReadyProvider() {
+			checker = setup.NewCheckerForReadyProvider()
+		}
+		if err := resolveDependencies(checker); err != nil {
+			fmt.Fprintf(os.Stderr, "Setup error: %v\n", err)
+			os.Exit(1)
+		}
 
-	// Reload configuration in case the setup wizard populated a key or config.env.
-	cfg, err = loadConfiguredConfig()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
-		os.Exit(2)
+		// Reload configuration in case the setup wizard populated a key or config.env.
+		cfg, err = loadConfiguredConfig()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
+			os.Exit(2)
+		}
 	}
 	applySandboxOverride(cfg)
 	agentProfile, err := loadStartupAgentProfile(agentProfileFlag)
@@ -304,44 +308,48 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize storage
-	dbPath, err := resolveDBPath()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	store, err := storage.New(dbPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing storage: %v\n", err)
-		os.Exit(1)
-	}
-	defer store.Close()
-	modelManager.SetProviderThreadStore(store)
-
-	// Load project context (AGENTS.md)
-	loader := projectcontext.NewLoader(cwd)
-	projectContext, err := loader.Load()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading AGENTS.md: %v\n", err)
-		os.Exit(1)
-	}
-
-	if resumeSessionID != "" {
-		if sess, err := store.GetSession(resumeSessionID); err != nil || sess == nil {
-			fmt.Fprintf(os.Stderr, "Error: session not found: %s\n", resumeSessionID)
+	var store *storage.Store
+	var projectContext *projectcontext.ProjectContext
+	if !isChildFastPath {
+		// Initialize storage
+		dbPath, err := resolveDBPath()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
-		if err := store.SetSessionStatus(resumeSessionID, storage.SessionStatusActive); err != nil {
-			fmt.Fprintf(os.Stderr, "Error resuming session: %v\n", err)
+		store, err = storage.New(dbPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error initializing storage: %v\n", err)
 			os.Exit(1)
 		}
+		defer store.Close()
+		modelManager.SetProviderThreadStore(store)
+
+		// Load project context (AGENTS.md)
+		loader := projectcontext.NewLoader(cwd)
+		projectContext, err = loader.Load()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error loading AGENTS.md: %v\n", err)
+			os.Exit(1)
+		}
+
+		if resumeSessionID != "" {
+			if sess, err := store.GetSession(resumeSessionID); err != nil || sess == nil {
+				fmt.Fprintf(os.Stderr, "Error: session not found: %s\n", resumeSessionID)
+				os.Exit(1)
+			}
+			if err := store.SetSessionStatus(resumeSessionID, storage.SessionStatusActive); err != nil {
+				fmt.Fprintf(os.Stderr, "Error resuming session: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		stopRetention, err := startSessionHistoryMaintenance(context.Background(), cfg, store)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error initializing history cleanup: %v\n", err)
+			os.Exit(1)
+		}
+		defer stopRetention()
 	}
-	stopRetention, err := startSessionHistoryMaintenance(context.Background(), cfg, store)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error initializing history cleanup: %v\n", err)
-		os.Exit(1)
-	}
-	defer stopRetention()
 
 	oneShot := oneShotOptions{
 		AgentProfile:  agentProfile,

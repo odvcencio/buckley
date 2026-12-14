@@ -54,6 +54,7 @@ type SwarmStateSnapshot struct {
 	SwarmID        string                  `json:"swarm_id"`
 	WorkDir        string                  `json:"work_dir"`
 	ControlDir     string                  `json:"control_dir,omitempty"`
+	ExecutionMode  string                  `json:"execution_mode,omitempty"`
 	ScratchBackend string                  `json:"scratch_backend,omitempty"`
 	SocketPath     string                  `json:"socket_path,omitempty"`
 	State          string                  `json:"state"`

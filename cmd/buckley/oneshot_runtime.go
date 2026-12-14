@@ -200,7 +200,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	}
 
 	skills := skill.NewRegistry()
-	if !noToolsChild {
+	if !noToolsChild && (!limits.ChildContract || slices.Contains(opts.AllowedTools, "activate_skill")) {
 		if err := skills.LoadAll(); err != nil {
 			fmt.Fprintf(os.Stderr, "Warning: failed to load skills: %v\n", err)
 		}
@@ -524,9 +524,9 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	}
 
 	knowledge := ""
-	if limits.SourceScope == nil {
+	if limits.SourceScope == nil && (!limits.ChildContract || slices.Contains(opts.AllowedTools, "activate_skill")) {
 		knowledge = hyphaeProjectKnowledgeContext(cfg, cwd)
-	} else {
+	} else if limits.SourceScope != nil {
 		projectContext = nil
 	}
 	promptSkills := skills
