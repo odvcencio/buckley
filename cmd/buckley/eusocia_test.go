@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -225,5 +226,44 @@ pipeline "verify" {
 	}
 	if !strings.Contains(out.String(), "ActionsRemoved:") {
 		t.Fatalf("unexpected cache gc output: %s", out.String())
+	}
+}
+
+func TestEusociaRunExecutesIsolatedCellSandbox(t *testing.T) {
+	tmp := t.TempDir()
+	histDir := filepath.Join(tmp, ".eusocia", "history")
+	eusPath := filepath.Join(tmp, "cell.eus")
+	if err := os.WriteFile(filepath.Join(tmp, "host.txt"), []byte("keep-host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	iso := "workspace"
+	if runtime.GOOS == "linux" {
+		iso = "hardened"
+	}
+	src := `
+pipeline "cellsandbox" {
+  cell "sandbox" {
+    isolation = "` + iso + `"
+    network = "none"
+    command = "printf cell-ok > host.txt && printf new > cell_out.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--history-dir", histDir, "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run cell failed: %v (stderr: %s out: %s)", err, errBuf.String(), out.String())
+	}
+	if !strings.Contains(out.String(), `"succeeded": true`) {
+		t.Fatalf("expected succeeded receipt: %s", out.String())
+	}
+	if got, _ := os.ReadFile(filepath.Join(tmp, "host.txt")); string(got) != "keep-host" {
+		t.Fatalf("host.txt was modified by isolated cell: %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "cell_out.txt")); !os.IsNotExist(err) {
+		t.Fatalf("cell_out.txt leaked into host workspace")
 	}
 }

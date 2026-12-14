@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/odvcencio/cells"
+	"github.com/odvcencio/cells/eusociacell"
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/cache"
 	"github.com/odvcencio/eusocia/compile"
@@ -1141,6 +1143,12 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 	if pipelineID == "" {
 		pipelineID = pkgeusocia.PipelineName(ir, file)
 	}
+	cellRT, err := eusociacell.New(cells.WithWorkDir(workDir))
+	if err != nil {
+		return fmt.Errorf("init cells runtime: %w", err)
+	}
+	defer cellRT.Close()
+
 	exec := local.NewExecutor(local.LocalOptions{
 		PipelineID:     pipelineID,
 		SourcePath:     file,
@@ -1154,6 +1162,7 @@ func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 	receipt, execErr := exec.Execute(context.Background(), plan, eusocia.Runtime{
 		WorkDir:    workDir,
 		HistoryDir: pf.get("history-dir"),
+		Cells:      cellRT,
 		Env:        os.Getenv,
 	})
 	if format == "json" && receipt.RunID != "" {
