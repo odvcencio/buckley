@@ -7,7 +7,7 @@ Buckley runs coding agents in the terminal, browser and editor. Resume a saved s
 ## Quick Start
 
 ```bash
-go install m31labs.dev/buckley/cmd/buckley@v0.11.7
+go install m31labs.dev/buckley/cmd/buckley@v0.16.2
 export OPENROUTER_API_KEY="your-key"
 buckley
 ```
@@ -15,6 +15,8 @@ buckley
 ## Core Concepts
 
 Use the [context and token budget guide](./context-economy.md) to pack source for small models, run swarms and compare answers.
+
+Swarms are thin in-process goroutine swarms with per-command `bwrap` isolation, so each agent command runs confined by bubblewrap rather than sharing a host process. Canopy `::decl:` entity-level locking/editing scopes concurrent edits to individual declarations. Embedded CorkScrewDB repo memory (`buckley recall`) persists repository knowledge that later runs can recall.
 
 ### Five Ways to Use It
 
@@ -69,6 +71,8 @@ providers:
 | [CLI Reference](./CLI.md) | Commands, flags, shortcuts |
 | [Configuration](./CONFIGURATION.md) | All config options |
 | [Running Goals](./goals.md) | Durable long-horizon work |
+| [Durable Execution](./durable-execution.md) | `runledger`, evidence, `goal worker` |
+| [Agent Architecture](./agent-architecture.md) | Canonical Hyphae index and ADRs |
 | [Code Mode](./code-mode.md) | Audited repository analysis |
 | [Troubleshooting](./troubleshooting.md) | Symptoms and fixes |
 | [Mission Control](./MISSION_CONTROL.md) | Browser interface and telemetry |

@@ -1420,6 +1420,32 @@ input:
     ffmpeg_path: ""
 ```
 
+### scratch
+
+CorkScrewDB-backed local scratchpad and repository gotcha memory. Enabled by default unless disabled via YAML or environment overrides.
+
+```yaml
+scratch:
+  enabled: true
+  path: ""           # Custom scratch database path (defaults inside workspace/data dir)
+  max_entries: 0     # Optional entry retention limit (0 = default)
+  embedder: ""       # Embedder identifier override (or BUCKLEY_SCRATCH_EMBEDDER)
+  embedder_dim: 0    # Vector dimension override (0 = embedder default)
+  models_dir: ""     # Local embedding models directory (or BUCKLEY_SCRATCH_MODELS_DIR)
+```
+
+### embeddings
+
+Local/hybrid embedding settings for semantic recall and code search. Enabled by default unless disabled via YAML or environment overrides.
+
+```yaml
+embeddings:
+  enabled: true
+  model: ""          # Embedding model override (or BUCKLEY_EMBEDDINGS_MODEL)
+  dim: 0             # Vector dimension override (0 = model default)
+  models_dir: ""     # Local embedding models directory (or BUCKLEY_EMBEDDINGS_MODELS_DIR)
+```
+
 ## Environment Variables Reference
 
 ### API Keys
@@ -1497,6 +1523,21 @@ input:
 | Variable | Description |
 |----------|-------------|
 | `NO_COLOR` | Disable colored output |
+
+### Scratch, Embeddings & Swarm
+
+| Variable | Description |
+|----------|-------------|
+| `BUCKLEY_SCRATCH` | Set `0`/`false`/`no`/`off` to disable scratchpad memory |
+| `BUCKLEY_SCRATCH_DISABLED` | Set `1`/`true`/`yes`/`on` to disable scratchpad memory |
+| `BUCKLEY_SCRATCH_EMBEDDER` | Override scratchpad embedder (`scratch.embedder`) |
+| `BUCKLEY_SCRATCH_MODELS_DIR` | Override scratchpad models directory (`scratch.models_dir`) |
+| `BUCKLEY_SCRATCH_GRPC_ADDR` | Override gRPC scratch server address exposed to swarm workers |
+| `BUCKLEY_EMBEDDINGS` | Set `0`/`false`/`no`/`off` to disable local embeddings |
+| `BUCKLEY_EMBEDDINGS_DISABLED` | Set `1`/`true`/`yes`/`on` to disable local embeddings |
+| `BUCKLEY_EMBEDDINGS_MODEL` | Override embeddings model (`embeddings.model`) |
+| `BUCKLEY_EMBEDDINGS_MODELS_DIR` | Override embeddings models directory (`embeddings.models_dir`) |
+| `BUCKLEY_SWARM_CONTROL_DIR` | Override live swarm control socket and snapshot directory |
 
 ## Validation
 

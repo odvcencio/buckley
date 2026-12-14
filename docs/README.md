@@ -10,6 +10,9 @@ configure, run, and troubleshoot Buckley.
 | [Context and token budgets](context-economy.md) | Select evidence, run a small worker and measure cost per answer |
 | [Configuration](CONFIGURATION.md) | `config.yaml`, environment, models |
 | [Running Goals](goals.md) | Durable long-horizon work, budgets, reports |
+| [Durable Execution](durable-execution.md) | `runledger`, evidence, `goal worker` |
+| [Agent Architecture](agent-architecture.md) | Canonical Hyphae index and ADRs |
+| [Decisions](DECISIONS.md) | Architecture decision records |
 | [Code Mode](code-mode.md) | The sandboxed code-execution surface |
 | [Troubleshooting](troubleshooting.md) | Symptoms and fixes |
 | [Mission Control](MISSION_CONTROL.md) | GoSX browser interface |

@@ -1437,12 +1437,12 @@ No parent model call is needed. The CLI reads stdin by default.
 Use `--file PATH` to read a file instead. Use `--file -` to
 read stdin.
 
-A root group has 1 to 64 workers. Workers appear in request
+A root group has 1 to 128 workers. Workers appear in request
 order in the result. The default active limit is 4 workers.
-`max_concurrency` can set the active limit from 1 to 8. A
+`max_concurrency` can set the active limit from 1 to 32. A
 smaller host limit still applies. Queued workers start as
 active workers finish so slots refill without waiting for the
-full group. At depth zero the rolling limit is 64 workers per
+full group. At depth zero the rolling limit is 128 workers per
 minute. A nested swarm allows 10 workers per minute per
 parent process. The total deadline includes queueing time
 through `timeout_seconds`.
@@ -1496,6 +1496,21 @@ Stdout over 256 KiB in the preview counts the worker as
 incomplete. Failure exits nonzero with a diagnostic on
 stderr. Runs stay durable in Buckley stores under a unique
 parent session.
+
+##### Execution modes, overlays & v0.16 controls
+
+- `--execution-mode auto|inproc|process` — Select worker runtime (`auto` defaults to in-process goroutines when safe).
+- `--overlay` / `--no-overlay`, `--isolation none|shared|overlay`, `--hydrate` / `--no-hydrate` — Control copy-on-write workspace overlays and incremental promotion.
+- `resources` entries support Canopy declaration slices (`pkg/file.go::decl:Symbol`), unlocking minimal `entity_editor` tools (`read_decl`, `edit_decl`, `edit_decls`).
+- `--verification-wrapper WRAPPER` — Wrap `run_verification` commands cleanly; per-command Linux `bwrap` sandboxing isolates shell checks when enabled.
+- Swarm v4 request fields & CLI flags: `quality_gates`, `bisect_on_verify_failure`, `model_pool`, `race_models`, `allow_self_spawn`, `worker_defaults`, `auto_context`, `promote_by_initiative`, `--swarm-id ID`, `--detach`, `--resume ID`, `--plan`, `--dry-run`, `--no-scratch`, `--max-verify-concurrency N`, `--promote-by-initiative`, `--auto-repair`, `--repair-model MODEL`, `--max-retries N`, `--fallback-model MODEL`, `--commit-policy all|completed`, `--auto-commit` / `--no-auto-commit`, `--commit-push`, `--progress`, and `--no-handoff`.
+
+##### Live control subcommands
+
+Attach to or steer a running swarm via `buckley agent swarm <subcommand> [flags]`:
+
+- Lifecycle & inspection: `list`, `status`, `dashboard`, `watch`, `wait`, `plan`, `diff`
+- Steering & memory: `steer`, `enrich`, `redirect`, `recall`, `pause`, `resume`, `add`, `abort`, `scratch`, `grant-scope`
 
 #### `agent swarm` over `--tailnet`
 
@@ -1687,6 +1702,14 @@ Refresh cached model capability and pricing metadata from `models.dev`.
 buckley models refresh [--dry-run]
 ```
 
+### recall
+
+Query or append to CorkScrewDB repository scratch memory and recorded gotchas without waking a model.
+
+```bash
+buckley recall [--dir DIR] [--query/-q TEXT] [--put-gotcha TEXT] [--kind K] [--file F] [--symbol S] [--limit/-n N] [--lexical-only] [--json] [QUERY]
+```
+
 ### image
 
 Generate or edit an image with Nano Banana 3 (`google/gemini-nano-banana-3`)
@@ -1857,6 +1880,9 @@ fi
 ## See Also
 
 - [Configuration Reference](CONFIGURATION.md)
+- [Context Economy](context-economy.md)
+- [Agent Architecture](agent-architecture.md)
+- [Code Mode](code-mode.md)
 - [Troubleshooting](troubleshooting.md)
 - [Running Durable Goals](goals.md)
 - [Mission Control](MISSION_CONTROL.md)

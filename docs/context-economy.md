@@ -123,3 +123,9 @@ In a four-way Go benchmark on an Apple M1 Max, median reservation time fell from
 ```bash
 go test -run '^$' -bench '^BenchmarkTokenBudgetParallel$' -benchmem -cpu=4 -count=4 ./pkg/agentloop
 ```
+
+## What changed in v0.16.x
+
+- **Declaration-scoped workers (`entity_editor`)**: When every entry in `resources` targets a Canopy declaration slice (`pkg/file.go::decl:Symbol`), `entityEditorAllowedTools` restricts the worker to **6 tools** (`read_decl`, `edit_decl`, `edit_decls`, `run_verification`, `scratch_query`, `request_scope`). Whole-file or mixed resources append `read_file` as a 7th tool.
+- **Cache-aligned prompts (`inProcPromptCacheKey`)**: `buildCompactWorkerSystemPrompt` and `buildCacheAlignedWorkerPrompt` keep the shared prefix byte-identical across workers sharing a role and mode so provider prefix caches hit across parallel workers.
+- **In-process swarm dispatch & parse cache**: `pkg/overlay/index_cache.go` caches up to 2,048 parsed `FileSummary` entries, and `v0.16.2` in-process worker dispatch reduced per-worker memory allocation to `582–594 KB` (1 worker) and `5.61–5.65 MB` (16 workers), a 95.4% reduction from `v0.16.0`.

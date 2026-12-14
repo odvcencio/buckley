@@ -94,14 +94,17 @@ The capability surface:
 
 | Function | Returns |
 |---|---|
+| `caps.OutlineFile(path, limit, cursor)` | one bounded page of Canopy structural JSON; follow `next_cursor` unchanged |
 | `caps.ReadFile(path)` | file contents (capped), truncation flag |
+| `caps.ReadFileChunk(path, offset)` | up to 256 KiB from a byte offset, truncation flag; advance offset by `len(data)` |
+| `caps.ReadFileLines(path, startLine, endLine)` | inclusive, 1-indexed whole lines, next line (0 when complete) |
 | `caps.ListDir(dir)` | one level; directories end in `/` |
 | `caps.WalkDir(dir)` | the whole tree, workspace-relative |
 | `caps.SearchText(pattern)` | literal matches with file and line |
 | `caps.SearchTextGlob(pattern, glob)` | the same, restricted to `*.go` and friends |
 
 Paths are workspace-relative. Standard library only — there is no module
-fetching inside the sandbox.
+fetching inside the sandbox. One program may make at most **32 broker operations per program**; rejected attempts count toward the budget and exhaustion closes the broker, so prefer targeted reads and check errors promptly.
 
 ## What the sandbox actually is
 
