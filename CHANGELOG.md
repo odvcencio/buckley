@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.2] - 2026-12-13
+
+### Performance & Improvements
+- **Process-Wide Bounded Overlay Parse Cache (`pkg/overlay`)**: Added a thread-safe `FileSummary` cache (`cachedBuildPaths`, max 2,048 entries) keyed by absolute path, file size, and nanosecond mtime (with streaming FNV-64a validation via pooled 32 KB buffers when mtime is under 2s old) so concurrent swarm workers avoid redundant tree-sitter re-parsing, plus `DirEntry.Type().IsRegular()` fast checks across `HydrateContext` and `structural.go`. Measured `BenchmarkSwarmInProc` (`-count=3`) allocation reductions vs `v0.16.1`: `Workers_1` `855–861 KB → 582–594 KB` (`-31.5%`, `-92.4%` vs `v0.16.0`), `Workers_8` `5.22–5.24 MB → 2.89–2.92 MB` (`-44.6%`), `Workers_16` `10.41–10.44 MB → 5.61–5.65 MB` (`-46.1% B/op`, `83.9k` vs `104.7k allocs/op`, `-95.4%` vs `v0.16.0`).
+- **Single-Statement Runledger Appends & WAL Pragmas (`pkg/runledger`)**: Applied `synchronous=NORMAL`, `temp_store=MEMORY`, and `cache_size=-16000` pragmas in `New()`, and collapsed the hot new-event insert in `appendOnce` into a single `INSERT ... ON CONFLICT(event_id) DO NOTHING RETURNING sequence` statement with prompt `ctx.Done()` cancellation and full idempotency/immutability fallback checks.
+- **Lean Subagent Command Channels (`pkg/subagent`)**: Shrunk `defaultCommandBuffer` from `64` to `4` and skipped channel allocation entirely (`commands == nil`) in `SpawnWithOptions` for non-interactive runners.
+- **Debounced Swarm Snapshot Skipping & Event Handle Reuse (`pkg/tool/builtin`)**: Added `maybeSnapshotLocked` with `snapshotDirty` tracking so rapid non-urgent transitions skip `snapshotLocked()` record copies altogether during the 100ms debounce window while `close()` preserves strict `mu -> persistMu` lock ordering and flushes any dirty snapshot; kept `events.jsonl` open across `emitEvent` calls until `close()`.
+
 ## [0.16.1] - 2026-12-13
 
 ### Performance & Improvements
@@ -977,7 +985,8 @@ here to 1.1.0.
 - Telemetry is local-only by default.
 - Plugin discovery limited to local paths only.
 
-[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/odvcencio/buckley/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/odvcencio/buckley/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/odvcencio/buckley/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/odvcencio/buckley/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/odvcencio/buckley/compare/v0.15.0...v0.15.1
