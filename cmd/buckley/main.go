@@ -1630,6 +1630,8 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runBuckbotCommand, args[1:])
 	case "agent":
 		return true, runCommand(runAgentCommand, args[1:])
+	case "eusocia":
+		return true, runCommand(runEusociaCommand, args[1:])
 	case "recall":
 		return true, runCommand(runRecallCommand, args[1:])
 	case "execute-task":

@@ -1,0 +1,236 @@
+package eusocia
+
+import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+
+	eusocia "github.com/odvcencio/eusocia"
+)
+
+type claimWorker struct {
+	index        int
+	id           string
+	dependsOn    []string
+	resources    []string
+	role         string
+	allowedTools []string
+	hasTools     bool
+}
+
+type parsedResource struct {
+	raw    string
+	path   string
+	decl   string
+	isDecl bool
+	isGo   bool
+	pkgDir string
+}
+
+// CheckClaims statically validates Buckley worker IDs, dependency references,
+// concurrent resource claim overlaps (BUC1001..BUC1103), and concurrent
+// same-package Go file edits (BUC1105).
+func CheckClaims(jsonBytes []byte) []eusocia.Diagnostic {
+	var doc struct {
+		Workers []map[string]any `json:"workers"`
+	}
+	if err := json.Unmarshal(jsonBytes, &doc); err != nil {
+		return nil
+	}
+
+	var diags []eusocia.Diagnostic
+	workers := make([]claimWorker, 0, len(doc.Workers))
+	idToIdx := make(map[string]int, len(doc.Workers))
+
+	for i, w := range doc.Workers {
+		cw := claimWorker{index: i}
+		if s, ok := w["id"].(string); ok {
+			cw.id = strings.TrimSpace(s)
+		}
+		cw.role, _ = w["role"].(string)
+		if tools, ok := asStringSlice(w["allowed_tools"]); ok {
+			cw.allowedTools = tools
+			cw.hasTools = true
+		}
+		if deps, ok := asStringSlice(w["depends_on"]); ok {
+			cw.dependsOn = deps
+		}
+		if res, ok := asStringSlice(w["resources"]); ok {
+			cw.resources = res
+		}
+
+		if cw.id != "" {
+			if prevIdx, dup := idToIdx[cw.id]; dup {
+				diags = append(diags, eusocia.Diagnostic{
+					Code:     "BUC1001",
+					Severity: eusocia.SeverityError,
+					Message:  fmt.Sprintf("duplicate worker id %q (workers[%d] and workers[%d])", cw.id, prevIdx, i),
+				})
+			} else {
+				idToIdx[cw.id] = i
+			}
+		}
+		workers = append(workers, cw)
+	}
+
+	// Build adjacency matrix (dep -> worker) for transitive reachability.
+	n := len(workers)
+	reach := make([][]bool, n)
+	for i := range reach {
+		reach[i] = make([]bool, n)
+	}
+	for i, cw := range workers {
+		for _, dep := range cw.dependsOn {
+			dep = strings.TrimSpace(dep)
+			if dep == "" {
+				continue
+			}
+			depIdx, ok := idToIdx[dep]
+			if !ok {
+				diags = append(diags, eusocia.Diagnostic{
+					Code:     "BUC1002",
+					Severity: eusocia.SeverityError,
+					Message:  fmt.Sprintf("worker %q depends_on unknown worker %q", workerDisplayName(cw), dep),
+				})
+				continue
+			}
+			reach[depIdx][i] = true
+		}
+	}
+	// Floyd-Warshall transitive closure.
+	for k := 0; k < n; k++ {
+		for i := 0; i < n; i++ {
+			if !reach[i][k] {
+				continue
+			}
+			for j := 0; j < n; j++ {
+				if reach[k][j] {
+					reach[i][j] = true
+				}
+			}
+		}
+	}
+
+	parsed := make([][]parsedResource, n)
+	writable := make([]bool, n)
+	for i, cw := range workers {
+		writable[i] = isWritableWorker(cw)
+		for _, r := range cw.resources {
+			parsed[i] = append(parsed[i], parseClaimResource(r))
+		}
+	}
+
+	seenDiags := make(map[string]bool)
+	addDiag := func(code string, sev eusocia.Severity, msg string) {
+		key := code + "\x00" + msg
+		if seenDiags[key] {
+			return
+		}
+		seenDiags[key] = true
+		diags = append(diags, eusocia.Diagnostic{
+			Code:     code,
+			Severity: sev,
+			Message:  msg,
+		})
+	}
+
+	for i := 0; i < n; i++ {
+		for j := i + 1; j < n; j++ {
+			if reach[i][j] || reach[j][i] {
+				continue
+			}
+			nameI := workerDisplayName(workers[i])
+			nameJ := workerDisplayName(workers[j])
+			for _, ri := range parsed[i] {
+				for _, rj := range parsed[j] {
+					switch {
+					case !ri.isDecl && !rj.isDecl && ri.path == rj.path:
+						addDiag("BUC1101", eusocia.SeverityError,
+							fmt.Sprintf("concurrent whole-file resource claim overlap on %q between workers %q and %q", ri.path, nameI, nameJ))
+					case ri.isDecl && rj.isDecl && ri.path == rj.path && ri.decl == rj.decl:
+						addDiag("BUC1102", eusocia.SeverityError,
+							fmt.Sprintf("concurrent declaration claim overlap on %q between workers %q and %q", ri.raw, nameI, nameJ))
+					case ri.isDecl != rj.isDecl && ri.path == rj.path:
+						addDiag("BUC1103", eusocia.SeverityError,
+							fmt.Sprintf("concurrent whole-file vs declaration claim overlap (%q vs %q) between workers %q and %q", ri.raw, rj.raw, nameI, nameJ))
+					case writable[i] && writable[j] && ri.isGo && rj.isGo && ri.pkgDir == rj.pkgDir && ri.path != rj.path:
+						addDiag("BUC1105", eusocia.SeverityWarning,
+							fmt.Sprintf("concurrent writable workers %q and %q touch distinct Go files in package %q (%s, %s)", nameI, nameJ, ri.pkgDir, ri.path, rj.path))
+					}
+				}
+			}
+		}
+	}
+
+	return diags
+}
+
+func workerDisplayName(cw claimWorker) string {
+	if cw.id != "" {
+		return cw.id
+	}
+	return fmt.Sprintf("workers[%d]", cw.index)
+}
+
+func asStringSlice(v any) ([]string, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch s := v.(type) {
+	case []string:
+		return s, true
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, el := range s {
+			str, ok := el.(string)
+			if !ok {
+				continue
+			}
+			out = append(out, str)
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+func isWritableWorker(cw claimWorker) bool {
+	role := strings.ToLower(strings.TrimSpace(cw.role))
+	readOnlyRole := role == "scout" || role == "review" || role == "reviewer" || role == "verifier"
+	if cw.hasTools {
+		for _, t := range cw.allowedTools {
+			switch strings.TrimSpace(t) {
+			case "write_file", "edit_file", "patch_file", "edit_entity", "delete_file":
+				return true
+			}
+		}
+		return false
+	}
+	return !readOnlyRole
+}
+
+func parseClaimResource(raw string) parsedResource {
+	trimmed := strings.TrimSpace(raw)
+	pathPart := trimmed
+	decl := ""
+	isDecl := false
+	if idx := strings.Index(trimmed, "::decl:"); idx >= 0 {
+		pathPart = trimmed[:idx]
+		decl = trimmed[idx+len("::decl:"):]
+		isDecl = true
+	}
+	if strings.HasPrefix(pathPart, "file:") {
+		pathPart = strings.TrimPrefix(pathPart, "file:")
+	}
+	cleanPath := filepath.ToSlash(filepath.Clean(pathPart))
+	pkgDir := filepath.ToSlash(filepath.Dir(cleanPath))
+	return parsedResource{
+		raw:    trimmed,
+		path:   cleanPath,
+		decl:   decl,
+		isDecl: isDecl,
+		isGo:   strings.HasSuffix(cleanPath, ".go"),
+		pkgDir: pkgDir,
+	}
+}

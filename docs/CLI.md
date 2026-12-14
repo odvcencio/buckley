@@ -1432,10 +1432,10 @@ Available since v0.11.7. Run `buckley agent context --query TEXT [--bytes N]` wi
 
 #### `agent swarm`
 
-Run a swarm from one JSON object. The input limit is 1 MiB.
+Run a swarm from one JSON object or Eusocia (`.eus`) configuration. The input limit is 1 MiB.
 No parent model call is needed. The CLI reads stdin by default.
-Use `--file PATH` to read a file instead. Use `--file -` to
-read stdin.
+Use `--file PATH` to read a file instead (auto-detected by `.eus`/`.json` extension or content, overridable with `--input-format auto|json|eus`). Use `--file -` to
+read stdin. Pass `--allow-sunset` to permit running `.eus` files marked `lifecycle { status = "sunset" }`. Non-dry-run `.eus` swarms record run and step diagnostics into `.eusocia/history`.
 
 A root group has 1 to 128 workers. Workers appear in request
 order in the result. The default active limit is 4 workers.
@@ -1511,6 +1511,27 @@ Attach to or steer a running swarm via `buckley agent swarm <subcommand> [flags]
 
 - Lifecycle & inspection: `list`, `status`, `dashboard`, `watch`, `wait`, `plan`, `diff`
 - Steering & memory: `steer`, `enrich`, `redirect`, `recall`, `pause`, `resume`, `add`, `abort`, `scratch`, `grant-scope`
+
+### `eusocia`
+
+Manage, validate, migrate, emit, run, and inspect [Eusocia](https://github.com/odvcencio/eusocia) (`.eus`) pipeline and swarm definitions using the built-in `buckley` dialect.
+
+```bash
+buckley eusocia check [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia fmt [--check|-w] <file.eus>
+buckley eusocia migrate [-o|--output FILE] <file.json>
+buckley eusocia emit [--target buckley-swarm-json|eusocia-ir-json|github-actions] [--allow-sunset] [-o FILE] <file.eus>
+buckley eusocia explain [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia run [--dir DIR] [--history-dir DIR] [--lockfile FILE] [--pipeline NAME] [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia history [--dir DIR] [--pipeline NAME] [--env HASH] [--format text|json]
+buckley eusocia history compact [--dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]
+buckley eusocia sunset [--dir DIR] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
+```
+
+- `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`) and dependency/resource claim checks (`BUC1001`–`BUC1105`).
+- `migrate` converts Buckley swarm JSON losslessly to `.eus` (preserving explicit `false`/`0`/`null`/`[]`/`{}` and lowering `depends_on` to `after` when identifiers permit).
+- `emit --target buckley-swarm-json|eusocia-ir-json|github-actions` lowers `.eus` into canonical Buckley swarm JSON, Eusocia IR JSON, or GitHub Actions YAML.
+- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor and records run/step telemetry under `.eusocia/history` (queryable with `history` / `history compact` / `sunset`).
 
 #### `agent swarm` over `--tailnet`
 

@@ -676,6 +676,15 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			"commit_policy":        {Type: "string", Description: "Overlay promotion policy on partial failures: all (default) or completed.", Enum: []string{"all", "completed"}},
 			"pause_after":          {Type: "array", Description: "Worker IDs that trigger a swarm pause after completing.", Items: &PropertySchema{Type: "string"}},
 			"progress":             {Type: "boolean", Description: "Emit live progress lines during swarm execution."},
+			"source": {
+				Type:        "object",
+				Description: "Optional declarative swarm definition in Eusocia (.eus) or JSON. Lowered fields populate the swarm request before applying explicit top-level overrides.",
+				Properties: map[string]PropertySchema{
+					"format":       {Type: "string", Description: "Source format: eus or json.", Enum: []string{"eus", "json"}},
+					"text":         {Type: "string", Description: "Source document contents."},
+					"allow_sunset": {Type: "boolean", Description: "Allow execution of sources whose Eusocia lifecycle is sunset."},
+				},
+			},
 			"execution_mode":       {Type: "string", Description: "Swarm worker execution mode: auto (default in-process goroutines when safe), inproc, or process (isolated child processes).", Enum: []string{"auto", "inproc", "process"}, Default: "auto"},
 			"auto_commit":          {Type: "boolean", Description: "Have writable workers invoke `buckley commit` with their own model before completing / after promotion."},
 			"commit_push":          {Type: "boolean", Description: "Allow worker `buckley commit` calls to push (default false)."},

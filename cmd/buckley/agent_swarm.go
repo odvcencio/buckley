@@ -8,12 +8,17 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
+	eusocia "github.com/odvcencio/eusocia"
+	"github.com/odvcencio/eusocia/history"
 	"github.com/oklog/ulid/v2"
 	"m31labs.dev/buckley/pkg/config"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/scratch"
@@ -404,6 +409,9 @@ func runAgentSwarm(args []string) error {
 	receiveSet := false
 	fileSet := false
 	file := "-"
+	inputFormat := "auto"
+	inputFormatSet := false
+	allowSunset := false
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "--file":
@@ -690,11 +698,38 @@ func runAgentSwarm(args []string) error {
 			}
 			maxVerifyConcurrency = n
 			maxVerifyConcurrencySet = true
+		case args[i] == "--input-format":
+			if inputFormatSet {
+				return fmt.Errorf("duplicate --input-format flag")
+			}
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --input-format auto|json|eus")
+			}
+			i++
+			v := strings.ToLower(strings.TrimSpace(args[i]))
+			if v != "auto" && v != "json" && v != "eus" {
+				return fmt.Errorf("invalid --input-format %q: must be auto, json, or eus", args[i])
+			}
+			inputFormat = v
+			inputFormatSet = true
+		case strings.HasPrefix(args[i], "--input-format="):
+			if inputFormatSet {
+				return fmt.Errorf("duplicate --input-format flag")
+			}
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[i], "--input-format=")))
+			if v != "auto" && v != "json" && v != "eus" {
+				return fmt.Errorf("invalid --input-format %q: must be auto, json, or eus", v)
+			}
+			inputFormat = v
+			inputFormatSet = true
+		case args[i] == "--allow-sunset":
+			allowSunset = true
 		case args[i] == "-h" || args[i] == "--help":
 			fmt.Println("usage: buckley agent swarm [--compact] --file PATH")
 			fmt.Println("usage: buckley agent swarm --entities PATH")
 			fmt.Println("Example: buckley agent swarm --entities pkg/example/example.go")
-			fmt.Println("Reads one JSON swarm request from PATH, or stdin when PATH is - or omitted.")
+			fmt.Println("Reads one JSON or Eusocia (.eus) swarm request from PATH, or stdin when PATH is - or omitted.")
+			fmt.Println("Eusocia flags: --input-format auto|json|eus (default auto), --allow-sunset.")
 			fmt.Println("Edits lock the changed declarations automatically. Other changes lock the file.")
 			fmt.Println("Set resources to reserve targets at launch. Grant graft_coord for messaging and run_verification for checks. Set top-level verification_command for a shared verification command.")
 			fmt.Println("Inspect running workers and locks with buckley agent coord status --json.")
@@ -749,12 +784,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet) {
+	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || inputFormatSet || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet {
+			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || inputFormatSet || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -817,6 +852,8 @@ func runAgentSwarm(args []string) error {
 		signal.Ignore(syscall.SIGHUP)
 	}
 	var params map[string]any
+	var loweredResult *pkgeusocia.LowerResult
+	var swarmSourceName string
 	if resumeSet {
 		overrides := map[string]any{}
 		if hydrateTrue {
@@ -886,7 +923,10 @@ func runAgentSwarm(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read swarm request: %w", err)
 		}
-		params, err = parseSwarmParams(data)
+		if fileSet && file != "-" {
+			swarmSourceName = file
+		}
+		params, loweredResult, err = loadSwarmRequestParams(swarmSourceName, inputFormat, data, allowSunset, workDir)
 		if err != nil {
 			return err
 		}
@@ -1039,7 +1079,14 @@ func runAgentSwarm(args []string) error {
 		return fmt.Errorf("swarm storage failure: %w", err)
 	}
 	defer closeStores()
+	swarmStart := time.Now()
 	result, execErr := executeLocalSwarmParams(ctx, workDir, stores, params)
+	swarmEnd := time.Now()
+	if dryRun, _ := params["dry_run"].(bool); !dryRun && loweredResult != nil && loweredResult.IR != nil {
+		if hErr := recordSwarmEusociaHistory(workDir, swarmSourceName, loweredResult.IR, result, execErr, swarmStart, swarmEnd); hErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: record eusocia history: %v\n", hErr)
+		}
+	}
 
 	if receiveSet && result != nil {
 		attachPeerPatch(result, receiveHead, paths)
@@ -1164,4 +1211,162 @@ func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalSt
 	registry.Register(subagentTool)
 	registry.SetWorkDir(workDir)
 	return registry.ExecuteWithContext(ctx, "spawn_subagent", params)
+}
+
+func loadSwarmRequestParams(sourceName, explicitFormat string, data []byte, allowSunset bool, workDir string) (map[string]any, *pkgeusocia.LowerResult, error) {
+	format, err := pkgeusocia.DetectFormat(sourceName, explicitFormat, data)
+	if err != nil {
+		if strings.TrimSpace(explicitFormat) == "" || strings.EqualFold(strings.TrimSpace(explicitFormat), "auto") {
+			params, pErr := parseSwarmParams(data)
+			if pErr != nil {
+				return nil, nil, pErr
+			}
+			return params, nil, nil
+		}
+		return nil, nil, err
+	}
+	if format == pkgeusocia.FormatEUS {
+		res, err := pkgeusocia.LowerEUSToJSON(sourceName, data, pkgeusocia.LowerOptions{
+			AllowSunset: allowSunset,
+			CheckClaims: true,
+			WorkDir:     workDir,
+		})
+		if err != nil {
+			return nil, &res, err
+		}
+		params, err := parseSwarmParams(res.JSON)
+		if err != nil {
+			return nil, &res, err
+		}
+		return params, &res, nil
+	}
+	params, err := parseSwarmParams(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return params, nil, nil
+}
+
+func recordSwarmEusociaHistory(workDir, sourcePath string, ir *eusocia.IR, result *builtin.Result, execErr error, startedAt, finishedAt time.Time) error {
+	if ir == nil {
+		return nil
+	}
+	pipelineID := pkgeusocia.PipelineName(ir, sourcePath)
+	planHash, _ := ir.SemanticHash()
+	configVersion := ir.Version
+	lifecycleStatus := eusocia.LifecycleActive
+	if ir.Lifecycle != nil {
+		if ir.Lifecycle.Version != "" {
+			configVersion = ir.Lifecycle.Version
+		}
+		if ir.Lifecycle.Status != "" {
+			lifecycleStatus = ir.Lifecycle.Status
+		}
+	}
+
+	status := "ok"
+	if execErr != nil || result == nil || !result.Success {
+		status = "domain_failed"
+	}
+
+	totalDur := finishedAt.Sub(startedAt).Milliseconds()
+	if totalDur < 0 {
+		totalDur = 0
+	}
+
+	steps := extractSwarmStepDiagnostics(result, startedAt, finishedAt, totalDur)
+	var tags map[string]string
+	if ir.Telemetry != nil && len(ir.Telemetry.Tags) > 0 {
+		tags = make(map[string]string, len(ir.Telemetry.Tags))
+		for k, v := range ir.Telemetry.Tags {
+			tags[k] = v
+		}
+	}
+
+	diag := eusocia.RunDiagnostic{
+		PipelineID:       pipelineID,
+		SourcePath:       sourcePath,
+		SourceDigest:     ir.Metadata.SourceDigest,
+		SemanticPlanHash: planHash,
+		ConfigVersion:    configVersion,
+		LifecycleStatus:  lifecycleStatus,
+		Environment:      history.CaptureEnvironment(workDir, "buckley-swarm", nil),
+		StartedAt:        startedAt.UTC().Format(time.RFC3339Nano),
+		FinishedAt:       finishedAt.UTC().Format(time.RFC3339Nano),
+		TotalDurationMS:  totalDur,
+		Status:           status,
+		Steps:            steps,
+		Tags:             tags,
+	}
+
+	store, err := history.NewStore(filepath.Join(workDir, ".eusocia", "history"))
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	if _, err := store.RecordRun(diag); err != nil {
+		return fmt.Errorf("record run: %w", err)
+	}
+	if ir.Lifecycle != nil && ir.Lifecycle.Retention != nil {
+		_, _ = store.Compact(pipelineID, *ir.Lifecycle.Retention, time.Now())
+	}
+	return nil
+}
+
+func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt time.Time, runDurMS int64) []eusocia.StepDiagnostic {
+	if result == nil || result.Data == nil {
+		return nil
+	}
+	rawWorkers, ok := result.Data["workers"]
+	if !ok || rawWorkers == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(rawWorkers)
+	if err != nil {
+		return nil
+	}
+	var records []map[string]any
+	if err := json.Unmarshal(encoded, &records); err != nil {
+		return nil
+	}
+	steps := make([]eusocia.StepDiagnostic, 0, len(records))
+	startStr := startedAt.UTC().Format(time.RFC3339Nano)
+	endStr := finishedAt.UTC().Format(time.RFC3339Nano)
+	for i, w := range records {
+		nodeID, _ := w["id"].(string)
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("worker[%d]", i)
+		}
+		state, _ := w["state"].(string)
+		stepStatus := "ok"
+		if skipped, _ := w["skipped"].(bool); skipped {
+			stepStatus = "skipped"
+		} else if state != "completed" && state != "" {
+			stepStatus = "domain_failed"
+		} else if errMsg, _ := w["error"].(string); errMsg != "" {
+			stepStatus = "domain_failed"
+		}
+		attempts := 1
+		if a, ok := w["attempts"].(float64); ok && a > 0 {
+			attempts = int(a)
+		}
+		var evRefs []string
+		if refs, ok := w["evidence_refs"].([]any); ok {
+			for _, r := range refs {
+				if s, ok := r.(string); ok && s != "" {
+					evRefs = append(evRefs, s)
+				}
+			}
+		}
+		steps = append(steps, eusocia.StepDiagnostic{
+			NodeID:          nodeID,
+			Kind:            "buckley.worker",
+			Attempt:         attempts,
+			Status:          stepStatus,
+			StartedAt:       startStr,
+			FinishedAt:      endStr,
+			DurationMS:      runDurMS,
+			EvidenceDigests: evRefs,
+		})
+	}
+	return steps
 }

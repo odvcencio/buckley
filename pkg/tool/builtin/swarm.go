@@ -20,6 +20,7 @@ import (
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/config"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/scratch"
 )
@@ -875,6 +876,60 @@ func dispatchSwarm(ctx context.Context, params map[string]any, peers []string, s
 	return (&SubagentTool{}).runSwarm(ctx, nil, params, false, peers, send, allowWrites)
 }
 
+func expandSwarmSource(params map[string]any, workDir string) (map[string]any, error) {
+	if params == nil {
+		return nil, nil
+	}
+	rawSource, present := params["source"]
+	if !present || rawSource == nil {
+		return params, nil
+	}
+	sourceMap, ok := rawSource.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("source must be an object with format and text")
+	}
+	formatRaw, _ := sourceMap["format"].(string)
+	format := strings.ToLower(strings.TrimSpace(formatRaw))
+	if format != "eus" && format != "json" {
+		return nil, fmt.Errorf("source.format must be \"eus\" or \"json\"")
+	}
+	text, ok := sourceMap["text"].(string)
+	if !ok || strings.TrimSpace(text) == "" {
+		return nil, fmt.Errorf("source.text must be a non-empty string")
+	}
+	allowSunset, _ := sourceMap["allow_sunset"].(bool)
+
+	var loweredJSON []byte
+	if format == "eus" {
+		res, err := pkgeusocia.LowerEUSToJSON("inline.eus", []byte(text), pkgeusocia.LowerOptions{
+			AllowSunset: allowSunset,
+			CheckClaims: true,
+			WorkDir:     workDir,
+		})
+		if err != nil {
+			return nil, err
+		}
+		loweredJSON = res.JSON
+	} else {
+		loweredJSON = []byte(text)
+	}
+
+	var expanded map[string]any
+	if err := json.Unmarshal(loweredJSON, &expanded); err != nil {
+		return nil, fmt.Errorf("decode lowered source: %w", err)
+	}
+	if expanded == nil {
+		expanded = make(map[string]any)
+	}
+	for k, v := range params {
+		if k == "source" {
+			continue
+		}
+		expanded[k] = v
+	}
+	return expanded, nil
+}
+
 func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool) (*Result, error) {
 	return t.runSwarm(ctx, coordinator, params, userInitiated, nil, nil, false)
 }
@@ -882,6 +937,11 @@ func (t *SubagentTool) swarm(ctx context.Context, coordinator agentcoord.Coordin
 func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coordinator, params map[string]any, userInitiated bool, peers []string, send func(context.Context, string, []byte) ([]byte, error), allowWrites bool) (*Result, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	var err error
+	params, err = expandSwarmSource(params, t.workDir)
+	if err != nil {
+		return swarmResult(nil, err.Error()), nil
 	}
 	explicitGroupTimeout := 0
 	if v, present := params["timeout_seconds"]; present {
