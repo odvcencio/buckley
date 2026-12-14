@@ -525,3 +525,81 @@ func TestSwarmControl_DebouncesNonTerminalSnapshotsAndFlushesTerminal(t *testing
 		t.Fatalf("after close(), pending marker = %q, want none", got)
 	}
 }
+
+func TestSwarmController_MaybeSnapshotLockedAndReuseEventsFile(t *testing.T) {
+	dir := t.TempDir()
+	ctrl := &swarmController{
+		swarmID:    "fastpath_test",
+		controlDir: dir,
+		records:    []swarmRecord{{ID: "w1", State: "queued"}},
+	}
+
+	// Initial non-urgent snapshot proceeds cleanly and writes state.json.
+	ctrl.mu.Lock()
+	snap, ok := ctrl.maybeSnapshotLocked(false)
+	ctrl.mu.Unlock()
+	if !ok {
+		t.Fatal("initial maybeSnapshotLocked(false) returned ok=false, want true")
+	}
+	ctrl.writeSnapshot(snap)
+
+	// Mutate record inside the 100ms debounce interval; maybeSnapshotLocked
+	// skips copying records and marks snapshotDirty so close() flushes it.
+	ctrl.mu.Lock()
+	ctrl.records[0].State = "completed"
+	_, ok = ctrl.maybeSnapshotLocked(false)
+	ctrl.mu.Unlock()
+	if ok {
+		t.Fatal("debounced maybeSnapshotLocked(false) returned ok=true, want false")
+	}
+	ctrl.persistMu.Lock()
+	dirty := ctrl.snapshotDirty
+	ctrl.persistMu.Unlock()
+	if !dirty {
+		t.Fatal("expected snapshotDirty=true after debounced maybeSnapshotLocked")
+	}
+
+	// Emit multiple events and verify eventsFile handle reuse.
+	ctrl.emitEvent("swarm.started", "", -1, "", "started", nil)
+	ctrl.persistMu.Lock()
+	firstFile := ctrl.eventsFile
+	ctrl.persistMu.Unlock()
+	if firstFile == nil {
+		t.Fatal("expected eventsFile to be opened on first emitEvent")
+	}
+	ctrl.emitEvent("worker.completed", "w1", 0, "run_1", "done", nil)
+	ctrl.persistMu.Lock()
+	secondFile := ctrl.eventsFile
+	ctrl.persistMu.Unlock()
+	if secondFile != firstFile {
+		t.Fatal("expected subsequent emitEvent to reuse the same eventsFile handle")
+	}
+
+	ctrl.close()
+
+	ctrl.persistMu.Lock()
+	closedFile := ctrl.eventsFile
+	ctrl.persistMu.Unlock()
+	if closedFile != nil {
+		t.Fatal("expected close() to close and clear eventsFile")
+	}
+
+	flushed, err := ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("read flushed state.json: %v", err)
+	}
+	if len(flushed.Workers) != 1 || flushed.Workers[0].State != "completed" {
+		t.Fatalf("flushed workers = %+v, want w1 state=completed", flushed.Workers)
+	}
+
+	events, nextOff, err := TailSwarmEvents(filepath.Join(dir, "events.jsonl"), 0)
+	if err != nil {
+		t.Fatalf("TailSwarmEvents: %v", err)
+	}
+	if nextOff == 0 || len(events) != 2 {
+		t.Fatalf("tailed %d events (offset=%d), want 2", len(events), nextOff)
+	}
+	if events[0].Type != "swarm.started" || events[1].Type != "worker.completed" {
+		t.Fatalf("unexpected events order: %+v", events)
+	}
+}

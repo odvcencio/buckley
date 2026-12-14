@@ -771,3 +771,93 @@ func TestManager_SpawnLegacyBehaviorUnaffectedByPersonaContext(t *testing.T) {
 		t.Fatalf("request = %+v, want zero persona fields for a legacy Spawn call", captured)
 	}
 }
+
+func TestManager_NonInteractiveRunnerLeavesCommandsNil(t *testing.T) {
+	manager := NewManager(runnerFunc(func(ctx context.Context, _ Request, _ func(int)) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}), 1)
+	t.Cleanup(func() { _ = manager.Close() })
+
+	spawned, err := manager.Spawn("reviewer", "", "inspect", 0)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	manager.mu.RLock()
+	current := manager.runs[spawned.ID]
+	var commands chan CommandDelivery
+	if current != nil {
+		commands = current.commands
+	}
+	manager.mu.RUnlock()
+	if current == nil {
+		t.Fatalf("run %s not tracked", spawned.ID)
+	}
+	if commands != nil {
+		t.Fatalf("non-interactive run commands = %v, want nil (no channel allocation)", commands)
+	}
+
+	message := agentcoord.Message{ID: "msg-nil-channel", RunID: spawned.ID, To: spawned.ID, From: "parent", Content: "inspect the caller"}
+	if err := manager.Deliver(context.Background(), spawned.ID, message); !errors.Is(err, ErrLiveDeliveryUnavailable) {
+		t.Fatalf("Deliver = %v, want ErrLiveDeliveryUnavailable", err)
+	}
+	_, _ = manager.Cancel(spawned.ID)
+}
+
+func TestManager_InteractiveRunnerConcurrentDeliverExceedsCommandBuffer(t *testing.T) {
+	if defaultCommandBuffer != 4 {
+		t.Fatalf("defaultCommandBuffer = %d, want 4", defaultCommandBuffer)
+	}
+	messageIDs := []string{"msg-buffer-0", "msg-buffer-1", "msg-buffer-2", "msg-buffer-3", "msg-buffer-4", "msg-buffer-5", "msg-buffer-6", "msg-buffer-7"}
+	total := len(messageIDs)
+	received := make(chan agentcoord.Message, total)
+	manager := NewManager(interactiveRunnerFunc(func(ctx context.Context, _ Request, started func(int), commands <-chan CommandDelivery) (string, error) {
+		started(9)
+		for {
+			select {
+			case delivery := <-commands:
+				received <- delivery.Message
+				delivery.Acknowledge(nil)
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+	}), 1)
+	t.Cleanup(func() { _ = manager.Close() })
+
+	spawned, err := manager.Spawn("reviewer", "", "inspect", 0)
+	if err != nil {
+		t.Fatalf("Spawn: %v", err)
+	}
+
+	manager.mu.RLock()
+	current := manager.runs[spawned.ID]
+	var commands chan CommandDelivery
+	if current != nil {
+		commands = current.commands
+	}
+	manager.mu.RUnlock()
+	if current == nil || commands == nil || cap(commands) != defaultCommandBuffer {
+		t.Fatalf("interactive run commands cap = %d, want %d", cap(commands), defaultCommandBuffer)
+	}
+
+	errs := make(chan error, total)
+	for _, id := range messageIDs {
+		go func(id string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			message := agentcoord.Message{ID: id, RunID: spawned.ID, To: spawned.ID, From: "parent", Content: "inspect the caller"}
+			errs <- manager.Deliver(ctx, spawned.ID, message)
+		}(id)
+	}
+	for range messageIDs {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent Deliver: %v", err)
+		}
+	}
+	if got := len(received); got != total {
+		t.Fatalf("received %d messages, want %d", got, total)
+	}
+	_, _ = manager.Cancel(spawned.ID)
+}

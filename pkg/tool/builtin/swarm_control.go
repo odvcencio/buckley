@@ -466,9 +466,11 @@ type swarmController struct {
 	mu        sync.Mutex
 	persistMu sync.Mutex // always acquired after mu, never before it
 
-	// Snapshot coalescing state, guarded by persistMu.
+	// Snapshot and event persistence state, guarded by persistMu.
 	lastSnapshotWrite time.Time
 	pendingSnapshot   *SwarmStateSnapshot
+	snapshotDirty     bool
+	eventsFile        *os.File
 
 	swarmID    string
 	workDir    string
@@ -716,14 +718,26 @@ func (c *swarmController) close() {
 	if c.socketPath != "" {
 		_ = os.Remove(c.socketPath)
 	}
-	// Flush any debounced non-terminal snapshot before returning. Only
-	// persistMu is taken here (never mu), preserving mu -> persistMu order.
+	// Flush any debounced non-terminal snapshot before returning, acquiring mu
+	// before persistMu and releasing mu before disk I/O.
+	c.mu.Lock()
 	c.persistMu.Lock()
 	pending := c.pendingSnapshot
+	dirty := c.snapshotDirty
 	c.pendingSnapshot = nil
+	c.snapshotDirty = false
+	if pending == nil && dirty && strings.TrimSpace(c.controlDir) != "" {
+		s := c.snapshotLocked()
+		pending = &s
+	}
+	c.mu.Unlock()
 	if pending != nil {
 		c.writeSnapshotLocked(*pending)
 		c.lastSnapshotWrite = time.Now()
+	}
+	if c.eventsFile != nil {
+		_ = c.eventsFile.Close()
+		c.eventsFile = nil
 	}
 	c.persistMu.Unlock()
 	c.closeScratchStore()
@@ -772,10 +786,16 @@ func (c *swarmController) emitEvent(evType string, workerID string, index int, r
 	raw = append(raw, '\n')
 	c.persistMu.Lock()
 	defer c.persistMu.Unlock()
-	f, err := os.OpenFile(filepath.Join(c.controlDir, "events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, _ = f.Write(raw)
-		_ = f.Close()
+	if c.eventsFile == nil {
+		f, err := os.OpenFile(filepath.Join(c.controlDir, "events.jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return
+		}
+		c.eventsFile = f
+	}
+	if _, err := c.eventsFile.Write(raw); err != nil {
+		_ = c.eventsFile.Close()
+		c.eventsFile = nil
 	}
 }
 
@@ -833,12 +853,33 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 	}
 }
 
+// maybeSnapshotLocked captures a snapshot only if no recent non-urgent
+// snapshot is inside the debounce window. Caller must hold c.mu.
+func (c *swarmController) maybeSnapshotLocked(urgent bool) (SwarmStateSnapshot, bool) {
+	if c == nil || strings.TrimSpace(c.controlDir) == "" {
+		return SwarmStateSnapshot{}, false
+	}
+	if !urgent {
+		c.persistMu.Lock()
+		debounced := !c.lastSnapshotWrite.IsZero() && time.Since(c.lastSnapshotWrite) < swarmSnapshotMinInterval
+		if debounced {
+			c.snapshotDirty = true
+			c.persistMu.Unlock()
+			return SwarmStateSnapshot{}, false
+		}
+		c.persistMu.Unlock()
+	}
+	return c.snapshotLocked(), true
+}
+
 func (c *swarmController) writeStateSnapshotLocked() {
 	if c == nil || strings.TrimSpace(c.controlDir) == "" {
 		return
 	}
-	snap := c.snapshotLocked()
-	c.writeSnapshot(snap)
+	urgent := c.finishedAt != nil || c.paused || c.aborted
+	if snap, ok := c.maybeSnapshotLocked(urgent); ok {
+		c.writeSnapshot(snap)
+	}
 }
 
 func (c *swarmController) writeSnapshot(snap SwarmStateSnapshot) {
@@ -856,6 +897,7 @@ func (c *swarmController) writeSnapshot(snap SwarmStateSnapshot) {
 	c.writeSnapshotLocked(snap)
 	c.lastSnapshotWrite = time.Now()
 	c.pendingSnapshot = nil
+	c.snapshotDirty = false
 }
 
 // writeSnapshotLocked marshals snap and writes state.json. The caller must

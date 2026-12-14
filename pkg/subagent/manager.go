@@ -23,7 +23,7 @@ const (
 	// DefaultOutputSpoolLimit bounds child output retained on disk. Process
 	// runners should stream into a spool instead of accumulating output in RAM.
 	DefaultOutputSpoolLimit            int64 = 32 * 1024 * 1024
-	defaultCommandBuffer                     = 64
+	defaultCommandBuffer                     = 4
 	DefaultAttachmentHeartbeatInterval       = 10 * time.Second
 	// maxTaskTelemetryBytes matches boundedTask's snapshot-level bound so the
 	// telemetry copy of a task description is never larger than the
@@ -489,6 +489,12 @@ func (m *Manager) SpawnWithOptions(opts SpawnOptions) (Snapshot, error) {
 	} else {
 		ctx, cancel = context.WithCancel(context.Background())
 	}
+	var commandsCh chan CommandDelivery
+	if _, ok := m.runner.(InteractiveRunner); ok {
+		commandsCh = make(chan CommandDelivery, defaultCommandBuffer)
+	} else if _, ok := m.runner.(InteractiveCapturedRunner); ok {
+		commandsCh = make(chan CommandDelivery, defaultCommandBuffer)
+	}
 	current := &run{
 		snapshot: Snapshot{
 			ID:                  id,
@@ -523,7 +529,7 @@ func (m *Manager) SpawnWithOptions(opts SpawnOptions) (Snapshot, error) {
 		cancel:   cancel,
 		deadline: deadlineBound,
 		done:     make(chan struct{}),
-		commands: make(chan CommandDelivery, defaultCommandBuffer),
+		commands: commandsCh,
 	}
 	m.runs[id] = current
 	snapshot := cloneSnapshot(current.snapshot)
@@ -825,6 +831,9 @@ func (m *Manager) Deliver(ctx context.Context, id string, message agentcoord.Mes
 	}
 	commands, done := current.commands, current.done
 	m.mu.RUnlock()
+	if commands == nil {
+		return fmt.Errorf("%w: %s", ErrLiveDeliveryUnavailable, id)
+	}
 
 	delivery := CommandDelivery{Message: message, ack: make(chan error, 1)}
 	select {

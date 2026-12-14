@@ -119,8 +119,7 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 			continue
 		}
 		for _, entry := range entries {
-			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() {
+			if !entry.Type().IsRegular() {
 				continue
 			}
 			rel := cleanOverlayRel(path.Join(dir, entry.Name()))
@@ -154,7 +153,7 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 
 	var diskIdx *model.Index
 	if builder != nil {
-		diskIdx, _ = builder.BuildPaths(context.Background(), absRoot, seedFiles)
+		diskIdx, _ = cachedBuildPaths(context.Background(), builder, absRoot, seedFiles)
 	}
 	if diskIdx == nil {
 		diskIdx = &model.Index{Root: absRoot}
@@ -372,8 +371,7 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 						if added >= 30 {
 							break
 						}
-						info, ierr := entry.Info()
-						if ierr != nil || !info.Mode().IsRegular() {
+						if !entry.Type().IsRegular() {
 							continue
 						}
 						name := entry.Name()
@@ -399,7 +397,7 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 				}
 				importFiles := structuralSortedKeys(importFileSet)
 				if len(importFiles) > 0 {
-					impDiskIdx, _ := builder.BuildPaths(context.Background(), absRoot, importFiles)
+					impDiskIdx, _ := cachedBuildPaths(context.Background(), builder, absRoot, importFiles)
 					if impDiskIdx == nil {
 						impDiskIdx = &model.Index{Root: absRoot}
 					}
@@ -483,7 +481,7 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 				wideSet[rel] = true
 			}
 			wideFiles := structuralSortedKeys(wideSet)
-			wideDiskIdx, _ := builder.BuildPaths(context.Background(), absRoot, wideFiles)
+			wideDiskIdx, _ := cachedBuildPaths(context.Background(), builder, absRoot, wideFiles)
 			if wideDiskIdx == nil {
 				wideDiskIdx = &model.Index{Root: absRoot}
 			}
@@ -717,8 +715,7 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 				continue
 			}
 			for _, entry := range entries {
-				info, ierr := entry.Info()
-				if ierr != nil || !info.Mode().IsRegular() {
+				if !entry.Type().IsRegular() {
 					continue
 				}
 				name := entry.Name()
@@ -732,7 +729,7 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 			}
 		}
 		seedFiles := structuralSortedKeys(seedSet)
-		if diskIdx, berr := builder.BuildPaths(context.Background(), absRoot, seedFiles); berr == nil && diskIdx != nil {
+		if diskIdx, berr := cachedBuildPaths(context.Background(), builder, absRoot, seedFiles); berr == nil && diskIdx != nil {
 			afterIdx, oerr := OverlayIndex(diskIdx, seedChanges)
 			if oerr != nil || afterIdx == nil {
 				afterIdx = diskIdx

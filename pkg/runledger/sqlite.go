@@ -87,7 +87,7 @@ func New(dbPath string) (*SQLiteStore, error) {
 	// racing to upgrade to a writer" SQLITE_BUSY, which busy_timeout alone
 	// does not resolve. Append relies on this for correct sequence
 	// assignment under concurrent writers.
-	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate"
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_txlock=immediate"
 	dsn := dbPath
 	if strings.Contains(dsn, "?") {
 		dsn += "&" + pragmas
@@ -510,8 +510,66 @@ func (s *SQLiteStore) appendOnce(ctx context.Context, event Event, payloadJSON, 
 	if err != nil {
 		return Event{}, false, fmt.Errorf("runledger: begin append: %w", err)
 	}
+	// Fast path: assign the next per-run sequence and insert in a single
+	// statement. ON CONFLICT(event_id) DO NOTHING makes RETURNING yield no
+	// rows (sql.ErrNoRows) when the event_id already exists, which the
+	// fallback below treats as the idempotent-replay case. Any other error
+	// (e.g. a foreign-key violation on run_id) is a genuine insert failure.
+	//
+	// The Scan runs in a goroutine because SQLite's busy_timeout wait does
+	// not reliably observe context cancellation: under a competing writer
+	// on a deferred transaction the INSERT would otherwise block for the
+	// full busy_timeout instead of letting a cancelled Append return (and
+	// release the append gate) promptly. If ctx fires first, tx ownership
+	// transfers to a cleanup goroutine that rolls back once the in-flight
+	// Scan returns; this goroutine must not touch tx in that case.
+	insertArgs := []any{
+		event.ID, event.RunID, event.RunID, event.Type, sqliteTimestamp(event.Timestamp), nullableStr(event.TaskID),
+		nullableStr(event.AgentID), nullableStr(event.ModelID), nullableStr(event.ProviderID), nullableStr(event.Backend),
+		nullableStr(event.SnapshotID), payloadJSON, evidenceIDsJSON, receiptIDsJSON, event.Redaction,
+	}
+	var seq int64
+	insertDone := make(chan error, 1)
+	go func() {
+		insertDone <- tx.QueryRowContext(ctx, `
+			INSERT INTO run_events (
+				event_id, run_id, sequence, event_type, timestamp, task_id, agent_id,
+				model_id, provider_id, backend, snapshot_id, payload_json,
+				evidence_ids_json, receipt_ids_json, redaction_version
+			) VALUES (
+				?, ?, (SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_events WHERE run_id = ?),
+				?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+			)
+			ON CONFLICT(event_id) DO NOTHING
+			RETURNING sequence
+		`, insertArgs...).Scan(&seq)
+	}()
+	select {
+	case err = <-insertDone:
+	case <-ctx.Done():
+		go func() {
+			<-insertDone
+			_ = tx.Rollback()
+		}()
+		return Event{}, false, fmt.Errorf("runledger: append interrupted: %w", ctx.Err())
+	}
 	defer func() { _ = tx.Rollback() }()
+	if err == nil {
+		if err := enqueueRalphOutboxTx(ctx, tx, event.ID, trackRalph); err != nil {
+			return Event{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return Event{}, false, fmt.Errorf("runledger: commit append: %w", err)
+		}
+		event.Sequence = seq
+		return event, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Event{}, false, fmt.Errorf("runledger: insert event: %w", err)
+	}
 
+	// The event_id already exists: verify the replay is an exact duplicate
+	// of the immutable stored event before acknowledging it idempotently.
 	var (
 		existingRunID      string
 		existingSequence   int64
@@ -538,54 +596,25 @@ func (s *SQLiteStore) appendOnce(ctx context.Context, event Event, payloadJSON, 
 		&existingBackend, &existingSnapshotID, &existingPayload,
 		&existingEvidence, &existingReceipts, &existingRedaction,
 	)
-	if err == nil {
-		if existingRunID != event.RunID || existingType != event.Type ||
-			existingTaskID.String != event.TaskID || existingAgentID.String != event.AgentID ||
-			existingModelID.String != event.ModelID || existingProviderID.String != event.ProviderID ||
-			existingBackend.String != event.Backend || existingSnapshotID.String != event.SnapshotID ||
-			existingPayload.String != nullableJSONText(payloadJSON) || existingEvidence.String != nullableJSONText(evidenceIDsJSON) ||
-			existingReceipts.String != nullableJSONText(receiptIDsJSON) || existingRedaction != event.Redaction {
-			return Event{}, false, fmt.Errorf("runledger: event id %s conflicts with an existing immutable event", event.ID)
-		}
-		if err := enqueueRalphOutboxTx(ctx, tx, event.ID, trackRalph); err != nil {
-			return Event{}, false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return Event{}, false, fmt.Errorf("runledger: commit idempotent append: %w", err)
-		}
-		event.Sequence = existingSequence
-		return event, false, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return Event{}, false, fmt.Errorf("runledger: read event id %s: %w", event.ID, err)
 	}
-
-	var seq int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(sequence), 0) + 1 FROM run_events WHERE run_id = ?`, event.RunID).Scan(&seq); err != nil {
-		return Event{}, false, fmt.Errorf("runledger: compute sequence: %w", err)
-	}
-
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO run_events (
-			event_id, run_id, sequence, event_type, timestamp, task_id, agent_id,
-			model_id, provider_id, backend, snapshot_id, payload_json,
-			evidence_ids_json, receipt_ids_json, redaction_version
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, event.ID, event.RunID, seq, event.Type, sqliteTimestamp(event.Timestamp), nullableStr(event.TaskID),
-		nullableStr(event.AgentID), nullableStr(event.ModelID), nullableStr(event.ProviderID), nullableStr(event.Backend),
-		nullableStr(event.SnapshotID), payloadJSON, evidenceIDsJSON, receiptIDsJSON, event.Redaction)
-	if err != nil {
-		return Event{}, false, fmt.Errorf("runledger: insert event: %w", err)
+	if existingRunID != event.RunID || existingType != event.Type ||
+		existingTaskID.String != event.TaskID || existingAgentID.String != event.AgentID ||
+		existingModelID.String != event.ModelID || existingProviderID.String != event.ProviderID ||
+		existingBackend.String != event.Backend || existingSnapshotID.String != event.SnapshotID ||
+		existingPayload.String != nullableJSONText(payloadJSON) || existingEvidence.String != nullableJSONText(evidenceIDsJSON) ||
+		existingReceipts.String != nullableJSONText(receiptIDsJSON) || existingRedaction != event.Redaction {
+		return Event{}, false, fmt.Errorf("runledger: event id %s conflicts with an existing immutable event", event.ID)
 	}
 	if err := enqueueRalphOutboxTx(ctx, tx, event.ID, trackRalph); err != nil {
 		return Event{}, false, err
 	}
-
 	if err := tx.Commit(); err != nil {
-		return Event{}, false, fmt.Errorf("runledger: commit append: %w", err)
+		return Event{}, false, fmt.Errorf("runledger: commit idempotent append: %w", err)
 	}
-	event.Sequence = seq
-	return event, true, nil
+	event.Sequence = existingSequence
+	return event, false, nil
 }
 
 // BeginStep implements StepJournal. Completed and blocked logical steps are

@@ -1704,9 +1704,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			ctrl.failed[i] = true
 			ctrl.done[i] = true
 			ctrl.records[i].Error = err.Error()
-			snap := ctrl.snapshotLocked()
+			snap, writeSnap := ctrl.maybeSnapshotLocked(ctrl.paused || ctrl.aborted)
 			ctrl.mu.Unlock()
-			ctrl.writeSnapshot(snap)
+			if writeSnap {
+				ctrl.writeSnapshot(snap)
+			}
 			emitRecord(i)
 			return false
 		}
@@ -1729,9 +1731,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			ctrl.failed[i] = true
 			ctrl.done[i] = true
-			snap := ctrl.snapshotLocked()
+			snap, writeSnap := ctrl.maybeSnapshotLocked(ctrl.paused || ctrl.aborted)
 			ctrl.mu.Unlock()
-			ctrl.writeSnapshot(snap)
+			if writeSnap {
+				ctrl.writeSnapshot(snap)
+			}
 			emitRecord(i)
 			return false
 		}
@@ -1739,11 +1743,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		midSpawnQueued := append([]string(nil), ctrl.queuedUpdates[i]...)
 		ctrl.queuedUpdates[i] = nil
 		ctrl.running++
-		snap := ctrl.snapshotLocked()
+		snap, writeSnap := ctrl.maybeSnapshotLocked(ctrl.paused || ctrl.aborted)
 		label := ctrl.workerIDOrIndex(i)
 		ctrl.mu.Unlock()
 
-		ctrl.writeSnapshot(snap)
+		if writeSnap {
+			ctrl.writeSnapshot(snap)
+		}
 		ctrl.emitEvent("worker.launched", label, i, runID, fmt.Sprintf("attempt %d model=%s", attemptNum, w.model), nil)
 		for _, queuedMsg := range midSpawnQueued {
 			if coordinator != nil {
@@ -2014,14 +2020,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				ctrl.records[c.index].State = "retrying"
 				ctrl.pending = append(ctrl.pending, c.index)
 				label := ctrl.workerIDOrIndex(c.index)
-				snap := ctrl.snapshotLocked()
+				snap, writeSnap := ctrl.maybeSnapshotLocked(ctrl.paused || ctrl.aborted)
 				ctrl.mu.Unlock()
 
 				if batch != nil && batch.reconciler != nil && prevRunID != "" {
 					batch.reconciler.DiscardWorker(prevRunID)
 				}
 				releaseCoordinatorClaims(waitCtx, coordinator, prevRunID, "retrying failed worker")
-				ctrl.writeSnapshot(snap)
+				if writeSnap {
+					ctrl.writeSnapshot(snap)
+				}
 				ctrl.emitEvent("worker.retrying", label, c.index, prevRunID, fmt.Sprintf("retrying after failure (attempt %d/%d)", attempt, maxRetries), nil)
 				continue
 			}
@@ -2050,7 +2058,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			for _, sidx := range skippedAfter {
 				skippedAfterEvts = append(skippedAfterEvts, skippedAfterEvt{idx: sidx, label: ctrl.workerIDOrIndex(sidx), err: ctrl.records[sidx].Error})
 			}
-			snap := ctrl.snapshotLocked()
+			snap, writeSnap := ctrl.maybeSnapshotLocked(triggeredPauseAfter || ctrl.paused || ctrl.aborted)
 			label := ctrl.workerIDOrIndex(c.index)
 			doneNow := ctrl.done[c.index]
 			errMsg := ctrl.records[c.index].Error
@@ -2074,7 +2082,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				ctrl.emitEvent("worker.skipped", se.label, se.idx, "", se.err, nil)
 				emitRecord(se.idx)
 			}
-			ctrl.writeSnapshot(snap)
+			if writeSnap {
+				ctrl.writeSnapshot(snap)
+			}
 			if doneNow && runOK && overlayEnabled && promoteByInitiative && w.initiative != "" {
 				batchOverlay = maybePromoteReadyInitiative(waitCtx, workDir, ctrl, batch, verifySem, economy, defaults.verificationCommand, verificationWrapper, w.initiative, batchOverlay)
 			}

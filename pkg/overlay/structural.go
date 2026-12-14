@@ -217,8 +217,7 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 			continue
 		}
 		for _, entry := range entries {
-			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() {
+			if !entry.Type().IsRegular() {
 				continue
 			}
 			relOS, err := filepath.Rel(absRoot, filepath.Join(dir, entry.Name()))
@@ -241,7 +240,7 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 
 	var diskIdx *model.Index
 	if builder != nil {
-		diskIdx, _ = builder.BuildPaths(context.Background(), absRoot, seedFiles)
+		diskIdx, _ = cachedBuildPaths(context.Background(), builder, absRoot, seedFiles)
 	}
 	if diskIdx == nil {
 		diskIdx = &model.Index{Root: absRoot}
@@ -339,7 +338,7 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 		wideFiles := structuralCollectWideFiles(absRoot)
 		var wideDiskIdx *model.Index
 		if builder != nil {
-			wideDiskIdx, _ = builder.BuildPaths(context.Background(), absRoot, wideFiles)
+			wideDiskIdx, _ = cachedBuildPaths(context.Background(), builder, absRoot, wideFiles)
 		}
 		if wideDiskIdx == nil {
 			wideDiskIdx = &model.Index{Root: absRoot}
@@ -479,8 +478,7 @@ func structuralCollectWideFiles(absRoot string) []string {
 		if len(files) >= 512 {
 			return filepath.SkipAll
 		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 		if structuralShouldSkipWide(rel) {
