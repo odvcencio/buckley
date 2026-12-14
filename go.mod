@@ -18,7 +18,7 @@ require (
 	github.com/mattn/go-runewidth v0.0.19
 	github.com/muesli/termenv v0.16.0
 	github.com/nats-io/nats.go v1.37.0
-	github.com/odvcencio/eusocia v0.2.0
+	github.com/odvcencio/eusocia v0.3.0
 	github.com/oklog/ulid/v2 v2.1.1
 	github.com/pkoukk/tiktoken-go v0.1.8
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2
@@ -38,7 +38,7 @@ require (
 	k8s.io/client-go v0.30.3
 	m31labs.dev/arbiter v1.14.0
 	m31labs.dev/canopy v0.19.0
-	m31labs.dev/corkscrewdb v0.7.1
+	m31labs.dev/corkscrewdb v0.8.0
 	m31labs.dev/fluffyui v0.6.3
 	m31labs.dev/gosx v0.37.1
 	m31labs.dev/mdpp v0.5.0

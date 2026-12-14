@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/odvcencio/eusocia/history"
 )
 
 func TestEusociaCLISubcommands(t *testing.T) {
@@ -135,5 +138,92 @@ pipeline "localrun" {
 	}
 	if !strings.Contains(out.String(), "RunsFolded: 1") {
 		t.Fatalf("expected RunsFolded: 1, got:\n%s", out.String())
+	}
+}
+
+func TestEusociaV03ParamsHistoryVerbsAndCacheGC(t *testing.T) {
+	tmp := t.TempDir()
+	histDir := filepath.Join(tmp, ".eusocia", "history")
+	cacheDir := filepath.Join(tmp, ".eusocia", "cache")
+	eusPath := filepath.Join(tmp, "verify.eus")
+	src := `
+param target: string = "./..."
+param count: int = 1
+param flag: bool = false
+pipeline "verify" {
+  shell "ok" {
+    command = "printf ok > out.txt"
+  }
+}
+`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"check", "--param", "target=./pkg", "--param", "count=2", "--param", "flag=true", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("check --param: %v (stderr: %s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--history-dir", histDir, "--cache-dir", cacheDir, "--param", "target=./a", "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run 1: %v (stderr: %s)", err, errBuf.String())
+	}
+	time.Sleep(15 * time.Millisecond)
+	cutoff := time.Now().UTC().Format(time.RFC3339Nano)
+	time.Sleep(15 * time.Millisecond)
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", tmp, "--history-dir", histDir, "--cache-dir", cacheDir, "--no-cache", "--param", "target=./b", "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("run 2: %v (stderr: %s)", err, errBuf.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"history", "at", "--dir", histDir, "--pipeline", "verify", "--at", cutoff, "--format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("history at: %v", err)
+	}
+	var q history.QueryResult
+	if err := json.Unmarshal(out.Bytes(), &q); err != nil || q.TotalRuns != 1 {
+		t.Fatalf("history at = (%v, %+v), want TotalRuns=1", err, q)
+	}
+
+	store, err := history.NewStore(histDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RecordResolution(history.ResolutionRecord{
+		PipelineID:  "verify",
+		Diagnostic:  "WAL revision mismatch",
+		FixCommit:   "deadbeef",
+		Explanation: "Publish revision after commit",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"history", "flush", "--dir", histDir}, &out, &errBuf); err != nil {
+		t.Fatalf("history flush: %v", err)
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"history", "search", "--dir", histDir, "--pipeline", "verify", "--format", "json", "verify"}, &out, &errBuf); err != nil {
+		t.Fatalf("history search: %v", err)
+	}
+	if !strings.Contains(out.String(), `"pipeline_id": "verify"`) {
+		t.Fatalf("expected verify hit in search JSON: %s", out.String())
+	}
+	out.Reset()
+	if err := runEusociaCLI([]string{"history", "recall", "--dir", histDir, "--pipeline", "verify", "--format", "json", "WAL revision"}, &out, &errBuf); err != nil {
+		t.Fatalf("history recall: %v", err)
+	}
+	if !strings.Contains(out.String(), "deadbeef") {
+		t.Fatalf("expected deadbeef resolution in recall output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runEusociaCLI([]string{"cache", "gc", "--dir", cacheDir, "--max-age", "0s"}, &out, &errBuf); err != nil {
+		t.Fatalf("cache gc: %v", err)
+	}
+	if !strings.Contains(out.String(), "ActionsRemoved:") {
+		t.Fatalf("unexpected cache gc output: %s", out.String())
 	}
 }

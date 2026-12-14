@@ -1517,21 +1517,27 @@ Attach to or steer a running swarm via `buckley agent swarm <subcommand> [flags]
 Manage, validate, migrate, emit, run, and inspect [Eusocia](https://github.com/odvcencio/eusocia) (`.eus`) pipeline and swarm definitions using the built-in `buckley` dialect.
 
 ```bash
-buckley eusocia check [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia check [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
 buckley eusocia fmt [--check|-w] <file.eus>
 buckley eusocia migrate [-o|--output FILE] <file.json>
-buckley eusocia emit [--target buckley-swarm-json|eusocia-ir-json|github-actions] [--allow-sunset] [-o FILE] <file.eus>
-buckley eusocia explain [--allow-sunset] [--format text|json] <file.eus>
-buckley eusocia run [--dir DIR] [--history-dir DIR] [--lockfile FILE] [--pipeline NAME] [--allow-sunset] [--format text|json] <file.eus>
-buckley eusocia history [--dir DIR] [--pipeline NAME] [--env HASH] [--format text|json]
-buckley eusocia history compact [--dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]
-buckley eusocia sunset [--dir DIR] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
+buckley eusocia emit [--target buckley-swarm-json|eusocia-ir-json|github-actions] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus>
+buckley eusocia explain [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>
+buckley eusocia run [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus>
+buckley eusocia history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
+buckley eusocia history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
+buckley eusocia history search [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
+buckley eusocia history compare [--dir DIR] [--backend corkscrew|json] --pipeline NAME (--from-plan A --to-plan B | --from-env A --to-env B) [--format text|json]
+buckley eusocia history at [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] --at RFC3339 [--format text|json]
+buckley eusocia history flush [--dir DIR] [--backend corkscrew|json]
+buckley eusocia history recall [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
+buckley eusocia cache gc [--dir DIR] [--max-age DUR]
+buckley eusocia sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
 ```
 
-- `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`) and dependency/resource claim checks (`BUC1001`–`BUC1105`).
+- `check` compiles `.eus` under `BuckleyDialect`, enforces `lifecycle` sunset rules (`EUS1702`), binds typed `--param K=V` values, and runs dependency/resource claim checks (`BUC1001`–`BUC1105`).
 - `migrate` converts Buckley swarm JSON losslessly to `.eus` (preserving explicit `false`/`0`/`null`/`[]`/`{}` and lowering `depends_on` to `after` when identifiers permit).
 - `emit --target buckley-swarm-json|eusocia-ir-json|github-actions` lowers `.eus` into canonical Buckley swarm JSON, Eusocia IR JSON, or GitHub Actions YAML.
-- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor and records run/step telemetry under `.eusocia/history` (queryable with `history` / `history compact` / `sunset`).
+- `run` executes a local `.eus` workflow via Eusocia's `local-shell` executor with optional step action caching (`--cache-dir`, `--no-cache`, `--refresh-cache`) and records run/step telemetry into embedded CorkscrewDB (or JSON fallback via `--backend json`) under `.eusocia/history` (queryable with `history`, `history search`, `history compare`, `history at`, `history compact`, `history flush`, `history recall`, and `sunset`).
 
 #### `agent swarm` over `--tailnet`
 
