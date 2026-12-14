@@ -28,6 +28,10 @@ import (
 
 const maxEnrichBytes = 16 * 1024
 
+// swarmSnapshotMinInterval coalesces rapid non-terminal state.json writes
+// during concurrent launches/events.
+const swarmSnapshotMinInterval = 100 * time.Millisecond
+
 type swarmProgressWriterKey struct{}
 
 // WithSwarmProgressWriter returns a context that receives live single-line
@@ -460,7 +464,11 @@ type pkgLockCount struct {
 
 type swarmController struct {
 	mu        sync.Mutex
-	persistMu sync.Mutex
+	persistMu sync.Mutex // always acquired after mu, never before it
+
+	// Snapshot coalescing state, guarded by persistMu.
+	lastSnapshotWrite time.Time
+	pendingSnapshot   *SwarmStateSnapshot
 
 	swarmID    string
 	workDir    string
@@ -708,6 +716,16 @@ func (c *swarmController) close() {
 	if c.socketPath != "" {
 		_ = os.Remove(c.socketPath)
 	}
+	// Flush any debounced non-terminal snapshot before returning. Only
+	// persistMu is taken here (never mu), preserving mu -> persistMu order.
+	c.persistMu.Lock()
+	pending := c.pendingSnapshot
+	c.pendingSnapshot = nil
+	if pending != nil {
+		c.writeSnapshotLocked(*pending)
+		c.lastSnapshotWrite = time.Now()
+	}
+	c.persistMu.Unlock()
 	c.closeScratchStore()
 }
 
@@ -824,6 +842,25 @@ func (c *swarmController) writeStateSnapshotLocked() {
 }
 
 func (c *swarmController) writeSnapshot(snap SwarmStateSnapshot) {
+	if c == nil || strings.TrimSpace(c.controlDir) == "" {
+		return
+	}
+	urgent := snap.FinishedAt != nil || snap.Paused || snap.State != "running"
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if !urgent && !c.lastSnapshotWrite.IsZero() && time.Since(c.lastSnapshotWrite) < swarmSnapshotMinInterval {
+		pending := snap
+		c.pendingSnapshot = &pending
+		return
+	}
+	c.writeSnapshotLocked(snap)
+	c.lastSnapshotWrite = time.Now()
+	c.pendingSnapshot = nil
+}
+
+// writeSnapshotLocked marshals snap and writes state.json. The caller must
+// hold c.persistMu (via writeSnapshot or close).
+func (c *swarmController) writeSnapshotLocked(snap SwarmStateSnapshot) {
 	if strings.TrimSpace(c.controlDir) == "" {
 		return
 	}
@@ -831,8 +868,6 @@ func (c *swarmController) writeSnapshot(snap SwarmStateSnapshot) {
 	if err != nil {
 		return
 	}
-	c.persistMu.Lock()
-	defer c.persistMu.Unlock()
 	tmp := filepath.Join(c.controlDir, fmt.Sprintf("state.json.tmp-%d", time.Now().UnixNano()))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return

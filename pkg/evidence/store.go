@@ -116,7 +116,7 @@ func New(dbPath string, opts ...Option) (*SQLiteStore, error) {
 		cfg.blobRoot = "evidence"
 	}
 
-	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)"
 	dsn := dbPath
 	if strings.Contains(dsn, "?") {
 		dsn += "&" + pragmas

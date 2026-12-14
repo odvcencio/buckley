@@ -275,6 +275,7 @@ type Session struct {
 	snapshotTree      string
 	snapshotHashes    map[string][32]byte
 	snapshotModes     map[string]os.FileMode
+	cachedBwrapPrefix []string
 	mu                sync.Mutex
 	closed            bool
 }
@@ -619,11 +620,15 @@ func (s *Session) buildBwrapDirs() error {
 				continue
 			}
 
-			info, err := os.Lstat(hostChild)
-			if err != nil {
-				return fmt.Errorf("overlay: stat %q: %w", childRel, err)
+			typ := entry.Type()
+			if typ == fs.ModeIrregular {
+				info, err := os.Lstat(hostChild)
+				if err != nil {
+					return fmt.Errorf("overlay: stat %q: %w", childRel, err)
+				}
+				typ = info.Mode()
 			}
-			if info.Mode()&os.ModeSymlink != 0 {
+			if typ&os.ModeSymlink != 0 {
 				target, err := os.Readlink(hostChild)
 				if err != nil {
 					return fmt.Errorf("overlay: readlink %q: %w", childRel, err)
@@ -633,7 +638,7 @@ func (s *Session) buildBwrapDirs() error {
 				}
 				continue
 			}
-			if info.IsDir() {
+			if typ.IsDir() {
 				if err := os.MkdirAll(shadowChild, 0o755); err != nil {
 					return fmt.Errorf("overlay: create dir stub %q: %w", childRel, err)
 				}
@@ -1105,7 +1110,7 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 		return joinRel(s.fuseMerged, rel), true, nil
 	case BackendBwrapDirs:
 		if s.seededReadOnlySet[rel] {
-			return filepath.Join(s.scratchDir, "seed", dirKey(rel)), false, nil
+			return filepath.Join(s.scratchDir, "seeds", dirKey(rel)), false, nil
 		}
 		liveHost := joinRel(s.absRoot, rel)
 		for _, sd := range s.shadowDirs {
@@ -1225,26 +1230,35 @@ func (s *Session) WrapCommand(command string, args []string) (string, []string, 
 		if bin == "" {
 			bin = getBwrapPath()
 		}
-		out := s.bwrapBaseArgs()
-		out = append(out, s.credentialMaskArgs()...)
-		out = append(out, "--ro-bind", s.absRoot, s.absRoot)
-		for _, sd := range s.shadowDirs {
-			out = append(out, "--bind", sd.shadowDir, sd.hostDir)
-			for _, b := range sd.binds {
-				flag := "--ro-bind"
-				if b.rw {
-					flag = "--bind"
+		s.mu.Lock()
+		if s.cachedBwrapPrefix == nil {
+			out := s.bwrapBaseArgs()
+			out = append(out, s.credentialMaskArgs()...)
+			out = append(out, "--ro-bind", s.absRoot, s.absRoot)
+			for _, sd := range s.shadowDirs {
+				out = append(out, "--bind", sd.shadowDir, sd.hostDir)
+				for _, b := range sd.binds {
+					flag := "--ro-bind"
+					if b.rw {
+						flag = "--bind"
+					}
+					out = append(out, flag, b.src, b.dst)
 				}
-				out = append(out, flag, b.src, b.dst)
 			}
-		}
-		for _, name := range []string{".graft", ".buckley"} {
-			p := joinRel(s.absRoot, name)
-			if dirExists(p) {
-				out = append(out, "--bind", p, p)
+			for _, name := range []string{".graft", ".buckley"} {
+				p := joinRel(s.absRoot, name)
+				if dirExists(p) {
+					out = append(out, "--bind", p, p)
+				}
 			}
+			out = append(out, "--chdir", s.absRoot, "--")
+			s.cachedBwrapPrefix = out
 		}
-		out = append(out, "--chdir", s.absRoot, "--", command)
+		prefix := s.cachedBwrapPrefix
+		s.mu.Unlock()
+		out := make([]string, 0, len(prefix)+1+len(args))
+		out = append(out, prefix...)
+		out = append(out, command)
 		out = append(out, args...)
 		return bin, out, s.absRoot
 	case BackendFuseBwrap:
@@ -1252,19 +1266,28 @@ func (s *Session) WrapCommand(command string, args []string) (string, []string, 
 		if bin == "" {
 			bin = getBwrapPath()
 		}
-		out := s.bwrapBaseArgs()
-		out = append(out, s.credentialMaskArgs()...)
-		out = append(out, "--bind", s.fuseMerged, s.absRoot)
-		if p := joinRel(s.absRoot, ".git"); dirExists(p) {
-			out = append(out, "--ro-bind", p, p)
-		}
-		for _, name := range []string{".graft", ".buckley"} {
-			p := joinRel(s.absRoot, name)
-			if dirExists(p) {
-				out = append(out, "--bind", p, p)
+		s.mu.Lock()
+		if s.cachedBwrapPrefix == nil {
+			out := s.bwrapBaseArgs()
+			out = append(out, s.credentialMaskArgs()...)
+			out = append(out, "--bind", s.fuseMerged, s.absRoot)
+			if p := joinRel(s.absRoot, ".git"); dirExists(p) {
+				out = append(out, "--ro-bind", p, p)
 			}
+			for _, name := range []string{".graft", ".buckley"} {
+				p := joinRel(s.absRoot, name)
+				if dirExists(p) {
+					out = append(out, "--bind", p, p)
+				}
+			}
+			out = append(out, "--chdir", s.absRoot, "--")
+			s.cachedBwrapPrefix = out
 		}
-		out = append(out, "--chdir", s.absRoot, "--", command)
+		prefix := s.cachedBwrapPrefix
+		s.mu.Unlock()
+		out := make([]string, 0, len(prefix)+1+len(args))
+		out = append(out, prefix...)
+		out = append(out, command)
 		out = append(out, args...)
 		return bin, out, s.absRoot
 	default:

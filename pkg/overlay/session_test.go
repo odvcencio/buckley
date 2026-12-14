@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -704,5 +705,91 @@ func TestSession_ResolveHostPath_IsolationAndReadOnlyBoundary(t *testing.T) {
 	data, err = snapshotSession.ReadFile("sub/claimed.txt")
 	if err != nil || string(data) != "snapshot edit\n" {
 		t.Fatalf("snapshot ReadFile claimed = (%q, %v), want snapshot edit", data, err)
+	}
+}
+
+func TestSession_WrapCommandCachesPrefixAndResolvesSeededReadOnly(t *testing.T) {
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "claimed.txt"), "original claimed\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "other.txt"), "original other\n", 0o644)
+
+	scratchDir := t.TempDir()
+	seededRel := "seeded.txt"
+	seededPath := filepath.Join(scratchDir, "seeds", dirKey(seededRel))
+	mustWriteOverlayTestFile(t, seededPath, "seeded bytes\n", 0o644)
+
+	shadowDir := filepath.Join(t.TempDir(), "sub")
+	mustWriteOverlayTestFile(t, filepath.Join(shadowDir, "claimed.txt"), "original claimed\n", 0o644)
+
+	s := &Session{
+		absRoot:           root,
+		scratchDir:        scratchDir,
+		backend:           BackendBwrapDirs,
+		bwrapPath:         "bwrap",
+		claimedFiles:      []string{"sub/claimed.txt"},
+		claimedSet:        map[string]bool{"sub/claimed.txt": true},
+		seededReadOnlySet: map[string]bool{seededRel: true},
+		shadowDirs: []shadowDirSpec{{
+			relDir:    "sub",
+			hostDir:   filepath.Join(root, "sub"),
+			shadowDir: shadowDir,
+		}},
+	}
+
+	// Seeded read-only files live under "seeds" (matching buildBwrapDirs)
+	// and remain readable through the session.
+	resolved, writable, err := s.ResolveHostPath(seededRel)
+	if err != nil {
+		t.Fatalf("ResolveHostPath seeded: %v", err)
+	}
+	if writable {
+		t.Fatalf("ResolveHostPath seeded writable = true, want false")
+	}
+	if want := filepath.Join(s.scratchDir, "seeds", dirKey(seededRel)); resolved != want {
+		t.Fatalf("ResolveHostPath seeded = %q, want %q", resolved, want)
+	}
+	if got := readOverlayTestFile(t, resolved); got != "seeded bytes\n" {
+		t.Fatalf("seeded file at resolved path = %q, want %q", got, "seeded bytes\n")
+	}
+	data, err := s.ReadFile(seededRel)
+	if err != nil {
+		t.Fatalf("ReadFile seeded: %v", err)
+	}
+	if string(data) != "seeded bytes\n" {
+		t.Fatalf("ReadFile seeded = %q, want %q", data, "seeded bytes\n")
+	}
+
+	// Repeated WrapCommand calls reuse the cached bwrap prefix verbatim
+	// and append only the distinct command and its args.
+	bin1, args1, cwd1 := s.WrapCommand("echo", []string{"first"})
+	bin2, args2, cwd2 := s.WrapCommand("sh", []string{"-c", "true"})
+	if bin1 != "bwrap" || bin2 != "bwrap" {
+		t.Fatalf("WrapCommand bin = (%q, %q), want bwrap", bin1, bin2)
+	}
+	if cwd1 != root || cwd2 != root {
+		t.Fatalf("WrapCommand cwd = (%q, %q), want %q", cwd1, cwd2, root)
+	}
+	if s.cachedBwrapPrefix == nil {
+		t.Fatal("cachedBwrapPrefix = nil after WrapCommand, want populated prefix")
+	}
+	prefix := s.cachedBwrapPrefix
+	if n := len(prefix); n < 3 || prefix[n-3] != "--chdir" || prefix[n-2] != root || prefix[n-1] != "--" {
+		t.Fatalf("cachedBwrapPrefix = %q, want suffix [--chdir %q --]", prefix, root)
+	}
+	if len(args1) != len(prefix)+2 || !slices.Equal(args1[:len(prefix)], prefix) || !slices.Equal(args1[len(prefix):], []string{"echo", "first"}) {
+		t.Fatalf("first WrapCommand args = %q, want prefix %q + [echo first]", args1, prefix)
+	}
+	if len(args2) != len(prefix)+3 || !slices.Equal(args2[:len(prefix)], prefix) || !slices.Equal(args2[len(prefix):], []string{"sh", "-c", "true"}) {
+		t.Fatalf("second WrapCommand args = %q, want prefix %q + [sh -c true]", args2, prefix)
+	}
+
+	// Mutating a returned slice must not corrupt the cached prefix.
+	args1[0] = "mutated"
+	_, args3, _ := s.WrapCommand("true", nil)
+	if !slices.Equal(s.cachedBwrapPrefix, prefix) {
+		t.Fatalf("cachedBwrapPrefix after mutation = %q, want %q", s.cachedBwrapPrefix, prefix)
+	}
+	if len(args3) != len(prefix)+1 || !slices.Equal(args3[:len(prefix)], prefix) || args3[len(prefix)] != "true" {
+		t.Fatalf("third WrapCommand args = %q, want prefix %q + [true]", args3, prefix)
 	}
 }

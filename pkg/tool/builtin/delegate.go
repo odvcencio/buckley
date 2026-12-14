@@ -1414,6 +1414,9 @@ func (r *buckleySubagentRunner) RunInteractiveCaptured(ctx context.Context, requ
 func (r *buckleySubagentRunner) runLegacy(ctx context.Context, request subagent.Request, started func(pid int), commands <-chan subagent.CommandDelivery) (string, error) {
 	capture, runErr := r.runCaptured(ctx, request, started, commands)
 	if capture.SpoolPath == "" {
+		if capture.Answer != nil {
+			return strings.TrimSpace(*capture.Answer), runErr
+		}
 		if runErr != nil {
 			return "", runErr
 		}
@@ -1482,23 +1485,34 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		depRunIDs, seedChanges, resumePartial = batch.takeWorkerLaunch(request.TaskID)
 	}
 	workDir := r.getWorkDir()
-	worker, err := graft.BeginWorker(workDir, resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
-	if err != nil {
-		return subagent.CapturedOutput{}, fmt.Errorf("begin graft worker: %w", err)
+	effectiveMode := r.getExecutionMode()
+	if batch != nil && strings.TrimSpace(batch.executionMode) != "" {
+		effectiveMode = strings.TrimSpace(batch.executionMode)
 	}
-	resolved.GraftAgentID = worker.ID()
-	resolved.GraftResources = request.WorkspaceClaims
-	defer func() {
-		if worker != nil {
-			if cerr := worker.Close(); cerr != nil {
-				err = errors.Join(err, fmt.Errorf("close graft worker: %w", cerr))
-			}
+	useInProc := shouldRunInProcess(effectiveMode, request, command)
+
+	var worker *graft.Worker
+	if !useInProc {
+		var err error
+		worker, err = graft.BeginWorker(workDir, resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
+		if err != nil {
+			return subagent.CapturedOutput{}, fmt.Errorf("begin graft worker: %w", err)
 		}
-	}()
+		resolved.GraftAgentID = worker.ID()
+		defer func() {
+			if worker != nil {
+				if cerr := worker.Close(); cerr != nil {
+					err = errors.Join(err, fmt.Errorf("close graft worker: %w", cerr))
+				}
+			}
+		}()
+	}
+	resolved.GraftResources = request.WorkspaceClaims
 	useOverlay := strings.EqualFold(strings.TrimSpace(request.Isolation), overlay.ModeOverlay) && strings.TrimSpace(workDir) != ""
 	var sess *overlay.Session
 	var snapshotWorker *graft.Worker
 	if useOverlay {
+		var err error
 		sess, err = overlay.PrepareSessionWithSeed(workDir, request.WorkspaceClaims, seedChanges)
 		if err != nil {
 			return subagent.CapturedOutput{}, fmt.Errorf("prepare overlay session: %w", err)
@@ -1508,7 +1522,7 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 				_ = sess.Close()
 			}
 		}()
-		if sess.Backend() == overlay.BackendSnapshotDir {
+		if !useInProc && sess.Backend() == overlay.BackendSnapshotDir {
 			snapshotWorker, err = graft.BeginWorker(sess.Root(), resolved.RunID, resolved.ParentSessionID, request.WorkspaceClaims)
 			if err != nil {
 				return subagent.CapturedOutput{}, fmt.Errorf("begin snapshot graft worker: %w", err)
@@ -1524,14 +1538,10 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		}
 	}
 
-	effectiveMode := r.getExecutionMode()
-	if batch != nil && strings.TrimSpace(batch.executionMode) != "" {
-		effectiveMode = strings.TrimSpace(batch.executionMode)
-	}
 	workerEnv := r.takeWorkerEnv(request.TaskID)
 
 	var runErr error
-	if shouldRunInProcess(effectiveMode, request, command) {
+	if useInProc {
 		batch.recordWorkerMode(request.ID, executionModeInProc)
 		capture, runErr = r.runInProcess(ctx, request, resolved, workDir, sess, worker, snapshotWorker, batch, workerEnv, started, commands)
 	} else {

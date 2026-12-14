@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -129,7 +131,7 @@ func (r *buckleySubagentRunner) getExecutionMode() string {
 	return r.executionMode
 }
 
-func (r *buckleySubagentRunner) ensureModelManager() (*config.Config, *model.Manager, error) {
+func (r *buckleySubagentRunner) ensureModelManagerForModel(modelID string) (*config.Config, *model.Manager, error) {
 	if r == nil {
 		return nil, nil, fmt.Errorf("subagent runner unavailable")
 	}
@@ -163,7 +165,12 @@ func (r *buckleySubagentRunner) ensureModelManager() (*config.Config, *model.Man
 	if err != nil {
 		return nil, nil, fmt.Errorf("create model manager for in-process worker: %w", err)
 	}
-	if err := created.Initialize(); err != nil {
+	if strings.TrimSpace(modelID) != "" {
+		err = created.InitializeForModels([]string{modelID})
+	} else {
+		err = created.Initialize()
+	}
+	if err != nil {
 		return nil, nil, fmt.Errorf("initialize model manager for in-process worker: %w", err)
 	}
 
@@ -180,6 +187,166 @@ func (r *buckleySubagentRunner) ensureModelManager() (*config.Config, *model.Man
 	}
 	r.mu.Unlock()
 	return cfg, created, nil
+}
+
+type inProcScopeGuard struct {
+	mu          sync.Mutex
+	workDir     string
+	sess        *overlay.Session
+	allowedRel  map[string]bool
+	dirPrefixes []string
+}
+
+func newInProcScopeGuard(workDir string, claims []string, sess *overlay.Session) EditGuard {
+	absWorkDir := strings.TrimSpace(workDir)
+	if absWorkDir != "" {
+		if resolved, err := filepath.Abs(absWorkDir); err == nil {
+			absWorkDir = resolved
+		}
+	}
+	g := &inProcScopeGuard{
+		workDir:    absWorkDir,
+		sess:       sess,
+		allowedRel: make(map[string]bool, len(claims)),
+	}
+	for _, raw := range claims {
+		target := strings.TrimSpace(raw)
+		if idx := strings.Index(target, "::decl:"); idx >= 0 {
+			target = target[:idx]
+		}
+		target = strings.TrimSpace(strings.TrimPrefix(filepath.ToSlash(filepath.Clean(target)), "./"))
+		if target == "" || target == "." {
+			continue
+		}
+		g.allowedRel[target] = true
+		g.dirPrefixes = append(g.dirPrefixes, target+"/")
+	}
+	return g
+}
+
+func (g *inProcScopeGuard) normalizeRel(absPath string) (string, error) {
+	if g == nil {
+		return "", nil
+	}
+	live := absPath
+	if g.sess != nil {
+		if mapped, ok := g.sess.HostPathToLive(absPath); ok {
+			live = mapped
+		}
+	}
+	if g.workDir == "" {
+		return filepath.ToSlash(filepath.Clean(live)), nil
+	}
+	absTarget, err := filepath.Abs(live)
+	if err != nil {
+		return "", fmt.Errorf("inproc scope: resolve %q: %w", absPath, err)
+	}
+	rel, err := filepath.Rel(g.workDir, absTarget)
+	if err != nil {
+		return "", fmt.Errorf("inproc scope: rel %q: %w", absPath, err)
+	}
+	relSlash := filepath.ToSlash(filepath.Clean(rel))
+	if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return "", fmt.Errorf("inproc scope: path %q escapes workdir", absPath)
+	}
+	return relSlash, nil
+}
+
+func (g *inProcScopeGuard) checkRel(rel string) error {
+	if g == nil || len(g.allowedRel) == 0 {
+		return nil
+	}
+	if g.allowedRel[rel] {
+		return nil
+	}
+	for _, prefix := range g.dirPrefixes {
+		if strings.HasPrefix(rel, prefix) {
+			return nil
+		}
+	}
+	return fmt.Errorf("inproc scope: path %q outside claimed resources", rel)
+}
+
+func (g *inProcScopeGuard) acquireLock() func() error {
+	g.mu.Lock()
+	return sync.OnceValue(func() error {
+		g.mu.Unlock()
+		return nil
+	})
+}
+
+func (g *inProcScopeGuard) LockEdit(absPath string) (func() error, error) {
+	rel, err := g.normalizeRel(absPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.checkRel(rel); err != nil {
+		return nil, err
+	}
+	return g.acquireLock(), nil
+}
+
+func (g *inProcScopeGuard) LockFiles(paths []string) (func() error, error) {
+	for _, p := range paths {
+		rel, err := g.normalizeRel(p)
+		if err != nil {
+			return nil, err
+		}
+		if err := g.checkRel(rel); err != nil {
+			return nil, err
+		}
+	}
+	return g.acquireLock(), nil
+}
+
+func (g *inProcScopeGuard) ValidateEdit(absPath, _, _ string) error {
+	rel, err := g.normalizeRel(absPath)
+	if err != nil {
+		return err
+	}
+	return g.checkRel(rel)
+}
+
+var inProcToolDefCache sync.Map // map[string]map[string]any
+
+func cachedInProcToolDef(t inProcTool) map[string]any {
+	name := t.Name()
+	if cached, ok := inProcToolDefCache.Load(name); ok {
+		return cached.(map[string]any)
+	}
+	var paramsVal any = t.Parameters()
+	if raw, err := json.Marshal(paramsVal); err == nil {
+		var paramsMap map[string]any
+		if uerr := json.Unmarshal(raw, &paramsMap); uerr == nil && paramsMap != nil {
+			paramsVal = paramsMap
+		}
+	}
+	def := map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        name,
+			"description": t.Description(),
+			"parameters":  paramsVal,
+		},
+	}
+	actual, _ := inProcToolDefCache.LoadOrStore(name, def)
+	return actual.(map[string]any)
+}
+
+func inProcPromptCacheKey(swarmID, roleLabel string, entityMode bool) string {
+	scope := strings.TrimSpace(swarmID)
+	if scope == "" {
+		scope = "default"
+	}
+	role := strings.TrimSpace(roleLabel)
+	if role == "" {
+		role = "worker"
+	}
+	modeTag := "file"
+	if entityMode {
+		modeTag = "entity"
+	}
+	return "swarm:" + scope + ":" + role + ":" + modeTag
 }
 
 type inProcOverlayGuard struct {
@@ -370,14 +537,7 @@ func buildInProcTools(
 			}
 		}
 		tools[name] = t
-		defs = append(defs, map[string]any{
-			"type": "function",
-			"function": map[string]any{
-				"name":        t.Name(),
-				"description": t.Description(),
-				"parameters":  t.Parameters(),
-			},
-		})
+		defs = append(defs, cachedInProcToolDef(t))
 	}
 
 	return tools, defs, runCleanup, nil
@@ -545,7 +705,7 @@ func (r *buckleySubagentRunner) runInProcess(
 	}
 	if caller == nil {
 		var err error
-		cfg, mgr, err = r.ensureModelManager()
+		cfg, mgr, err = r.ensureModelManagerForModel(request.Model)
 		if err != nil {
 			return subagent.CapturedOutput{}, err
 		}
@@ -553,6 +713,9 @@ func (r *buckleySubagentRunner) runInProcess(
 	}
 
 	guard := newInProcOverlayGuard(workDir, worker, snapshotWorker, sess)
+	if guard == nil {
+		guard = newInProcScopeGuard(workDir, request.WorkspaceClaims, sess)
+	}
 	tools, toolDefs, cleanupTools, err := buildInProcTools(workDir, sess, guard, request, batch, workerEnv)
 	if err != nil {
 		return subagent.CapturedOutput{}, err
@@ -644,6 +807,21 @@ func (r *buckleySubagentRunner) runInProcess(
 		}
 	}
 
+	swarmID := strings.TrimSpace(workerEnv["BUCKLEY_SWARM_ID"])
+	if swarmID == "" && batch != nil {
+		swarmID = batch.swarmID
+	}
+	if swarmID == "" {
+		swarmID = strings.TrimSpace(resolved.ParentSessionID)
+	}
+	promptCacheKey := inProcPromptCacheKey(swarmID, roleLabel, entityMode)
+	var cachedRoute model.ModelRoute
+	if mgr != nil {
+		if route, rErr := mgr.ResolveModelRoute(request.Model); rErr == nil {
+			cachedRoute = route
+		}
+	}
+
 	ctrlCfg := agentloop.ControllerConfig{
 		Governor:           governor,
 		StepCap:            resolved.StepCap,
@@ -660,15 +838,13 @@ func (r *buckleySubagentRunner) runInProcess(
 		BuildRequest: func(_ context.Context, _ int) (model.ChatRequest, error) {
 			drainCommands()
 			req := model.ChatRequest{
-				Model:     request.Model,
-				Messages:  conv.ToModelMessages(),
-				Tools:     toolDefs,
-				Reasoning: reasoningCfg,
-			}
-			if mgr != nil {
-				if route, rErr := mgr.ResolveModelRoute(request.Model); rErr == nil {
-					req.Route = route
-				}
+				Model:          request.Model,
+				Messages:       conv.ToModelMessages(),
+				Tools:          toolDefs,
+				Reasoning:      reasoningCfg,
+				PromptCache:    &model.PromptCache{Enabled: true},
+				PromptCacheKey: promptCacheKey,
+				Route:          cachedRoute,
 			}
 			if len(toolDefs) == 0 {
 				req.ToolChoice = "none"
@@ -703,11 +879,6 @@ func (r *buckleySubagentRunner) runInProcess(
 	if limit <= 0 {
 		limit = subagent.DefaultOutputSpoolLimit
 	}
-	spool, spoolErr := newBoundedSubagentSpool(limit)
-	if spoolErr != nil {
-		return subagent.CapturedOutput{}, spoolErr
-	}
-
 	answerText := ""
 	if res != nil {
 		answerText = strings.TrimSpace(modelMessageText(res.Message.Content))
@@ -718,16 +889,9 @@ func (r *buckleySubagentRunner) runInProcess(
 			answerText = fmt.Sprintf("[inproc stopped: %s]", res.FinishReason)
 		}
 	}
-	if answerText != "" {
-		_, _ = spool.Write([]byte(answerText + "\n"))
-	}
-	capture, capErr := spool.finish()
-	if capErr != nil {
-		_ = os.Remove(capture.SpoolPath)
-		return subagent.CapturedOutput{}, capErr
-	}
+	var usage *agentcoord.WorkerUsage
 	if res != nil {
-		capture.Usage = &agentcoord.WorkerUsage{
+		usage = &agentcoord.WorkerUsage{
 			InputTokens:   res.Usage.PromptTokens,
 			OutputTokens:  res.Usage.CompletionTokens,
 			ModelRequests: res.ModelRequests,
@@ -735,8 +899,35 @@ func (r *buckleySubagentRunner) runInProcess(
 			Estimated:     res.Usage.Estimated,
 		}
 	}
-	capture.Preview = answerText
-	capture.Answer = &answerText
+
+	var capture subagent.CapturedOutput
+	if int64(len(answerText)) <= int64(subagentOutputPreviewLimit) {
+		capture = subagent.CapturedOutput{
+			Preview:       answerText,
+			Answer:        &answerText,
+			ObservedBytes: int64(len(answerText)),
+			CapturedBytes: int64(len(answerText)),
+			LimitBytes:    limit,
+			Usage:         usage,
+		}
+	} else {
+		spool, spoolErr := newBoundedSubagentSpool(limit)
+		if spoolErr != nil {
+			return subagent.CapturedOutput{}, spoolErr
+		}
+		if answerText != "" {
+			_, _ = spool.Write([]byte(answerText + "\n"))
+		}
+		var capErr error
+		capture, capErr = spool.finish()
+		if capErr != nil {
+			_ = os.Remove(capture.SpoolPath)
+			return subagent.CapturedOutput{}, capErr
+		}
+		capture.Usage = usage
+		capture.Preview = answerText
+		capture.Answer = &answerText
+	}
 
 	if runErr != nil {
 		return capture, fmt.Errorf("inproc worker: %w", runErr)

@@ -1072,6 +1072,76 @@ func runAgentSwarm(args []string) error {
 	return emitSwarmResult(result, compact, execErr)
 }
 
+// extractSwarmModels collects the unique, non-empty model IDs referenced by
+// a swarm request, in first-seen order, so model catalog initialization can
+// be scoped to only the providers those models use. Blank and non-string
+// values are ignored. Sources, in order: top-level model, fallback_model,
+// repair_model, and model_pool; worker_defaults model; then each worker's
+// model, fallback_model, and race_models.
+func extractSwarmModels(params map[string]any) []string {
+	var models []string
+	seen := make(map[string]struct{})
+	add := func(v any) {
+		s, ok := v.(string)
+		if !ok {
+			return
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return
+		}
+		if _, dup := seen[s]; dup {
+			return
+		}
+		seen[s] = struct{}{}
+		models = append(models, s)
+	}
+	addList := func(v any) {
+		switch list := v.(type) {
+		case []string:
+			for _, item := range list {
+				add(item)
+			}
+		case []any:
+			for _, item := range list {
+				add(item)
+			}
+		default:
+			add(v)
+		}
+	}
+
+	add(params["model"])
+	add(params["fallback_model"])
+	add(params["repair_model"])
+	addList(params["model_pool"])
+
+	switch defaults := params["worker_defaults"].(type) {
+	case map[string]any:
+		add(defaults["model"])
+	case map[string]string:
+		add(defaults["model"])
+	}
+
+	var workers []map[string]any
+	switch ws := params["workers"].(type) {
+	case []any:
+		for _, w := range ws {
+			if m, ok := w.(map[string]any); ok {
+				workers = append(workers, m)
+			}
+		}
+	case []map[string]any:
+		workers = ws
+	}
+	for _, w := range workers {
+		add(w["model"])
+		add(w["fallback_model"])
+		addList(w["race_models"])
+	}
+	return models
+}
+
 func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalStores, params map[string]any) (*builtin.Result, error) {
 	registry := tool.NewEmptyRegistry()
 	defer registry.Close()
@@ -1084,7 +1154,7 @@ func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalSt
 		if !strings.EqualFold(strings.TrimSpace(mode), "process") {
 			if cfg, err := config.Load(); err == nil && cfg != nil && cfg.Providers.HasReadyProvider() {
 				if mgr, err := model.NewManager(cfg); err == nil {
-					if initErr := mgr.Initialize(); initErr == nil {
+					if initErr := mgr.InitializeForModels(extractSwarmModels(params)); initErr == nil {
 						subagentTool.SetModelManager(cfg, mgr)
 					}
 				}

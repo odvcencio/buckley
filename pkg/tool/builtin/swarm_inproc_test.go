@@ -15,6 +15,7 @@ import (
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/model"
+	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/runledger"
 	"m31labs.dev/buckley/pkg/subagent"
 )
@@ -419,6 +420,113 @@ func TestSwarmInProc_CompletionContractBlocksUnverifiedEdit(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatalf("expected completion contract failure when edit is unverified, got nil error (answer=%v)", out.Preview)
+	}
+}
+
+func TestInProcScopeGuard_EnforcesClaimedPaths(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+
+	sess, err := overlay.PrepareSession(workDir, []string{"pkg/a/a.go::decl:function_declaration::Alpha:0"})
+	if err != nil {
+		t.Fatalf("PrepareSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	guard := newInProcScopeGuard(workDir, []string{"pkg/a/a.go::decl:function_declaration::Alpha:0"}, sess)
+
+	claimedHost, _, err := sess.ResolveHostPath("pkg/a/a.go")
+	if err != nil {
+		t.Fatalf("ResolveHostPath: %v", err)
+	}
+	unlock, err := guard.LockEdit(claimedHost)
+	if err != nil {
+		t.Fatalf("expected claimed host path %q to lock, got %v", claimedHost, err)
+	}
+	if err := guard.ValidateEdit(claimedHost, "before", "after"); err != nil {
+		t.Fatalf("expected ValidateEdit on claimed path to pass, got %v", err)
+	}
+	_ = unlock()
+
+	unclaimed := filepath.Join(workDir, "pkg/b/b.go")
+	if _, err := guard.LockEdit(unclaimed); err == nil || !strings.Contains(err.Error(), "outside claimed resources") {
+		t.Fatalf("expected unclaimed LockEdit rejection, got %v", err)
+	}
+	if err := guard.ValidateEdit(unclaimed, "before", "after"); err == nil || !strings.Contains(err.Error(), "outside claimed resources") {
+		t.Fatalf("expected unclaimed ValidateEdit rejection, got %v", err)
+	}
+
+	escape := filepath.Join(filepath.Dir(workDir), "escape.go")
+	if err := guard.ValidateEdit(escape, "", ""); err == nil || !strings.Contains(err.Error(), "escapes workdir") {
+		t.Fatalf("expected escape rejection, got %v", err)
+	}
+}
+
+func TestSwarmInProc_PromptCacheAndZeroSpool(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+
+	var mu sync.Mutex
+	var cacheKeys []string
+	var spooled bool
+
+	runner := &buckleySubagentRunner{
+		workDir:       workDir,
+		executionMode: executionModeInProc,
+		modelCallerFactory: func(_ string) agentloop.ModelCaller {
+			return &scriptedInProcCaller{
+				onCall: func(_ context.Context, _ int, req model.ChatRequest) (*model.ChatResponse, error) {
+					if req.PromptCache == nil || !req.PromptCache.Enabled {
+						t.Fatalf("expected PromptCache.Enabled=true, got %#v", req.PromptCache)
+					}
+					mu.Lock()
+					cacheKeys = append(cacheKeys, req.PromptCacheKey)
+					mu.Unlock()
+					return inProcFinalResponse("ok-cached", 30, 5), nil
+				},
+			}
+		},
+	}
+
+	for _, id := range []string{"w1", "w2"} {
+		req := subagent.Request{
+			ID:              "run-" + id,
+			ParentSessionID: "sess-shared",
+			Model:           "mock/cache",
+			Task:            "Inspect " + id,
+			AllowedTools:    []string{"read_decl"},
+			WorkspaceClaims: []string{"pkg/a/a.go::decl:Alpha"},
+			Budget:          agentcoord.Budget{MaxModelRequests: 3},
+		}
+		out, err := runner.runInProcess(
+			context.Background(),
+			req,
+			subagent.ChildContractFromRequest(req),
+			workDir,
+			nil,
+			nil,
+			nil,
+			nil,
+			map[string]string{"BUCKLEY_SWARM_ID": "swarm-shared", "BUCKLEY_WORKER_ROLE": "entity_editor"},
+			nil,
+			nil,
+		)
+		if err != nil {
+			t.Fatalf("runInProcess(%s) err: %v", id, err)
+		}
+		if out.SpoolPath != "" {
+			spooled = true
+			_ = os.Remove(out.SpoolPath)
+		}
+		if out.Preview != "ok-cached" || out.Answer == nil || *out.Answer != "ok-cached" {
+			t.Fatalf("unexpected bounded zero-spool capture: %+v", out)
+		}
+	}
+	if spooled {
+		t.Fatal("expected bounded in-process output to skip temp spool file")
+	}
+	if len(cacheKeys) != 2 || cacheKeys[0] == "" || cacheKeys[0] != cacheKeys[1] {
+		t.Fatalf("expected shared non-empty PromptCacheKey across workers, got %v", cacheKeys)
 	}
 }
 

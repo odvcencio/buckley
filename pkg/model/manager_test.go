@@ -22,6 +22,7 @@ type stubProvider struct {
 	response       *ChatResponse
 	responseErr    error
 	nilResponse    bool
+	fetchCount     int32
 }
 
 type stubStreamPlan struct {
@@ -63,6 +64,7 @@ func (s *refreshingStubProvider) RefreshCatalog() (*ModelCatalog, error) {
 func (s *stubProvider) ID() string { return s.id }
 
 func (s *stubProvider) FetchCatalog() (*ModelCatalog, error) {
+	atomic.AddInt32(&s.fetchCount, 1)
 	return &s.catalog, nil
 }
 
@@ -1231,5 +1233,64 @@ func TestGetModelInfoAcceptsUnqualifiedRoutedModelID(t *testing.T) {
 	}
 	if !mgr.SupportsTools("claude-3.5-sonnet") {
 		t.Fatal("expected SupportsTools() to resolve unqualified model IDs")
+	}
+}
+
+func TestManager_InitializeForModels_FetchesOnlyReferencedProviders(t *testing.T) {
+	newManager := func() (*Manager, *stubProvider, *stubProvider) {
+		cfg := &config.Config{
+			Models: config.ModelConfig{
+				DefaultProvider: "mockA",
+				FallbackChains:  map[string][]string{},
+			},
+			Providers: config.ProviderConfig{
+				ModelRouting: map[string]string{},
+			},
+		}
+		provA := &stubProvider{
+			id:      "mockA",
+			catalog: ModelCatalog{Data: []ModelInfo{{ID: "mockA/fast", ContextLength: 128_000}}},
+		}
+		provB := &stubProvider{
+			id:      "mockB",
+			catalog: ModelCatalog{Data: []ModelInfo{{ID: "mockB/slow", ContextLength: 128_000}}},
+		}
+		mgr := &Manager{
+			config:         cfg,
+			providers:      map[string]Provider{"mockA": provA, "mockB": provB},
+			providerOrder:  []string{"mockA", "mockB"},
+			catalog:        make(map[string]ModelInfo),
+			providerModels: make(map[string][]string),
+			modelProviders: make(map[string]string),
+		}
+		return mgr, provA, provB
+	}
+
+	mgr, provA, provB := newManager()
+	if err := mgr.InitializeForModels([]string{"mockA/fast"}); err != nil {
+		t.Fatalf("InitializeForModels() error = %v", err)
+	}
+	if got := atomic.LoadInt32(&provA.fetchCount); got != 1 {
+		t.Fatalf("mockA fetch count = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&provB.fetchCount); got != 0 {
+		t.Fatalf("mockB fetch count = %d, want 0 (unrelated provider must not be fetched)", got)
+	}
+	if _, ok := mgr.catalog["mockA/fast"]; !ok {
+		t.Fatalf("catalog missing mockA/fast after targeted initialize: %v", mgr.catalog)
+	}
+	if _, ok := mgr.catalog["mockB/slow"]; ok {
+		t.Fatalf("catalog contains mockB/slow, want only mockA entries fetched")
+	}
+
+	mgr, provA, provB = newManager()
+	if err := mgr.InitializeForModels([]string{}); err != nil {
+		t.Fatalf("InitializeForModels(empty) error = %v", err)
+	}
+	if got := atomic.LoadInt32(&provA.fetchCount); got != 1 {
+		t.Fatalf("empty fallback: mockA fetch count = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&provB.fetchCount); got != 1 {
+		t.Fatalf("empty fallback: mockB fetch count = %d, want 1", got)
 	}
 }

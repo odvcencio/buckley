@@ -507,6 +507,23 @@ func TestSQLiteStore_MigrationsSerializeConcurrentOpeners(t *testing.T) {
 	}
 }
 
+func TestSQLiteStore_WALPerformancePragmas(t *testing.T) {
+	store := newTestStore(t)
+	var synchronous, tempStore int
+	if err := store.db.QueryRow(`PRAGMA synchronous`).Scan(&synchronous); err != nil {
+		t.Fatal(err)
+	}
+	if synchronous != 1 {
+		t.Fatalf("PRAGMA synchronous = %d, want 1 (NORMAL)", synchronous)
+	}
+	if err := store.db.QueryRow(`PRAGMA temp_store`).Scan(&tempStore); err != nil {
+		t.Fatal(err)
+	}
+	if tempStore != 2 {
+		t.Fatalf("PRAGMA temp_store = %d, want 2 (MEMORY)", tempStore)
+	}
+}
+
 func TestSQLiteStore_MigrationsRecoverAppliedSchemaWithoutVersionRows(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "partial-evidence.db")

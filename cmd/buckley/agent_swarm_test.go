@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -473,5 +474,86 @@ func TestAgentSwarm_ExecutionModeFlagAndEnvelope(t *testing.T) {
 	}
 	if err := runAgentSwarm([]string{"--execution-mode=inproc", "--entities", "foo.go"}); err == nil {
 		t.Fatal("expected CLI error combining --execution-mode and --entities")
+	}
+}
+
+func TestExtractSwarmModels(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+		want   []string
+	}{
+		{
+			name:   "nil_params",
+			params: nil,
+			want:   nil,
+		},
+		{
+			name:   "empty_params",
+			params: map[string]any{},
+			want:   nil,
+		},
+		{
+			name: "empty_collections",
+			params: map[string]any{
+				"model_pool":      []string{},
+				"worker_defaults": map[string]any{},
+				"workers":         []any{},
+			},
+			want: nil,
+		},
+		{
+			name: "top_level_defaults_pool_workers_and_race_models_deduped_in_order",
+			params: map[string]any{
+				"model":           " top ",
+				"fallback_model":  "fallback",
+				"repair_model":    "repair",
+				"model_pool":      []string{"pool-a", "top", " pool-b "},
+				"worker_defaults": map[string]any{"model": "default"},
+				"workers": []any{
+					map[string]any{
+						"model":          "worker-a",
+						"fallback_model": "worker-fallback",
+						"race_models":    []any{"race-a", "worker-a", " race-b "},
+					},
+					map[string]any{
+						"model":       "fallback",
+						"race_models": []string{"race-c", "pool-a"},
+					},
+					"not-a-worker",
+				},
+			},
+			want: []string{"top", "fallback", "repair", "pool-a", "pool-b", "default", "worker-a", "worker-fallback", "race-a", "race-b", "race-c"},
+		},
+		{
+			name: "blank_and_non_string_values_ignored",
+			params: map[string]any{
+				"model":           "  ",
+				"fallback_model":  42,
+				"repair_model":    nil,
+				"model_pool":      []any{"", "  ", 7, "pool", nil},
+				"worker_defaults": map[string]any{"model": ""},
+				"workers": []any{
+					map[string]any{"model": 123, "fallback_model": " wf ", "race_models": []any{"", "race"}},
+					map[string]any{"model": "wf"},
+				},
+			},
+			want: []string{"pool", "wf", "race"},
+		},
+		{
+			name: "typed_workers_slice",
+			params: map[string]any{
+				"workers": []map[string]any{
+					{"model": "typed", "race_models": []string{"typed-race", "typed"}},
+				},
+			},
+			want: []string{"typed", "typed-race"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractSwarmModels(tc.params); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("extractSwarmModels(%#v) = %#v, want %#v", tc.params, got, tc.want)
+			}
+		})
 	}
 }

@@ -430,3 +430,98 @@ esac
 		t.Fatalf("promoted resumed files unexpected:\na=%s\nb=%s", aBytes, bBytes)
 	}
 }
+
+func TestSwarmControl_DebouncesNonTerminalSnapshotsAndFlushesTerminal(t *testing.T) {
+	dir := t.TempDir()
+	ctrl := &swarmController{swarmID: "debounce_test", controlDir: dir}
+
+	readMarker := func(step string) string {
+		t.Helper()
+		snap, err := ReadSwarmStateFile(filepath.Join(dir, "state.json"))
+		if err != nil {
+			t.Fatalf("%s: read state.json: %v", step, err)
+		}
+		if len(snap.Workers) == 0 {
+			t.Fatalf("%s: state.json has no workers: %+v", step, snap)
+		}
+		return snap.Workers[0].ID
+	}
+	pendingMarker := func() string {
+		t.Helper()
+		ctrl.persistMu.Lock()
+		defer ctrl.persistMu.Unlock()
+		if ctrl.pendingSnapshot == nil || len(ctrl.pendingSnapshot.Workers) == 0 {
+			return ""
+		}
+		return ctrl.pendingSnapshot.Workers[0].ID
+	}
+	runningSnap := func(marker string) SwarmStateSnapshot {
+		return SwarmStateSnapshot{
+			SwarmID:    "debounce_test",
+			ControlDir: dir,
+			State:      "running",
+			StartedAt:  time.Now().UTC(),
+			UpdatedAt:  time.Now().UTC(),
+			Workers:    []swarmRecord{{ID: marker}},
+		}
+	}
+
+	// First running snapshot writes through; the back-to-back second one is
+	// coalesced into pendingSnapshot without touching disk.
+	ctrl.writeSnapshot(runningSnap("marker-first"))
+	if got := readMarker("first"); got != "marker-first" {
+		t.Fatalf("after first running snapshot, disk marker = %q, want marker-first", got)
+	}
+	ctrl.writeSnapshot(runningSnap("marker-pending"))
+	if got := readMarker("debounced"); got != "marker-first" {
+		t.Fatalf("after debounced running snapshot, disk marker = %q, want marker-first (coalesced)", got)
+	}
+	if got := pendingMarker(); got != "marker-pending" {
+		t.Fatalf("pending snapshot marker = %q, want marker-pending", got)
+	}
+
+	// Paused snapshots are urgent and flush immediately despite the interval.
+	pausedSnap := runningSnap("marker-paused")
+	pausedSnap.State = "paused"
+	pausedSnap.Paused = true
+	pausedSnap.PauseReason = "hold"
+	ctrl.writeSnapshot(pausedSnap)
+	if got := readMarker("paused"); got != "marker-paused" {
+		t.Fatalf("after paused snapshot, disk marker = %q, want marker-paused", got)
+	}
+	if got := pendingMarker(); got != "" {
+		t.Fatalf("after paused snapshot, pending marker = %q, want none", got)
+	}
+
+	// A running snapshot right after the paused write debounces again, then a
+	// terminal snapshot (FinishedAt set) flushes immediately.
+	ctrl.writeSnapshot(runningSnap("marker-after-paused"))
+	if got := readMarker("after-paused-debounced"); got != "marker-paused" {
+		t.Fatalf("after debounced running snapshot, disk marker = %q, want marker-paused", got)
+	}
+	finishedAt := time.Now().UTC()
+	terminalSnap := runningSnap("marker-terminal")
+	terminalSnap.State = "completed"
+	terminalSnap.FinishedAt = &finishedAt
+	ctrl.writeSnapshot(terminalSnap)
+	if got := readMarker("terminal"); got != "marker-terminal" {
+		t.Fatalf("after terminal snapshot, disk marker = %q, want marker-terminal", got)
+	}
+	if got := pendingMarker(); got != "" {
+		t.Fatalf("after terminal snapshot, pending marker = %q, want none", got)
+	}
+
+	// A final running snapshot within the interval stays pending until close()
+	// flushes it.
+	ctrl.writeSnapshot(runningSnap("marker-pending-close"))
+	if got := readMarker("pending-close-debounced"); got != "marker-terminal" {
+		t.Fatalf("after debounced running snapshot, disk marker = %q, want marker-terminal", got)
+	}
+	ctrl.close()
+	if got := readMarker("after-close"); got != "marker-pending-close" {
+		t.Fatalf("after close(), disk marker = %q, want marker-pending-close (flushed)", got)
+	}
+	if got := pendingMarker(); got != "" {
+		t.Fatalf("after close(), pending marker = %q, want none", got)
+	}
+}

@@ -154,6 +154,94 @@ func (m *Manager) Initialize() error {
 	return nil
 }
 
+// InitializeForModels fetches catalogs only for the providers referenced by
+// modelIDs, leaving unrelated providers untouched. An empty list, or a
+// modelID that resolves to no provider, falls back to Initialize() (which
+// fetches every configured provider).
+func (m *Manager) InitializeForModels(modelIDs []string) error {
+	if m == nil {
+		return fmt.Errorf("model manager unavailable")
+	}
+	if len(modelIDs) == 0 {
+		return m.Initialize()
+	}
+
+	matched := make(map[string]Provider)
+	for _, raw := range modelIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		provider := m.providerForModel(id)
+		if provider == nil {
+			return m.Initialize()
+		}
+		matched[provider.ID()] = provider
+	}
+	if len(matched) == 0 {
+		return m.Initialize()
+	}
+
+	fetched := make(map[string]*ModelCatalog, len(matched))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(matched))
+	for providerID, provider := range matched {
+		providerID, provider := providerID, provider
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cat, err := fetchCatalogWithTimeout(provider, catalogFetchTimeout)
+			if err != nil {
+				errCh <- fmt.Errorf("%s catalog: %w", providerID, err)
+				return
+			}
+			mu.Lock()
+			fetched[providerID] = cat
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return fmt.Errorf("initializing provider catalog: %w", err)
+		}
+	}
+
+	m.catalogMu.Lock()
+	defer m.catalogMu.Unlock()
+	if m.catalog == nil {
+		m.catalog = make(map[string]ModelInfo)
+	}
+	if m.providerModels == nil {
+		m.providerModels = make(map[string][]string)
+	}
+	if m.modelProviders == nil {
+		m.modelProviders = make(map[string]string)
+	}
+	for providerID, cat := range fetched {
+		for _, modelID := range m.providerModels[providerID] {
+			if m.modelProviders[modelID] == providerID {
+				delete(m.catalog, modelID)
+				delete(m.modelProviders, modelID)
+			}
+		}
+		ids := make([]string, 0)
+		if cat != nil {
+			ids = make([]string, 0, len(cat.Data))
+			for _, info := range cat.Data {
+				m.catalog[info.ID] = info
+				m.modelProviders[info.ID] = providerID
+				ids = append(ids, info.ID)
+			}
+		}
+		sort.Strings(ids)
+		m.providerModels[providerID] = ids
+	}
+	return nil
+}
+
 // RefreshProviderCatalog fetches a provider's current catalog and atomically
 // replaces only that provider's entries in the merged catalog.
 func (m *Manager) RefreshProviderCatalog(providerID string) error {
