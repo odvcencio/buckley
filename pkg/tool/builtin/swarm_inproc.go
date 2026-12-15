@@ -1467,23 +1467,33 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	f.turnsSinceFold++
 	byTools := f.foldEveryToolCalls > 0 && f.toolCallsSinceFold >= f.foldEveryToolCalls
 	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
+	hasDiag := f.lastFailureDiag != ""
+	f.mu.Unlock()
 	if !byTools && !byTurns {
-		f.mu.Unlock()
 		return false
 	}
-	diag := f.lastFailureDiag
-	notes := append([]string(nil), f.coordinatorNotes...)
-	foldNum := f.foldCount + 1
-	f.toolCallsSinceFold = 0
-	f.turnsSinceFold = 0
-	f.foldCount = foldNum
-	f.mu.Unlock()
 
 	var changes []overlay.FileChange
 	if sess != nil {
 		changes, _ = sess.Changes()
 	}
 	diffText := formatOverlayChangesUnifiedDiff(changes, maxDiffCheckpointBytes)
+	if diffText == "" && !hasDiag {
+		return false
+	}
+
+	f.mu.Lock()
+	diag := f.lastFailureDiag
+	if diffText == "" && diag == "" {
+		f.mu.Unlock()
+		return false
+	}
+	notes := append([]string(nil), f.coordinatorNotes...)
+	foldNum := f.foldCount + 1
+	f.toolCallsSinceFold = 0
+	f.turnsSinceFold = 0
+	f.foldCount = foldNum
+	f.mu.Unlock()
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "[DIFF CHECKPOINT #%d]\n", foldNum)

@@ -689,6 +689,45 @@ func TestDiffCheckpointFolder_PreservesPrefixAndState(t *testing.T) {
 	}
 }
 
+func TestDiffCheckpointFolder_SkipsFoldWithoutDiffOrDiagnostic(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "foo.go"), []byte("package demo\nfunc Foo() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := overlay.PrepareSession(dir, []string{"foo.go"})
+	if err != nil {
+		t.Fatalf("PrepareSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	conv := conversation.New("no-fold-empty")
+	conv.AddSystemMessage("sys")
+	conv.AddUserMessage("task")
+	basePrefixLen := len(conv.Messages)
+	conv.AddToolCallMessage([]model.ToolCall{{ID: "tc1", Type: "function", Function: model.FunctionCall{Name: "read_file"}}})
+	conv.AddToolResponseMessage("tc1", "read_file", "package demo\n")
+	conv.AddToolCallMessage([]model.ToolCall{{ID: "tc2", Type: "function", Function: model.FunctionCall{Name: "code_outline"}}})
+	conv.AddToolResponseMessage("tc2", "code_outline", "Foo")
+	origLen := len(conv.Messages)
+
+	folder := newDiffCheckpointFolderFromEnv(map[string]string{"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2"}, true)
+	folder.RecordToolOutcome("read_file", agentloop.ToolOutcome{Success: true, Content: "ok"})
+	folder.RecordToolOutcome("code_outline", agentloop.ToolOutcome{Success: true, Content: "ok"})
+
+	if folded := folder.MaybeFold(conv, sess, basePrefixLen); folded {
+		t.Fatal("expected MaybeFold to return false when overlay has no diff and no failure diagnostic")
+	}
+	if len(conv.Messages) != origLen {
+		t.Fatalf("messages mutated when fold skipped: len=%d, want %d", len(conv.Messages), origLen)
+	}
+	if folded := folder.MaybeFold(conv, nil, basePrefixLen); folded {
+		t.Fatal("expected MaybeFold to return false when sess is nil and no failure diagnostic")
+	}
+	if len(conv.Messages) != origLen {
+		t.Fatalf("messages mutated on nil sess when fold skipped: len=%d, want %d", len(conv.Messages), origLen)
+	}
+}
+
 func TestAdversarialRoleScopeFilter(t *testing.T) {
 	red := adversarialRoleFilter("red")
 	if err := red("pkg/foo/bar_test.go"); err != nil {
