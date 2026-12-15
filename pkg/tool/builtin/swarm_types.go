@@ -107,6 +107,12 @@ type SwarmStateSnapshot struct {
 	Overlay        *overlay.OverlayReceipt `json:"overlay,omitempty"`
 	Commits        []swarmCommitSummary    `json:"commits,omitempty"`
 	Faults         []SwarmFaultDigest      `json:"faults,omitempty"`
+
+	ElasticScaling         bool `json:"elastic_scaling"`
+	MinConcurrency         int  `json:"min_concurrency"`
+	ActiveConcurrencyLimit int  `json:"active_concurrency_limit"`
+	ScaleUpCount           int  `json:"scale_up_count"`
+	ScaleDownCount         int  `json:"scale_down_count"`
 }
 
 // SwarmSummary describes a discovered live or recent swarm under the user cache.

@@ -1322,7 +1322,51 @@ func compileConfigAndControls(attrs []eusocia.Attribute, controls eusocia.Contro
 		delete(out, "fold_tool_calls")
 	}
 
+	if err := validateMinConcurrencyElastic(out); err != nil {
+		return nil, err
+	}
+
 	return out, nil
+}
+
+func validateMinConcurrencyElastic(m map[string]any) error {
+	if v, ok := m["min_concurrency"]; ok && v != nil {
+		valid := false
+		switch n := v.(type) {
+		case int:
+			valid = n > 0
+		case int64:
+			valid = n > 0
+		case int32:
+			valid = n > 0
+		case uint:
+			valid = n > 0
+		case uint64:
+			valid = n > 0
+		case uint32:
+			valid = n > 0
+		case float64:
+			valid = n > 0 && n == float64(int64(n))
+		case float32:
+			f := float64(n)
+			valid = f > 0 && f == float64(int64(f))
+		}
+		if !valid {
+			return fmt.Errorf("attribute \"min_concurrency\": must be a positive integer (got %v)", v)
+		}
+	}
+	if v, ok := m["elastic"]; ok && v != nil {
+		switch e := v.(type) {
+		case bool:
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(e), "auto") {
+				return fmt.Errorf("attribute \"elastic\": must be a bool or \"auto\" (got %q)", e)
+			}
+		default:
+			return fmt.Errorf("attribute \"elastic\": must be a bool or \"auto\" (got %T)", v)
+		}
+	}
+	return nil
 }
 
 func resolveLiteralParam(expr eusocia.Expr, paramEnv map[string]eusocia.Value) (eusocia.Value, bool) {

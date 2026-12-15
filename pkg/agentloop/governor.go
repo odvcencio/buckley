@@ -150,6 +150,24 @@ func (g *Governor) ObserveProgress(effectClass string, success, stateObserved, s
 	return Decision{}
 }
 
+// ResetRepeatWindow clears only repeat-detection state (exact, outcome,
+// and verification counts, action history, and their maxima) without
+// resetting hard budgets: rounds, toolCalls, and readOnlyCalls stay intact.
+func (g *Governor) ResetRepeatWindow() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.exactCounts.reset()
+	g.outcomeCounts.reset()
+	g.verificationCounts.reset()
+	g.actionHistory = g.actionHistory[:0]
+	g.maxExactCount = 0
+	g.maxOutcomeCount = 0
+	g.maxVerificationCount = 0
+}
+
 // New constructs a progress-aware loop governor.
 func New(config Config) *Governor {
 	config = normalizedConfig(config)

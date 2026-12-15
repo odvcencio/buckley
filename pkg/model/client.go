@@ -176,9 +176,18 @@ type Client struct {
 	retryConfig    RetryConfig
 	// freePacer paces :free model traffic; see openRouterFreePacer.
 	// Guarded by freePacerMu for safe lazy initialization when a Client
-	// was not built through NewClientWithOptions.
-	freePacer   *openRouterFreePacer
-	freePacerMu sync.Mutex
+	// was not built through NewClientWithOptions. When non-nil it acts
+	// as a backward-compatible single-pacer override for all models
+	// (existing tests set/inspect it via freePacerOrInit); production
+	// clients normally leave it nil and use per-model freePacers.
+	freePacer  *openRouterFreePacer
+	freePacers map[string]*openRouterFreePacer
+	// freeAccountCooldownUntil is the account-wide :free cooldown
+	// advanced on HTTP 429 (shared across :free models). Guarded by
+	// freePacerMu; never held while acquiring a pacer's mu in the
+	// reverse order (see effectiveFreeCooldown).
+	freeAccountCooldownUntil time.Time
+	freePacerMu              sync.Mutex
 	// forceFreePacer disables the loopback bypass for the :free pacer.
 	// Unit tests set it to exercise pacing against httptest servers;
 	// production code never does.
@@ -247,7 +256,9 @@ func NewClientWithOptions(apiKey string, baseURL string, opts ClientOptions) *Cl
 			Transport: transport,
 		},
 		retryConfig: retryConfig,
-		freePacer:   newOpenRouterFreePacer(),
+		// freePacer intentionally left nil: per-model pacers are lazily
+		// created by freePacerForModel. Eagerly setting the singleton
+		// would route every model through it (see freePacerForModel).
 	}
 }
 
@@ -306,19 +317,49 @@ func (c *Client) SetRetryConfig(config RetryConfig) {
 	c.retryConfig = config
 }
 
-// freePacerOrInit returns the Client's :free pacer, lazily creating it
-// (from the environment) when the Client was not built via
-// NewClientWithOptions.
-func (c *Client) freePacerOrInit() *openRouterFreePacer {
+// freePacerForModel returns the pacer scoped to modelID (normalized
+// lower-case/trimmed; empty means "default"), lazily allocating it.
+// If the legacy singleton c.freePacer is set it wins for every model,
+// preserving behavior for tests that set/inspect c.freePacer directly.
+func (c *Client) freePacerForModel(modelID string) *openRouterFreePacer {
 	if c == nil {
 		return nil
 	}
 	c.freePacerMu.Lock()
 	defer c.freePacerMu.Unlock()
-	if c.freePacer == nil {
-		c.freePacer = newOpenRouterFreePacer()
+	if c.freePacer != nil {
+		return c.freePacer
 	}
-	return c.freePacer
+	key := strings.ToLower(strings.TrimSpace(modelID))
+	if key == "" {
+		key = "default"
+	}
+	if c.freePacers == nil {
+		c.freePacers = make(map[string]*openRouterFreePacer)
+	}
+	p, ok := c.freePacers[key]
+	if !ok {
+		p = newOpenRouterFreePacer()
+		c.freePacers[key] = p
+	}
+	return p
+}
+
+// effectiveFreeCooldown is the later of the pacer's model-scoped
+// cooldown and the account-wide cooldown. Locks are taken sequentially
+// (never nested in the opposite order to observeFreeResponse, which
+// holds p.mu while taking freePacerMu).
+func (c *Client) effectiveFreeCooldown(p *openRouterFreePacer) time.Time {
+	p.mu.Lock()
+	until := p.cooldownUntil
+	p.mu.Unlock()
+	c.freePacerMu.Lock()
+	accountUntil := c.freeAccountCooldownUntil
+	c.freePacerMu.Unlock()
+	if accountUntil.After(until) {
+		return accountUntil
+	}
+	return until
 }
 
 // shouldUseFreePacer reports whether pacing applies to modelID on this
@@ -346,14 +387,12 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 	if !c.shouldUseFreePacer(modelID) {
 		return noop, nil
 	}
-	p := c.freePacerOrInit()
+	p := c.freePacerForModel(modelID)
 	if p == nil {
 		return noop, nil
 	}
 	for {
-		p.mu.Lock()
-		cooldownUntil := p.cooldownUntil
-		p.mu.Unlock()
+		cooldownUntil := c.effectiveFreeCooldown(p)
 		if wait := time.Until(cooldownUntil); wait > 0 {
 			timer := time.NewTimer(wait + freePacerJitter())
 			select {
@@ -390,9 +429,7 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 
 		// A concurrent goroutine may have observed a 429 (or a
 		// proactive Remaining: 0) while we waited above.
-		p.mu.Lock()
-		cooldownUntil = p.cooldownUntil
-		p.mu.Unlock()
+		cooldownUntil = c.effectiveFreeCooldown(p)
 		if time.Now().Before(cooldownUntil) {
 			release()
 			continue
@@ -413,14 +450,12 @@ func (c *Client) waitOutFreeCooldown(ctx context.Context, modelID string) error 
 	if !c.shouldUseFreePacer(modelID) {
 		return nil
 	}
-	p := c.freePacerOrInit()
+	p := c.freePacerForModel(modelID)
 	if p == nil {
 		return nil
 	}
 	for {
-		p.mu.Lock()
-		cooldownUntil := p.cooldownUntil
-		p.mu.Unlock()
+		cooldownUntil := c.effectiveFreeCooldown(p)
 		wait := time.Until(cooldownUntil)
 		if wait <= 0 {
 			return nil
@@ -454,7 +489,7 @@ func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.He
 	if !c.shouldUseFreePacer(modelID) {
 		return
 	}
-	p := c.freePacerOrInit()
+	p := c.freePacerForModel(modelID)
 	if p == nil {
 		return
 	}
@@ -468,9 +503,9 @@ func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.He
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	advanceCooldown := func(delay time.Duration) {
+	advanceCooldown := func(delay time.Duration) time.Time {
 		if delay <= 0 {
-			return
+			return time.Time{}
 		}
 		if delay > maxFreeCooldown {
 			delay = maxFreeCooldown
@@ -479,6 +514,7 @@ func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.He
 		if until.After(p.cooldownUntil) {
 			p.cooldownUntil = until
 		}
+		return until
 	}
 
 	switch statusCode {
@@ -490,7 +526,14 @@ func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.He
 		if delay < freeRateLimitFloorDelay {
 			delay = freeRateLimitFloorDelay
 		}
-		advanceCooldown(delay)
+		until := advanceCooldown(delay)
+		// 429s are account-wide: share the cooldown across models.
+		// Lock order p.mu -> freePacerMu (see effectiveFreeCooldown).
+		c.freePacerMu.Lock()
+		if until.After(c.freeAccountCooldownUntil) {
+			c.freeAccountCooldownUntil = until
+		}
+		c.freePacerMu.Unlock()
 		p.qps = max(minFreeQPS, p.qps*0.7)
 		if p.limiter != nil {
 			p.limiter.SetLimit(rate.Limit(p.qps))

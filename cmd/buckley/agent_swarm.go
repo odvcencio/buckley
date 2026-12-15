@@ -96,7 +96,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
-			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault":
+			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "elastic":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -149,6 +149,31 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request max_concurrency: max_concurrency must be a non-negative integer")
 		}
 		params["max_concurrency"] = float64(maxConcurrency)
+	}
+	if v, present := envelope["min_concurrency"]; present {
+		minConcurrency, ok := swarmEnvelopeInt(v)
+		if !ok || minConcurrency <= 0 {
+			return nil, fmt.Errorf("parse swarm request min_concurrency: min_concurrency must be a positive integer")
+		}
+		if maxV, hasMax := params["max_concurrency"]; hasMax {
+			if maxF, okF := maxV.(float64); okF && maxF > 0 && float64(minConcurrency) > maxF {
+				return nil, fmt.Errorf("parse swarm request min_concurrency: min_concurrency must not exceed max_concurrency")
+			}
+		}
+		params["min_concurrency"] = minConcurrency
+	}
+	if v, present := envelope["elastic"]; present {
+		switch ev := v.(type) {
+		case bool:
+			params["elastic"] = ev
+		case string:
+			if !strings.EqualFold(strings.TrimSpace(ev), "auto") {
+				return nil, fmt.Errorf("parse swarm request elastic: elastic must be a boolean or \"auto\"")
+			}
+			params["elastic"] = "auto"
+		default:
+			return nil, fmt.Errorf("parse swarm request elastic: elastic must be a boolean or \"auto\"")
+		}
 	}
 	if v, present := envelope["economy"]; present {
 		economy, ok := v.(bool)
@@ -499,6 +524,9 @@ func runAgentSwarm(args []string) error {
 	noOverlaySet := false
 	hydrateTrue := false
 	hydrateFalse := false
+	elasticTrue := false
+	elasticFalse := false
+	elasticAuto := false
 	isolation := ""
 	isolationSet := false
 	executionMode := ""
@@ -531,6 +559,8 @@ func runAgentSwarm(args []string) error {
 	profileSet := false
 	maxConcurrency := 0
 	maxConcurrencySet := false
+	minConcurrency := 0
+	minConcurrencySet := false
 	maxVerifyConcurrency := 0
 	maxVerifyConcurrencySet := false
 	promoteByInitiativeSet := false
@@ -631,6 +661,22 @@ func runAgentSwarm(args []string) error {
 			hydrateTrue = true
 		case args[i] == "--no-hydrate":
 			hydrateFalse = true
+		case args[i] == "--elastic":
+			elasticTrue = true
+		case args[i] == "--no-elastic":
+			elasticFalse = true
+		case strings.HasPrefix(args[i], "--elastic="):
+			raw := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(args[i], "--elastic=")))
+			switch raw {
+			case "true":
+				elasticTrue = true
+			case "false":
+				elasticFalse = true
+			case "auto":
+				elasticAuto = true
+			default:
+				return fmt.Errorf("invalid --elastic %q: must be true, false, or \"auto\"", raw)
+			}
 		case args[i] == "--isolation":
 			if isolationSet {
 				return fmt.Errorf("duplicate --isolation flag")
@@ -844,6 +890,25 @@ func runAgentSwarm(args []string) error {
 			}
 			maxConcurrency = n
 			maxConcurrencySet = true
+		case args[i] == "--min-concurrency":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --min-concurrency N")
+			}
+			i++
+			n, perr := strconv.Atoi(strings.TrimSpace(args[i]))
+			if perr != nil || n <= 0 {
+				return fmt.Errorf("invalid --min-concurrency %q: must be a positive integer", args[i])
+			}
+			minConcurrency = n
+			minConcurrencySet = true
+		case strings.HasPrefix(args[i], "--min-concurrency="):
+			raw := strings.TrimSpace(strings.TrimPrefix(args[i], "--min-concurrency="))
+			n, perr := strconv.Atoi(raw)
+			if perr != nil || n <= 0 {
+				return fmt.Errorf("invalid --min-concurrency %q: must be a positive integer", raw)
+			}
+			minConcurrency = n
+			minConcurrencySet = true
 		case args[i] == "--promote-by-initiative":
 			promoteByInitiativeSet = true
 		case args[i] == "--max-verify-concurrency":
@@ -904,8 +969,10 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
 			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
+			fmt.Println("--elastic enables elastic concurrency for swarm workers, or set elastic to true, false, or \"auto\" in the swarm request; --no-elastic disables it.")
+			fmt.Println("--min-concurrency N sets the minimum concurrency floor for swarm workers (positive integer; must not exceed --max-concurrency when both are set).")
 			fmt.Println("Live steering & control subcommands: profiles, list, status, watch, wait, steer, enrich, redirect, recall, pause, resume, add, abort, plan, diff, scratch, grant-scope.")
-			fmt.Println("Control/resilience flags: --swarm-id ID, --profile NAME, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-concurrency N, --max-verify-concurrency N, --promote-by-initiative.")
+			fmt.Println("Control/resilience flags: --swarm-id ID, --profile NAME, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-concurrency N, --min-concurrency N, --elastic, --no-elastic, --max-verify-concurrency N, --promote-by-initiative.")
 			return nil
 		default:
 			if (!strings.HasPrefix(args[i], "-") || args[i] == "-") && !fileSet {
@@ -925,6 +992,15 @@ func runAgentSwarm(args []string) error {
 	if (hydrateTrue || hydrateFalse) && entitiesSet {
 		return fmt.Errorf("--hydrate and --no-hydrate cannot be combined with --entities")
 	}
+	if (elasticTrue && elasticFalse) || (elasticAuto && (elasticTrue || elasticFalse)) {
+		return fmt.Errorf("--elastic and --no-elastic cannot be combined")
+	}
+	if (elasticTrue || elasticFalse || elasticAuto) && entitiesSet {
+		return fmt.Errorf("--elastic and --no-elastic cannot be combined with --entities")
+	}
+	if minConcurrencySet && maxConcurrencySet && maxConcurrency > 0 && minConcurrency > maxConcurrency {
+		return fmt.Errorf("--min-concurrency must not exceed --max-concurrency")
+	}
 	if (overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet) && entitiesSet {
 		return fmt.Errorf("--overlay, --no-overlay, --isolation, --execution-mode, and --verification-wrapper cannot be combined with --entities")
 	}
@@ -940,12 +1016,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
+	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
+			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -1017,6 +1093,13 @@ func runAgentSwarm(args []string) error {
 		} else if hydrateFalse {
 			overrides["hydrate"] = false
 		}
+		if elasticTrue {
+			overrides["elastic"] = true
+		} else if elasticFalse {
+			overrides["elastic"] = false
+		} else if elasticAuto {
+			overrides["elastic"] = "auto"
+		}
 		if overlaySet {
 			overrides["overlay"] = true
 		} else if noOverlaySet {
@@ -1062,6 +1145,9 @@ func runAgentSwarm(args []string) error {
 		}
 		if maxConcurrencySet {
 			overrides["max_concurrency"] = float64(maxConcurrency)
+		}
+		if minConcurrencySet {
+			overrides["min_concurrency"] = minConcurrency
 		}
 		if profileSet {
 			overrides["profile"] = profile
@@ -1109,6 +1195,13 @@ func runAgentSwarm(args []string) error {
 			params["hydrate"] = true
 		} else if hydrateFalse {
 			params["hydrate"] = false
+		}
+		if elasticTrue {
+			params["elastic"] = true
+		} else if elasticFalse {
+			params["elastic"] = false
+		} else if elasticAuto {
+			params["elastic"] = "auto"
 		}
 		if overlaySet {
 			params["overlay"] = true
@@ -1162,6 +1255,12 @@ func runAgentSwarm(args []string) error {
 		}
 		if maxConcurrencySet {
 			params["max_concurrency"] = float64(maxConcurrency)
+		}
+		if minConcurrencySet {
+			if effMax, ok := params["max_concurrency"].(float64); ok && effMax > 0 && float64(minConcurrency) > effMax {
+				return fmt.Errorf("--min-concurrency must not exceed --max-concurrency")
+			}
+			params["min_concurrency"] = minConcurrency
 		}
 		if maxVerifyConcurrencySet {
 			params["max_verify_concurrency"] = maxVerifyConcurrency

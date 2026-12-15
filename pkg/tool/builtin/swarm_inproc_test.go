@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -773,5 +774,260 @@ func TestProfileWriteFilterEnforcement(t *testing.T) {
 	reconFilter := combinePathFilters(profileWriteFilter(map[string]string{"BUCKLEY_WORKER_PROFILE": "recon"}))
 	if err := reconFilter("pkg/foo/bar.go"); err == nil {
 		t.Fatal("recon must reject all file writes")
+	}
+}
+
+type blockingTrackerTool struct {
+	name     string
+	mu       sync.Mutex
+	cur      int
+	max      int
+	start    chan string
+	release  chan struct{}
+	useBlock bool
+}
+
+func (tool *blockingTrackerTool) Name() string { return tool.name }
+func (tool *blockingTrackerTool) Description() string {
+	return tool.name
+}
+func (tool *blockingTrackerTool) Parameters() ParameterSchema {
+	return ParameterSchema{Type: "object", Properties: map[string]PropertySchema{"idx": {Type: "number"}}}
+}
+func (tool *blockingTrackerTool) Execute(params map[string]any) (*Result, error) {
+	tool.mu.Lock()
+	tool.cur++
+	if tool.cur > tool.max {
+		tool.max = tool.cur
+	}
+	tool.mu.Unlock()
+	if tool.useBlock && tool.start != nil {
+		select {
+		case tool.start <- tool.name:
+		default:
+		}
+		<-tool.release
+	} else {
+		time.Sleep(20 * time.Millisecond)
+	}
+	tool.mu.Lock()
+	tool.cur--
+	tool.mu.Unlock()
+	idx, _ := params["idx"].(float64)
+	return &Result{Success: true, Data: map[string]any{"idx": int(idx)}}, nil
+}
+func (tool *blockingTrackerTool) maxConcurrent() int {
+	tool.mu.Lock()
+	defer tool.mu.Unlock()
+	return tool.max
+}
+
+func TestInProcDispatch_ConcurrentReadonlyPreservesOrderAndSerialMutations(t *testing.T) {
+	readTool := &blockingTrackerTool{name: "read_file"}
+	writeTool := &blockingTrackerTool{name: "write_file"}
+	adapter := inProcToolDispatcherAdapter{tools: map[string]inProcTool{"read_file": readTool, "write_file": writeTool}}
+	mk := func(id, name string, idx int) model.ToolCall {
+		return model.ToolCall{ID: id, Type: "function", Function: model.FunctionCall{Name: name, Arguments: fmt.Sprintf(`{"idx":%d}`, idx)}}
+	}
+	calls := []model.ToolCall{
+		mk("c0", "read_file", 0), mk("c1", "read_file", 1), mk("c2", "read_file", 2),
+		mk("c3", "write_file", 3), mk("c4", "write_file", 4),
+		mk("c5", "read_file", 5), mk("c6", "read_file", 6),
+	}
+	outcomes, err := adapter.Dispatch(context.Background(), calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outcomes) != len(calls) {
+		t.Fatalf("outcomes = %d, want %d", len(outcomes), len(calls))
+	}
+	for i, out := range outcomes {
+		if !out.Success || !strings.Contains(out.Content, fmt.Sprintf("%d", i)) {
+			t.Fatalf("outcome %d out of order/not success: %+v", i, out)
+		}
+	}
+	if got := readTool.maxConcurrent(); got < 2 {
+		t.Fatalf("readonly max concurrent = %d, want >=2", got)
+	}
+	if got := writeTool.maxConcurrent(); got != 1 {
+		t.Fatalf("mutating max concurrent = %d, want 1 (serial)", got)
+	}
+}
+
+func TestStripStaleInProcReasoning(t *testing.T) {
+	mkMsgs := func() []model.Message {
+		return []model.Message{
+			{Role: "user", Content: "task"},
+			{Role: "assistant", Content: "first", Reasoning: "r1", ReasoningDetails: []model.ReasoningDetail{{Text: "r1"}}, ToolCalls: []model.ToolCall{{ID: "t1"}}},
+			{Role: "tool", Content: "out"},
+			{Role: "assistant", Reasoning: "r2", ReasoningDetails: []model.ReasoningDetail{{Text: "r2"}}},
+			{Role: "assistant", Content: "last", Reasoning: "r3", ReasoningDetails: []model.ReasoningDetail{{Text: "r3"}}, ToolCalls: []model.ToolCall{{ID: "t3"}}},
+		}
+	}
+	msgs := mkMsgs()
+	stripStaleInProcReasoning(msgs, "openai")
+	if msgs[1].Reasoning != "" || len(msgs[1].ReasoningDetails) != 0 {
+		t.Fatalf("stale assistant reasoning not stripped: %+v", msgs[1])
+	}
+	if msgs[3].Reasoning != "r2" {
+		t.Fatalf("contentless/toolless assistant reasoning must be preserved: %+v", msgs[3])
+	}
+	if msgs[4].Reasoning != "r3" || len(msgs[4].ReasoningDetails) != 1 {
+		t.Fatalf("last assistant reasoning must be preserved: %+v", msgs[4])
+	}
+	for _, pid := range []string{"anthropic", "google", "Anthropic", "google-vertex"} {
+		m := mkMsgs()
+		stripStaleInProcReasoning(m, pid)
+		if m[1].Reasoning != "r1" {
+			t.Fatalf("provider %q must be untouched, got %+v", pid, m[1])
+		}
+	}
+}
+
+func TestDiffCheckpointFolder_ForceFoldAndResetRepeatWindow(t *testing.T) {
+	conv := conversation.New("force-fold")
+	conv.AddSystemMessage("sys")
+	conv.AddUserMessage("task")
+	base := len(conv.Messages)
+	conv.AddUserMessage("noise 1")
+	conv.AddUserMessage("noise 2")
+	folder := &diffCheckpointFolder{foldEveryToolCalls: 1000}
+	folder.RecordToolOutcome("run_verification", agentloop.ToolOutcome{Content: "FAIL x", Error: "FAIL x"})
+	if !folder.ForceFold(conv, nil, base, "Stalled on primary model; escalated mid-run to fallback model fb") {
+		t.Fatal("ForceFold should fold regardless of thresholds")
+	}
+	if len(conv.Messages) != base+1 {
+		t.Fatalf("len = %d want %d", len(conv.Messages), base+1)
+	}
+	if conv.Messages[0].Content != "sys" || conv.Messages[1].Content != "task" {
+		t.Fatalf("prefix mutated: %+v", conv.Messages[:base])
+	}
+	chk, _ := conv.Messages[base].Content.(string)
+	for _, want := range []string{"[DIFF CHECKPOINT #1]", "Stalled on primary model; escalated", "FAIL x"} {
+		if !strings.Contains(chk, want) {
+			t.Fatalf("checkpoint missing %q:\n%s", want, chk)
+		}
+	}
+	emptyConv := conversation.New("empty")
+	emptyConv.AddSystemMessage("sys")
+	emptyConv.AddUserMessage("task")
+	if folder.ForceFold(emptyConv, nil, base, "again") {
+		t.Fatal("ForceFold with nothing past prefix should return false")
+	}
+	gov := agentloop.New(agentloop.DefaultConfig())
+	for i := 0; i < 5; i++ {
+		_ = gov.Observe("read_file", `{"path":"a.go"}`, "same", true)
+	}
+	before := gov.RepetitionPressure()
+	gov.ResetRepeatWindow()
+	if before == 0 {
+		t.Fatal("expected repetition pressure before reset")
+	}
+	if got := gov.RepetitionPressure(); got != 0 {
+		t.Fatalf("RepetitionPressure after ResetRepeatWindow = %v, want 0", got)
+	}
+}
+
+func TestInProcStallTracker_EscalationConditions(t *testing.T) {
+	tr := &inProcStallTracker{}
+	fail := agentloop.ToolOutcome{Success: false, VerificationObserved: true, VerificationPassed: false, Content: "FAIL", Error: "FAIL"}
+	tr.RecordToolOutcome("run_verification", fail)
+	if tr.ShouldEscalate(false) {
+		t.Fatal("one failing verification should not escalate")
+	}
+	tr.RecordToolOutcome("run_verification", fail)
+	if !tr.ShouldEscalate(true) {
+		t.Fatal("two identical failing verifications should escalate even readonly")
+	}
+	tr2 := &inProcStallTracker{}
+	for i := 0; i < 9; i++ {
+		tr2.RecordTurn()
+	}
+	if tr2.ShouldEscalate(false) {
+		t.Fatal("9 turns without mutation should not escalate")
+	}
+	tr2.RecordTurn()
+	if !tr2.ShouldEscalate(false) {
+		t.Fatal("10 turns without mutation should escalate for non-readonly")
+	}
+	if tr2.ShouldEscalate(true) {
+		t.Fatal("readonly profile must not escalate on turn-count alone")
+	}
+}
+
+func TestSwarmInProc_MidRunStallEscalatesToFallback(t *testing.T) {
+	workDir := t.TempDir()
+	for i := 0; i < 16; i++ {
+		if err := os.WriteFile(filepath.Join(workDir, fmt.Sprintf("f%d.txt", i)), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sawFallback := false
+	runner := &buckleySubagentRunner{
+		workDir:       workDir,
+		executionMode: executionModeInProc,
+		modelCallerFactory: func(_ string) agentloop.ModelCaller {
+			return &scriptedInProcCaller{onCall: func(_ context.Context, callIdx int, req model.ChatRequest) (*model.ChatResponse, error) {
+				if req.Model == "mock/fallback" {
+					sawFallback = true
+					return inProcFinalResponse("escalated ok", 10, 5), nil
+				}
+				return inProcToolCallResponse(fmt.Sprintf("tc%d", callIdx), "read_file", map[string]any{"path": fmt.Sprintf("f%d.txt", callIdx%16)}, "tool_calls", 10, 5), nil
+			}}
+		},
+	}
+	req := subagent.Request{
+		ID:              "run-stall-1",
+		ParentSessionID: "sess-1",
+		Model:           "mock/primary",
+		Task:            "Read files",
+		AllowedTools:    []string{"read_file"},
+		Budget:          agentcoord.Budget{MaxModelRequests: 30, MaxToolCalls: 30},
+	}
+	out, err := runner.runInProcess(context.Background(), req, subagent.ChildContractFromRequest(req), workDir, nil, nil, nil, nil, map[string]string{"BUCKLEY_FALLBACK_MODEL": "mock/fallback"}, nil, nil)
+	if out.SpoolPath != "" {
+		_ = os.Remove(out.SpoolPath)
+	}
+	if err != nil {
+		t.Fatalf("runInProcess stall err: %v", err)
+	}
+	if !sawFallback {
+		t.Fatal("expected a request on fallback model after stall")
+	}
+}
+
+func TestInProcSpawnWorkerWiring(t *testing.T) {
+	if !inProcSupportedTools["spawn_worker"] {
+		t.Fatal("spawn_worker must be in inProcSupportedTools")
+	}
+	if !shouldRunInProcess(executionModeAuto, subagent.Request{AllowedTools: []string{"spawn_worker"}}, "") {
+		t.Fatal("spawn_worker-only request should run in process")
+	}
+	tool := instantiateInProcTool("spawn_worker")
+	if tool == nil || tool.Name() != "spawn_worker" {
+		t.Fatalf("instantiateInProcTool(spawn_worker) = %v", tool)
+	}
+	called := false
+	batch := &swarmOverlayBatch{addWorkersFn: func(req SwarmAddRequest) (SwarmControlActionResult, error) {
+		called = true
+		return SwarmControlActionResult{Success: true}, nil
+	}}
+	tools, _, cleanup, err := buildInProcTools(t.TempDir(), nil, nil, subagent.Request{AllowedTools: []string{"spawn_worker"}}, batch, map[string]string{"BUCKLEY_WORKER_ID": "parent-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+	st, ok := tools["spawn_worker"].(*spawnWorkerTool)
+	if !ok {
+		t.Fatalf("tools[spawn_worker] type %T", tools["spawn_worker"])
+	}
+	if st.DirectWorkerID != "parent-1" {
+		t.Fatalf("DirectWorkerID = %q, want parent-1", st.DirectWorkerID)
+	}
+	if st.DirectAddWorkersFn == nil {
+		t.Fatal("DirectAddWorkersFn must be wired from batch.addWorkersFn")
+	}
+	if _, err := st.DirectAddWorkersFn(SwarmAddRequest{}); err != nil || !called {
+		t.Fatalf("DirectAddWorkersFn err=%v called=%v", err, called)
 	}
 }

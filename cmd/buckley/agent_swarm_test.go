@@ -474,6 +474,117 @@ func TestAgentSwarm_HydrateFlagConflicts(t *testing.T) {
 	}
 }
 
+func TestValidateSwarmEnvelope_MinConcurrencyAndElastic(t *testing.T) {
+	base := func() map[string]any { return map[string]any{"workers": []any{}} }
+	for name, tc := range map[string]struct {
+		elastic any
+		want    any
+	}{
+		"true":         {true, true},
+		"false":        {false, false},
+		"auto":         {"auto", "auto"},
+		"auto_upper":   {"AUTO", "auto"},
+		"auto_trimmed": {" Auto ", "auto"},
+	} {
+		t.Run("elastic_"+name, func(t *testing.T) {
+			env := base()
+			env["elastic"] = tc.elastic
+			params, err := validateSwarmEnvelope(env)
+			if err != nil {
+				t.Fatalf("validateSwarmEnvelope(elastic=%v): %v", tc.elastic, err)
+			}
+			if params["elastic"] != tc.want {
+				t.Fatalf("elastic = %v, want %v", params["elastic"], tc.want)
+			}
+		})
+	}
+	for _, bad := range []any{"yes", 1, 0} {
+		env := base()
+		env["elastic"] = bad
+		if _, err := validateSwarmEnvelope(env); err == nil {
+			t.Fatalf("expected error for elastic=%v", bad)
+		}
+	}
+
+	env := base()
+	env["min_concurrency"] = 2
+	env["max_concurrency"] = 4
+	params, err := validateSwarmEnvelope(env)
+	if err != nil {
+		t.Fatalf("validateSwarmEnvelope(min_concurrency=2): %v", err)
+	}
+	if params["min_concurrency"] != 2 {
+		t.Fatalf("min_concurrency = %v, want 2", params["min_concurrency"])
+	}
+	for name, mutate := range map[string]func(map[string]any){
+		"zero":             func(e map[string]any) { e["min_concurrency"] = 0 },
+		"negative":         func(e map[string]any) { e["min_concurrency"] = -1 },
+		"fractional":       func(e map[string]any) { e["min_concurrency"] = 1.5 },
+		"string":           func(e map[string]any) { e["min_concurrency"] = "2" },
+		"exceeds_max":      func(e map[string]any) { e["min_concurrency"] = 5; e["max_concurrency"] = 4 },
+		"exceeds_max_at_0": func(e map[string]any) { e["min_concurrency"] = 5; e["max_concurrency"] = 0 },
+	} {
+		t.Run("min_concurrency_"+name, func(t *testing.T) {
+			e := base()
+			if name == "exceeds_max_at_0" {
+				// max_concurrency=0 means unbounded in the envelope, so this is valid; handled below.
+				mutate(e)
+				if _, err := validateSwarmEnvelope(e); err != nil {
+					t.Fatalf("expected no error for min=5 max=0 (unbounded), got %v", err)
+				}
+				return
+			}
+			mutate(e)
+			if _, err := validateSwarmEnvelope(e); err == nil {
+				t.Fatalf("expected error for envelope %v", e)
+			}
+		})
+	}
+}
+
+func TestAgentSwarm_ElasticMinConcurrencyFlagConflicts(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args []string
+		want []string
+	}{
+		"elastic_and_no_elastic":      {[]string{"--elastic", "--no-elastic"}, []string{"--elastic", "--no-elastic"}},
+		"elastic_auto_and_no_elastic": {[]string{"--elastic=auto", "--no-elastic"}, []string{"--elastic", "--no-elastic"}},
+		"elastic_invalid":             {[]string{"--elastic=bogus"}, []string{"invalid --elastic"}},
+		"entities_and_elastic":        {[]string{"--entities", "foo.go", "--elastic"}, []string{"--entities", "--elastic"}},
+		"entities_and_min":            {[]string{"--entities", "foo.go", "--min-concurrency", "2"}, []string{"--entities"}},
+		"recover_and_elastic":         {[]string{"--recover-swarm=x", "--elastic"}, []string{"--recover-swarm"}},
+		"min_zero":                    {[]string{"--min-concurrency", "0"}, []string{"--min-concurrency"}},
+		"min_negative_equals":         {[]string{"--min-concurrency=-1"}, []string{"--min-concurrency"}},
+		"min_not_a_number":            {[]string{"--min-concurrency", "abc"}, []string{"--min-concurrency"}},
+		"min_exceeds_max":             {[]string{"--min-concurrency", "5", "--max-concurrency", "2"}, []string{"--min-concurrency", "--max-concurrency"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := runAgentSwarm(tc.args)
+			if err == nil {
+				t.Fatalf("args %v: expected error", tc.args)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("args %v err = %q, want substring %q", tc.args, err, want)
+				}
+			}
+		})
+	}
+}
+
+func TestSwarmProfileInspectPrintsDefaults(t *testing.T) {
+	var buf strings.Builder
+	if err := runSwarmCtlProfilesTo([]string{"implementer"}, &buf); err != nil {
+		t.Fatalf("runSwarmCtlProfilesTo(implementer): %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"DefaultEffort: low", "DefaultAutoContext: true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("profile output missing %q, got:\n%s", want, out)
+		}
+	}
+}
+
 func TestCompileSwarmRequest_V2Fields(t *testing.T) {
 	params, err := compileTestSwarm(t, `
 swarm {

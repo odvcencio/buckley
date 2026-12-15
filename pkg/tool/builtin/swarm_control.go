@@ -514,6 +514,7 @@ type swarmController struct {
 	commitPush           bool
 	commitPolicy         string
 	pauseAfter           map[string]bool
+	scaler               *swarmElasticScaler
 
 	paused      bool
 	pauseReason string
@@ -681,6 +682,14 @@ func newSwarmController(
 			ctrl.scratchNS = strings.TrimSpace(ns)
 		}
 	}
+	if pool, perr := parseSwarmModelPool(rawParams); perr == nil {
+		if minConc, elasticEnabled, perr2 := parseSwarmElasticParams(rawParams, concurrency, len(workers), len(pool)); perr2 == nil {
+			ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{Enabled: elasticEnabled, MinConcurrency: minConc, MaxConcurrency: concurrency, InitialConcurrency: concurrency})
+		}
+	}
+	if ctrl.scaler == nil {
+		ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{MaxConcurrency: concurrency, InitialConcurrency: concurrency})
+	}
 
 	ctrl.initScratchStore(false)
 	if controlDir != "" {
@@ -795,6 +804,30 @@ func (c *swarmController) poke() {
 	}
 }
 
+// recordCompletionForScaler feeds a worker completion into the elastic
+// scaler (if any) and reports whether/how the limit changed. Callers should
+// invoke notifyScalerChange after releasing c.mu.
+func (c *swarmController) recordCompletionForScaler(ok, rateLimited, timedOut bool, dur time.Duration, readyQueueDepth int) (changed bool, direction string, newLimit int, reason string) {
+	if c == nil || c.scaler == nil {
+		return false, "", 0, ""
+	}
+	return c.scaler.RecordCompletion(ok, rateLimited, timedOut, dur, readyQueueDepth)
+}
+
+func (c *swarmController) notifyScalerChange(changed bool, direction string, newLimit int, reason string, index int, runID string) {
+	if c == nil || !changed {
+		return
+	}
+	c.emitEvent("swarm.scaled", "", index, runID, reason, map[string]any{
+		"direction": direction,
+		"new_limit": newLimit,
+		"reason":    reason,
+	})
+	if direction == "up" {
+		c.poke()
+	}
+}
+
 func (c *swarmController) emitEvent(evType string, workerID string, index int, runID, message string, data map[string]any) {
 	if c == nil {
 		return
@@ -882,7 +915,7 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 		executionMode = c.batch.executionMode
 	}
 
-	return SwarmStateSnapshot{
+	out := SwarmStateSnapshot{
 		SwarmID:        c.swarmID,
 		WorkDir:        c.workDir,
 		ControlDir:     c.controlDir,
@@ -904,6 +937,15 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 		Commits:        commitsCopy,
 		Faults:         faultsCopy,
 	}
+	if c.scaler != nil {
+		snap := c.scaler.Snapshot()
+		out.ElasticScaling = snap.Enabled
+		out.MinConcurrency = snap.MinLimit
+		out.ActiveConcurrencyLimit = snap.ActiveLimit
+		out.ScaleUpCount = snap.ScaleUpCount
+		out.ScaleDownCount = snap.ScaleDownCount
+	}
+	return out
 }
 
 // maybeSnapshotLocked captures a snapshot only if no recent non-urgent
@@ -2081,6 +2123,7 @@ func (c *swarmController) Add(req SwarmAddRequest) (SwarmControlActionResult, er
 		} else if c.overlayEnabled && w.isolation == "" && workerIsWritable(w, c.economy) {
 			w.isolation = overlay.ModeOverlay
 		}
+		applySwarmRolePreset(&w)
 		candidate = append(candidate, w)
 	}
 

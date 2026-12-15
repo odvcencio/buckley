@@ -314,3 +314,62 @@ func TestGovernorConcurrentUse(t *testing.T) {
 		t.Fatalf("ToolCalls() = %d, want %d", got, want)
 	}
 }
+
+func TestGovernorResetRepeatWindowResetsRepeatCountersButKeepsBudgets(t *testing.T) {
+	config := DefaultConfig()
+	config.ReadOnlyWarningAt = 2
+	config.MaxReadOnlyCalls = 4
+	governor := New(config)
+
+	_ = governor.BeginRound()
+	_ = governor.BeginRound()
+	// One repeat away from an exact-repeat stop, and one away from a
+	// verification-repeat warning.
+	_ = governor.Observe("read_file", `{"path":"a.go"}`, "same result", true)
+	if got := governor.Observe("read_file", `{"path":"a.go"}`, "same result", true); got.Stop || got.Nudge == "" {
+		t.Fatalf("second observation = %+v, want exact-repeat warning", got)
+	}
+	verification := ToolOutcome{
+		VerificationObserved: true,
+		Success:              true,
+		VerificationPassed:   true,
+		StateObserved:        true,
+	}
+	_ = governor.ObserveVerification("check", `{}`, verification)
+	if got := governor.ObserveVerification("check", `{}`, verification); got.Stop || got.Nudge == "" {
+		t.Fatalf("second verification = %+v, want verification-repeat warning", got)
+	}
+	// Advance the read-only budget to its warning point.
+	_ = governor.ObserveEffect("readonly", true)
+	if got := governor.ObserveEffect("readonly", true); got.Stop || got.Kind != "read_only_budget_warning" {
+		t.Fatalf("second read = %+v, want read-only budget warning", got)
+	}
+
+	governor.ResetRepeatWindow()
+
+	if got := governor.Rounds(); got != 2 {
+		t.Fatalf("Rounds() after reset = %d, want 2 (hard budget intact)", got)
+	}
+	if got := governor.ToolCalls(); got != 2 {
+		t.Fatalf("ToolCalls() after reset = %d, want 2 (hard budget intact)", got)
+	}
+	if got := governor.RepetitionPressure(); got != 0 {
+		t.Fatalf("RepetitionPressure() after reset = %v, want 0", got)
+	}
+	// Repeat detectors start fresh: the previously warned-about calls are
+	// now treated as first occurrences.
+	if got := governor.Observe("read_file", `{"path":"a.go"}`, "same result", true); got.Stop || got.Nudge != "" {
+		t.Fatalf("observation after reset = %+v, want no intervention", got)
+	}
+	if got := governor.ObserveVerification("check", `{}`, verification); got.Stop || got.Nudge != "" {
+		t.Fatalf("verification after reset = %+v, want no intervention", got)
+	}
+	// The read-only budget was not reset: two more reads reach its ceiling.
+	_ = governor.ObserveEffect("readonly", true)
+	if got := governor.ObserveEffect("readonly", true); !got.Stop || got.Kind != "read_only_budget" {
+		t.Fatalf("read after reset = %+v, want read-only budget stop (readOnlyCalls intact)", got)
+	}
+
+	var nilGovernor *Governor
+	nilGovernor.ResetRepeatWindow() // must not panic
+}

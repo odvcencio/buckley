@@ -70,6 +70,20 @@ func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources
 		return nil, fmt.Errorf("runledger: lock claims: %w", err)
 	}
 
+	now := time.Now().UTC()
+	nowStr := sqliteTimestamp(now)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE agent_claims SET released_at = ?, release_reason = ?
+		WHERE released_at IS NULL AND run_id != ? AND (
+			EXISTS (SELECT 1 FROM agent_runs r WHERE r.run_id = agent_claims.run_id AND (r.status IN ('completed', 'failed', 'cancelled', 'canceled', 'timed_out', 'aborted') OR r.ended_at IS NOT NULL))
+			OR (
+				EXISTS (SELECT 1 FROM agent_run_attempts a WHERE a.run_id = agent_claims.run_id)
+				AND NOT EXISTS (SELECT 1 FROM agent_run_attempts a WHERE a.run_id = agent_claims.run_id AND a.state = 'attached' AND a.lease_expires_at >= ?)
+			)
+		)`, nowStr, "stale expired/terminal run auto-reap", runID, nowStr); err != nil {
+		return nil, fmt.Errorf("runledger: reap stale claims: %w", err)
+	}
+
 	active, err := listClaimsWith(ctx, tx, ClaimQuery{})
 	if err != nil {
 		return nil, err
@@ -90,7 +104,6 @@ func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources
 	}
 
 	result := make([]AgentClaim, 0, len(resources))
-	now := time.Now().UTC()
 	for _, resource := range resources {
 		if existing, ok := byResource[resource]; ok && existing.RunID == runID {
 			result = append(result, existing)

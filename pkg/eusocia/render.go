@@ -58,6 +58,8 @@ var swarmAttrPreferredOrder = []string{
 	"overlay",
 	"hydrate",
 	"max_concurrency",
+	"min_concurrency",
+	"elastic",
 	"timeout_seconds",
 	"economy",
 	"verification_command",
@@ -193,6 +195,10 @@ func RenderSwarmEUS(name string, params map[string]any) ([]byte, error) {
 		b.WriteString(" {\n")
 	} else {
 		b.WriteString("swarm {\n")
+	}
+
+	if err := validateMinConcurrencyElastic(params); err != nil {
+		return nil, fmt.Errorf("render swarm eus: %w", err)
 	}
 
 	workerMaps, hasWorkersKey, err := extractWorkerMaps(params["workers"])

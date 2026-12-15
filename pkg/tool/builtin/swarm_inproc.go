@@ -69,6 +69,7 @@ var inProcSupportedTools = map[string]bool{
 	"escalate":               true,
 	"eusocia_check":          true,
 	"run_verification":       true,
+	"spawn_worker":           true,
 }
 
 var defaultInProcImplementerTools = []string{
@@ -724,6 +725,11 @@ func buildInProcTools(
 			if batch != nil && batch.signalFn != nil {
 				concrete.DirectSignalFn = batch.signalFn
 			}
+		case *spawnWorkerTool:
+			concrete.DirectWorkerID = workerID
+			if batch != nil {
+				concrete.DirectAddWorkersFn = batch.addWorkersFn
+			}
 		case *WorkspaceVerificationTool:
 			if strings.TrimSpace(request.VerificationCommand) != "" {
 				concrete.SetDeclaredCommand(request.VerificationCommand)
@@ -824,6 +830,8 @@ func instantiateInProcTool(name string) inProcTool {
 		return &eusociaCheckTool{}
 	case "run_verification":
 		return NewWorkspaceVerificationTool(&ShellCommandTool{})
+	case "spawn_worker":
+		return newSpawnWorkerTool()
 	default:
 		return nil
 	}
@@ -882,18 +890,138 @@ func (a inProcModelCallerAdapter) Call(ctx context.Context, req model.ChatReques
 type inProcToolDispatcherAdapter struct {
 	tools  map[string]inProcTool
 	folder *diffCheckpointFolder
+	stall  *inProcStallTracker
 }
 
 func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
-	outcomes := make([]agentloop.ToolOutcome, 0, len(calls))
-	for _, tc := range calls {
-		outcome := dispatchInProcToolCall(ctx, d.tools, tc)
+	outcomes := make([]agentloop.ToolOutcome, len(calls))
+	record := func(tc model.ToolCall, outcome agentloop.ToolOutcome) {
 		if d.folder != nil {
 			d.folder.RecordToolOutcome(tc.Function.Name, outcome)
 		}
-		outcomes = append(outcomes, outcome)
+		if d.stall != nil {
+			d.stall.RecordToolOutcome(tc.Function.Name, outcome)
+		}
+	}
+	for i := 0; i < len(calls); {
+		if inProcEffectClass(calls[i].Function.Name) == "readonly" {
+			j := i + 1
+			for j < len(calls) && inProcEffectClass(calls[j].Function.Name) == "readonly" {
+				j++
+			}
+			if j-i >= 2 {
+				var wg sync.WaitGroup
+				wg.Add(j - i)
+				for k := i; k < j; k++ {
+					go func(idx int, tc model.ToolCall) {
+						defer wg.Done()
+						outcomes[idx] = dispatchInProcToolCall(ctx, d.tools, tc)
+					}(k, calls[k])
+				}
+				wg.Wait()
+				for k := i; k < j; k++ {
+					record(calls[k], outcomes[k])
+				}
+				i = j
+				continue
+			}
+		}
+		outcomes[i] = dispatchInProcToolCall(ctx, d.tools, calls[i])
+		record(calls[i], outcomes[i])
+		i++
 	}
 	return outcomes, nil
+}
+
+// inProcStallTracker tracks progress signals used for mid-run stall
+// escalation to a fallback model. All methods are safe for concurrent use.
+type inProcStallTracker struct {
+	mu                        sync.Mutex
+	consecutiveSameFailVerify int
+	lastFailVerifyKey         string
+	mutatingEdits             int
+	turnsSinceMutation        int
+}
+
+func (t *inProcStallTracker) RecordTurn() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.turnsSinceMutation++
+	t.mu.Unlock()
+}
+
+func (t *inProcStallTracker) RecordToolOutcome(toolName string, outcome agentloop.ToolOutcome) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if isMutatingInProcTool(toolName) && outcome.Success {
+		t.mutatingEdits++
+		t.turnsSinceMutation = 0
+	}
+	if toolName != "run_verification" {
+		return
+	}
+	failing := outcome.Error != "" || !outcome.Success || (outcome.VerificationObserved && !outcome.VerificationPassed)
+	if outcome.Success && (!outcome.VerificationObserved || outcome.VerificationPassed) && outcome.Error == "" {
+		t.consecutiveSameFailVerify = 0
+		t.lastFailVerifyKey = ""
+		return
+	}
+	if !failing {
+		return
+	}
+	key := outcome.Content + "\x00" + outcome.Error + "\x00" + outcome.Stderr
+	if key == t.lastFailVerifyKey && t.consecutiveSameFailVerify > 0 {
+		t.consecutiveSameFailVerify++
+	} else {
+		t.lastFailVerifyKey = key
+		t.consecutiveSameFailVerify = 1
+	}
+}
+
+func (t *inProcStallTracker) ShouldEscalate(isReadOnlyProfile bool) bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.consecutiveSameFailVerify >= 2 {
+		return true
+	}
+	return !isReadOnlyProfile && t.mutatingEdits == 0 && t.turnsSinceMutation >= 10
+}
+
+// stripStaleInProcReasoning clears reasoning carried on older assistant
+// messages before they are replayed to the provider. Anthropic and Google
+// providers require signed reasoning blocks to be replayed untouched, so
+// they are left alone. The last assistant message keeps its reasoning, as
+// does any contentless/toolless assistant message.
+func stripStaleInProcReasoning(msgs []model.Message, providerID string) {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	if strings.Contains(pid, "anthropic") || strings.Contains(pid, "google") {
+		return
+	}
+	lastAssistant := -1
+	for i := range msgs {
+		if msgs[i].Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	for i := range msgs {
+		if i == lastAssistant || msgs[i].Role != "assistant" {
+			continue
+		}
+		if len(msgs[i].ToolCalls) == 0 && strings.TrimSpace(modelMessageText(msgs[i].Content)) == "" {
+			continue
+		}
+		msgs[i].Reasoning = ""
+		msgs[i].ReasoningContent = false
+		msgs[i].ReasoningDetails = nil
+	}
 }
 
 func (r *buckleySubagentRunner) runInProcess(
@@ -1092,6 +1220,10 @@ func (r *buckleySubagentRunner) runInProcess(
 		swarmID = strings.TrimSpace(resolved.ParentSessionID)
 	}
 	promptCacheKey := inProcPromptCacheKey(swarmID, roleLabel, entityMode)
+	activeModel := request.Model
+	escalated := false
+	fallbackModel := strings.TrimSpace(workerEnv["BUCKLEY_FALLBACK_MODEL"])
+	stallTracker := &inProcStallTracker{}
 	var cachedRoute model.ModelRoute
 	if mgr != nil {
 		if route, rErr := mgr.ResolveModelRoute(request.Model); rErr == nil {
@@ -1100,24 +1232,45 @@ func (r *buckleySubagentRunner) runInProcess(
 	}
 
 	ctrlCfg := agentloop.ControllerConfig{
-		Governor:           governor,
-		StepCap:            resolved.StepCap,
-		FinalizeOnStop:     true,
-		MaxCostUSD:         resolved.Budget.MaxCostUSD,
-		MaxModelRequests:   resolved.Budget.MaxModelRequests,
-		CompletionContract: completionContract,
-		History:            &inProcConversationSink{conv: conv},
-		RunLedger:          ledger,
-		Evidence:           evStore,
-		RunID:              resolved.RunID,
-		SessionID:          resolved.ParentSessionID,
-		TaskID:             request.TaskID,
+		Governor:               governor,
+		AllowParallelToolBatch: true,
+		StepCap:                resolved.StepCap,
+		FinalizeOnStop:         true,
+		MaxCostUSD:             resolved.Budget.MaxCostUSD,
+		MaxModelRequests:       resolved.Budget.MaxModelRequests,
+		CompletionContract:     completionContract,
+		History:                &inProcConversationSink{conv: conv},
+		RunLedger:              ledger,
+		Evidence:               evStore,
+		RunID:                  resolved.RunID,
+		SessionID:              resolved.ParentSessionID,
+		TaskID:                 request.TaskID,
 		BuildRequest: func(_ context.Context, _ int) (model.ChatRequest, error) {
 			drainCommands()
-			folder.MaybeFold(conv, sess, basePrefixLen)
+			stallTracker.RecordTurn()
+			if folded := folder.MaybeFold(conv, sess, basePrefixLen); folded {
+				governor.ResetRepeatWindow()
+			}
+			if !escalated && fallbackModel != "" && fallbackModel != activeModel && stallTracker.ShouldEscalate(isReadOnlyProfile) {
+				activeModel = fallbackModel
+				escalated = true
+				if mgr != nil {
+					if route, rErr := mgr.ResolveModelRoute(activeModel); rErr == nil {
+						cachedRoute = route
+					}
+				}
+				folder.ForceFold(conv, sess, basePrefixLen, "Stalled on primary model; escalated mid-run to fallback model "+fallbackModel)
+				governor.ResetRepeatWindow()
+			}
+			providerID := ""
+			if mgr != nil {
+				providerID = mgr.ProviderIDForModel(activeModel)
+			}
+			msgs := conv.ToModelMessages()
+			stripStaleInProcReasoning(msgs, providerID)
 			req := model.ChatRequest{
-				Model:          request.Model,
-				Messages:       conv.ToModelMessages(),
+				Model:          activeModel,
+				Messages:       msgs,
 				Tools:          toolDefs,
 				Reasoning:      reasoningCfg,
 				PromptCache:    &model.PromptCache{Enabled: true},
@@ -1127,14 +1280,18 @@ func (r *buckleySubagentRunner) runInProcess(
 			if len(toolDefs) == 0 {
 				req.ToolChoice = "none"
 			}
+			if len(toolDefs) > 0 && mgr != nil && mgr.SupportsParameterForRoute(cachedRoute, "parallel_tool_calls") {
+				parallel := true
+				req.ParallelToolCalls = &parallel
+			}
 			return req, nil
 		},
 		CallModel:     caller,
-		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder},
+		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder, stall: stallTracker},
 	}
 	if mgr != nil {
 		ctrlCfg.CostForUsage = func(usage model.Usage) (float64, error) {
-			return mgr.CalculateCost(request.Model, usage)
+			return mgr.CalculateCost(activeModel, usage)
 		}
 		ctrlCfg.ContextWindow = func(modelID string) int {
 			if n, gerr := mgr.GetContextLength(modelID); gerr == nil && n > 0 {
@@ -1524,6 +1681,71 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	b.WriteString("\nContinue cleanly from this checkpoint toward completing and verifying the task.")
 
 	// Preserve conv.Messages[:basePrefixLen] untouched for KV prefix caching.
+	prefix := make([]conversation.Message, basePrefixLen)
+	copy(prefix, conv.Messages[:basePrefixLen])
+	conv.Messages = prefix
+	conv.TokenCount = 0
+	for _, msg := range prefix {
+		conv.TokenCount += msg.Tokens
+	}
+	conv.AddUserMessage(b.String())
+	return true
+}
+
+// ForceFold unconditionally folds history past basePrefixLen into a diff
+// checkpoint carrying reason, even when MaybeFold's thresholds/diff gates
+// would not fire. It preserves the prefix untouched for KV caching and
+// returns true when a fold happened. Safe for concurrent use.
+func (f *diffCheckpointFolder) ForceFold(conv *conversation.Conversation, sess *overlay.Session, basePrefixLen int, reason string) bool {
+	if f == nil || conv == nil || basePrefixLen <= 0 || len(conv.Messages) <= basePrefixLen {
+		return false
+	}
+	var changes []overlay.FileChange
+	if sess != nil {
+		changes, _ = sess.Changes()
+	}
+	diffText := formatOverlayChangesUnifiedDiff(changes, maxDiffCheckpointBytes)
+	f.mu.Lock()
+	diag := f.lastFailureDiag
+	notes := append([]string(nil), f.coordinatorNotes...)
+	foldNum := f.foldCount + 1
+	f.toolCallsSinceFold = 0
+	f.turnsSinceFold = 0
+	f.foldCount = foldNum
+	f.mu.Unlock()
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[DIFF CHECKPOINT #%d]\n", foldNum)
+	b.WriteString("Previous intermediate tool chatter was folded. The system prompt and original task above remain authoritative.\n")
+	if strings.TrimSpace(reason) != "" {
+		b.WriteString(strings.TrimSpace(reason) + "\n")
+	}
+	b.WriteString("\n")
+	if diffText != "" {
+		b.WriteString("Current overlay changes vs workspace base:\n```diff\n")
+		b.WriteString(diffText)
+		if !strings.HasSuffix(diffText, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("```\n")
+	} else {
+		b.WriteString("Current overlay changes: (none yet)\n")
+	}
+	if diag != "" {
+		b.WriteString("\nLatest failing check/diagnostic:\n")
+		b.WriteString(diag)
+		b.WriteByte('\n')
+	}
+	if len(notes) > 0 {
+		b.WriteString("\nCoordinator updates / granted scope:\n")
+		for _, note := range notes {
+			b.WriteString("- ")
+			b.WriteString(note)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("\nContinue cleanly from this checkpoint toward completing and verifying the task.")
+
 	prefix := make([]conversation.Message, basePrefixLen)
 	copy(prefix, conv.Messages[:basePrefixLen])
 	conv.Messages = prefix

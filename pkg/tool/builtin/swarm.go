@@ -40,6 +40,7 @@ type swarmWorker struct {
 	task                 string
 	model                string
 	effort               string
+	effortExplicit       bool
 	allowedTools         []string
 	maxModelRequests     int
 	maxToolCalls         int
@@ -213,6 +214,48 @@ type swarmDefaults struct {
 	turnWindow           int
 	contextFoldToolCalls *int
 	onScopeFault         string
+	autoContext          *bool
+}
+
+// parseSwarmElasticParams parses min_concurrency / elastic swarm params.
+// min_concurrency must be in [1, concurrency] when present. elastic may be
+// a bool or "auto"; "auto" (and the absent default) enables scaling when
+// workerCount >= 6 or modelPoolCount >= 2, and an explicit min_concurrency
+// enables scaling unless elastic == false.
+func parseSwarmElasticParams(params map[string]any, concurrency, workerCount, modelPoolCount int) (minConcurrency int, enabled bool, err error) {
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	minExplicit := false
+	if v, present := params["min_concurrency"]; present {
+		if v == nil {
+			return 0, false, fmt.Errorf("min_concurrency must be an integer")
+		}
+		n, _, ierr := swarmIntValue(v, "min_concurrency")
+		if ierr != nil {
+			return 0, false, ierr
+		}
+		if n < 1 || n > concurrency {
+			return 0, false, fmt.Errorf("min_concurrency must be between 1 and max_concurrency (%d)", concurrency)
+		}
+		minConcurrency = n
+		minExplicit = true
+	}
+	autoEnabled := workerCount >= 6 || modelPoolCount >= 2
+	switch v := params["elastic"].(type) {
+	case nil:
+		enabled = autoEnabled || minExplicit
+	case bool:
+		enabled = v
+	case string:
+		if !strings.EqualFold(strings.TrimSpace(v), "auto") {
+			return 0, false, fmt.Errorf("elastic must be a bool or \"auto\"")
+		}
+		enabled = autoEnabled || minExplicit
+	default:
+		return 0, false, fmt.Errorf("elastic must be a bool or \"auto\"")
+	}
+	return minConcurrency, enabled, nil
 }
 
 func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
@@ -261,6 +304,9 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			return swarmWorker{}, fmt.Errorf("workers[%d].auto_context must be a bool", index)
 		}
 		ptr := b
+		w.autoContext = &ptr
+	} else if defaults.autoContext != nil {
+		ptr := *defaults.autoContext
 		w.autoContext = &ptr
 	}
 	if v, present := m["depends_on"]; present && v == nil {
@@ -416,8 +462,10 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			return swarmWorker{}, fmt.Errorf("workers[%d].effort: %w", index, err)
 		}
 		w.effort = parsed
+		w.effortExplicit = true
 	} else if defaults.effort != "" {
 		w.effort = defaults.effort
+		w.effortExplicit = true
 	}
 	var err error
 	if v, present := m["allowed_tools"]; present && v == nil {
@@ -1680,6 +1728,8 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		default:
 			return swarmResult(nil, "auto_context must be a bool or \"auto\""), nil
 		}
+		ac := autoContextDefault
+		defaults.autoContext = &ac
 	}
 	promoteByInitiative := false
 	if v, present := params["promote_by_initiative"]; present {
@@ -1704,6 +1754,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		return swarmResult(nil, err.Error()), nil
 	}
 	adaptivePool := newSwarmModelPool(modelPool)
+	elasticWorkerCount := 0
+	if ws, ok := params["workers"].([]any); ok {
+		elasticWorkerCount = len(ws)
+	}
+	elasticMinConcurrency, elasticEnabled, elasticErr := parseSwarmElasticParams(params, concurrency, elasticWorkerCount, len(modelPool))
+	if elasticErr != nil {
+		return swarmResult(nil, elasticErr.Error()), nil
+	}
 	qualityGates, err := parseQualityGates(params)
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
@@ -1977,6 +2035,8 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
+	scaler := newSwarmElasticScaler(swarmElasticConfig{Enabled: elasticEnabled, MinConcurrency: elasticMinConcurrency, MaxConcurrency: concurrency, InitialConcurrency: concurrency})
+	ctrl.scaler = scaler
 	defer ctrl.close()
 	if !scratchEnabled {
 		_ = ctrl.SetScratchDisabled(true)
@@ -1997,6 +2057,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				Message:   message,
 				Resources: resources,
 			})
+		}
+		if allowSelfSpawn {
+			batch.addWorkersFn = ctrl.Add
 		}
 		batch.mu.Unlock()
 	}
@@ -2355,13 +2418,29 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	for {
 		ctrl.mu.Lock()
 		skipped := ctrl.cascadeSkippedLocked()
+		readyCount := 0
+		for _, pendingIdx := range ctrl.pending {
+			if ctrl.canLaunchLocked(pendingIdx) {
+				readyCount++
+			}
+		}
+		launchLimit := concurrency
+		if ctrl.scaler != nil {
+			launchLimit = ctrl.scaler.EffectiveLimit(readyCount)
+			if launchLimit < 1 {
+				launchLimit = 1
+			}
+			if launchLimit > concurrency {
+				launchLimit = concurrency
+			}
+		}
 		var toLaunch []int
 		for {
-			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || (ctrl.running+ctrl.launching) >= concurrency {
+			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || (ctrl.running+ctrl.launching) >= launchLimit {
 				break
 			}
 			picked := false
-			for pos := 0; pos < len(ctrl.pending) && (ctrl.running+ctrl.launching) < concurrency; {
+			for pos := 0; pos < len(ctrl.pending) && (ctrl.running+ctrl.launching) < launchLimit; {
 				idx := ctrl.pending[pos]
 				if !ctrl.canLaunchLocked(idx) {
 					pos++
@@ -2575,6 +2654,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 					adaptivePool.RecordFailure(ctrl.records[c.index].Model, isSwarmRateLimitError(ctrl.records[c.index].Error))
 				}
 			}
+			readyForScaler := 0
+			for _, pendingIdx := range ctrl.pending {
+				if ctrl.canLaunchLocked(pendingIdx) {
+					readyForScaler++
+				}
+			}
+			scalerErrText := ctrl.records[c.index].Error
+			if scalerErrText == "" && c.err != nil {
+				scalerErrText = c.err.Error()
+			}
+			scalerRateLimited := isSwarmRateLimitError(scalerErrText)
+			scalerTimedOut := strings.Contains(strings.ToLower(scalerErrText), "timeout") || strings.Contains(strings.ToLower(scalerErrText), "timed out") || strings.Contains(strings.ToLower(scalerErrText), "deadline exceeded")
+			scaleChanged, scaleDirection, scaleNewLimit, scaleReason := ctrl.recordCompletionForScaler(runOK, scalerRateLimited, scalerTimedOut, time.Duration(durMS)*time.Millisecond, readyForScaler)
 			var capturedPartial []overlay.FileChange
 			if runOK {
 				ctrl.workerPartialChanges[c.index] = nil
@@ -2697,6 +2789,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 					ctrl.writeSnapshot(snap)
 				}
 				ctrl.emitEvent("worker.retrying", label, c.index, prevRunID, fmt.Sprintf("retrying after failure (attempt %d/%d)", attempt, maxRetries), nil)
+				ctrl.notifyScalerChange(scaleChanged, scaleDirection, scaleNewLimit, scaleReason, c.index, c.run.ID)
 				continue
 			}
 
@@ -2736,6 +2829,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				hasWorkerCost = true
 			}
 			ctrl.mu.Unlock()
+			ctrl.notifyScalerChange(scaleChanged, scaleDirection, scaleNewLimit, scaleReason, c.index, c.run.ID)
 
 			if doneNow {
 				if succeededNow {

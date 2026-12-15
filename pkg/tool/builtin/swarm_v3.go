@@ -115,6 +115,16 @@ func applySwarmRolePreset(w *swarmWorker) {
 	if w.profile != "" && w.onScopeFault == "" && prof.DefaultOnScopeFault != "" {
 		w.onScopeFault = prof.DefaultOnScopeFault
 	}
+	// Profile effort is only a fallback: an explicit worker-level effort
+	// (w.effort, populated from the worker field or the swarm-level
+	// defaults.effort in parseSwarmWorker) always wins.
+	if w.effort == "" && !w.effortExplicit && prof.DefaultEffort != "" {
+		w.effort = prof.DefaultEffort
+	}
+	if w.autoContext == nil && prof.DefaultAutoContext {
+		ac := true
+		w.autoContext = &ac
+	}
 }
 
 func buildSwarmDryRunPreview(
@@ -436,6 +446,16 @@ func buildWorkerEnvExtras(
 	}
 	if w.onScopeFault != "" {
 		env["BUCKLEY_ON_SCOPE_FAULT"] = w.onScopeFault
+	}
+	fallbackModel := strings.TrimSpace(w.fallbackModel)
+	if fallbackModel == "" && ctrl != nil {
+		fallbackModel = strings.TrimSpace(ctrl.defaultFallbackModel)
+	}
+	if fallbackModel == "" {
+		fallbackModel = strings.TrimSpace(os.Getenv("BUCKLEY_FALLBACK_MODEL"))
+	}
+	if fallbackModel != "" {
+		env["BUCKLEY_FALLBACK_MODEL"] = fallbackModel
 	}
 
 	var childEnv subagent.DelegationEnvelope
@@ -898,12 +918,31 @@ func buildRepoGotchaHydrationBlock(ctx context.Context, workDir string, resource
 	}
 	store, err := scratch.OpenRepoMemory(workDir, configuredScratchOptions())
 	if err != nil {
-		return ""
+		// Fall back to default options (e.g. configured embedder unavailable
+		// or dimension-mismatched against the stored entries).
+		store, err = scratch.OpenRepoMemory(workDir, scratch.Options{})
+		if err != nil {
+			return ""
+		}
 	}
 	defer store.Close()
 
 	hits, err := scratch.RecallGotchas(ctx, store, resources, 5)
 	if err != nil || len(hits) == 0 {
+		// The configured embedder may be unable to score entries written
+		// without one (or scratch may be disabled in config while entries
+		// exist on disk); retry with default options and lexical matching.
+		fallback, ferr := scratch.OpenRepoMemory(workDir, scratch.Options{})
+		if ferr == nil {
+			defer fallback.Close()
+			if fhits, ferr2 := scratch.RecallGotchas(ctx, fallback, resources, 5); ferr2 == nil && len(fhits) > 0 {
+				hits = fhits
+			} else if lhits, lerr := fallback.Query(ctx, scratch.QueryOptions{Query: strings.Join(resources, " "), Kind: "gotcha", Limit: 5, LexicalOnly: true}); lerr == nil {
+				hits = lhits
+			}
+		}
+	}
+	if len(hits) == 0 {
 		return ""
 	}
 	var b strings.Builder

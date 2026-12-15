@@ -1238,6 +1238,7 @@ type swarmOverlayBatch struct {
 	scratchNamespace    string
 	scratchStore        scratch.Store
 	signalFn            func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+	addWorkersFn        func(SwarmAddRequest) (SwarmControlActionResult, error)
 	mu                  sync.Mutex
 	workerReceipts      map[string]overlay.OverlayReceipt
 	workerModes         map[string]string

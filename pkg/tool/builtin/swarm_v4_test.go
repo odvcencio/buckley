@@ -85,12 +85,80 @@ func TestSwarmV4_ParseQualityGatesAndSelfSpawnTools(t *testing.T) {
 
 	w := swarmWorker{allowedTools: []string{"read_file", "edit_decl"}}
 	applySelfSpawnTools(&w, false)
-	if slices.Contains(w.allowedTools, "invoke_buckley") {
-		t.Fatal("allow_self_spawn=false should not add invoke_buckley")
+	if slices.Contains(w.allowedTools, "invoke_buckley") || slices.Contains(w.allowedTools, "spawn_worker") {
+		t.Fatal("allow_self_spawn=false should not add invoke_buckley/spawn_worker")
 	}
 	applySelfSpawnTools(&w, true)
-	if !slices.Contains(w.allowedTools, "invoke_buckley") || !slices.Contains(w.allowedTools, "spawn_subagent") {
+	if !slices.Contains(w.allowedTools, "invoke_buckley") || !slices.Contains(w.allowedTools, "spawn_subagent") || !slices.Contains(w.allowedTools, "spawn_worker") {
 		t.Fatalf("allow_self_spawn=true missing delegation tools: %v", w.allowedTools)
+	}
+	// Idempotent: applying again must not duplicate spawn_worker.
+	applySelfSpawnTools(&w, true)
+	spawnWorkerCount := 0
+	for _, tool := range w.allowedTools {
+		if tool == "spawn_worker" {
+			spawnWorkerCount++
+		}
+	}
+	if spawnWorkerCount != 1 {
+		t.Fatalf("spawn_worker count = %d, want 1: %v", spawnWorkerCount, w.allowedTools)
+	}
+}
+
+func TestSwarmV4_ElasticScalerRiseFallInController(t *testing.T) {
+	ctrl := &swarmController{
+		swarmID:   "sw_elastic_test",
+		startedAt: time.Now().UTC(),
+		wakeCh:    make(chan struct{}, 1),
+		scaler: newSwarmElasticScaler(swarmElasticConfig{
+			Enabled:        true,
+			MinConcurrency: 2,
+			MaxConcurrency: 8,
+		}),
+	}
+	ctrl.mu.Lock()
+	snap := ctrl.snapshotLocked()
+	ctrl.mu.Unlock()
+	if !snap.ElasticScaling || snap.MinConcurrency != 2 || snap.ActiveConcurrencyLimit != 2 {
+		t.Fatalf("initial snapshot = %+v, want elastic min=2 active=2", snap)
+	}
+	if got := ctrl.scaler.EffectiveLimit(4); got != 2 {
+		t.Fatalf("initial EffectiveLimit = %d, want 2", got)
+	}
+
+	// Healthy completions under queue pressure scale up on the second.
+	changed, direction, newLimit, _ := ctrl.recordCompletionForScaler(true, false, false, time.Second, 2)
+	if changed {
+		t.Fatalf("first healthy completion should not scale yet (limit=%d)", newLimit)
+	}
+	changed, direction, newLimit, _ = ctrl.recordCompletionForScaler(true, false, false, time.Second, 2)
+	if !changed || direction != "up" || newLimit != 3 {
+		t.Fatalf("second healthy completion = changed=%v dir=%q limit=%d, want up to 3", changed, direction, newLimit)
+	}
+	ctrl.notifyScalerChange(changed, direction, newLimit, "healthy_queue_pressure", 0, "run-1")
+	select {
+	case <-ctrl.wakeCh:
+	default:
+		t.Fatal("scale-up should poke the controller wake channel")
+	}
+
+	ctrl.mu.Lock()
+	snap = ctrl.snapshotLocked()
+	ctrl.mu.Unlock()
+	if snap.ActiveConcurrencyLimit != 3 || snap.ScaleUpCount != 1 {
+		t.Fatalf("after scale-up snapshot active=%d ups=%d, want 3/1", snap.ActiveConcurrencyLimit, snap.ScaleUpCount)
+	}
+
+	// Rate-limit completion scales down (halved, floored at min).
+	changed, direction, newLimit, _ = ctrl.recordCompletionForScaler(false, true, false, time.Second, 0)
+	if !changed || direction != "down" || newLimit != 2 {
+		t.Fatalf("rate-limited completion = changed=%v dir=%q limit=%d, want down to min 2", changed, direction, newLimit)
+	}
+	ctrl.mu.Lock()
+	snap = ctrl.snapshotLocked()
+	ctrl.mu.Unlock()
+	if snap.ActiveConcurrencyLimit != 2 || snap.ScaleDownCount != 1 || snap.ScaleUpCount != 1 {
+		t.Fatalf("after scale-down snapshot active=%d ups=%d downs=%d, want 2/1/1", snap.ActiveConcurrencyLimit, snap.ScaleUpCount, snap.ScaleDownCount)
 	}
 }
 

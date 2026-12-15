@@ -1156,10 +1156,121 @@ func TestCompileEUSDynamicForEachCanopyPlanAndTemplates(t *testing.T) {
 	}
 }
 
+func TestStubberProfileAndMinConcurrencyElastic(t *testing.T) {
+	for _, name := range []string{"stubber", "contract", " CONTRACT ", "Stubber"} {
+		p, ok := ResolveWorkerProfile(name)
+		if !ok || p.Name != "stubber" {
+			t.Fatalf("ResolveWorkerProfile(%q) = (%+v, %v), want stubber", name, p, ok)
+		}
+		if len(p.Aliases) != 1 || p.Aliases[0] != "contract" || p.Category != "implementation" || p.WriteScope != ProfileWriteCode {
+			t.Fatalf("stubber identity mismatch: %+v", p)
+		}
+		if !reflect.DeepEqual(p.AllowedTools, implementerTools) {
+			t.Fatalf("stubber AllowedTools = %v, want implementerTools", p.AllowedTools)
+		}
+		if p.DefaultEffort != "low" || !p.DefaultAutoContext || p.DefaultContextFoldToolCalls != 8 || p.DefaultOnScopeFault != "escalate" {
+			t.Fatalf("stubber defaults mismatch: %+v", p)
+		}
+		if !strings.Contains(p.PromptGuidance, "Contract stubber role") || !strings.Contains(p.PromptGuidance, "run_verification") {
+			t.Fatalf("stubber guidance mismatch: %q", p.PromptGuidance)
+		}
+	}
+	// DefaultEffort / DefaultAutoContext already present on implementer as well.
+	imp, ok := ResolveWorkerProfile("implementer")
+	if !ok || imp.DefaultEffort != "low" || !imp.DefaultAutoContext {
+		t.Fatalf("implementer defaults = (%+v, %v)", imp, ok)
+	}
+	found := map[string]bool{}
+	for _, n := range ValidWorkerProfileNames() {
+		found[n] = true
+	}
+	if !found["stubber"] || !found["contract"] {
+		t.Fatalf("ValidWorkerProfileNames missing stubber/contract: %v", ValidWorkerProfileNames())
+	}
+	// Dialect swarm attributes.
+	swarmAttrs := BuckleyDialect().Schema().Kinds["swarm"].Attributes
+	if spec, ok := swarmAttrs["min_concurrency"]; !ok || spec.Type.Kind != eusocia.TypeInt {
+		t.Fatalf("dialect min_concurrency spec = %+v present=%v", spec, ok)
+	}
+	if spec, ok := swarmAttrs["elastic"]; !ok || spec.Type.Kind != eusocia.TypeKind("any") {
+		t.Fatalf("dialect elastic spec = %+v present=%v", spec, ok)
+	}
+	profEnum := BuckleyDialect().Schema().Kinds["swarm"].Attributes["profile"].Enum
+	hasStub, hasContract := false, false
+	for _, e := range profEnum {
+		hasStub = hasStub || e == "stubber"
+		hasContract = hasContract || e == "contract"
+	}
+	if !hasStub || !hasContract {
+		t.Fatalf("profile enum missing stubber/contract: %v", profEnum)
+	}
+
+	okSrc := `swarm "s" {
+  min_concurrency = 2
+  elastic = "AUTO"
+  worker "w" {
+    profile = "contract"
+    resources = ["a.go"]
+    initial_task = "stub"
+  }
+}`
+	res, err := CompileSwarm("elastic.eus", []byte(okSrc), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm elastic AUTO: %v", err)
+	}
+	if res.Params["min_concurrency"] != int64(2) || res.Params["elastic"] != "AUTO" {
+		t.Fatalf("lowered min_concurrency/elastic = %#v", res.Params)
+	}
+
+	boolSrc := `swarm "s" {
+  min_concurrency = 1
+  elastic = true
+  worker "w" { initial_task = "x" }
+}`
+	res2, err := CompileSwarm("elastic2.eus", []byte(boolSrc), CompileOptions{})
+	if err != nil || res2.Params["elastic"] != true || res2.Params["min_concurrency"] != int64(1) {
+		t.Fatalf("elastic bool compile = (%#v, %v)", res2.Params, err)
+	}
+
+	for _, tc := range []struct{ src, want string }{
+		{`swarm "s" { min_concurrency = 0 worker "w" { initial_task = "x" } }`, "min_concurrency"},
+		{`swarm "s" { min_concurrency = -1 worker "w" { initial_task = "x" } }`, "min_concurrency"},
+		{`swarm "s" { elastic = "yes" worker "w" { initial_task = "x" } }`, "elastic"},
+		{`swarm "s" { elastic = 3 worker "w" { initial_task = "x" } }`, "elastic"},
+	} {
+		if _, err := CompileSwarm("bad.eus", []byte(tc.src), CompileOptions{}); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %q validation error for %q, got %v", tc.want, tc.src, err)
+		}
+	}
+
+	// Rendering preserves and round-trips both attributes.
+	rendered, err := RenderSwarmEUS("s", map[string]any{
+		"min_concurrency": int64(2),
+		"elastic":         "auto",
+		"workers":         []any{map[string]any{"id": "w", "initial_task": "x"}},
+	})
+	if err != nil {
+		t.Fatalf("RenderSwarmEUS: %v", err)
+	}
+	if !strings.Contains(string(rendered), "min_concurrency = 2") || !strings.Contains(string(rendered), `elastic = "auto"`) {
+		t.Fatalf("rendered missing min_concurrency/elastic:\n%s", rendered)
+	}
+	rt, err := CompileSwarm("rt.eus", rendered, CompileOptions{})
+	if err != nil || rt.Params["min_concurrency"] != int64(2) || rt.Params["elastic"] != "auto" {
+		t.Fatalf("round-trip = (%#v, %v) rendered:\n%s", rt.Params, err, rendered)
+	}
+	if _, err := RenderSwarmEUS("s", map[string]any{"min_concurrency": int64(0)}); err == nil || !strings.Contains(err.Error(), "min_concurrency") {
+		t.Fatalf("render min_concurrency=0 err = %v", err)
+	}
+	if _, err := RenderSwarmEUS("s", map[string]any{"elastic": "bogus"}); err == nil || !strings.Contains(err.Error(), "elastic") {
+		t.Fatalf("render elastic bogus err = %v", err)
+	}
+}
+
 func TestWorkerProfilesRegistryAndWriteGuards(t *testing.T) {
 	profiles := ListWorkerProfiles()
-	if len(profiles) != 12 {
-		t.Fatalf("ListWorkerProfiles len = %d, want 12", len(profiles))
+	if len(profiles) != 13 {
+		t.Fatalf("ListWorkerProfiles len = %d, want 13", len(profiles))
 	}
 	// Mutating the returned copy must not affect canonical registry entries.
 	profiles[0].AllowedTools[0] = "tampered"

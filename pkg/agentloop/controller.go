@@ -550,6 +550,12 @@ type ControllerConfig struct {
 	// that map a turn to a process/run lifecycle should enable this.
 	FinalizeOnStop bool
 
+	// AllowParallelToolBatch lets the harness dispatch a round's tool calls
+	// as one parallel batch even when the wire request did not set
+	// ParallelToolCalls. It never mutates req.ParallelToolCalls: wire
+	// semantics stay untouched, only internal dispatch width changes.
+	AllowParallelToolBatch bool
+
 	// FinalizationInstruction retains a caller-owned output contract when
 	// the final request no longer carries tool schemas. It grants no tool access.
 	FinalizationInstruction string
@@ -1395,7 +1401,7 @@ func (c *Controller) executeModelRound(ctx context.Context, result *Result, roun
 		return nil, contextWindow, err
 	}
 	authorizedTools := requestToolNames(req)
-	parallelToolCalls := req.ParallelToolCalls != nil && *req.ParallelToolCalls
+	parallelToolCalls := (req.ParallelToolCalls != nil && *req.ParallelToolCalls) || (c.cfg.AllowParallelToolBatch && len(req.Tools) > 0 && req.ToolChoice != "none")
 	roundResult, err := c.executePreparedModelRound(ctx, result, req, round, "model", useContinuation)
 	if roundResult != nil {
 		roundResult.authorizedTools = authorizedTools

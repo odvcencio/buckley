@@ -159,6 +159,14 @@ func TestSwarmV3_HighConcurrencyTwelveWorkers(t *testing.T) {
 }
 
 func TestSwarmV3_WorkerEnvExtrasAndRunnerPropagation(t *testing.T) {
+	// Hermetic against a parent environment that disables scratch
+	// (BUCKLEY_SCRATCH_DISABLED=1 in worker shells): the gotcha round-trip
+	// below needs a real store.
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	// Likewise clear any parent delegation envelope inherited from a
+	// worker shell so buildWorkerEnvExtras builds a fresh Depth=1 envelope.
+	t.Setenv(subagent.ChildEnvelopeEnv, "")
 	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", shortControlDirForTest(t))
 
 	ctrl := &swarmController{
@@ -495,5 +503,96 @@ func TestSwarmV3_DryRunClaimedLOCTelemetryAndWarnings(t *testing.T) {
 	warnings, _ := res.Data["warnings"].([]string)
 	if len(warnings) != 1 || !strings.Contains(warnings[0], `"impl_big"`) || !strings.Contains(warnings[0], ">1800 LOC") {
 		t.Fatalf("warnings = %#v, want single warning only for writable impl_big", warnings)
+	}
+}
+
+func TestSwarmV3_ProfileEffortPrecedenceAndAutoContext(t *testing.T) {
+	base := map[string]any{"initial_task": "do it", "model": "m1", "profile": "implementer"}
+	w, err := parseSwarmWorker(base, 0, 0, swarmDefaults{})
+	if err != nil {
+		t.Fatalf("parseSwarmWorker: %v", err)
+	}
+	if w.effort != "low" {
+		t.Fatalf("profile DefaultEffort: got %q, want low", w.effort)
+	}
+	if w.autoContext == nil || !*w.autoContext {
+		t.Fatalf("profile DefaultAutoContext: got %v, want true pointer", w.autoContext)
+	}
+
+	workerEffort := map[string]any{"initial_task": "do it", "model": "m1", "profile": "implementer", "effort": "high", "auto_context": false}
+	w2, err := parseSwarmWorker(workerEffort, 0, 0, swarmDefaults{})
+	if err != nil {
+		t.Fatalf("parseSwarmWorker explicit: %v", err)
+	}
+	if w2.effort != "high" {
+		t.Fatalf("explicit worker effort: got %q, want high", w2.effort)
+	}
+	if w2.autoContext == nil || *w2.autoContext {
+		t.Fatalf("explicit auto_context=false should win, got %v", w2.autoContext)
+	}
+
+	swarmAutoCtxFalse := false
+	w3, err := parseSwarmWorker(base, 0, 0, swarmDefaults{effort: "medium", autoContext: &swarmAutoCtxFalse})
+	if err != nil {
+		t.Fatalf("parseSwarmWorker swarm effort: %v", err)
+	}
+	if w3.effort != "medium" {
+		t.Fatalf("explicit swarm effort should beat profile default: got %q, want medium", w3.effort)
+	}
+	if w3.autoContext == nil || *w3.autoContext {
+		t.Fatalf("explicit swarm auto_context=false should beat profile DefaultAutoContext, got %v", w3.autoContext)
+	}
+}
+
+func TestSwarmV3_FallbackModelEnv(t *testing.T) {
+	ctrl := &swarmController{swarmID: "sw_fb", defaultFallbackModel: "fallback-ctrl"}
+	w := swarmWorker{index: 0, id: "w1"}
+	env := buildWorkerEnvExtras(ctrl, w, true, time.Time{})
+	if env["BUCKLEY_FALLBACK_MODEL"] != "fallback-ctrl" {
+		t.Fatalf("ctrl default fallback env = %q, want fallback-ctrl", env["BUCKLEY_FALLBACK_MODEL"])
+	}
+	w.fallbackModel = "fallback-worker"
+	env = buildWorkerEnvExtras(ctrl, w, true, time.Time{})
+	if env["BUCKLEY_FALLBACK_MODEL"] != "fallback-worker" {
+		t.Fatalf("worker fallback env = %q, want fallback-worker", env["BUCKLEY_FALLBACK_MODEL"])
+	}
+}
+
+func TestSwarmV3_ElasticParamsParsing(t *testing.T) {
+	cases := []struct {
+		name        string
+		params      map[string]any
+		workers     int
+		pool        int
+		wantMin     int
+		wantEnabled bool
+		wantErr     bool
+	}{
+		{name: "auto small disabled", params: map[string]any{}, workers: 2, pool: 0},
+		{name: "auto many workers", params: map[string]any{"elastic": "auto"}, workers: 6, pool: 0, wantEnabled: true},
+		{name: "auto pool", params: map[string]any{"elastic": "auto"}, workers: 1, pool: 2, wantEnabled: true},
+		{name: "explicit min enables", params: map[string]any{"min_concurrency": 2}, workers: 1, pool: 0, wantMin: 2, wantEnabled: true},
+		{name: "explicit false beats min", params: map[string]any{"min_concurrency": 2, "elastic": false}, workers: 9, pool: 3, wantMin: 2},
+		{name: "explicit true", params: map[string]any{"elastic": true}, workers: 1, pool: 0, wantEnabled: true},
+		{name: "min too high", params: map[string]any{"min_concurrency": 99}, workers: 1, pool: 0, wantErr: true},
+		{name: "min zero", params: map[string]any{"min_concurrency": 0}, workers: 1, pool: 0, wantErr: true},
+		{name: "elastic bad string", params: map[string]any{"elastic": "yes"}, workers: 1, pool: 0, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			minC, enabled, err := parseSwarmElasticParams(tc.params, 8, tc.workers, tc.pool)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got min=%d enabled=%v", minC, enabled)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseSwarmElasticParams: %v", err)
+			}
+			if minC != tc.wantMin || enabled != tc.wantEnabled {
+				t.Fatalf("got min=%d enabled=%v, want min=%d enabled=%v", minC, enabled, tc.wantMin, tc.wantEnabled)
+			}
+		})
 	}
 }

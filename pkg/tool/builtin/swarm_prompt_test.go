@@ -164,6 +164,38 @@ func TestSwarmPrompt_BuildCompactWorkerSystemPrompt_DeterministicAndBounded(t *t
 	}
 }
 
+func TestBuildCompactWorkerSystemPrompt_ParallelAndBatchedEditsGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		role       string
+		entityMode bool
+		wantEdit   bool
+	}{
+		{role: "implementer", entityMode: false, wantEdit: true},
+		{role: "", entityMode: false, wantEdit: true},
+		{role: "implementer", entityMode: true, wantEdit: true},
+		{role: "entity_editor", entityMode: false, wantEdit: true},
+		{role: "recon", entityMode: false, wantEdit: false},
+		{role: "verifier", entityMode: false, wantEdit: false},
+	} {
+		prompt := buildCompactWorkerSystemPrompt(tc.role, tc.entityMode)
+		if !strings.Contains(prompt, "in parallel in a single turn") {
+			t.Fatalf("role %q entityMode=%v: missing parallel read/search guidance:\n%s", tc.role, tc.entityMode, prompt)
+		}
+		if tc.wantEdit {
+			for _, want := range []string{"batch multiple edits to one file", "edit_file's edits array", "edit_decls"} {
+				if !strings.Contains(prompt, want) {
+					t.Fatalf("role %q entityMode=%v: missing %q guidance:\n%s", tc.role, tc.entityMode, want, prompt)
+				}
+			}
+		} else if strings.Contains(prompt, "batch multiple edits") {
+			t.Fatalf("read-only role %q should not get edit-batching guidance:\n%s", tc.role, prompt)
+		}
+		if again := buildCompactWorkerSystemPrompt(tc.role, tc.entityMode); again != prompt {
+			t.Fatalf("role %q entityMode=%v: prompt not byte-identical across calls", tc.role, tc.entityMode)
+		}
+	}
+}
+
 func TestSwarmPrompt_BuildCacheAlignedWorkerPrompt_Ordering(t *testing.T) {
 	tests := []struct {
 		name         string

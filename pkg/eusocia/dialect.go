@@ -71,6 +71,8 @@ func BuckleyDialect() eusocia.Dialect {
 		"workers":                  spec(mapListType),
 		"timeout_seconds":          spec(decimalType),
 		"max_concurrency":          spec(intType),
+		"min_concurrency":          spec(intType),
+		"elastic":                  spec(anyType),
 		"economy":                  spec(boolType),
 		"model":                    spec(strType),
 		"effort":                   spec(strType),

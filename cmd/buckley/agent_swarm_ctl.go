@@ -113,6 +113,12 @@ func runSwarmCtlProfilesTo(args []string, stdout io.Writer) error {
 		if prof.DefaultGate {
 			fmt.Fprintln(stdout, "DefaultGate: true")
 		}
+		if prof.DefaultEffort != "" {
+			fmt.Fprintf(stdout, "DefaultEffort: %s\n", prof.DefaultEffort)
+		}
+		if prof.DefaultAutoContext {
+			fmt.Fprintln(stdout, "DefaultAutoContext: true")
+		}
 		if prof.DefaultContextFoldToolCalls > 0 {
 			fmt.Fprintf(stdout, "DefaultContextFoldToolCalls: %d\n", prof.DefaultContextFoldToolCalls)
 		}

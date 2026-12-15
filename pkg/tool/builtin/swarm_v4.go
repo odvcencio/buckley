@@ -268,7 +268,7 @@ func applySelfSpawnTools(w *swarmWorker, allowSelfSpawn bool) {
 	if !allowSelfSpawn || w == nil || w.allowedTools == nil {
 		return
 	}
-	for _, toolName := range []string{"invoke_buckley", "spawn_subagent"} {
+	for _, toolName := range []string{"invoke_buckley", "spawn_subagent", "spawn_worker"} {
 		if !slices.Contains(w.allowedTools, toolName) {
 			w.allowedTools = append(w.allowedTools, toolName)
 		}

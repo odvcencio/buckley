@@ -955,6 +955,151 @@ func (t *escalateTool) ExecuteWithContext(ctx context.Context, params map[string
 
 // eusociaCheckTool validates Eusocia (.eus) configs in-process for planner
 // workers, reading edits from an active overlay session when present.
+// spawnWorkerTool spawns additional swarm workers in-process via
+// DirectAddWorkersFn (wired to the parent controller's addWorkersFn).
+type spawnWorkerTool struct {
+	workDirAware
+	DirectWorkerID     string
+	DirectAddWorkersFn func(SwarmAddRequest) (SwarmControlActionResult, error)
+}
+
+func newSpawnWorkerTool() *spawnWorkerTool {
+	return &spawnWorkerTool{}
+}
+
+func (t *spawnWorkerTool) Name() string { return "spawn_worker" }
+
+func (t *spawnWorkerTool) Description() string {
+	return "Spawn one or more additional swarm workers. Pass either a workers array of worker specs or a single-worker shorthand (id, profile, initial_task, resources, depends_on, verification_command, effort)."
+}
+
+func spawnWorkerItemSchema() PropertySchema {
+	return PropertySchema{
+		Type:        "object",
+		Description: "Worker spec (id, profile, initial_task, resources, depends_on, verification_command, effort)",
+		Properties: map[string]PropertySchema{
+			"id":                   {Type: "string", Description: "Optional worker ID"},
+			"profile":              {Type: "string", Description: "Optional worker profile/role"},
+			"initial_task":         {Type: "string", Description: "Task for the worker (required, non-empty)"},
+			"resources":            {Type: "array", Description: "Optional declared resources", Items: &PropertySchema{Type: "string"}},
+			"depends_on":           {Type: "array", Description: "Optional worker IDs/indices this worker depends on", Items: &PropertySchema{Type: "string"}},
+			"verification_command": {Type: "string", Description: "Optional verification command"},
+			"effort":               {Type: "string", Description: "Optional effort level"},
+		},
+		Required: []string{"initial_task"},
+	}
+}
+
+func (t *spawnWorkerTool) Parameters() ParameterSchema {
+	item := spawnWorkerItemSchema()
+	return ParameterSchema{
+		Type: "object",
+		Properties: map[string]PropertySchema{
+			"workers":              {Type: "array", Description: "Array of worker spec maps; each must have a non-empty initial_task", Items: &item},
+			"id":                   {Type: "string", Description: "Single-worker shorthand: optional worker ID"},
+			"profile":              {Type: "string", Description: "Single-worker shorthand: optional worker profile/role"},
+			"initial_task":         {Type: "string", Description: "Single-worker shorthand: task for the worker (required, non-empty)"},
+			"resources":            {Type: "array", Description: "Single-worker shorthand: optional declared resources", Items: &PropertySchema{Type: "string"}},
+			"depends_on":           {Type: "array", Description: "Single-worker shorthand: optional dependencies", Items: &PropertySchema{Type: "string"}},
+			"verification_command": {Type: "string", Description: "Single-worker shorthand: optional verification command"},
+			"effort":               {Type: "string", Description: "Single-worker shorthand: optional effort level"},
+		},
+	}
+}
+
+func parseSpawnWorkers(params map[string]any) ([]map[string]any, string) {
+	if raw, present := params["workers"]; present && raw != nil {
+		var workers []map[string]any
+		switch list := raw.(type) {
+		case []map[string]any:
+			workers = list
+		case []any:
+			for i, item := range list {
+				m, ok := item.(map[string]any)
+				if !ok {
+					return nil, fmt.Sprintf("workers[%d] must be an object", i)
+				}
+				workers = append(workers, m)
+			}
+		default:
+			return nil, "workers must be an array of worker spec objects"
+		}
+		if len(workers) == 0 {
+			return nil, "workers must be a non-empty array"
+		}
+		out := make([]map[string]any, 0, len(workers))
+		for _, w := range workers {
+			cp := make(map[string]any, len(w))
+			for k, v := range w {
+				cp[k] = v
+			}
+			out = append(out, cp)
+		}
+		return out, ""
+	}
+	// Single-worker shorthand.
+	keys := []string{"id", "profile", "initial_task", "resources", "depends_on", "verification_command", "effort"}
+	worker := make(map[string]any)
+	for _, k := range keys {
+		if v, ok := params[k]; ok && v != nil {
+			worker[k] = v
+		}
+	}
+	if len(worker) == 0 {
+		return nil, "workers must be a non-empty array, or pass a single-worker shorthand with initial_task"
+	}
+	return []map[string]any{worker}, ""
+}
+
+func (t *spawnWorkerTool) Execute(params map[string]any) (*Result, error) {
+	workers, errStr := parseSpawnWorkers(params)
+	if errStr != "" {
+		return &Result{Success: false, Error: errStr}, nil
+	}
+	for i, w := range workers {
+		if strings.TrimSpace(swarmStringParam(w, "initial_task")) == "" {
+			return &Result{Success: false, Error: fmt.Sprintf("workers[%d].initial_task must be a non-empty string", i)}, nil
+		}
+	}
+	var addFn func(SwarmAddRequest) (SwarmControlActionResult, error)
+	if t != nil {
+		addFn = t.DirectAddWorkersFn
+	}
+	if addFn == nil {
+		return &Result{Success: false, Error: "spawn_worker: spawning is disabled (DirectAddWorkersFn is nil)"}, nil
+	}
+	resp, err := addFn(SwarmAddRequest{Workers: workers})
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("spawn_worker: %v", err)}, nil
+	}
+	if !resp.Success && strings.TrimSpace(resp.Error) != "" {
+		return &Result{Success: false, Error: fmt.Sprintf("spawn_worker: %s", resp.Error)}, nil
+	}
+	addedIDs := resp.Added
+	if addedIDs == nil {
+		addedIDs = []string{}
+	}
+	addedIndices := resp.Targets
+	if addedIndices == nil {
+		addedIndices = []int{}
+	}
+	count := len(addedIDs)
+	if count == 0 {
+		count = len(addedIndices)
+	}
+	if count == 0 {
+		count = len(workers)
+	}
+	return &Result{
+		Success: true,
+		Data: map[string]any{
+			"added_ids":     addedIDs,
+			"added_indices": addedIndices,
+			"worker_count":  count,
+		},
+	}, nil
+}
+
 type eusociaCheckTool struct {
 	workDirAware
 }

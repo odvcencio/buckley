@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -63,9 +65,12 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 	if filepath.Ext(absPath) != ".go" {
 		return syntaxDiagnosticsForFile(absPath)
 	}
+	if strings.EqualFold(strings.TrimSpace(os.Getenv(postEditDiagnosticsEnv)), "syntax") {
+		return syntaxDiagnosticsForGoFile(absPath)
+	}
 	packageDir := filepath.Dir(absPath)
 	if findGoModDir(packageDir) == "" {
-		return syntaxDiagnosticsForFile(absPath)
+		return syntaxDiagnosticsForGoFile(absPath)
 	}
 	if _, err := exec.LookPath("go"); err != nil {
 		return ""
@@ -195,6 +200,15 @@ func sharedDiagnosticsTmpDir() (string, error) {
 	}
 	diagScratchDir = abs
 	return diagScratchDir, nil
+}
+
+func syntaxDiagnosticsForGoFile(absPath string) string {
+	fset := token.NewFileSet()
+	_, err := parser.ParseFile(fset, absPath, nil, 0)
+	if err == nil {
+		return ""
+	}
+	return boundDiagnostics(err.Error(), int64(len(err.Error())))
 }
 
 func syntaxDiagnosticsForFile(absPath string) string {

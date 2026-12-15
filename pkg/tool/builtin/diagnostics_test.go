@@ -60,8 +60,8 @@ func TestPostEditDiagnostics_SourceContextAndOverlayFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	shadowDiag := postEditDiagnostics(context.Background(), badShadow)
-	if shadowDiag == "" || !strings.Contains(shadowDiag, "Context around shadow_bad.go:") {
-		t.Fatalf("expected syntax diagnostics + context for broken Go file without go.mod, got: %q", shadowDiag)
+	if shadowDiag == "" || !strings.Contains(shadowDiag, "shadow_bad.go") {
+		t.Fatalf("expected syntax diagnostics for broken Go file without go.mod, got: %q", shadowDiag)
 	}
 	goodShadow := filepath.Join(shadowDir, "shadow_good.go")
 	if err := os.WriteFile(goodShadow, []byte("package shadow\n\nfunc Clean() int { return 1 }\n"), 0o600); err != nil {
@@ -69,6 +69,79 @@ func TestPostEditDiagnostics_SourceContextAndOverlayFallback(t *testing.T) {
 	}
 	if clean := postEditDiagnostics(context.Background(), goodShadow); clean != "" {
 		t.Fatalf("expected no diagnostics for clean Go file without go.mod, got: %q", clean)
+	}
+}
+
+func TestSyntaxDiagnosticsForGoFile(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.go")
+	if err := os.WriteFile(good, []byte("package ok\n\nfunc Clean() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := syntaxDiagnosticsForGoFile(good); got != "" {
+		t.Fatalf("syntaxDiagnosticsForGoFile(good) = %q, want \"\"", got)
+	}
+
+	bad := filepath.Join(dir, "bad.go")
+	if err := os.WriteFile(bad, []byte("package bad\n\nfunc broken( {\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := syntaxDiagnosticsForGoFile(bad)
+	if got == "" || !strings.Contains(got, "bad.go") {
+		t.Fatalf("syntaxDiagnosticsForGoFile(bad) = %q, want parser diagnostic containing file name", got)
+	}
+	if len(got) > postEditDiagnosticsMaxBytes {
+		t.Fatalf("diagnostics exceeded cap: %d > %d", len(got), postEditDiagnosticsMaxBytes)
+	}
+}
+
+func TestPostEditDiagnostics_SyntaxModeUsesFastGoSyntax(t *testing.T) {
+	t.Setenv(postEditDiagnosticsEnv, " SyNtAx ")
+	moduleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(moduleDir, "go.mod"), []byte("module example.com/syntaxmode\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Syntactically valid but type-incorrect: syntax mode must not run
+	// go build, so no diagnostics are reported.
+	typeErr := filepath.Join(moduleDir, "typeerr.go")
+	if err := os.WriteFile(typeErr, []byte("package syntaxmode\n\nfunc F() int { return undefinedSymbol }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := postEditDiagnostics(context.Background(), typeErr); got != "" {
+		t.Fatalf("syntax mode postEditDiagnostics(typeErr) = %q, want \"\" (no subprocess build)", got)
+	}
+	syntaxErr := filepath.Join(moduleDir, "syntaxerr.go")
+	if err := os.WriteFile(syntaxErr, []byte("package syntaxmode\n\nfunc broken( {\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := postEditDiagnostics(context.Background(), syntaxErr)
+	if got == "" || !strings.Contains(got, "syntaxerr.go") {
+		t.Fatalf("syntax mode postEditDiagnostics(syntaxErr) = %q, want parser diagnostic", got)
+	}
+	if want := syntaxDiagnosticsForGoFile(syntaxErr); got != want {
+		t.Fatalf("syntax mode diagnostics = %q, want syntaxDiagnosticsForGoFile = %q", got, want)
+	}
+}
+
+func TestPostEditDiagnostics_NoGoModShadowUsesGoSyntax(t *testing.T) {
+	shadowDir := t.TempDir()
+	bad := filepath.Join(shadowDir, "shadow_bad.go")
+	if err := os.WriteFile(bad, []byte("package shadow\n\nfunc broken( {\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := postEditDiagnostics(context.Background(), bad)
+	if got == "" || !strings.Contains(got, "shadow_bad.go") {
+		t.Fatalf("no-go.mod shadow diagnostics = %q, want parser diagnostic", got)
+	}
+	if want := syntaxDiagnosticsForGoFile(bad); got != want {
+		t.Fatalf("no-go.mod shadow diagnostics = %q, want syntaxDiagnosticsForGoFile = %q", got, want)
+	}
+	good := filepath.Join(shadowDir, "shadow_good.go")
+	if err := os.WriteFile(good, []byte("package shadow\n\nfunc Clean() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if clean := postEditDiagnostics(context.Background(), good); clean != "" {
+		t.Fatalf("no-go.mod shadow clean diagnostics = %q, want \"\"", clean)
 	}
 }
 

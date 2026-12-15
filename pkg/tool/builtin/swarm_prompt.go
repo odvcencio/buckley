@@ -57,7 +57,7 @@ func buildCompactWorkerSystemPrompt(roleOrProfile string, entityMode bool) strin
 	}
 	if ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
 		b.WriteString(prof.PromptGuidance)
-		b.WriteString("\n\n")
+		b.WriteString("\n\nIssue independent read/search calls in parallel in a single turn.\n\n")
 		if prof.Name == "verifier" {
 			b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope when needed access lies outside scope.")
 		} else {
@@ -82,7 +82,7 @@ func buildCompactWorkerSystemPrompt(roleOrProfile string, entityMode bool) strin
 	} else {
 		b.WriteString("Inspect relevant files before editing: use pre-hydrated line anchors or code_outline before read_file, read only needed line ranges, batch edits cleanly, and do not edit outside your declared resources without requesting scope. Run run_verification after your final edits when verification is available.\n\n")
 	}
-	b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope instead of guessing when needed access lies outside scope. Report changed targets, verification outcome, and blockers concisely.")
+	b.WriteString("Issue independent read/search calls in parallel in a single turn, and batch multiple edits to one file via edit_file's edits array or edit_decls. Use scratch_put for durable findings the parent needs, and request_scope instead of guessing when needed access lies outside scope. Report changed targets, verification outcome, and blockers concisely.")
 	return b.String()
 }
 

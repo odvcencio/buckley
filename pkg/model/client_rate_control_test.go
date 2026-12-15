@@ -152,7 +152,7 @@ func TestClient_PacingWaitExemptFromCircuitBreaker(t *testing.T) {
 		hits.Store(0)
 		c := newTestClient(ClientOptions{})
 		c.forceFreePacer = true
-		p := c.freePacerOrInit()
+		p := c.freePacerForModel("openrouter/meta/muse-ember-1.1:free")
 		p.mu.Lock()
 		p.cooldownUntil = time.Now().Add(10 * time.Second)
 		p.mu.Unlock()
@@ -211,7 +211,7 @@ func TestClient_PacingWaitExemptFromCircuitBreaker(t *testing.T) {
 func TestClient_WaitOutFreeCooldown_RechecksExtensionAndCancel(t *testing.T) {
 	c := NewClient("k", "https://openrouter.ai/api/v1")
 	c.forceFreePacer = true
-	p := c.freePacerOrInit()
+	p := c.freePacerForModel("openrouter/meta/muse-ember-1.1:free")
 	setCooldown := func(until time.Time) {
 		p.mu.Lock()
 		p.cooldownUntil = until
@@ -352,5 +352,90 @@ func TestClient_FreePacer_RechecksCooldownAfterSharedLimiterWait(t *testing.T) {
 	}
 	if id, _ := respBID.Load().(string); id != "ok" {
 		t.Fatalf("worker B response ID = %q, want ok", id)
+	}
+}
+
+func TestClient_PerModelFreePacersScaleIndependently(t *testing.T) {
+	t.Setenv("BUCKLEY_OPENROUTER_FREE_QPS", "50")
+	t.Setenv("BUCKLEY_OPENROUTER_FREE_CONCURRENCY", "3")
+
+	c := NewClient("k", "https://openrouter.ai/api/v1")
+	c.forceFreePacer = true
+	c.freePacer = nil // ensure per-model routing, not singleton override
+	const modelA = "vendor/model-a:free"
+	const modelB = "vendor/model-b:free"
+
+	if c.freePacerForModel(modelA) == c.freePacerForModel(modelB) {
+		t.Fatal("distinct :free models must get distinct pacers")
+	}
+	if c.freePacerForModel(" Vendor/Model-A:Free ") != c.freePacerForModel(modelA) {
+		t.Fatal("model key normalization must coalesce case/space variants")
+	}
+
+	// Fill model A's 3-slot semaphore.
+	var releasesA []func()
+	for i := 0; i < 3; i++ {
+		rel, err := c.acquireFreeSlot(context.Background(), modelA)
+		if err != nil {
+			t.Fatalf("acquire A[%d]: %v", i, err)
+		}
+		releasesA = append(releasesA, rel)
+	}
+	defer func() {
+		for _, rel := range releasesA {
+			rel()
+		}
+	}()
+
+	// A 4th A acquire blocks (its semaphore is full)...
+	ctxA, cancelA := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	_, err := c.acquireFreeSlot(ctxA, modelA)
+	cancelA()
+	if err == nil {
+		t.Fatal("4th acquire for model A should block on full semaphore")
+	}
+
+	// ...but model B acquires promptly on its own semaphore/limiter.
+	ctxB, cancelB := context.WithTimeout(context.Background(), 2*time.Second)
+	relB, err := c.acquireFreeSlot(ctxB, modelB)
+	cancelB()
+	if err != nil {
+		t.Fatalf("model B must not block on model A's semaphore: %v", err)
+	}
+	defer relB()
+
+	// 200 + Remaining:0 is model-scoped: B is not cooled down.
+	hdr := http.Header{}
+	hdr.Set("X-RateLimit-Remaining", "0")
+	hdr.Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(300*time.Millisecond).UnixMilli(), 10))
+	c.observeFreeResponse(modelA, http.StatusOK, hdr)
+	ctxB2, cancelB2 := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	if err := c.waitOutFreeCooldown(ctxB2, modelB); err != nil {
+		cancelB2()
+		t.Fatalf("200 Remaining:0 for A must not cool down B: %v", err)
+	}
+	cancelB2()
+	ctxA2, cancelA2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	if err := c.waitOutFreeCooldown(ctxA2, modelA); err == nil {
+		cancelA2()
+		t.Fatal("200 Remaining:0 for A should cool down A")
+	}
+	cancelA2()
+
+	// HTTP 429 is account-wide: B (and A) now wait out the shared cooldown.
+	c.observeFreeResponse(modelA, http.StatusTooManyRequests, http.Header{"Retry-After": {"1"}})
+	c.freePacerMu.Lock()
+	accountUntil := c.freeAccountCooldownUntil
+	c.freePacerMu.Unlock()
+	if !accountUntil.After(time.Now()) {
+		t.Fatalf("429 must advance freeAccountCooldownUntil, got %v", accountUntil)
+	}
+	for _, m := range []string{modelA, modelB} {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		err := c.waitOutFreeCooldown(ctx, m)
+		cancel()
+		if !isPreDispatchAdmissionError(err) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("429 for A must cool down %s: err=%v", m, err)
+		}
 	}
 }

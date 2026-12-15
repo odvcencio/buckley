@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -572,5 +573,104 @@ swarm "conflict" {
 	escapeRes, err := checkTool.Execute(map[string]any{"path": "../outside.eus"})
 	if err != nil || escapeRes.Success {
 		t.Fatalf("expected workspace escape rejection, got res=%+v err=%v", escapeRes, err)
+	}
+}
+
+func TestSpawnWorkerTool_WorkersArrayAndShorthand(t *testing.T) {
+	var got []map[string]any
+	tool := newSpawnWorkerTool()
+	if tool.Name() != "spawn_worker" {
+		t.Fatalf("Name() = %q, want spawn_worker", tool.Name())
+	}
+	tool.DirectWorkerID = "parent1"
+	tool.DirectAddWorkersFn = func(req SwarmAddRequest) (SwarmControlActionResult, error) {
+		got = req.Workers
+		return SwarmControlActionResult{Success: true, Added: []string{"w1", "w2"}, Targets: []int{3, 4}}, nil
+	}
+	params := tool.Parameters()
+	if _, ok := params.Properties["workers"]; !ok {
+		t.Fatalf("missing workers param")
+	}
+	if _, ok := params.Properties["initial_task"]; !ok {
+		t.Fatalf("missing initial_task shorthand param")
+	}
+
+	res, err := tool.Execute(map[string]any{
+		"workers": []any{
+			map[string]any{"id": "w1", "profile": "implementer", "initial_task": "do w1", "resources": []any{"a.go"}, "depends_on": []any{}, "verification_command": "go test ./...", "effort": "high"},
+			map[string]any{"id": "w2", "initial_task": "do w2"},
+		},
+	})
+	if err != nil || !res.Success {
+		t.Fatalf("workers array: res=%+v err=%v", res, err)
+	}
+	if len(got) != 2 || got[0]["initial_task"] != "do w1" || got[1]["id"] != "w2" {
+		t.Fatalf("workers forwarded = %+v", got)
+	}
+	if ids, _ := res.Data["added_ids"].([]string); len(ids) != 2 || ids[0] != "w1" {
+		t.Fatalf("added_ids = %+v", res.Data["added_ids"])
+	}
+	if idx, _ := res.Data["added_indices"].([]int); len(idx) != 2 || idx[1] != 4 {
+		t.Fatalf("added_indices = %+v", res.Data["added_indices"])
+	}
+	if res.Data["worker_count"] != 2 {
+		t.Fatalf("worker_count = %+v, want 2", res.Data["worker_count"])
+	}
+
+	got = nil
+	res, err = tool.Execute(map[string]any{
+		"id": "solo", "profile": "tester", "initial_task": "test solo",
+		"resources": []any{"b.go"}, "effort": "low",
+	})
+	if err != nil || !res.Success {
+		t.Fatalf("shorthand: res=%+v err=%v", res, err)
+	}
+	if len(got) != 1 || got[0]["id"] != "solo" || got[0]["profile"] != "tester" || got[0]["initial_task"] != "test solo" {
+		t.Fatalf("shorthand forwarded = %+v", got)
+	}
+}
+
+func TestSpawnWorkerTool_ValidationAndDisabled(t *testing.T) {
+	called := false
+	tool := newSpawnWorkerTool()
+	tool.DirectAddWorkersFn = func(req SwarmAddRequest) (SwarmControlActionResult, error) {
+		called = true
+		return SwarmControlActionResult{Success: true}, nil
+	}
+	cases := []struct {
+		name   string
+		params map[string]any
+		want   string
+	}{
+		{name: "empty params", params: map[string]any{}, want: "non-empty"},
+		{name: "empty workers", params: map[string]any{"workers": []any{}}, want: "non-empty"},
+		{name: "missing initial_task in array", params: map[string]any{"workers": []any{map[string]any{"id": "w1"}}}, want: "initial_task"},
+		{name: "blank initial_task", params: map[string]any{"workers": []any{map[string]any{"initial_task": "  "}}}, want: "initial_task"},
+		{name: "shorthand without task", params: map[string]any{"profile": "tester"}, want: "initial_task"},
+		{name: "non-object worker", params: map[string]any{"workers": []any{"nope"}}, want: "must be an object"},
+	}
+	for _, tc := range cases {
+		res, err := tool.Execute(tc.params)
+		if err != nil || res.Success || !strings.Contains(res.Error, tc.want) {
+			t.Fatalf("%s: res=%+v err=%v, want error containing %q", tc.name, res, err, tc.want)
+		}
+	}
+	if called {
+		t.Fatalf("DirectAddWorkersFn called on invalid input")
+	}
+
+	disabled := newSpawnWorkerTool()
+	res, err := disabled.Execute(map[string]any{"initial_task": "do it"})
+	if err != nil || res.Success || !strings.Contains(res.Error, "disabled") {
+		t.Fatalf("nil DirectAddWorkersFn: res=%+v err=%v", res, err)
+	}
+
+	failing := newSpawnWorkerTool()
+	failing.DirectAddWorkersFn = func(req SwarmAddRequest) (SwarmControlActionResult, error) {
+		return SwarmControlActionResult{}, errors.New("boom")
+	}
+	res, err = failing.Execute(map[string]any{"initial_task": "do it"})
+	if err != nil || res.Success || !strings.Contains(res.Error, "boom") {
+		t.Fatalf("fn error: res=%+v err=%v", res, err)
 	}
 }
