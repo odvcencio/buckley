@@ -24,6 +24,12 @@ func runGitWebhookCommand(args []string) error {
 	prReview := fs.Bool("pr-review", false, "mount forge-agnostic /webhooks/pr endpoint for incremental PR review and @buckbot Q&A")
 	forgeKindFlag := fs.String("forge", string(forge.KindGitHub), "forge type for /webhooks/pr (github, forgejo, gitea, gitlab)")
 	botHandle := fs.String("bot-handle", defaultWebhookBotHandle, "bot @mention handle for PR comment Q&A")
+	post := fs.Bool("post", false, "post Buckbot reviews and replies back to the forge (requires --pr-review)")
+	dryRun := fs.Bool("dry-run", false, "accept PR webhook reviews without running Buckbot (requires --pr-review)")
+	apiURL := fs.String("api-url", "", "forge API base URL for PR webhook replies (requires --pr-review)")
+	tokenEnv := fs.String("token-env", "", "environment variable holding the forge API token for --pr-review replies")
+	modelFlag := fs.String("model", "", "model for Buckbot PR reviews triggered by --pr-review webhooks")
+	depthFlag := fs.String("depth", "", "review depth for Buckbot PR reviews triggered by --pr-review webhooks")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -63,10 +69,53 @@ func runGitWebhookCommand(args []string) error {
 		if webhookSecret == "" {
 			return withExitCode(fmt.Errorf("--pr-review requires a webhook secret (set --secret or git_events.secret)"), 2)
 		}
+		// Best-effort Buckbot state: failures to open the store/memory degrade
+		// to live reviews without persisted history instead of blocking the
+		// listener, matching the bridge's optional Store/Memory fields.
+		store, storeErr := openBuckbotReviewStore(cfg)
+		if storeErr != nil {
+			slog.Warn("buckbot webhook: open review store failed; continuing without persisted history", "error", storeErr)
+			store = nil
+		}
+		if store != nil {
+			defer func() { _ = store.Close() }()
+		}
+		memory, memErr := openBuckbotReviewMemory(store)
+		if memErr != nil {
+			slog.Warn("buckbot webhook: open review memory failed; continuing without review memory", "error", memErr)
+			memory = nil
+		}
+		var forgeClient forge.Client
+		if token := resolveBuckbotForgeToken(kind, strings.TrimSpace(*tokenEnv)); token != "" {
+			client, clientErr := newBuckbotForgeClient(kind, strings.TrimSpace(*apiURL), token)
+			if clientErr != nil {
+				slog.Warn("buckbot webhook: open forge client failed; continuing without forge replies", "forge", kind, "error", clientErr)
+			} else {
+				forgeClient = client
+			}
+		}
+		// Dry-run wins over --post: it must not write reviews, replies, or
+		// commit statuses back to the forge.
+		bridgeValue := newBuckbotPRWebhookBridge(buckbotPRWebhookBridgeConfig{
+			Forge:       kind,
+			ForgeAPIURL: strings.TrimSpace(*apiURL),
+			BotHandle:   strings.TrimSpace(*botHandle),
+			Post:        *post && !*dryRun,
+			DryRun:      *dryRun,
+			Model:       strings.TrimSpace(*modelFlag),
+			Depth:       strings.TrimSpace(*depthFlag),
+			Store:       store,
+			Memory:      memory,
+			ForgeClient: forgeClient,
+			RunReviewPR: func(_ context.Context, revArgs []string) error {
+				return runReviewPRCommand(revArgs)
+			},
+		})
+		bridge := &bridgeValue
 		prHandler, err := NewPRWebhookHandler(
 			newForgeWebhookVerifier(kind, webhookSecret),
-			loggingPRWebhookBridge{},
-			loggingPRWebhookBridge{},
+			bridge,
+			bridge,
 			WithWebhookBotHandles(strings.TrimSpace(*botHandle)),
 		)
 		if err != nil {
@@ -82,18 +131,6 @@ func runGitWebhookCommand(args []string) error {
 
 	fmt.Printf("Listening for git webhooks on %s\n", addr)
 	return gitWebhookListenFn(addr, handler)
-}
-
-type loggingPRWebhookBridge struct{}
-
-func (loggingPRWebhookBridge) TriggerReview(_ context.Context, req PRReviewRequest) error {
-	slog.Info("pr review webhook accepted", "forge", req.Forge, "repo", req.Repository, "pr", req.PRNumber, "head_sha", req.HeadSHA)
-	return nil
-}
-
-func (loggingPRWebhookBridge) RespondToComment(_ context.Context, req PRCommentRequest) error {
-	slog.Info("pr mention webhook accepted", "forge", req.Forge, "repo", req.Repository, "pr", req.PRNumber, "comment_id", req.CommentID)
-	return nil
 }
 
 func chooseSecret(flagValue, cfgValue string) string {

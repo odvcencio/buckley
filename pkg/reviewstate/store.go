@@ -249,6 +249,14 @@ func Open(dbPath string) (*Store, error) {
 	return store, nil
 }
 
+// DB returns the underlying database connection, or nil for a nil Store.
+func (s *Store) DB() *sql.DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
 // Close closes the underlying database connection if owned by the Store.
 func (s *Store) Close() error {
 	if s == nil || s.db == nil || !s.ownsDB {
@@ -478,6 +486,32 @@ func (s *Store) GetReview(ctx context.Context, id string) (*ReviewRecord, []Find
 		return nil, nil, err
 	}
 	return &rec, findings, nil
+}
+
+// GetFinding fetches a single finding by ID.
+func (s *Store) GetFinding(ctx context.Context, findingID string) (*Finding, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("reviewstate: store is not initialized")
+	}
+	findingID = strings.TrimSpace(findingID)
+	if findingID == "" {
+		return nil, ErrNotFound
+	}
+
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, review_id, repository, pr_number, fingerprint, path, line,
+		       severity, category, title, body, status, resolved_in_sha, created_at, updated_at
+		FROM review_findings
+		WHERE id = ?
+	`, findingID)
+	finding, err := scanFinding(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("reviewstate: get finding %q: %w", findingID, err)
+	}
+	return &finding, nil
 }
 
 // LatestPRReview returns the most recent review record for a repository PR along with its findings.

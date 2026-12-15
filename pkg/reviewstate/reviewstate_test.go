@@ -493,6 +493,82 @@ func TestParseMentionCommand_Scenarios(t *testing.T) {
 			wantArg: "",
 		},
 		{
+			name:    "slash dismiss",
+			body:    "/buckbot dismiss f1 false positive",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandDismiss,
+			wantArg: "f1 false positive",
+		},
+		{
+			name:    "slash confirm",
+			body:    "/buckbot confirm f2",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandConfirm,
+			wantArg: "f2",
+		},
+		{
+			name:    "slash dismiss case insensitive",
+			body:    "  /BUCKBOT DISMISS f1 false positive",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandDismiss,
+			wantArg: "f1 false positive",
+		},
+		{
+			name:    "mention dismiss",
+			body:    "@buckbot dismiss f1 reason",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandDismiss,
+			wantArg: "f1 reason",
+		},
+		{
+			name:    "mention confirm",
+			body:    "@buckbot confirm f2",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandConfirm,
+			wantArg: "f2",
+		},
+		{
+			name:    "mention dismiss case insensitive verb",
+			body:    "@BuckBot DISMISS f1 reason",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandDismiss,
+			wantArg: "f1 reason",
+		},
+		{
+			name:    "bare mention dismiss falls back to question",
+			body:    "@buckbot dismiss",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandQuestion,
+			wantArg: "dismiss",
+		},
+		{
+			name:    "direct mention question about matter",
+			body:    "@buckbot why does this matter?",
+			handle:  "buckbot",
+			wantOK:  true,
+			wantCmd: CommandQuestion,
+			wantArg: "why does this matter?",
+		},
+		{
+			name:   "ignores fenced dismiss and confirm in code block",
+			body:   "```\n@buckbot dismiss f1 reason\n/buckbot confirm f2\n```\nNo real command here.",
+			handle: "buckbot",
+			wantOK: false,
+		},
+		{
+			name:   "ignores inline dismiss and confirm in code span",
+			body:   "Use `@buckbot dismiss f1 reason` or ``/buckbot confirm f2`` in a comment.",
+			handle: "buckbot",
+			wantOK: false,
+		},
+		{
 			name:   "ignores fenced backtick code block",
 			body:   "Example usage:\n```markdown\n@buckbot how does this work?\n/buckbot re-review\n```\nNo real command here.",
 			handle: "buckbot",
@@ -635,6 +711,104 @@ func TestThreadQA_PromptGroundingAndReplyMarkers(t *testing.T) {
 	}
 	if HasReplyMarker([]string{reply}, "") {
 		t.Fatalf("empty marker key should not match")
+	}
+}
+
+func TestStore_DBAndGetFinding(t *testing.T) {
+	var nilStore *Store
+	if got := nilStore.DB(); got != nil {
+		t.Fatalf("nil Store DB() = %v, want nil", got)
+	}
+	if got := (&Store{}).DB(); got != nil {
+		t.Fatalf("empty Store DB() = %v, want nil", got)
+	}
+	if _, err := nilStore.GetFinding(context.Background(), "f1"); err == nil {
+		t.Fatalf("nil Store GetFinding: expected error, got nil")
+	}
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open memory store: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	if got := store.DB(); got == nil || got != store.db {
+		t.Fatalf("Store DB() = %v, want the underlying *sql.DB", got)
+	}
+
+	ctx := context.Background()
+	if err := store.SaveReview(ctx, ReviewRecord{
+		ID:         "rev-getfinding",
+		Repository: "org/repo",
+		PRNumber:   12,
+		Verdict:    "CHANGES_REQUESTED",
+	}, []Finding{{
+		ID:       "f1",
+		Path:     "pkg/api/handler.go",
+		Line:     42,
+		Severity: "major",
+		Category: "correctness",
+		Title:    "Nil pointer dereference",
+		Body:     "resp may be nil when err != nil.",
+	}}); err != nil {
+		t.Fatalf("SaveReview: %v", err)
+	}
+
+	found, err := store.GetFinding(ctx, "  f1  ")
+	if err != nil {
+		t.Fatalf("GetFinding found: %v", err)
+	}
+	if found.ID != "f1" || found.ReviewID != "rev-getfinding" || found.Repository != "org/repo" || found.PRNumber != 12 || found.Path != "pkg/api/handler.go" || found.Line != 42 || found.Title != "Nil pointer dereference" || found.Status != FindingStatusOpen {
+		t.Fatalf("unexpected GetFinding result: %+v", found)
+	}
+
+	missingTests := []struct {
+		name string
+		id   string
+	}{
+		{name: "missing", id: "missing-id"},
+		{name: "empty", id: ""},
+		{name: "whitespace only", id: "   "},
+	}
+	for _, tc := range missingTests {
+		t.Run("not found/"+tc.name, func(t *testing.T) {
+			finding, err := store.GetFinding(ctx, tc.id)
+			if !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetFinding(%q) err = %v, want ErrNotFound", tc.id, err)
+			}
+			if finding != nil {
+				t.Fatalf("GetFinding(%q) = %+v, want nil", tc.id, finding)
+			}
+		})
+	}
+}
+
+func TestParseTriageArgument(t *testing.T) {
+	tests := []struct {
+		name       string
+		arg        string
+		wantID     string
+		wantReason string
+	}{
+		{name: "empty", arg: "", wantID: "", wantReason: ""},
+		{name: "whitespace only", arg: "  \t ", wantID: "", wantReason: ""},
+		{name: "id only", arg: "f1", wantID: "f1", wantReason: ""},
+		{name: "id and reason", arg: "f1 false positive", wantID: "f1", wantReason: "false positive"},
+		{name: "surrounding whitespace", arg: "  f1   false positive  ", wantID: "f1", wantReason: "false positive"},
+		{name: "tab separator", arg: "f2\tconfirmed by alice", wantID: "f2", wantReason: "confirmed by alice"},
+		{name: "reason preserves internal spacing", arg: "f1  false   positive", wantID: "f1", wantReason: "false   positive"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotID, gotReason := ParseTriageArgument(tc.arg)
+			if gotID != tc.wantID {
+				t.Fatalf("ParseTriageArgument(%q) findingID = %q, want %q", tc.arg, gotID, tc.wantID)
+			}
+			if gotReason != tc.wantReason {
+				t.Fatalf("ParseTriageArgument(%q) reason = %q, want %q", tc.arg, gotReason, tc.wantReason)
+			}
+		})
 	}
 }
 

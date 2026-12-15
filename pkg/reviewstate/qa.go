@@ -16,13 +16,15 @@ const (
 	CommandReReview = "re-review"
 	CommandExplain  = "explain"
 	CommandStatus   = "status"
+	CommandDismiss  = "dismiss"
+	CommandConfirm  = "confirm"
 
 	replyMarkerPrefix = "<!-- buckbot:qa:"
 	replyMarkerSuffix = " -->"
 )
 
 // MentionCommand represents a parsed `@buckbot <question>` mention or
-// `/buckbot review|re-review|explain|status` command from a PR comment.
+// `/buckbot review|re-review|explain|status|dismiss|confirm` command from a PR comment.
 type MentionCommand struct {
 	Command  string
 	Argument string
@@ -47,8 +49,9 @@ type ThreadQARequest struct {
 	BotHandle       string
 }
 
-// ParseMentionCommand parses `@buckbot <question>` or `/buckbot review|re-review|explain|status`
-// case-insensitively while ignoring fenced code blocks and inline code spans.
+// ParseMentionCommand parses `@buckbot <question>` or `/buckbot review|re-review|explain|status|dismiss|confirm`
+// case-insensitively while ignoring fenced code blocks and inline code spans. A first-line
+// `@buckbot dismiss <id>...` or `@buckbot confirm <id>...` mention is parsed as a triage command.
 func ParseMentionCommand(commentBody, botHandle string) (*MentionCommand, bool) {
 	handle := normalizeBotHandle(botHandle)
 	cleaned := stripMarkdownCode(commentBody)
@@ -75,6 +78,14 @@ func ParseMentionCommand(commentBody, botHandle string) (*MentionCommand, bool) 
 			restFirstLine = strings.TrimLeft(restFirstLine, ":,")
 			restFirstLine = strings.TrimSpace(restFirstLine)
 
+			if command, argument, ok := parseMentionTriageCommand(restFirstLine); ok {
+				return &MentionCommand{
+					Command:  command,
+					Argument: argument,
+					Raw:      strings.TrimSpace(line[idx:]),
+				}, true
+			}
+
 			var parts []string
 			if restFirstLine != "" {
 				parts = append(parts, restFirstLine)
@@ -97,6 +108,41 @@ func ParseMentionCommand(commentBody, botHandle string) (*MentionCommand, bool) 
 	}
 
 	return nil, false
+}
+
+// ParseTriageArgument splits a dismiss/confirm argument into its finding ID and
+// optional reason text on the first whitespace boundary.
+func ParseTriageArgument(arg string) (findingID, reason string) {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "", ""
+	}
+	idx := strings.IndexFunc(arg, unicode.IsSpace)
+	if idx < 0 {
+		return arg, ""
+	}
+	return arg[:idx], strings.TrimSpace(arg[idx:])
+}
+
+// parseMentionTriageCommand reports whether restFirstLine starts with a
+// dismiss/confirm verb followed by whitespace and a non-empty remainder.
+func parseMentionTriageCommand(restFirstLine string) (string, string, bool) {
+	fields := strings.Fields(restFirstLine)
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	remainder := strings.TrimSpace(restFirstLine[len(fields[0]):])
+	if remainder == "" {
+		return "", "", false
+	}
+	switch strings.ToLower(fields[0]) {
+	case CommandDismiss:
+		return CommandDismiss, remainder, true
+	case CommandConfirm:
+		return CommandConfirm, remainder, true
+	default:
+		return "", "", false
+	}
 }
 
 // BuildThreadQAPrompt builds a grounded prompt anchored strictly in the stored
@@ -270,6 +316,10 @@ func parseSlashSubcommand(after, raw string) (*MentionCommand, bool) {
 		return &MentionCommand{Command: CommandExplain, Argument: rest, Raw: strings.TrimSpace(raw)}, true
 	case CommandStatus:
 		return &MentionCommand{Command: CommandStatus, Argument: rest, Raw: strings.TrimSpace(raw)}, true
+	case CommandDismiss:
+		return &MentionCommand{Command: CommandDismiss, Argument: rest, Raw: strings.TrimSpace(raw)}, true
+	case CommandConfirm:
+		return &MentionCommand{Command: CommandConfirm, Argument: rest, Raw: strings.TrimSpace(raw)}, true
 	default:
 		return nil, false
 	}

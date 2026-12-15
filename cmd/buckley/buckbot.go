@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
 
+	"m31labs.dev/buckley/pkg/embeddings"
 	"m31labs.dev/buckley/pkg/gitwatcher"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/oneshot/commands"
@@ -137,6 +139,18 @@ func runBuckbotCommand(args []string) error {
 			return withExitCode(fmt.Errorf("usage: buckley buckbot pr <pr-number-or-url> [flags]"), 2)
 		}
 		return runBuckbotReviewPRFn(args[1:])
+	case "history":
+		return runBuckbotHistoryCommand(args[1:], os.Stdout)
+	case "stats":
+		return runBuckbotStatsCommand(args[1:], os.Stdout)
+	case "findings":
+		return runBuckbotFindingsCommand(args[1:], os.Stdout)
+	case "dismiss":
+		return runBuckbotTriageCommand(embeddings.ReviewOutcomeDismissedFalsePositive, args[1:], os.Stdout)
+	case "confirm":
+		return runBuckbotTriageCommand(embeddings.ReviewOutcomeConfirmed, args[1:], os.Stdout)
+	case "webhook":
+		return runGitWebhookCommand(append([]string{"--pr-review"}, args[1:]...))
 	case "help", "--help", "-h":
 		printBuckbotUsage()
 		return nil
@@ -153,6 +167,16 @@ func printBuckbotUsage() {
 	fmt.Println("  buckley buckbot repo [review flags]   Review the repository as an advisory assessment")
 	fmt.Println("  buckley buckbot pr <number|url> [flags]")
 	fmt.Println("                                        Review a GitHub pull request")
+	fmt.Println("  buckley buckbot history [--repo REPO] [--pr N] [--limit N] [--json]")
+	fmt.Println("                                        List stored PR reviews, newest first")
+	fmt.Println("  buckley buckbot stats [--json]      Print aggregate review statistics")
+	fmt.Println("  buckley buckbot findings [--repo REPO] [--pr N] [--status STATUS] [--limit N] [--json]")
+	fmt.Println("                                        List stored findings")
+	fmt.Println("  buckley buckbot dismiss [--reason TEXT] [--json] <finding-id>")
+	fmt.Println("                                        Dismiss a finding as a false positive")
+	fmt.Println("  buckley buckbot confirm [--reason TEXT] [--json] <finding-id>")
+	fmt.Println("                                        Confirm a finding")
+	fmt.Println("  buckley buckbot webhook [flags]     Run the PR webhook listener (--pr-review; see git-webhook flags --post, --dry-run, --forge, --api-url, --token-env, --model, --depth)")
 	fmt.Println()
 	fmt.Println("EXAMPLES:")
 	fmt.Println("  buckley buckbot")

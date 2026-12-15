@@ -14,6 +14,8 @@ import (
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/diffsignal"
+	"m31labs.dev/buckley/pkg/embeddings"
+	"m31labs.dev/buckley/pkg/forge"
 	"m31labs.dev/buckley/pkg/gitwatcher"
 	knowledgehyphae "m31labs.dev/buckley/pkg/knowledge/hyphae"
 	"m31labs.dev/buckley/pkg/model"
@@ -65,6 +67,8 @@ type reviewPRCommandOptions struct {
 	concurrency          int
 	depth                reviewDepth
 	fullDepth            bool
+	forgeKind            forge.Kind
+	forgeAPIURL          string
 }
 
 func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) {
@@ -106,6 +110,8 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	shards := fs.Int("shards", 0, "number of review shards, up to the number of high-signal files (0 = derive from content)")
 	concurrency := fs.Int("concurrency", defaultShardConcurrency, "maximum number of shards reviewed at once")
 	fullDepth := fs.Bool("full-depth", false, "disable the review-depth Decisions gate and always run at full configured reasoning")
+	forgeFlag := fs.String("forge", "", "forge type for --post: github, gitlab, forgejo, or gitea (empty uses the GitHub flow)")
+	forgeAPIURLFlag := fs.String("forge-api-url", "", "forge API base URL for non-GitHub --post (used with --forge)")
 
 	if err := fs.Parse(interspersedReviewPRArgs(fs, args)); err != nil {
 		return reviewPRCommandOptions{}, err
@@ -155,6 +161,21 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 	if err != nil {
 		return reviewPRCommandOptions{}, err
 	}
+	var forgeKind forge.Kind
+	if trimmedForge := strings.TrimSpace(*forgeFlag); trimmedForge != "" {
+		switch forge.Kind(strings.ToLower(trimmedForge)) {
+		case forge.KindGitHub:
+			forgeKind = forge.KindGitHub
+		case forge.KindGitLab:
+			forgeKind = forge.KindGitLab
+		case forge.KindForgejo:
+			forgeKind = forge.KindForgejo
+		case forge.KindGitea:
+			forgeKind = forge.KindGitea
+		default:
+			return reviewPRCommandOptions{}, fmt.Errorf("unsupported --forge %q (use github, gitlab, forgejo, or gitea)", *forgeFlag)
+		}
+	}
 
 	if fs.NArg() != 1 || fs.Arg(0) == "" {
 		return reviewPRCommandOptions{}, reviewPRUsageError()
@@ -189,6 +210,8 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		concurrency:          *concurrency,
 		depth:                depth,
 		fullDepth:            *fullDepth,
+		forgeKind:            forgeKind,
+		forgeAPIURL:          strings.TrimSpace(*forgeAPIURLFlag),
 	}, nil
 }
 
@@ -384,21 +407,45 @@ func runReviewPRCommand(args []string) (returnErr error) {
 		forceShards:                opts.forceShards,
 		concurrency:                opts.concurrency,
 		depth:                      opts.depth,
+		forgeKind:                  opts.forgeKind,
+		forgeAPIURL:                opts.forgeAPIURL,
 		decisionsGate:              reviewDepthGateConfig{forceFullDepth: opts.fullDepth},
 	})
 	if err := runtime.preflightApprovalCritic(policy); err != nil {
 		return err
 	}
-	if history, err := openBuckbotReviewStore(cfg); err != nil {
+	history, err := openBuckbotReviewStore(cfg)
+	if err != nil {
 		warnReviewLedger("open Buckbot review history", err)
 	} else {
 		defer history.Close()
 		policy.reviewHistory = history
 	}
+	mem, err := openBuckbotReviewMemory(history)
+	if err != nil {
+		warnReviewLedger("open Buckbot review memory", err)
+	}
+	policy.reviewMemory = mem
+	var forgeClient forge.Client
+	if opts.post && opts.forgeKind != "" && opts.forgeKind != forge.KindGitHub {
+		token := resolveBuckbotForgeToken(opts.forgeKind, "")
+		client, err := newBuckbotForgeClient(opts.forgeKind, opts.forgeAPIURL, token)
+		if err != nil {
+			return fmt.Errorf("initialize %s forge client for --post: %w", opts.forgeKind, err)
+		}
+		forgeClient = client
+	}
 	if opts.post {
 		policy.contextReady = func(ctx context.Context, prInfo *commands.PRInfo, plan automatedReviewOptions) error {
 			if prInfo == nil {
 				return fmt.Errorf("post GitHub review intake: pull request metadata unavailable")
+			}
+			if opts.forgeKind != "" && opts.forgeKind != forge.KindGitHub {
+				_, ref, err := parseBuckbotForgePRRef(prInfo.Repository, prInfo.Number)
+				if err != nil {
+					return fmt.Errorf("post %s review intake: parse PR reference %q#%d: %w", opts.forgeKind, prInfo.Repository, prInfo.Number, err)
+				}
+				return postBuckbotCommitStatus(ctx, forgeClient, ref, prInfo.HeadSHA, forge.CommitStatePending, "buckbot review pending")
 			}
 			return postBuckbotReviewLifecycle(ctx, gitwatcher.PullRequestEvent{
 				Repository: prInfo.Repository,
@@ -442,11 +489,27 @@ func runReviewPRCommand(args []string) (returnErr error) {
 	if opts.post {
 		postCtx, postCancel := context.WithTimeout(context.Background(), completedBuckbotPostBudget)
 		defer postCancel()
-		if err := postCompletedPRReview(postCtx, prInfo, result.reviewText); err != nil {
-			return err
-		}
-		if !quietMode {
-			termOut.Success("Review posted to GitHub")
+		if opts.forgeKind != "" && opts.forgeKind != forge.KindGitHub {
+			if prInfo == nil {
+				return fmt.Errorf("post %s review: pull request metadata unavailable", opts.forgeKind)
+			}
+			_, ref, err := parseBuckbotForgePRRef(prInfo.Repository, prInfo.Number)
+			if err != nil {
+				return fmt.Errorf("post %s review: parse PR reference %q#%d: %w", opts.forgeKind, prInfo.Repository, prInfo.Number, err)
+			}
+			if err := postBuckbotForgeReview(postCtx, forgeClient, ref, prInfo.HeadSHA, result.reviewText); err != nil {
+				return err
+			}
+			if !quietMode {
+				termOut.Success("Review posted to %s", opts.forgeKind)
+			}
+		} else {
+			if err := postCompletedPRReview(postCtx, prInfo, result.reviewText); err != nil {
+				return err
+			}
+			if !quietMode {
+				termOut.Success("Review posted to GitHub")
+			}
 		}
 	}
 
@@ -499,6 +562,9 @@ const defaultShardConcurrency = 4
 
 type automatedReviewOptions struct {
 	reviewHistory              *reviewstate.Store
+	reviewMemory               *embeddings.ReviewMemory
+	forgeKind                  forge.Kind
+	forgeAPIURL                string
 	reviewHistoryScope         *reviewstate.IncrementalScope
 	imageParts                 []model.ContentPart
 	maxIterations              int
@@ -761,6 +827,15 @@ func (defaults automatedReviewOptions) withOverrides(overrides automatedReviewOp
 	if overrides.decisionsGate.forceFullDepth {
 		defaults.decisionsGate.forceFullDepth = true
 	}
+	if overrides.forgeKind != "" {
+		defaults.forgeKind = overrides.forgeKind
+	}
+	if strings.TrimSpace(overrides.forgeAPIURL) != "" {
+		defaults.forgeAPIURL = overrides.forgeAPIURL
+	}
+	if overrides.reviewMemory != nil {
+		defaults.reviewMemory = overrides.reviewMemory
+	}
 	return defaults
 }
 
@@ -866,9 +941,12 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 					input.CostUSD = result.trace.Cost
 				}
 			}
-			_, _, err := recordCompletedReview(saveCtx, opts.reviewHistory, input)
+			_, reconciled, err := recordCompletedReview(saveCtx, opts.reviewHistory, input)
 			if err != nil {
 				warnReviewLedger("save Buckbot review history", err)
+			}
+			if err == nil {
+				recordBuckbotReviewMemory(saveCtx, opts.reviewMemory, prCtx.PR.Repository, prCtx.PR.Number, reconciled)
 			}
 		}()
 	}
@@ -896,6 +974,9 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 	}
 	spinner.SetMessage(fmt.Sprintf("Running %s %s review with %s reasoning...", reviewDepthLabel(opts.depth), opts.sizeClass, opts.reasoningEffort))
 	userPrompt := appendPRReviewHistory(commands.BuildPRPrompt(prCtx), opts.reviewHistoryScope, prCtx.Files)
+	if memBlock := buildBuckbotMemoryPromptBlock(ctx, opts.reviewMemory, prCtx.PR.Repository, prCtx.Files, 6); memBlock != "" {
+		userPrompt += "\n\n" + memBlock
+	}
 	userPrompt = withVerificationPrompt(appendReviewExecutionPlan(userPrompt, opts), opts.verification)
 	reviewDef := commands.ReviewPRDef{
 		SuppliedEvidenceOnly:        !opts.executeVerification,
@@ -1132,6 +1213,9 @@ func runPRReviewSharded(
 			}
 		}
 		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files)
+		if memBlock := buildBuckbotMemoryPromptBlock(shardCtx, opts.reviewMemory, prCtx.PR.Repository, shard.Files, 6); memBlock != "" {
+			prompt += "\n\n" + memBlock
+		}
 		var shardImageParts []model.ContentPart
 		if primary {
 			shardImageParts = opts.imageParts
