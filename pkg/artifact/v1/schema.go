@@ -1,14 +1,6 @@
 package artifactv1
 
-import (
-	"encoding/json"
-	"fmt"
-	"sort"
-)
-
-// FieldSpec is a compatibility-relevant top-level wire field. Nested
-// structures evolve only in a new schema version; this descriptor catches the
-// breaking changes that would otherwise make old persisted artifacts unreadable.
+// FieldSpec is a compatibility-relevant top-level wire field.
 type FieldSpec struct {
 	Type     string
 	Required bool
@@ -40,63 +32,6 @@ func CurrentSchemaDescriptor() SchemaDescriptor {
 			"metadata":           {Type: "object", Required: false},
 		},
 	}
-}
-
-// CompatibilityError groups every breaking field change in a proposed schema.
-type CompatibilityError struct {
-	Reasons []string
-}
-
-// Error implements error.
-func (e *CompatibilityError) Error() string {
-	if e == nil || len(e.Reasons) == 0 {
-		return "artifact schema is incompatible"
-	}
-	if len(e.Reasons) == 1 {
-		return "artifact schema is incompatible: " + e.Reasons[0]
-	}
-	return fmt.Sprintf("artifact schema is incompatible: %d breaking changes", len(e.Reasons))
-}
-
-// CheckBackwardCompatibility rejects changes that would prevent a v1 reader
-// from interpreting data accepted by the previous descriptor. Adding optional
-// fields is safe; removing a field, changing its type, or making an optional
-// field newly required is not.
-func CheckBackwardCompatibility(previous, candidate SchemaDescriptor) error {
-	reasons := make([]string, 0)
-	if previous.Version == "" {
-		reasons = append(reasons, "previous version is required")
-	}
-	if candidate.Version == "" {
-		reasons = append(reasons, "candidate version is required")
-	}
-	for field, oldSpec := range previous.Fields {
-		newSpec, ok := candidate.Fields[field]
-		if !ok {
-			reasons = append(reasons, "removes field "+field)
-			continue
-		}
-		if oldSpec.Type != newSpec.Type {
-			reasons = append(reasons, "changes type of field "+field)
-		}
-		if oldSpec.Required != newSpec.Required {
-			if oldSpec.Required {
-				reasons = append(reasons, "makes required field optional: "+field)
-			} else {
-				reasons = append(reasons, "makes optional field required: "+field)
-			}
-		}
-	}
-	for field, spec := range candidate.Fields {
-		if _, existed := previous.Fields[field]; !existed && spec.Required {
-			reasons = append(reasons, "adds required field "+field)
-		}
-	}
-	if len(reasons) == 0 {
-		return nil
-	}
-	sort.Strings(reasons)
-	return &CompatibilityError{Reasons: reasons}
 }
 
 // JSONSchema returns a detached Draft 2020-12 schema for native structured
@@ -145,12 +80,6 @@ func SubmissionJSONSchema() map[string]any {
 	schema := JSONSchema()
 	schema["required"] = []string{"kind", "status", "title", "summary"}
 	return schema
-}
-
-// JSONSchemaBytes returns the canonical JSON encoding of JSONSchema. Go's
-// encoder sorts map keys, making the result suitable for cache keys and tests.
-func JSONSchemaBytes() ([]byte, error) {
-	return json.Marshal(JSONSchema())
 }
 
 func stringSchema() map[string]any {

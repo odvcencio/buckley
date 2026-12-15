@@ -1,6 +1,7 @@
 package containerexec
 
 import (
+	"context"
 	"testing"
 
 	"go.uber.org/mock/gomock"
@@ -122,31 +123,6 @@ func TestMapPaths(t *testing.T) {
 	}
 }
 
-func TestContainerRunner_WrapsToolInterface(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	mockTool := NewMockTool(ctrl)
-	mockTool.EXPECT().Name().Return("test_tool").AnyTimes()
-	mockTool.EXPECT().Description().Return("A test tool").AnyTimes()
-	mockTool.EXPECT().Parameters().Return(builtin.ParameterSchema{Type: "object"}).AnyTimes()
-
-	cr := NewContainerRunner("/path/to/compose.yml", "dev-go", "/workspace", mockTool)
-
-	if cr.Name() != "test_tool" {
-		t.Errorf("Name() = %s, want test_tool", cr.Name())
-	}
-
-	if cr.Description() != "A test tool" {
-		t.Errorf("Description() = %s, want 'A test tool'", cr.Description())
-	}
-
-	params := cr.Parameters()
-	if params.Type != "object" {
-		t.Errorf("Parameters().Type = %s, want object", params.Type)
-	}
-}
-
 func TestContainerRunner_ExecuteReadOnlyTool(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -161,7 +137,7 @@ func TestContainerRunner_ExecuteReadOnlyTool(t *testing.T) {
 	cr := NewContainerRunner("/path/to/compose.yml", "dev-go", "/workspace", mockTool)
 
 	// read_file should run on host (not in container)
-	result, err := cr.Execute(map[string]any{"path": "test.txt"})
+	result, err := cr.ExecuteWithContext(context.Background(), map[string]any{"path": "test.txt"})
 	if err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}

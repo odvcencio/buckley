@@ -160,32 +160,6 @@ func (m *Manager) Notify(ctx context.Context, event *Event) error {
 	return lastErr
 }
 
-// NotifyStuck sends a "stuck" notification.
-func (m *Manager) NotifyStuck(ctx context.Context, sessionID, title, message string, options ...ResponseOption) error {
-	return m.Notify(ctx, &Event{
-		ID:        fmt.Sprintf("evt-%d", time.Now().UnixNano()),
-		Type:      EventStuck,
-		SessionID: sessionID,
-		Title:     title,
-		Message:   message,
-		Options:   options,
-		Timestamp: time.Now(),
-	})
-}
-
-// NotifyQuestion sends a question notification.
-func (m *Manager) NotifyQuestion(ctx context.Context, sessionID, question string, options ...ResponseOption) error {
-	return m.Notify(ctx, &Event{
-		ID:        fmt.Sprintf("evt-%d", time.Now().UnixNano()),
-		Type:      EventQuestion,
-		SessionID: sessionID,
-		Title:     "Question",
-		Message:   question,
-		Options:   options,
-		Timestamp: time.Now(),
-	})
-}
-
 // NotifyProgress sends a progress notification.
 func (m *Manager) NotifyProgress(ctx context.Context, sessionID, title, message string) error {
 	return m.Notify(ctx, &Event{
@@ -222,32 +196,8 @@ func (m *Manager) NotifyError(ctx context.Context, sessionID, title string, err 
 	})
 }
 
-// Close closes all adapters.
-func (m *Manager) Close() error {
-	var lastErr error
-	for _, adapter := range m.adapters {
-		if err := adapter.Close(); err != nil {
-			lastErr = err
-		}
-	}
-	if m.publisher != nil {
-		if err := m.publisher.Close(); err != nil {
-			lastErr = err
-		}
-	}
-	return lastErr
-}
-
 // JSON helpers
 func (e *Event) JSON() []byte {
 	data, _ := json.Marshal(e)
 	return data
-}
-
-func ParseEvent(data []byte) (*Event, error) {
-	var e Event
-	if err := json.Unmarshal(data, &e); err != nil {
-		return nil, err
-	}
-	return &e, nil
 }

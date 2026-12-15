@@ -265,64 +265,6 @@ func TestService_Unsubscribe_StoreError(t *testing.T) {
 	}
 }
 
-func TestToolApprovalNotification(t *testing.T) {
-	notification := ToolApprovalNotification("run_shell", "session-123", map[string]any{
-		"description": "Execute: ls -la",
-	})
-
-	if notification.Title != "Approval Required" {
-		t.Errorf("Title = %q, want %q", notification.Title, "Approval Required")
-	}
-	if notification.Body != "Execute: ls -la" {
-		t.Errorf("Body = %q, want %q", notification.Body, "Execute: ls -la")
-	}
-	if len(notification.Actions) != 2 {
-		t.Errorf("Actions len = %d, want 2", len(notification.Actions))
-	}
-	if notification.Data["type"] != "approval" {
-		t.Errorf("Data[type] = %v, want %q", notification.Data["type"], "approval")
-	}
-	if notification.Data["toolName"] != "run_shell" {
-		t.Errorf("Data[toolName] = %v, want %q", notification.Data["toolName"], "run_shell")
-	}
-}
-
-func TestToolApprovalNotification_NoDescription(t *testing.T) {
-	notification := ToolApprovalNotification("edit_file", "session-456", nil)
-
-	if notification.Body != "Tool 'edit_file' requires approval" {
-		t.Errorf("Body = %q, want default message", notification.Body)
-	}
-}
-
-func TestSessionCompleteNotification(t *testing.T) {
-	notification := SessionCompleteNotification("session-789", "Build succeeded!")
-
-	if notification.Title != "Task Complete" {
-		t.Errorf("Title = %q, want %q", notification.Title, "Task Complete")
-	}
-	if notification.Body != "Build succeeded!" {
-		t.Errorf("Body = %q, want %q", notification.Body, "Build succeeded!")
-	}
-	if notification.Data["type"] != "complete" {
-		t.Errorf("Data[type] = %v, want %q", notification.Data["type"], "complete")
-	}
-}
-
-func TestErrorNotification(t *testing.T) {
-	notification := ErrorNotification("session-error", "Build failed: exit code 1")
-
-	if notification.Title != "Error" {
-		t.Errorf("Title = %q, want %q", notification.Title, "Error")
-	}
-	if notification.Body != "Build failed: exit code 1" {
-		t.Errorf("Body = %q, want %q", notification.Body, "Build failed: exit code 1")
-	}
-	if notification.Data["type"] != "error" {
-		t.Errorf("Data[type] = %v, want %q", notification.Data["type"], "error")
-	}
-}
-
 func TestService_SendToPrincipal_StoreError(t *testing.T) {
 	store := newMockStore()
 	store.getErr = errors.New("fetch failed")

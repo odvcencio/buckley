@@ -412,27 +412,6 @@ func assertErrorChainOmits(t *testing.T, err error, secret string) {
 	}
 }
 
-func TestApplyTextEdits(t *testing.T) {
-	content := "hello world\n"
-	edits := []*pb.TextEdit{
-		{
-			Range: &pb.Range{
-				Start: &pb.Position{Line: 0, Character: 6},
-				End:   &pb.Position{Line: 0, Character: 11},
-			},
-			NewText: "zed",
-		},
-	}
-
-	updated, err := ApplyTextEdits(content, edits)
-	if err != nil {
-		t.Fatalf("ApplyTextEdits error: %v", err)
-	}
-	if updated != "hello zed\n" {
-		t.Fatalf("unexpected content: %q", updated)
-	}
-}
-
 func TestLSPBridge_CapabilityNegotiation(t *testing.T) {
 	tests := []struct {
 		name         string

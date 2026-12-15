@@ -33,19 +33,17 @@ func NoColor() bool {
 
 // Writer provides styled terminal output with markdown rendering.
 type Writer struct {
-	out        io.Writer
-	mu         sync.Mutex
-	noColorSet bool
-	noColor    bool
+	out io.Writer
+	mu  sync.Mutex
 
 	// Styles
+
 	errorStyle   lipgloss.Style
 	warnStyle    lipgloss.Style
 	successStyle lipgloss.Style
 	infoStyle    lipgloss.Style
 	dimStyle     lipgloss.Style
 	boldStyle    lipgloss.Style
-	codeStyle    lipgloss.Style
 	headerStyle  lipgloss.Style
 }
 
@@ -87,12 +85,6 @@ func NewWithOutput(out io.Writer) *Writer {
 		// Bold
 		boldStyle: lipgloss.NewStyle().Bold(true),
 
-		// Inline code style
-		codeStyle: lipgloss.NewStyle().
-			Background(lipgloss.AdaptiveColor{Light: "#E8E8E8", Dark: "#333333"}).
-			Foreground(lipgloss.AdaptiveColor{Light: "#333333", Dark: "#E0E0E0"}).
-			Padding(0, 1),
-
 		// Headers
 		headerStyle: lipgloss.NewStyle().
 			Foreground(lipgloss.AdaptiveColor{Light: "#333333", Dark: "#FFFFFF"}).
@@ -103,26 +95,8 @@ func NewWithOutput(out io.Writer) *Writer {
 	}
 }
 
-// SetNoColor overrides color output for this Writer instance.
-func (w *Writer) SetNoColor(disabled bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.noColorSet = true
-	w.noColor = disabled
-}
-
 func (w *Writer) isNoColorLocked() bool {
-	if w.noColorSet {
-		return w.noColor
-	}
 	return NoColor()
-}
-
-// Print writes text to the terminal.
-func (w *Writer) Print(format string, args ...interface{}) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	fmt.Fprintf(w.out, format, args...)
 }
 
 // Println writes text with a newline.
@@ -216,17 +190,6 @@ func (w *Writer) Header(title string) {
 		return
 	}
 	fmt.Fprintln(w.out, w.headerStyle.Render(title))
-}
-
-// Code prints inline code.
-func (w *Writer) Code(code string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.isNoColorLocked() {
-		fmt.Fprintf(w.out, " %s ", code)
-		return
-	}
-	fmt.Fprint(w.out, w.codeStyle.Render(code))
 }
 
 // Newline prints a blank line.
@@ -378,25 +341,6 @@ func (w *Writer) List(items []string) {
 	}
 }
 
-// Progress prints a progress indicator.
-func (w *Writer) Progress(current, total int, message string) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	pct := float64(current) / float64(total) * 100
-	filled := 0
-	if total != 0 {
-		filled = int(float64(current) / float64(total) * 30)
-		if filled > 30 {
-			filled = 30
-		}
-	}
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", 30-filled)
-
-	// Use carriage return to overwrite previous line
-	fmt.Fprintf(w.out, "\r%s %3.0f%% %s", bar, pct, message)
-}
-
 // MenuItem represents a menu option.
 type MenuItem struct {
 	Key         string // Keyboard shortcut (e.g., "1", "a", "q")
@@ -487,25 +431,4 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 	}
 
 	return ""
-}
-
-// Prompt asks for text input.
-func (w *Writer) Prompt(prompt, defaultValue string) string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if defaultValue != "" {
-		fmt.Fprintf(w.out, "%s [%s]: ", prompt, defaultValue)
-	} else {
-		fmt.Fprintf(w.out, "%s: ", prompt)
-	}
-
-	var input string
-	fmt.Scanln(&input)
-	input = strings.TrimSpace(input)
-
-	if input == "" {
-		return defaultValue
-	}
-	return input
 }

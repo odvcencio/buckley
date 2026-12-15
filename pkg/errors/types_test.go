@@ -6,65 +6,8 @@ import (
 	"testing"
 )
 
-func TestNew(t *testing.T) {
-	err := New(ErrCodeModelNotFound, "model xyz not found")
-
-	if err == nil {
-		t.Fatal("New should return non-nil error")
-	}
-
-	if err.Code != ErrCodeModelNotFound {
-		t.Errorf("Code = %v, want %v", err.Code, ErrCodeModelNotFound)
-	}
-
-	if err.Message != "model xyz not found" {
-		t.Errorf("Message = %v, want 'model xyz not found'", err.Message)
-	}
-
-	if err.Underlying != nil {
-		t.Error("Underlying should be nil for New error")
-	}
-
-	if len(err.Stack) == 0 {
-		t.Error("Stack should be captured")
-	}
-
-	if err.Retryable {
-		t.Error("Retryable should default to false")
-	}
-}
-
-func TestWrap(t *testing.T) {
-	underlying := errors.New("original error")
-	err := Wrap(underlying, ErrCodeStorageRead, "failed to read storage")
-
-	if err == nil {
-		t.Fatal("Wrap should return non-nil error")
-	}
-
-	if err.Underlying != underlying {
-		t.Error("Underlying should be preserved")
-	}
-
-	if err.Code != ErrCodeStorageRead {
-		t.Errorf("Code = %v, want %v", err.Code, ErrCodeStorageRead)
-	}
-
-	if !strings.Contains(err.Error(), "original error") {
-		t.Error("Error string should include underlying error")
-	}
-}
-
-func TestWrap_Nil(t *testing.T) {
-	err := Wrap(nil, ErrCodeInternal, "test")
-
-	if err != nil {
-		t.Error("Wrap of nil should return nil")
-	}
-}
-
 func TestWithContext(t *testing.T) {
-	err := New(ErrCodeToolExecution, "tool failed")
+	err := &Error{Code: ErrCodeToolExecution, Message: "tool failed"}
 	err.WithContext("tool", "go_test")
 	err.WithContext("exit_code", 1)
 
@@ -84,7 +27,7 @@ func TestWithContext(t *testing.T) {
 }
 
 func TestWithRetryable(t *testing.T) {
-	err := New(ErrCodeModelTimeout, "request timed out")
+	err := &Error{Code: ErrCodeModelTimeout, Message: "request timed out"}
 	err.WithRetryable(true)
 
 	if !err.Retryable {
@@ -97,7 +40,7 @@ func TestWithRetryable(t *testing.T) {
 }
 
 func TestError_String(t *testing.T) {
-	err := New(ErrCodeConfigInvalid, "invalid config value")
+	err := &Error{Code: ErrCodeConfigInvalid, Message: "invalid config value"}
 	errStr := err.Error()
 
 	// Should contain code
@@ -113,7 +56,7 @@ func TestError_String(t *testing.T) {
 
 func TestError_WithUnderlying(t *testing.T) {
 	underlying := errors.New("file not found")
-	err := Wrap(underlying, ErrCodeStorageRead, "failed to read")
+	err := &Error{Code: ErrCodeStorageRead, Message: "failed to read", Underlying: underlying}
 
 	errStr := err.Error()
 
@@ -128,7 +71,7 @@ func TestError_WithUnderlying(t *testing.T) {
 
 func TestUnwrap(t *testing.T) {
 	underlying := errors.New("underlying")
-	err := Wrap(underlying, ErrCodeInternal, "wrapped")
+	err := &Error{Code: ErrCodeInternal, Message: "wrapped", Underlying: underlying}
 
 	unwrapped := err.Unwrap()
 
@@ -137,71 +80,14 @@ func TestUnwrap(t *testing.T) {
 	}
 }
 
-func TestIsCode(t *testing.T) {
-	err := New(ErrCodeModelAPIError, "API error")
-
-	if !IsCode(err, ErrCodeModelAPIError) {
-		t.Error("IsCode should return true for matching code")
-	}
-
-	if IsCode(err, ErrCodeModelTimeout) {
-		t.Error("IsCode should return false for non-matching code")
-	}
-
-	if IsCode(nil, ErrCodeModelAPIError) {
-		t.Error("IsCode should return false for nil error")
-	}
-
-	stdErr := errors.New("standard error")
-	if IsCode(stdErr, ErrCodeInternal) {
-		t.Error("IsCode should return false for non-Buckley errors")
-	}
-}
-
-func TestGetCode(t *testing.T) {
-	err := New(ErrCodeToolTimeout, "timeout")
-
-	code := GetCode(err)
-	if code != ErrCodeToolTimeout {
-		t.Errorf("GetCode = %v, want %v", code, ErrCodeToolTimeout)
-	}
-
-	// Nil error
-	if GetCode(nil) != "" {
-		t.Error("GetCode should return empty string for nil")
-	}
-
-	// Standard error
-	stdErr := errors.New("standard")
-	if GetCode(stdErr) != ErrCodeInternal {
-		t.Error("GetCode should return ErrCodeInternal for non-Buckley errors")
-	}
-}
-
-func TestIsRetryable_Function(t *testing.T) {
-	retryable := New(ErrCodeModelRateLimit, "rate limited").WithRetryable(true)
-	notRetryable := New(ErrCodeConfigInvalid, "bad config")
-
-	if !IsRetryable(retryable) {
-		t.Error("IsRetryable should return true for retryable error")
-	}
-
-	if IsRetryable(notRetryable) {
-		t.Error("IsRetryable should return false for non-retryable error")
-	}
-
-	if IsRetryable(nil) {
-		t.Error("IsRetryable should return false for nil")
-	}
-
-	stdErr := errors.New("standard")
-	if IsRetryable(stdErr) {
-		t.Error("IsRetryable should return false for non-Buckley errors")
-	}
-}
-
 func TestStackTrace(t *testing.T) {
-	err := New(ErrCodeInternal, "test error")
+	err := &Error{
+		Code:    ErrCodeInternal,
+		Message: "test error",
+		Stack: []Frame{
+			{Function: "m31labs.dev/buckley/pkg/errors.TestStackTrace", File: "types_test.go", Line: 42},
+		},
+	}
 
 	trace := err.StackTrace()
 
@@ -233,29 +119,8 @@ func TestFrame_String(t *testing.T) {
 	}
 }
 
-func TestCaptureStack(t *testing.T) {
-	frames := captureStack(0)
-
-	if len(frames) == 0 {
-		t.Error("captureStack should return at least one frame")
-	}
-
-	// Should contain testing-related frames
-	found := false
-	for _, frame := range frames {
-		if strings.Contains(frame.Function, "Test") || strings.Contains(frame.Function, "errors") {
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		t.Error("Stack should contain test or errors package frames")
-	}
-}
-
 func TestMultipleContext(t *testing.T) {
-	err := New(ErrCodeTaskFailed, "task execution failed")
+	err := &Error{Code: ErrCodeTaskFailed, Message: "task execution failed"}
 	err.WithContext("task_id", "123")
 	err.WithContext("attempt", 2)
 	err.WithContext("reason", "timeout")
@@ -274,7 +139,7 @@ func TestMultipleContext(t *testing.T) {
 
 func TestChaining(t *testing.T) {
 	// Test method chaining
-	err := New(ErrCodeModelAPIError, "API failed").
+	err := (&Error{Code: ErrCodeModelAPIError, Message: "API failed"}).
 		WithContext("model", "gpt-4").
 		WithContext("status_code", 429).
 		WithRetryable(true)

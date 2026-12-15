@@ -13,15 +13,6 @@ type IndexCache struct {
 	maxAge    time.Duration
 }
 
-// NewIndexCache creates a cache that monitors the index at the given path.
-// If maxAge elapses since the index was last modified, EnsureFresh rebuilds it.
-func NewIndexCache(indexPath string, maxAge time.Duration) *IndexCache {
-	return &IndexCache{
-		indexPath: indexPath,
-		maxAge:    maxAge,
-	}
-}
-
 // EnsureFresh checks the index age and rebuilds via gts index if stale or missing.
 func (c *IndexCache) EnsureFresh(ctx context.Context, runner *Runner) error {
 	if c == nil {

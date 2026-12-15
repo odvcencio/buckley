@@ -9,7 +9,7 @@ func TestObjectSchema(t *testing.T) {
 	schema := ObjectSchema(
 		map[string]Property{
 			"name": StringProperty("The name"),
-			"age":  IntProperty("The age"),
+			"age":  Property{Type: "integer", Description: "The age"},
 		},
 		"name",
 	)

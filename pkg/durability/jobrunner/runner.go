@@ -63,27 +63,11 @@ func WithDefaultTimeout(d time.Duration) ExecutorOption {
 	}
 }
 
-// WithClock sets the time source used for timestamps and durations.
-func WithClock(now func() time.Time) ExecutorOption {
-	return func(e *Executor) {
-		if now != nil {
-			e.now = now
-		}
-	}
-}
-
 // WithResultPath configures an atomic JSON JobResult manifest path written
 // before Execute returns.
 func WithResultPath(path string) ExecutorOption {
 	return func(e *Executor) {
 		e.resultPath = strings.TrimSpace(path)
-	}
-}
-
-// WithRolePolicy configures the database role policy checked when a DSN is set.
-func WithRolePolicy(policy RolePolicy) ExecutorOption {
-	return func(e *Executor) {
-		e.rolePolicy = policy
 	}
 }
 

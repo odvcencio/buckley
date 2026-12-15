@@ -2,6 +2,7 @@ package gts
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -20,7 +21,7 @@ func TestRunner_Run_RespectsTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")
 	}
-	if !IsTimeout(err) {
+	if !errors.Is(err, ErrGTSTimeout) {
 		t.Fatalf("expected ErrGTSTimeout, got: %v", err)
 	}
 	if elapsed > 2*time.Second {
@@ -35,11 +36,8 @@ func TestRunner_Run_CapsOutputSize(t *testing.T) {
 		WithMemLimit(0),
 	)
 
-	out, err := r.Run(context.Background())
+	out, _ := r.Run(context.Background())
 	// yes will be killed by timeout or pipe, so some error is expected
-	if err != nil && !IsTimeout(err) {
-		// non-timeout errors are fine; yes may exit from broken pipe
-	}
 
 	if len(out) > maxOutputBytes {
 		t.Fatalf("output exceeded limit: got %d bytes, max %d", len(out), maxOutputBytes)
@@ -128,15 +126,9 @@ func TestLimitWriter_CapsAtLimit(t *testing.T) {
 	}
 }
 
-func TestIsTimeout_IsOOM(t *testing.T) {
-	if IsTimeout(nil) {
-		t.Error("IsTimeout(nil) = true")
-	}
+func TestIsOOM(t *testing.T) {
 	if IsOOM(nil) {
 		t.Error("IsOOM(nil) = true")
-	}
-	if !IsTimeout(ErrGTSTimeout) {
-		t.Error("IsTimeout(ErrGTSTimeout) = false")
 	}
 	if !IsOOM(ErrGTSOOM) {
 		t.Error("IsOOM(ErrGTSOOM) = false")

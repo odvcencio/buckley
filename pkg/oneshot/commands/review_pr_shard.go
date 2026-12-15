@@ -214,15 +214,6 @@ type ShardCostProjection struct {
 	EstimatedTotalCostUSD   float64
 }
 
-// ProjectShardCost estimates the token and dollar cost of reviewing every
-// shard, before running any of them. costPerMillionTokens should reflect
-// the configured review model's blended rate; 0 skips the dollar estimate
-// (ShardCostProjection.EstimatedTotalCostUSD stays 0) while still reporting
-// shard count and token estimates.
-func ProjectShardCost(shards diffsignal.ShardResult, costPerMillionTokens float64) ShardCostProjection {
-	return ProjectShardCostWithContext(shards, nil, costPerMillionTokens)
-}
-
 // ProjectShardCostWithContext includes the exact projected user prompt for
 // every shard. This accounts for shared metadata and curated deterministic
 // evidence that the legacy diff-only projection intentionally cannot see.

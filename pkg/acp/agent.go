@@ -515,22 +515,6 @@ func (a *Agent) handleShutdown(ctx context.Context, req *Request) {
 
 // Client method helpers (for calling back to the editor)
 
-// ReadFile reads a file from the editor's workspace.
-func (a *Agent) ReadFile(ctx context.Context, path string, startLine, endLine int) (string, error) {
-	if a.handlers.OnReadFile != nil {
-		return a.handlers.OnReadFile(ctx, path, startLine, endLine)
-	}
-	return "", fmt.Errorf("read file not supported")
-}
-
-// WriteFile writes a file to the editor's workspace.
-func (a *Agent) WriteFile(ctx context.Context, path string, content string) error {
-	if a.handlers.OnWriteFile != nil {
-		return a.handlers.OnWriteFile(ctx, path, content)
-	}
-	return fmt.Errorf("write file not supported")
-}
-
 // RequestClientPermission sends a "session/request_permission" request to
 // the client and waits for the user's decision (M3). It returns an error
 // if the transport is unavailable, the request cannot be sent, ctx is

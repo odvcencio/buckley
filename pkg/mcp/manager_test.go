@@ -155,7 +155,8 @@ func TestManager_Close_TerminatesServers(t *testing.T) {
 // process and reconnects it automatically with backoff, restoring tool
 // availability without any caller intervention.
 func TestManager_RestartOnCrash(t *testing.T) {
-	m := NewManager(WithRestartPolicy(fastRestartPolicy()))
+	m := NewManager()
+	m.restartPolicy = fastRestartPolicy()
 	cfg := fakeConfig(t, "crash")
 	m.AddServer(cfg)
 	t.Cleanup(func() { m.Close() })
@@ -192,7 +193,8 @@ func TestManager_RestartExhaustion(t *testing.T) {
 		Multiplier:     2,
 		MaxRestarts:    2,
 	}
-	m := NewManager(WithRestartPolicy(policy))
+	m := NewManager()
+	m.restartPolicy = policy
 	cfg := fakeConfig(t, "crash")
 	m.AddServer(cfg)
 	t.Cleanup(func() { m.Close() })

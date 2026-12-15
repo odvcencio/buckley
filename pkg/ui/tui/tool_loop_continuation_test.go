@@ -34,7 +34,13 @@ func runToolLoopForTest(ctrl *Controller, ctx context.Context, sess *SessionStat
 // buildToolLoopRequestForTest builds a request with no tool-loop state,
 // mirroring the removed buildToolLoopRequest wrapper.
 func buildToolLoopRequestForTest(ctrl *Controller, sess *SessionState, modelID string, useTools bool, allowedTools []string) (model.ChatRequest, bool) {
-	return ctrl.buildToolLoopRequestWithState(sess, modelID, useTools, allowedTools, nil)
+	route := model.ModelRoute{RequestedModel: modelID, SelectedModel: modelID}
+	if ctrl != nil && ctrl.modelMgr != nil {
+		if resolved, err := ctrl.modelMgr.ResolveModelRoute(modelID); err == nil {
+			route = resolved
+		}
+	}
+	return ctrl.buildToolLoopRequestWithStateForRoute(sess, route, useTools, allowedTools, nil)
 }
 
 func TestContinuationEligible_RequiresFlagAndProviderSupport(t *testing.T) {
@@ -148,7 +154,7 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 	sess := &SessionState{ID: "session-1", Conversation: conv}
 
 	state := ctrl.newToolLoopState(sess, "gpt-6.2-sol")
-	req, useTools := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
+	req, useTools := ctrl.buildToolLoopRequestWithStateForRoute(sess, state.route, false, nil, &state)
 	if useTools {
 		t.Fatal("expected tools to stay disabled for this test")
 	}
@@ -174,7 +180,7 @@ func TestToolLoopContinuation_SecondTurnHitsAndPersistsAcrossRestore(t *testing.
 	conv.AddAssistantMessageWithReasoningDetails(text, resp.Choices[0].Message.Reasoning, resp.Choices[0].Message.ReasoningDetails)
 	conv.AddUserMessage("continue")
 
-	req2, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
+	req2, _ := ctrl.buildToolLoopRequestWithStateForRoute(sess, state.route, false, nil, &state)
 	resp2, err := ctrl.callToolLoopTurn(context.Background(), sess, "gpt-6.2-sol", 1, req2, &state)
 	if err != nil {
 		t.Fatalf("callToolLoopTurn(second) error = %v", err)
@@ -230,7 +236,7 @@ func TestToolLoopContinuation_ErrorFallsBackToStreamingWithoutFailingTurn(t *tes
 	sess := &SessionState{ID: "session-1", Conversation: conv}
 
 	state := ctrl.newToolLoopState(sess, "gpt-6.2-sol")
-	req, _ := ctrl.buildToolLoopRequestWithState(sess, "gpt-6.2-sol", false, nil, &state)
+	req, _ := ctrl.buildToolLoopRequestWithStateForRoute(sess, state.route, false, nil, &state)
 	if !state.useContinuation {
 		t.Fatal("expected continuation to be attempted")
 	}

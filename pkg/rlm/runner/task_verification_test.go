@@ -93,7 +93,7 @@ func TestRunTaskVerificationChecks_ValidatesCheckIDsBeforeToolEffects(t *testing
 	}
 }
 
-func TestVerifyTaskExecutionRecord_StructuredPassUsesCapturedSnapshotAndHostEvidence(t *testing.T) {
+func TestRunTaskVerificationChecks_StructuredPassUsesCapturedSnapshotAndHostEvidence(t *testing.T) {
 	repo := initRunnerVerificationRepo(t)
 	tool := &fakeTaskVerificationTool{result: &builtin.Result{
 		Success: true,
@@ -109,14 +109,14 @@ func TestVerifyTaskExecutionRecord_StructuredPassUsesCapturedSnapshotAndHostEvid
 	var gotSnapshotRoot, gotSourceRoot string
 	runner := &Runner{}
 	record := &orchestrator.TaskExecutionRecord{TaskID: "task-pass"}
-	err := runner.verifyTaskExecutionRecordWithHost(context.Background(), &orchestrator.Plan{
+	status, results, err := runner.runTaskVerificationChecks(context.Background(), &orchestrator.Plan{
 		Context: orchestrator.PlanContext{RepoRoot: repo},
 	}, orchestrator.Task{
 		ID: "task-pass",
 		VerificationChecks: []orchestrator.TaskVerificationCheck{{
 			ID: "go-unit", Kind: "test", Language: "go", Path: ".", Pattern: "TestThing", TimeoutSeconds: 7,
 		}},
-	}, record, taskVerificationHost{makeTool: func(snapshotRoot, sourceRoot string, timeout time.Duration) (taskVerificationTool, func(), error) {
+	}, taskVerificationHost{makeTool: func(snapshotRoot, sourceRoot string, timeout time.Duration) (taskVerificationTool, func(), error) {
 		gotSnapshotRoot = snapshotRoot
 		gotSourceRoot = sourceRoot
 		if timeout != 0 {
@@ -128,8 +128,10 @@ func TestVerifyTaskExecutionRecord_StructuredPassUsesCapturedSnapshotAndHostEvid
 		return tool, nil, nil
 	}})
 	if err != nil {
-		t.Fatalf("verifyTaskExecutionRecordWithHost: %v", err)
+		t.Fatalf("runTaskVerificationChecks: %v", err)
 	}
+	record.VerificationStatus = status
+	record.VerificationResults = append(record.VerificationResults[:0], results...)
 	if record.VerificationStatus != taskVerificationStatusPass {
 		t.Fatalf("record status = %q, want pass", record.VerificationStatus)
 	}

@@ -345,44 +345,15 @@ func WithDecisionLog(r DecisionLogReader) ServerOption {
 	return func(s *Server) { s.decisions = r }
 }
 
-// WithMaxHTTPBodyBytes overrides the maximum HTTP request body size accepted by
-// HTTPHandler. Non-positive values retain DefaultMaxHTTPBodyBytes.
-func WithMaxHTTPBodyBytes(limit int64) ServerOption {
-	return func(s *Server) {
-		if limit > 0 {
-			s.maxHTTPBodyBytes = limit
-		}
-	}
-}
-
-// WithMaxEvidenceBytes overrides the maximum evidence payload size returned by
-// read_evidence, clamped to MaxEvidenceBytes (64 KiB).
-func WithMaxEvidenceBytes(limit int) ServerOption {
-	return func(s *Server) {
-		if limit > 0 && limit <= MaxEvidenceBytes {
-			s.maxEvidenceBytes = limit
-		}
-	}
-}
-
-// WithDisableLocalhostProtection configures DNS rebinding Host-header checks
-// on HTTPHandler for reverse-proxied deployments.
-func WithDisableLocalhostProtection(disable bool) ServerOption {
-	return func(s *Server) { s.disableLocalhostProtection = disable }
-}
-
 // Server exposes Buckley's read-only review, finding, RunLedger audit,
 // evidence, and Decisions calibration tools over MCP stdio and Streamable HTTP.
 type Server struct {
-	name                       string
-	version                    string
-	reviews                    ReviewStoreReader
-	runLedger                  RunLedgerReader
-	evidence                   EvidenceReader
-	decisions                  DecisionLogReader
-	maxHTTPBodyBytes           int64
-	maxEvidenceBytes           int
-	disableLocalhostProtection bool
+	name      string
+	version   string
+	reviews   ReviewStoreReader
+	runLedger RunLedgerReader
+	evidence  EvidenceReader
+	decisions DecisionLogReader
 
 	sdk *sdkmcp.Server
 }
@@ -391,10 +362,8 @@ type Server struct {
 // tools registered. Any omitted reader degrades gracefully when queried.
 func NewServer(opts ...ServerOption) *Server {
 	s := &Server{
-		name:             DefaultServerName,
-		version:          DefaultServerVersion,
-		maxHTTPBodyBytes: DefaultMaxHTTPBodyBytes,
-		maxEvidenceBytes: MaxEvidenceBytes,
+		name:    DefaultServerName,
+		version: DefaultServerVersion,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -425,26 +394,10 @@ func (s *Server) ServeStdio(ctx context.Context) error {
 	return nil
 }
 
-// Connect attaches the server to a custom MCP transport (for example an
-// in-memory transport in tests).
-func (s *Server) Connect(ctx context.Context, transport sdkmcp.Transport) (*sdkmcp.ServerSession, error) {
-	if s == nil || s.sdk == nil {
-		return nil, fmt.Errorf("mcp: server is not initialized")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	session, err := s.sdk.Connect(ctx, transport, nil)
-	if err != nil {
-		return nil, fmt.Errorf("mcp: connect transport: %w", err)
-	}
-	return session, nil
-}
-
 // HTTPHandler returns a strictly read-only Streamable HTTP MCP handler suitable
 // for mounting on buckley serve (for example at /mcp). Non-POST/GET methods are
-// rejected with 405 Method Not Allowed, and bodies exceeding maxHTTPBodyBytes
-// are rejected with 413 Request Entity Too Large.
+// rejected with 405 Method Not Allowed, and bodies exceeding
+// DefaultMaxHTTPBodyBytes are rejected with 413 Request Entity Too Large.
 func (s *Server) HTTPHandler() http.Handler {
 	if s == nil || s.sdk == nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -452,17 +405,13 @@ func (s *Server) HTTPHandler() http.Handler {
 		})
 	}
 
-	maxBody := s.maxHTTPBodyBytes
-	if maxBody <= 0 {
-		maxBody = DefaultMaxHTTPBodyBytes
-	}
+	maxBody := DefaultMaxHTTPBodyBytes
 
 	streamable := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
 		return s.sdk
 	}, &sdkmcp.StreamableHTTPOptions{
-		SessionTimeout:             defaultSessionTimeout,
-		MaxRequestBodyBytes:        maxBody,
-		DisableLocalhostProtection: s.disableLocalhostProtection,
+		SessionTimeout:      defaultSessionTimeout,
+		MaxRequestBodyBytes: maxBody,
 	})
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -804,10 +753,7 @@ func (s *Server) handleReadEvidence(ctx context.Context, _ *sdkmcp.CallToolReque
 		}, nil
 	}
 
-	maxBytes := s.maxEvidenceBytes
-	if maxBytes <= 0 || maxBytes > MaxEvidenceBytes {
-		maxBytes = MaxEvidenceBytes
-	}
+	maxBytes := MaxEvidenceBytes
 	if in.MaxBytes > 0 && in.MaxBytes < maxBytes {
 		maxBytes = in.MaxBytes
 	}

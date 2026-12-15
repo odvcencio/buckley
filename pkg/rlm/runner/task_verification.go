@@ -36,19 +36,6 @@ type taskVerificationHost struct {
 	makeTool taskVerificationToolFactory
 }
 
-func (r *Runner) verifyTaskExecutionRecord(ctx context.Context, plan *orchestrator.Plan, task orchestrator.Task, record *orchestrator.TaskExecutionRecord) error {
-	return r.verifyTaskExecutionRecordWithHost(ctx, plan, task, record, taskVerificationHost{makeTool: defaultTaskVerificationTool})
-}
-
-func (r *Runner) verifyTaskExecutionRecordWithHost(ctx context.Context, plan *orchestrator.Plan, task orchestrator.Task, record *orchestrator.TaskExecutionRecord, host taskVerificationHost) error {
-	status, results, err := r.runTaskVerificationChecks(ctx, plan, task, host)
-	if record != nil {
-		record.VerificationStatus = status
-		record.VerificationResults = append(record.VerificationResults[:0], results...)
-	}
-	return err
-}
-
 func (r *Runner) runTaskVerificationChecks(ctx context.Context, plan *orchestrator.Plan, task orchestrator.Task, host taskVerificationHost) (string, []orchestrator.TaskVerificationResult, error) {
 	if len(task.VerificationChecks) == 0 {
 		if len(task.Verification) > 0 {

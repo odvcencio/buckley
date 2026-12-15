@@ -7,16 +7,6 @@ import (
 	"testing"
 )
 
-func TestWriterPrint(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	w.Print("Hello %s", "World")
-	if got := buf.String(); got != "Hello World" {
-		t.Errorf("Print = %q, want 'Hello World'", got)
-	}
-}
-
 func TestWriterPrintln(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewWithOutput(&buf)
@@ -85,22 +75,6 @@ func TestWriterList(t *testing.T) {
 	}
 	if !strings.Contains(got, "• two") {
 		t.Errorf("List should contain all items, got %q", got)
-	}
-}
-
-func TestWriterProgress(t *testing.T) {
-	var buf bytes.Buffer
-	w := NewWithOutput(&buf)
-
-	w.Progress(50, 100, "processing")
-	got := buf.String()
-
-	// Should contain progress bar characters
-	if !strings.Contains(got, "█") && !strings.Contains(got, "░") {
-		t.Errorf("Progress should contain bar chars, got %q", got)
-	}
-	if !strings.Contains(got, "50%") {
-		t.Errorf("Progress should contain percentage, got %q", got)
 	}
 }
 
@@ -199,29 +173,21 @@ func TestMenuReturnsQuitOnEndOfInput(t *testing.T) {
 func TestWriterNoColor_EnvAndSetterStripANSI(t *testing.T) {
 	cases := []struct {
 		name  string
-		setup func(t *testing.T, w *Writer)
+		setup func(t *testing.T)
 	}{
 		{
 			name: "NO_COLOR env",
-			setup: func(t *testing.T, _ *Writer) {
+			setup: func(t *testing.T) {
 				t.Setenv("NO_COLOR", "1")
 				SetNoColor(false)
 			},
 		},
 		{
 			name: "package SetNoColor",
-			setup: func(t *testing.T, _ *Writer) {
+			setup: func(t *testing.T) {
 				t.Setenv("NO_COLOR", "")
 				SetNoColor(true)
 				t.Cleanup(func() { SetNoColor(false) })
-			},
-		},
-		{
-			name: "writer SetNoColor",
-			setup: func(t *testing.T, w *Writer) {
-				t.Setenv("NO_COLOR", "")
-				SetNoColor(false)
-				w.SetNoColor(true)
 			},
 		},
 	}
@@ -230,7 +196,7 @@ func TestWriterNoColor_EnvAndSetterStripANSI(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			w := NewWithOutput(&buf)
-			tc.setup(t, w)
+			tc.setup(t)
 
 			w.Error("boom")
 			w.Warn("careful")
@@ -239,7 +205,6 @@ func TestWriterNoColor_EnvAndSetterStripANSI(t *testing.T) {
 			w.Dim("subtle")
 			w.Bold("strong")
 			w.Header("Section")
-			w.Code("x := 1")
 			w.Newline()
 			w.Divider()
 			w.Box("Title", "Body")

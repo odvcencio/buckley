@@ -199,15 +199,3 @@ func TestSearchWidget_RenderLongUnicodeQueryShowsSuffix(t *testing.T) {
 		t.Fatalf("rendered suffix = %q, want %q", got, "路 径 ")
 	}
 }
-
-func TestSuffixRunes(t *testing.T) {
-	if got := suffixRunes("abcdef", 3); got != "def" {
-		t.Fatalf("suffixRunes ascii = %q, want %q", got, "def")
-	}
-	if got := suffixRunes("abc模型", 2); got != "模型" {
-		t.Fatalf("suffixRunes unicode = %q, want %q", got, "模型")
-	}
-	if got := suffixRunes("abc", 0); got != "" {
-		t.Fatalf("suffixRunes zero = %q, want empty", got)
-	}
-}

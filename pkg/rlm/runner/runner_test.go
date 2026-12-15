@@ -325,55 +325,6 @@ func TestRunner_taskTypeToWeight(t *testing.T) {
 	}
 }
 
-func TestRunner_partitionTasks(t *testing.T) {
-	runner := New(nil, nil, nil, nil, nil, nil)
-
-	t.Run("empty tasks", func(t *testing.T) {
-		independent, dependent := runner.partitionTasks(nil)
-		assert.Empty(t, independent)
-		assert.Empty(t, dependent)
-	})
-
-	t.Run("all independent", func(t *testing.T) {
-		tasks := []orchestrator.Task{
-			{ID: "task-1", Dependencies: nil},
-			{ID: "task-2", Dependencies: nil},
-		}
-		independent, dependent := runner.partitionTasks(tasks)
-		assert.Len(t, independent, 2)
-		assert.Empty(t, dependent)
-	})
-
-	t.Run("with dependencies", func(t *testing.T) {
-		tasks := []orchestrator.Task{
-			{ID: "task-1", Dependencies: nil},
-			{ID: "task-2", Dependencies: []string{"task-1"}},
-		}
-		independent, dependent := runner.partitionTasks(tasks)
-		assert.Len(t, independent, 1)
-		assert.Equal(t, "task-1", independent[0].ID)
-		assert.Len(t, dependent, 1)
-		assert.Equal(t, "task-2", dependent[0].ID)
-	})
-
-	t.Run("dependency on completed task is independent", func(t *testing.T) {
-		runner.mu.Lock()
-		runner.currentPlan = &orchestrator.Plan{
-			Tasks: []orchestrator.Task{
-				{ID: "task-0", Status: orchestrator.TaskCompleted},
-			},
-		}
-		runner.mu.Unlock()
-
-		tasks := []orchestrator.Task{
-			{ID: "task-1", Dependencies: []string{"task-0"}}, // task-0 is completed
-		}
-		independent, dependent := runner.partitionTasks(tasks)
-		assert.Len(t, independent, 1)
-		assert.Empty(t, dependent)
-	})
-}
-
 func TestRunner_updateTaskStatus(t *testing.T) {
 	runner := New(nil, nil, nil, nil, nil, nil)
 

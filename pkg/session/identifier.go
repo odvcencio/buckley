@@ -53,14 +53,6 @@ func shortHash(s string) string {
 	return fmt.Sprintf("%x", h[:4])
 }
 
-// GetProjectPath returns the project path (git root or cwd)
-func GetProjectPath(cwd string) string {
-	if info := getGitMetadata(cwd); info.valid && info.rootPath != "" {
-		return info.rootPath
-	}
-	return cwd
-}
-
 // GetGitInfo returns git repository and branch information
 func GetGitInfo(cwd string) (repo string, branch string) {
 	repo = detectGitRepo(cwd)
@@ -291,13 +283,4 @@ func readGitHEADStamp(headPath string) (gitHEADStamp, bool) {
 		stamp.content = strings.TrimSpace(string(data))
 	}
 	return stamp, true
-}
-
-// setGitDetector allows tests to replace the default detector.
-func setGitDetector(det *gitDetector) func() {
-	prev := defaultGitDetector
-	defaultGitDetector = det
-	return func() {
-		defaultGitDetector = prev
-	}
 }

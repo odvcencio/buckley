@@ -14,6 +14,16 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+// setGitDetector allows tests to replace the default detector.
+// Test-only helper: kept out of identifier.go so it is not reachable in the binary.
+func setGitDetector(det *gitDetector) func() {
+	prev := defaultGitDetector
+	defaultGitDetector = det
+	return func() {
+		defaultGitDetector = prev
+	}
+}
+
 func TestDetermineSessionIDUsesGitMetadata(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

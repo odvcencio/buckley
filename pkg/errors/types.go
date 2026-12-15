@@ -2,7 +2,6 @@ package errors
 
 import (
 	"fmt"
-	"runtime"
 	"strings"
 )
 
@@ -64,33 +63,6 @@ type Frame struct {
 	Function string
 	File     string
 	Line     int
-}
-
-// New creates a new structured error
-func New(code ErrorCode, message string) *Error {
-	return &Error{
-		Code:      code,
-		Message:   message,
-		Context:   make(map[string]any),
-		Stack:     captureStack(2), // Skip New and caller
-		Retryable: false,
-	}
-}
-
-// Wrap wraps an existing error with Buckley error context
-func Wrap(err error, code ErrorCode, message string) *Error {
-	if err == nil {
-		return nil
-	}
-
-	return &Error{
-		Code:       code,
-		Message:    message,
-		Underlying: err,
-		Context:    make(map[string]any),
-		Stack:      captureStack(2),
-		Retryable:  false,
-	}
 }
 
 // WithContext adds context key-value pairs to the error
@@ -178,73 +150,4 @@ func (e *Error) StackTrace() string {
 // String formats a stack frame
 func (f Frame) String() string {
 	return f.Function
-}
-
-// captureStack captures the current call stack
-func captureStack(skip int) []Frame {
-	const maxDepth = 32
-	var pcs [maxDepth]uintptr
-
-	n := runtime.Callers(skip+1, pcs[:])
-	frames := make([]Frame, 0, n)
-
-	for i := 0; i < n; i++ {
-		pc := pcs[i]
-		fn := runtime.FuncForPC(pc)
-		if fn == nil {
-			continue
-		}
-
-		file, line := fn.FileLine(pc)
-
-		frames = append(frames, Frame{
-			Function: fn.Name(),
-			File:     file,
-			Line:     line,
-		})
-	}
-
-	return frames
-}
-
-// IsCode checks if an error has a specific error code
-func IsCode(err error, code ErrorCode) bool {
-	if err == nil {
-		return false
-	}
-
-	buckleyErr, ok := err.(*Error)
-	if !ok {
-		return false
-	}
-
-	return buckleyErr.Code == code
-}
-
-// GetCode extracts the error code from an error
-func GetCode(err error) ErrorCode {
-	if err == nil {
-		return ""
-	}
-
-	buckleyErr, ok := err.(*Error)
-	if !ok {
-		return ErrCodeInternal
-	}
-
-	return buckleyErr.Code
-}
-
-// IsRetryable checks if an error is retryable
-func IsRetryable(err error) bool {
-	if err == nil {
-		return false
-	}
-
-	buckleyErr, ok := err.(*Error)
-	if !ok {
-		return false
-	}
-
-	return buckleyErr.Retryable
 }

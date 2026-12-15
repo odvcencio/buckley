@@ -241,9 +241,9 @@ func TestBackend_TLSAndAPITokenRoundTrip(t *testing.T) {
 	}
 
 	// Connecting with Insecure=true against a TLS server must fail.
-	insecureBackend, err := New(addr, WithInsecure(true))
+	insecureBackend, err := NewWithConfig(Config{Endpoint: addr, Insecure: true})
 	if err != nil {
-		t.Fatalf("New(insecure): %v", err)
+		t.Fatalf("NewWithConfig(insecure): %v", err)
 	}
 	t.Cleanup(func() { _ = insecureBackend.Close() })
 

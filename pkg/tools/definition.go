@@ -66,33 +66,3 @@ type ToolResult struct {
 	// IsError indicates if the tool execution failed
 	IsError bool `json:"is_error,omitempty"`
 }
-
-// NewToolResult creates a successful tool result.
-func NewToolResult(callID string, content any) (ToolResult, error) {
-	var contentStr string
-	switch v := content.(type) {
-	case string:
-		contentStr = v
-	case []byte:
-		contentStr = string(v)
-	default:
-		data, err := json.Marshal(content)
-		if err != nil {
-			return ToolResult{}, err
-		}
-		contentStr = string(data)
-	}
-	return ToolResult{
-		CallID:  callID,
-		Content: contentStr,
-	}, nil
-}
-
-// NewToolError creates an error tool result.
-func NewToolError(callID string, err error) ToolResult {
-	return ToolResult{
-		CallID:  callID,
-		Content: err.Error(),
-		IsError: true,
-	}
-}

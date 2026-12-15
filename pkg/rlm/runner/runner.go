@@ -303,21 +303,6 @@ func (r *Runner) ExecuteTask(taskID string) error {
 }
 
 // partitionTasks separates tasks into independent (no pending dependencies) and dependent.
-func (r *Runner) partitionTasks(tasks []orchestrator.Task) (independent, dependent []orchestrator.Task) {
-	r.mu.Lock()
-	plan := r.currentPlan
-	r.mu.Unlock()
-
-	for _, t := range tasks {
-		if len(t.Dependencies) == 0 || (plan != nil && r.taskDependenciesCompleted(plan, t)) {
-			independent = append(independent, t)
-		} else {
-			dependent = append(dependent, t)
-		}
-	}
-
-	return independent, dependent
-}
 
 func (r *Runner) readyPendingTasks(plan *orchestrator.Plan) (ready, blocked []orchestrator.Task) {
 	if plan == nil {

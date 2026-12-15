@@ -34,19 +34,6 @@ func DefaultRestartPolicy() RestartPolicy {
 	}
 }
 
-func (p RestartPolicy) normalized() RestartPolicy {
-	if p.InitialBackoff <= 0 {
-		p.InitialBackoff = DefaultRestartPolicy().InitialBackoff
-	}
-	if p.MaxBackoff <= 0 {
-		p.MaxBackoff = DefaultRestartPolicy().MaxBackoff
-	}
-	if p.Multiplier <= 1 {
-		p.Multiplier = DefaultRestartPolicy().Multiplier
-	}
-	return p
-}
-
 // ToolWithServer pairs a tool definition with the server that exposes it.
 type ToolWithServer struct {
 	Server string
@@ -101,14 +88,6 @@ type healthStatus struct {
 
 // ManagerOption configures a Manager at construction time.
 type ManagerOption func(*Manager)
-
-// WithRestartPolicy overrides the default restart backoff policy. Mainly
-// used by tests to shrink backoff windows.
-func WithRestartPolicy(p RestartPolicy) ManagerOption {
-	return func(m *Manager) {
-		m.restartPolicy = p.normalized()
-	}
-}
 
 // NewManager creates a new MCP manager.
 func NewManager(opts ...ManagerOption) *Manager {

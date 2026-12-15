@@ -133,92 +133,6 @@ func TestCheckerCheckAll(t *testing.T) {
 	}
 }
 
-// TestOpenRouterDependency tests the OpenRouter dependency configuration
-func TestOpenRouterDependency(t *testing.T) {
-	dep := openRouterDependency()
-
-	if dep.Name == "" {
-		t.Error("OpenRouter dependency has empty name")
-	}
-	if dep.Type != "env_var" {
-		t.Errorf("Expected type 'env_var', got '%s'", dep.Type)
-	}
-	if dep.CheckFunc == nil {
-		t.Error("OpenRouter dependency has nil CheckFunc")
-	}
-	if dep.InstallFunc == nil {
-		t.Error("OpenRouter dependency has nil InstallFunc")
-	}
-	if dep.Prompt == "" {
-		t.Error("OpenRouter dependency has empty prompt")
-	}
-	if dep.DocsLink == "" {
-		t.Error("OpenRouter dependency has empty docs link")
-	}
-}
-
-// TestOpenRouterCheckFunc tests the OpenRouter dependency check logic
-func TestOpenRouterCheckFunc(t *testing.T) {
-	// Save original env and restore after test
-	originalKey := os.Getenv("OPENROUTER_API_KEY")
-	originalHome := os.Getenv("HOME")
-	defer func() {
-		if originalKey != "" {
-			os.Setenv("OPENROUTER_API_KEY", originalKey)
-		} else {
-			os.Unsetenv("OPENROUTER_API_KEY")
-		}
-		os.Setenv("HOME", originalHome)
-	}()
-
-	// Use a temp directory to ensure no config file interferes
-	tmpHome := t.TempDir()
-	os.Setenv("HOME", tmpHome)
-
-	tests := []struct {
-		name       string
-		envValue   string
-		setupEnv   bool
-		wantResult bool
-	}{
-		{
-			name:       "key present in environment",
-			envValue:   "test-api-key-12345",
-			setupEnv:   true,
-			wantResult: true,
-		},
-		{
-			name:       "empty key in environment",
-			envValue:   "",
-			setupEnv:   true,
-			wantResult: false,
-		},
-		{
-			name:       "whitespace-only key in environment",
-			envValue:   "   ",
-			setupEnv:   true,
-			wantResult: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if tt.setupEnv {
-				os.Setenv("OPENROUTER_API_KEY", tt.envValue)
-			} else {
-				os.Unsetenv("OPENROUTER_API_KEY")
-			}
-
-			dep := openRouterDependency()
-			result := dep.CheckFunc()
-
-			if result != tt.wantResult {
-				t.Errorf("CheckFunc() = %v, want %v", result, tt.wantResult)
-			}
-		})
-	}
-}
-
 // TestGitDependency tests the Git dependency configuration
 func TestGitDependency(t *testing.T) {
 	dep := gitDependency()
@@ -301,8 +215,8 @@ func TestValidateAPIKey(t *testing.T) {
 	}
 }
 
-// TestPersistAPIKey tests API key persistence to config file
-func TestPersistAPIKey(t *testing.T) {
+// TestPersistEnvVars tests API key persistence to config file
+func TestPersistEnvVars(t *testing.T) {
 	// Create temporary home directory
 	tmpHome := t.TempDir()
 
@@ -314,9 +228,9 @@ func TestPersistAPIKey(t *testing.T) {
 	os.Setenv("HOME", tmpHome)
 
 	testKey := "example-key" // gitleaks:allow (test fixture)
-	err := persistAPIKey(testKey)
+	err := persistEnvVars(map[string]string{"OPENROUTER_API_KEY": testKey})
 	if err != nil {
-		t.Fatalf("persistAPIKey failed: %v", err)
+		t.Fatalf("persistEnvVars failed: %v", err)
 	}
 
 	// Verify directory was created
@@ -348,8 +262,8 @@ func TestPersistAPIKey(t *testing.T) {
 	}
 }
 
-// TestCheckConfigEnvFile tests reading API key from config file
-func TestCheckConfigEnvFile(t *testing.T) {
+// TestReadConfigEnvFile tests reading API key from config file
+func TestReadConfigEnvFile(t *testing.T) {
 	// Create temporary home directory
 	tmpHome := t.TempDir()
 
@@ -430,16 +344,16 @@ OTHER_VAR="something"
 				}
 			}
 
-			result := checkConfigEnvFile()
+			result := readConfigEnvFile()["OPENROUTER_API_KEY"]
 			if result != tt.wantKey {
-				t.Errorf("checkConfigEnvFile() = %q, want %q", result, tt.wantKey)
+				t.Errorf("readConfigEnvFile()[OPENROUTER_API_KEY] = %q, want %q", result, tt.wantKey)
 			}
 		})
 	}
 }
 
-// TestCheckConfigEnvFileInvalidHome tests handling of invalid home directory
-func TestCheckConfigEnvFileInvalidHome(t *testing.T) {
+// TestReadConfigEnvFileInvalidHome tests handling of invalid home directory
+func TestReadConfigEnvFileInvalidHome(t *testing.T) {
 	// Save and restore original HOME
 	originalHome := os.Getenv("HOME")
 	defer func() {
@@ -449,7 +363,7 @@ func TestCheckConfigEnvFileInvalidHome(t *testing.T) {
 	// Unset HOME to simulate error condition
 	os.Unsetenv("HOME")
 
-	result := checkConfigEnvFile()
+	result := readConfigEnvFile()["OPENROUTER_API_KEY"]
 	if result != "" {
 		t.Errorf("Expected empty string when HOME is unset, got %q", result)
 	}
@@ -505,9 +419,6 @@ func TestDependencyStruct(t *testing.T) {
 	}
 }
 
-// TestConfirmDefaultYes is difficult to test without mocking stdin,
-// so we'll test indirectly through integration tests or skip.
-
 // TestReadSecretInput is difficult to test without a terminal,
 // so we'll skip direct testing of this function.
 
@@ -546,8 +457,8 @@ func TestCheckerStructure(t *testing.T) {
 	}
 }
 
-// TestPersistAPIKeyErrorCases tests error handling in persistAPIKey
-func TestPersistAPIKeyErrorCases(t *testing.T) {
+// TestPersistEnvVarsErrorCases tests error handling in persistEnvVars
+func TestPersistEnvVarsErrorCases(t *testing.T) {
 	// Test with invalid home directory path
 	originalHome := os.Getenv("HOME")
 	defer func() {
@@ -565,65 +476,12 @@ func TestPersistAPIKeyErrorCases(t *testing.T) {
 		t.Fatalf("Setup failed: %v", err)
 	}
 
-	err := persistAPIKey("test-key")
+	err := persistEnvVars(map[string]string{"OPENROUTER_API_KEY": "test-key"})
 	if err == nil {
 		t.Error("Expected error when .buckley path is blocked by a file")
 	}
 	if !strings.Contains(err.Error(), "failed to create") && !strings.Contains(err.Error(), "failed to write") {
 		t.Errorf("Expected error message about creation/writing, got: %v", err)
-	}
-}
-
-// TestIntegrationOpenRouterDependencyWithConfigFile tests the integration
-// of environment variable checking and config file checking
-func TestIntegrationOpenRouterDependencyWithConfigFile(t *testing.T) {
-	// Create temporary home directory
-	tmpHome := t.TempDir()
-
-	// Save and restore original env
-	originalHome := os.Getenv("HOME")
-	originalKey := os.Getenv("OPENROUTER_API_KEY")
-	defer func() {
-		os.Setenv("HOME", originalHome)
-		if originalKey != "" {
-			os.Setenv("OPENROUTER_API_KEY", originalKey)
-		} else {
-			os.Unsetenv("OPENROUTER_API_KEY")
-		}
-	}()
-
-	os.Setenv("HOME", tmpHome)
-	os.Unsetenv("OPENROUTER_API_KEY")
-
-	// Create config file
-	buckleyDir := filepath.Join(tmpHome, ".buckley")
-	if err := os.MkdirAll(buckleyDir, 0o700); err != nil {
-		t.Fatalf("Failed to create .buckley dir: %v", err)
-	}
-	envPath := filepath.Join(buckleyDir, "config.env")
-	testKey := "test-key-from-file"
-	content := "export OPENROUTER_API_KEY=\"" + testKey + "\"\n"
-	if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
-		t.Fatalf("Failed to write config.env: %v", err)
-	}
-
-	// Test that OpenRouter dependency check finds the key in config file
-	dep := openRouterDependency()
-	if !dep.CheckFunc() {
-		t.Error("OpenRouter check should pass when key exists in config file")
-	}
-
-	// Verify that checkConfigEnvFile returns the correct key
-	key := checkConfigEnvFile()
-	if key != testKey {
-		t.Errorf("checkConfigEnvFile() = %q, want %q", key, testKey)
-	}
-
-	// Test that environment variable takes precedence
-	envKey := "test-key-from-env"
-	os.Setenv("OPENROUTER_API_KEY", envKey)
-	if !dep.CheckFunc() {
-		t.Error("OpenRouter check should pass when key exists in environment")
 	}
 }
 
@@ -660,7 +518,7 @@ func clearAllProviderEnv(t *testing.T) {
 	}
 }
 
-func TestPersistAPIKey_MergePreservesExistingConfigEnv(t *testing.T) {
+func TestPersistEnvVars_MergePreservesExistingConfigEnv(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
@@ -674,12 +532,12 @@ func TestPersistAPIKey_MergePreservesExistingConfigEnv(t *testing.T) {
 		t.Fatalf("write initial config.env: %v", err)
 	}
 
-	if err := persistAPIKey("or-new-key-12345"); err != nil {
-		t.Fatalf("persistAPIKey: %v", err)
+	if err := persistEnvVars(map[string]string{"OPENROUTER_API_KEY": "or-new-key-12345"}); err != nil {
+		t.Fatalf("persistEnvVars: %v", err)
 	}
 	// Updating the same key again should replace in place without duplicating.
-	if err := persistAPIKey("or-updated-key-67890"); err != nil {
-		t.Fatalf("second persistAPIKey: %v", err)
+	if err := persistEnvVars(map[string]string{"OPENROUTER_API_KEY": "or-updated-key-67890"}); err != nil {
+		t.Fatalf("second persistEnvVars: %v", err)
 	}
 
 	data, err := os.ReadFile(envPath)

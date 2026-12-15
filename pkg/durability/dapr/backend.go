@@ -128,43 +128,6 @@ type Config struct {
 // Option customizes a Backend created via New.
 type Option func(*Config)
 
-// WithAppID sets the dapr-app-id header sent to the sidecar.
-func WithAppID(appID string) Option {
-	return func(c *Config) { c.AppID = appID }
-}
-
-// WithAPIToken sets the dapr-api-token header sent to the sidecar.
-func WithAPIToken(token string) Option {
-	return func(c *Config) { c.APIToken = token }
-}
-
-// WithTLSCertFile configures a PEM certificate file for TLS verification (when
-// used alone) or client mTLS authentication (when paired with WithTLSKeyFile).
-func WithTLSCertFile(path string) Option {
-	return func(c *Config) { c.TLSCertFile = path }
-}
-
-// WithTLSKeyFile configures the client private key PEM file for mTLS.
-func WithTLSKeyFile(path string) Option {
-	return func(c *Config) { c.TLSKeyFile = path }
-}
-
-// WithTLSCAFile configures the trusted CA PEM bundle for verifying the sidecar.
-func WithTLSCAFile(path string) Option {
-	return func(c *Config) { c.TLSCAFile = path }
-}
-
-// WithTLSServerName overrides the TLS server name used for verification.
-func WithTLSServerName(name string) Option {
-	return func(c *Config) { c.TLSServerName = name }
-}
-
-// WithInsecure explicitly allows plaintext gRPC transport (including for
-// non-loopback sidecar endpoints).
-func WithInsecure(insecure bool) Option {
-	return func(c *Config) { c.Insecure = insecure }
-}
-
 // ResolveAPIToken picks the Dapr API token: the explicit value, then
 // DAPR_API_TOKEN, then empty (unauthenticated).
 func ResolveAPIToken(configured string) string {

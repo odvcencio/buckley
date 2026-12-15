@@ -2,6 +2,7 @@ package notify
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -26,9 +27,9 @@ func TestEventJSON(t *testing.T) {
 		t.Error("JSON should not be empty")
 	}
 
-	parsed, err := ParseEvent(data)
-	if err != nil {
-		t.Fatalf("ParseEvent: %v", err)
+	var parsed Event
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
 	}
 
 	if parsed.ID != event.ID {
@@ -66,13 +67,19 @@ func TestManager(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Test NotifyStuck
-	err := mgr.NotifyStuck(ctx, "session-1", "Stuck", "Help me",
-		ResponseOption{ID: "1", Label: "Yes"},
-		ResponseOption{ID: "2", Label: "No"},
-	)
+	// Test Notify with a stuck event
+	err := mgr.Notify(ctx, &Event{
+		Type:      EventStuck,
+		SessionID: "session-1",
+		Title:     "Stuck",
+		Message:   "Help me",
+		Options: []ResponseOption{
+			{ID: "1", Label: "Yes"},
+			{ID: "2", Label: "No"},
+		},
+	})
 	if err != nil {
-		t.Fatalf("NotifyStuck: %v", err)
+		t.Fatalf("Notify: %v", err)
 	}
 
 	if len(adapter.events) != 1 {
@@ -91,13 +98,12 @@ func TestManager(t *testing.T) {
 	}
 
 	// Test other notification types
-	mgr.NotifyQuestion(ctx, "session-1", "What should I do?")
 	mgr.NotifyProgress(ctx, "session-1", "Working", "50% complete")
 	mgr.NotifyComplete(ctx, "session-1", "Done", "Task finished successfully")
 	mgr.NotifyError(ctx, "session-1", "Failed", fmt.Errorf("something went wrong"))
 
-	if len(adapter.events) != 5 {
-		t.Errorf("expected 5 events, got %d", len(adapter.events))
+	if len(adapter.events) != 4 {
+		t.Errorf("expected 4 events, got %d", len(adapter.events))
 	}
 }
 
@@ -125,9 +131,9 @@ func TestManagerNoAdapters(t *testing.T) {
 	mgr := NewManager(nil)
 
 	ctx := context.Background()
-	err := mgr.NotifyStuck(ctx, "session-1", "Stuck", "Help")
+	err := mgr.NotifyProgress(ctx, "session-1", "Stuck", "Help")
 	if err != nil {
-		t.Errorf("NotifyStuck with no adapters should not error: %v", err)
+		t.Errorf("NotifyProgress with no adapters should not error: %v", err)
 	}
 }
 
@@ -231,23 +237,6 @@ func TestResponse(t *testing.T) {
 	}
 }
 
-func TestParseEventInvalid(t *testing.T) {
-	_, err := ParseEvent([]byte("invalid json"))
-	if err == nil {
-		t.Error("ParseEvent should fail on invalid JSON")
-	}
-}
-
-func TestManagerClose(t *testing.T) {
-	adapter := &mockAdapter{name: "mock"}
-	mgr := NewManager(nil, adapter)
-
-	err := mgr.Close()
-	if err != nil {
-		t.Errorf("Close: %v", err)
-	}
-}
-
 func TestEventWithMetadata(t *testing.T) {
 	event := &Event{
 		ID:        "test-meta",
@@ -263,9 +252,9 @@ func TestEventWithMetadata(t *testing.T) {
 	}
 
 	data := event.JSON()
-	parsed, err := ParseEvent(data)
-	if err != nil {
-		t.Fatalf("ParseEvent: %v", err)
+	var parsed Event
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
 	}
 
 	if parsed.Metadata == nil {

@@ -9,11 +9,9 @@ import (
 	"io"
 	"net"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 
-	"github.com/oklog/ulid/v2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -36,20 +34,7 @@ type Bridge struct {
 	// gRPC connection to coordinator
 	grpcConn   *grpc.ClientConn
 	grpcClient pb.AgentCommunicationClient
-
-	// Active stream cancellation
-	streamsMu     sync.RWMutex
-	activeStreams map[string]context.CancelFunc
 }
-
-type safeStreamError string
-
-func (e safeStreamError) Error() string { return string(e) }
-
-const (
-	errStreamQueryUnavailable safeStreamError = "stream query unavailable"
-	errStreamQueryIncomplete  safeStreamError = "stream query incomplete"
-)
 
 type safeBridgeError string
 
@@ -102,97 +87,6 @@ func bridgeSafeRPCError(err error, safeMessage string) error {
 	return safeBridgeError(safeMessage)
 }
 
-// ApplyTextEdits applies LSP text edits to the provided content and returns the updated text.
-func ApplyTextEdits(content string, edits []*pb.TextEdit) (string, error) {
-	base := []rune(content)
-	type resolvedEdit struct {
-		start   int
-		end     int
-		newText string
-	}
-
-	var resolved []resolvedEdit
-	for _, edit := range edits {
-		if edit == nil {
-			return "", fmt.Errorf("nil edit")
-		}
-		if edit.Range == nil {
-			resolved = append(resolved, resolvedEdit{start: 0, end: len(base), newText: edit.NewText})
-			continue
-		}
-		start, err := offsetFromPosition(base, edit.Range.Start)
-		if err != nil {
-			return "", err
-		}
-		end, err := offsetFromPosition(base, edit.Range.End)
-		if err != nil {
-			return "", err
-		}
-		if end < start {
-			return "", fmt.Errorf("end before start")
-		}
-		resolved = append(resolved, resolvedEdit{start: start, end: end, newText: edit.NewText})
-	}
-
-	sort.Slice(resolved, func(i, j int) bool {
-		if resolved[i].start == resolved[j].start {
-			return resolved[i].end > resolved[j].end
-		}
-		return resolved[i].start > resolved[j].start
-	})
-
-	out := base
-	for _, e := range resolved {
-		if e.start > len(out) || e.end > len(out) {
-			return "", fmt.Errorf("range out of bounds")
-		}
-		head := append([]rune{}, out[:e.start]...)
-		head = append(head, []rune(e.newText)...)
-		out = append(head, out[e.end:]...)
-	}
-	return string(out), nil
-}
-
-func offsetFromPosition(content []rune, pos *pb.Position) (int, error) {
-	if pos == nil {
-		return 0, fmt.Errorf("position required")
-	}
-	if pos.Line < 0 || pos.Character < 0 {
-		return 0, fmt.Errorf("negative position")
-	}
-	line := 0
-	char := 0
-	for idx, r := range content {
-		if line == int(pos.Line) && char == int(pos.Character) {
-			return idx, nil
-		}
-		if r == '\n' {
-			line++
-			char = 0
-		} else {
-			char++
-		}
-	}
-	if line == int(pos.Line) && char == int(pos.Character) {
-		return len(content), nil
-	}
-	return 0, fmt.Errorf("position out of range")
-}
-
-// BuildEditorContext constructs a minimal EditorContext for a single document.
-func BuildEditorContext(uri, language, content string, selection *pb.Range) *pb.EditorContext {
-	return &pb.EditorContext{
-		Document: &pb.DocumentSnapshot{
-			Uri:           uri,
-			LanguageId:    language,
-			Content:       content,
-			Selection:     selection,
-			VisibleRanges: nil,
-			Version:       0,
-		},
-	}
-}
-
 // BridgeConfig holds LSP bridge configuration
 type BridgeConfig struct {
 	// CoordinatorAddr is the endpoint for gRPC connection
@@ -222,8 +116,7 @@ func NewBridge(config *BridgeConfig) (*Bridge, error) {
 	}
 
 	return &Bridge{
-		config:        config,
-		activeStreams: make(map[string]context.CancelFunc),
+		config: config,
 	}, nil
 }
 
@@ -491,85 +384,4 @@ func (b *Bridge) HandleTextQuery(ctx context.Context, query string) (string, err
 	}
 
 	return response.Response.Content, nil
-}
-
-// StreamCallback is called for each chunk in the stream
-type StreamCallback func(chunk string, done bool) error
-
-// HandleStreamQuery processes a streaming query
-func (b *Bridge) HandleStreamQuery(ctx context.Context, query string, callback StreamCallback) (string, error) {
-	b.mu.RLock()
-	if !b.initialized {
-		b.mu.RUnlock()
-		return "", fmt.Errorf("bridge not initialized")
-	}
-
-	if b.grpcClient == nil {
-		b.mu.RUnlock()
-		return "", fmt.Errorf("not connected to coordinator")
-	}
-
-	client := b.grpcClient
-	b.mu.RUnlock()
-
-	// Validate query
-	if strings.TrimSpace(query) == "" {
-		return "", fmt.Errorf("query cannot be empty")
-	}
-
-	// Generate stream ID
-	streamID := ulid.Make().String()
-
-	// Create cancellable context
-	streamCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	// Register stream for cancellation
-	b.streamsMu.Lock()
-	b.activeStreams[streamID] = cancel
-	b.streamsMu.Unlock()
-
-	defer func() {
-		b.streamsMu.Lock()
-		delete(b.activeStreams, streamID)
-		b.streamsMu.Unlock()
-	}()
-
-	// Start streaming from coordinator
-	request := &pb.TaskStreamRequest{
-		AgentId: b.config.AgentID,
-		TaskId:  streamID,
-		Query:   query,
-	}
-
-	stream, err := client.StreamTask(streamCtx, request)
-	if err != nil {
-		if incomplete, ok := bridgePartialError(err, string(errStreamQueryUnavailable)); ok {
-			return streamID, incomplete
-		}
-		return streamID, errStreamQueryUnavailable
-	}
-
-	// Process stream events
-	for {
-		event, err := stream.Recv()
-		if err == io.EOF {
-			// Stream completed successfully
-			callback("", true)
-			break
-		}
-		if err != nil {
-			if incomplete, ok := bridgePartialError(err, string(errStreamQueryIncomplete)); ok {
-				return streamID, incomplete
-			}
-			return streamID, errStreamQueryIncomplete
-		}
-
-		// Send chunk to callback (use Message field from TaskEvent)
-		if err := callback(event.Message, false); err != nil {
-			return streamID, err
-		}
-	}
-
-	return streamID, nil
 }

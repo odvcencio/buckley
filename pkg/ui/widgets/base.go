@@ -2,10 +2,7 @@
 package widgets
 
 import (
-	"strings"
-
 	"github.com/mattn/go-runewidth"
-	"m31labs.dev/fluffyui/backend"
 	"m31labs.dev/fluffyui/runtime"
 )
 
@@ -61,41 +58,6 @@ func (f *FocusableBase) CanFocus() bool {
 	return true
 }
 
-// drawText is a helper to draw text with word wrapping.
-func drawText(buf *runtime.Buffer, bounds runtime.Rect, text string, style backend.Style) {
-	x := bounds.X
-	y := bounds.Y
-	maxX := bounds.X + bounds.Width
-	maxY := bounds.Y + bounds.Height
-
-	for _, r := range text {
-		if r == '\n' {
-			x = bounds.X
-			y++
-			if y >= maxY {
-				break
-			}
-			continue
-		}
-
-		if x >= maxX {
-			x = bounds.X
-			y++
-			if y >= maxY {
-				break
-			}
-		}
-
-		buf.Set(x, y, r, style)
-		x++
-	}
-}
-
-// fillRect fills a rectangle with a character.
-func fillRect(buf *runtime.Buffer, bounds runtime.Rect, ch rune, style backend.Style) {
-	buf.Fill(bounds, ch, style)
-}
-
 // truncateString truncates a string to fit within maxWidth.
 // Adds "..." if truncated.
 func truncateString(s string, maxWidth int) string {
@@ -116,25 +78,6 @@ func clipString(s string, maxWidth int) string {
 		return ""
 	}
 	return runewidth.Truncate(s, maxWidth, "")
-}
-
-// padRight pads a string with spaces to reach the given width.
-func padRight(s string, width int) string {
-	current := runewidth.StringWidth(s)
-	if current >= width {
-		return s
-	}
-	return s + strings.Repeat(" ", width-current)
-}
-
-// centerString centers a string within the given width.
-func centerString(s string, width int) string {
-	current := runewidth.StringWidth(s)
-	if current >= width {
-		return s
-	}
-	left := (width - current) / 2
-	return strings.Repeat(" ", left) + s + strings.Repeat(" ", width-current-left)
 }
 
 func runeLen(s string) int {

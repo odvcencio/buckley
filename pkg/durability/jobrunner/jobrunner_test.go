@@ -358,14 +358,14 @@ func TestExecutor_ExecuteSuccessAndAtomicManifest(t *testing.T) {
 	exec := NewExecutor(
 		WithResultPath(resultPath),
 		WithDSN("postgres://buckley_runner:pw@db.internal:5432/buckley"),
-		WithClock(func() time.Time {
-			ts := clockTicks[tick]
-			if tick < len(clockTicks)-1 {
-				tick++
-			}
-			return ts
-		}),
 	)
+	exec.now = func() time.Time {
+		ts := clockTicks[tick]
+		if tick < len(clockTicks)-1 {
+			tick++
+		}
+		return ts
+	}
 
 	if err := exec.RegisterFunc(JobReview, func(ctx context.Context, doc JobDocument) (JobOutput, error) {
 		return JobOutput{

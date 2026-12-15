@@ -164,17 +164,6 @@ func searchQueryWidth(width int) int {
 	return max(0, width-20)
 }
 
-func suffixRunes(value string, maxWidth int) string {
-	if maxWidth <= 0 {
-		return ""
-	}
-	runes := []rune(value)
-	if len(runes) <= maxWidth {
-		return value
-	}
-	return string(runes[len(runes)-maxWidth:])
-}
-
 // HandleMessage processes keyboard input.
 func (s *SearchWidget) HandleMessage(msg runtime.Message) runtime.HandleResult {
 	key, ok := msg.(runtime.KeyMsg)

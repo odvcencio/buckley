@@ -18,8 +18,7 @@ var (
 	ErrGTSOOM     = errors.New("gts: process killed (likely OOM)")
 )
 
-func IsTimeout(err error) bool { return errors.Is(err, ErrGTSTimeout) }
-func IsOOM(err error) bool     { return errors.Is(err, ErrGTSOOM) }
+func IsOOM(err error) bool { return errors.Is(err, ErrGTSOOM) }
 
 // Runner executes gts-suite commands with memory limits and timeouts.
 type Runner struct {
@@ -35,11 +34,6 @@ type RunnerOption func(*Runner)
 // WithBinary sets the gts binary path.
 func WithBinary(path string) RunnerOption {
 	return func(r *Runner) { r.binary = path }
-}
-
-// WithWorkDir sets the working directory for gts commands.
-func WithWorkDir(dir string) RunnerOption {
-	return func(r *Runner) { r.workDir = dir }
 }
 
 // WithTimeout sets the maximum execution time.

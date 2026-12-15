@@ -64,26 +64,6 @@ func NewContainerRunner(composeFile, service, workDir string, t ExecutableTool, 
 	return runner
 }
 
-// Name returns the underlying tool name
-func (cr *ContainerRunner) Name() string {
-	return cr.tool.Name()
-}
-
-// Description returns the underlying tool description
-func (cr *ContainerRunner) Description() string {
-	return cr.tool.Description()
-}
-
-// Parameters returns the underlying tool parameters
-func (cr *ContainerRunner) Parameters() builtin.ParameterSchema {
-	return cr.tool.Parameters()
-}
-
-// Execute runs the tool inside the container
-func (cr *ContainerRunner) Execute(params map[string]any) (*builtin.Result, error) {
-	return cr.ExecuteWithContext(context.Background(), params)
-}
-
 // ExecuteWithContext runs the tool and stops container execution when ctx is cancelled.
 func (cr *ContainerRunner) ExecuteWithContext(ctx context.Context, params map[string]any) (*builtin.Result, error) {
 	if ctx == nil {
@@ -270,26 +250,4 @@ func GetServiceForTool(toolName string) string {
 
 	// Default to first available dev service
 	return "dev-go"
-}
-
-// FindComposeFile searches for a docker-compose.worktree.yml in the current directory tree
-func FindComposeFile(startPath string) (string, error) {
-	current := startPath
-
-	for {
-		composePath := filepath.Join(current, "docker-compose.worktree.yml")
-		if err := exec.Command("test", "-f", composePath).Run(); err == nil {
-			return composePath, nil
-		}
-
-		// Move up one directory
-		parent := filepath.Dir(current)
-		if parent == current {
-			// Reached root
-			break
-		}
-		current = parent
-	}
-
-	return "", fmt.Errorf("no docker-compose.worktree.yml found")
 }

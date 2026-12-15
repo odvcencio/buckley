@@ -82,7 +82,7 @@ func TestProjectShardCostWithContext_IncludesProjectedSharedEvidence(t *testing.
 		}},
 	}
 
-	legacy := ProjectShardCost(shards, 10)
+	legacy := ProjectShardCostWithContext(shards, nil, 10)
 	withContext := ProjectShardCostWithContext(shards, ctx, 10)
 
 	wantTokens := 0

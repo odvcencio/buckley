@@ -123,7 +123,10 @@ func connectInMemoryClient(t *testing.T, srv *Server) *sdkmcp.ClientSession {
 	ctx := context.Background()
 	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
 
-	serverSession, err := srv.Connect(ctx, serverTransport)
+	if srv == nil || srv.sdk == nil {
+		t.Fatal("server is not initialized")
+	}
+	serverSession, err := srv.sdk.Connect(ctx, serverTransport, nil)
 	if err != nil {
 		t.Fatalf("connect server transport: %v", err)
 	}
@@ -643,15 +646,8 @@ func TestFileDecisionLogReader_MissingFileAndTailLimit(t *testing.T) {
 
 func TestServer_HTTPHandlerStreamableAndGuards(t *testing.T) {
 	srv, _ := populatedTestServer(t)
-	srvWithSmallBody := NewServer(
-		WithReviewStore(srv.reviews),
-		WithRunLedger(srv.runLedger),
-		WithEvidenceReader(srv.evidence),
-		WithDecisionLog(srv.decisions),
-		WithMaxHTTPBodyBytes(2048),
-	)
 
-	ts := httptest.NewServer(srvWithSmallBody.HTTPHandler())
+	ts := httptest.NewServer(srv.HTTPHandler())
 	defer ts.Close()
 
 	t.Run("streamable HTTP client round-trip", func(t *testing.T) {
@@ -722,7 +718,7 @@ func TestServer_HTTPHandlerStreamableAndGuards(t *testing.T) {
 	})
 
 	t.Run("rejects oversize body with Content-Length", func(t *testing.T) {
-		big := bytes.Repeat([]byte("a"), 4096)
+		big := bytes.Repeat([]byte("a"), int(DefaultMaxHTTPBodyBytes)+1)
 		req, err := http.NewRequest(http.MethodPost, ts.URL, bytes.NewReader(big))
 		if err != nil {
 			t.Fatalf("new oversize request: %v", err)
@@ -739,7 +735,7 @@ func TestServer_HTTPHandlerStreamableAndGuards(t *testing.T) {
 	})
 
 	t.Run("rejects oversize chunked body", func(t *testing.T) {
-		big := bytes.Repeat([]byte("a"), 4096)
+		big := bytes.Repeat([]byte("a"), int(DefaultMaxHTTPBodyBytes)+1)
 		pr, pw := io.Pipe()
 		go func() {
 			_, _ = pw.Write(big)

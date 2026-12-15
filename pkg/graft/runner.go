@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"strings"
 	"time"
 )
 
@@ -17,9 +16,6 @@ var (
 	ErrGraftTimeout = errors.New("graft: process timed out")
 	ErrGraftKilled  = errors.New("graft: process killed")
 )
-
-func IsTimeout(err error) bool { return errors.Is(err, ErrGraftTimeout) }
-func IsKilled(err error) bool  { return errors.Is(err, ErrGraftKilled) }
 
 // Runner executes graft commands with timeouts and process isolation.
 type Runner struct {
@@ -31,19 +27,9 @@ type Runner struct {
 // RunnerOption configures a Runner.
 type RunnerOption func(*Runner)
 
-// WithBinary sets the graft binary path.
-func WithBinary(path string) RunnerOption {
-	return func(r *Runner) { r.binary = path }
-}
-
 // WithWorkDir sets the working directory for graft commands.
 func WithWorkDir(dir string) RunnerOption {
 	return func(r *Runner) { r.workDir = dir }
-}
-
-// WithTimeout sets the maximum execution time.
-func WithTimeout(d time.Duration) RunnerOption {
-	return func(r *Runner) { r.timeout = d }
 }
 
 // NewRunner creates a Runner with the given options.
@@ -102,11 +88,6 @@ func (r *Runner) classifyError(ctx context.Context, err error, stderrOut []byte)
 	}
 
 	return fmt.Errorf("graft: %w: %s", err, string(stderrOut))
-}
-
-// shellQuote wraps s in single quotes, escaping any embedded single quotes.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // limitWriter is an io.Writer that caps total bytes written.

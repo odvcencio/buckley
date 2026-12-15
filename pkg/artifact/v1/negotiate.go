@@ -112,14 +112,6 @@ type Repairer interface {
 	RepairArtifact(ctx context.Context, invalid []byte, diagnostics []Diagnostic) ([]byte, error)
 }
 
-// RepairFunc adapts a function to Repairer.
-type RepairFunc func(context.Context, []byte, []Diagnostic) ([]byte, error)
-
-// RepairArtifact implements Repairer.
-func (f RepairFunc) RepairArtifact(ctx context.Context, invalid []byte, diagnostics []Diagnostic) ([]byte, error) {
-	return f(ctx, invalid, diagnostics)
-}
-
 // DecodeOptions bounds provider-output parsing and optional repair work.
 type DecodeOptions struct {
 	MaxBytes          int

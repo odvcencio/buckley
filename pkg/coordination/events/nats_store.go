@@ -135,28 +135,6 @@ func NewNATSEventStore(opts NATSOptions) (*NATSEventStore, error) {
 	return store, nil
 }
 
-// NewNATSEventStoreWithClient lets tests provide a mock client.
-func NewNATSEventStoreWithClient(client interface{}, opts NATSOptions) *NATSEventStore {
-	if opts.StreamPrefix == "" {
-		opts.StreamPrefix = "acp"
-	}
-	if opts.SnapshotBucket == "" {
-		opts.SnapshotBucket = "acp_snapshots"
-	}
-	if opts.RequestTimeout == 0 {
-		opts.RequestTimeout = 5 * time.Second
-	}
-	return &NATSEventStore{
-		client:         client,
-		streamPrefix:   opts.StreamPrefix,
-		snapshotBucket: opts.SnapshotBucket,
-		requestTimeout: opts.RequestTimeout,
-		streams:        make(map[string][]storedEventMessage),
-		snapshots:      make(map[string]snapshotMessage),
-		subs:           make(map[string][]mockHandler),
-	}
-}
-
 // Close closes the underlying NATS connection when present.
 func (s *NATSEventStore) Close() {
 	if s.conn != nil {

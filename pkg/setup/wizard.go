@@ -199,53 +199,6 @@ func providerDependency() Dependency {
 	}
 }
 
-func openRouterDependency() Dependency {
-	return Dependency{
-		Name: "OpenRouter API Key",
-		Type: "env_var",
-		CheckFunc: func() bool {
-			// Check environment variable first
-			if strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")) != "" {
-				return true
-			}
-			// Check config.env file as fallback
-			return checkConfigEnvFile() != ""
-		},
-		InstallFunc: func() error {
-			fmt.Println("1. Visit https://openrouter.ai/keys")
-			fmt.Println("2. Create a new API key")
-			fmt.Print("\nPaste your API key: ")
-
-			apiKey, err := readSecretInput()
-			if err != nil {
-				return err
-			}
-			apiKey = strings.TrimSpace(apiKey)
-			if apiKey == "" {
-				return errors.New("API key cannot be empty")
-			}
-
-			if err := validateAPIKey(apiKey); err != nil {
-				return err
-			}
-
-			fmt.Print("Save key for future runs? [Y/n]: ")
-			if confirmDefaultYes() {
-				if err := persistAPIKey(apiKey); err != nil {
-					return err
-				}
-				fmt.Println("Saved to ~/.buckley/config.env. Add 'source ~/.buckley/config.env' to your shell profile.")
-			}
-
-			// Make key available for current process
-			_ = os.Setenv("OPENROUTER_API_KEY", apiKey)
-			return nil
-		},
-		Prompt:   "Buckley needs your OpenRouter API key to talk to models.",
-		DocsLink: "https://openrouter.ai/keys",
-	}
-}
-
 func hasAnyConfiguredProvider() bool {
 	fileEnv := readConfigEnvFile()
 	lookup := func(key string) string {
@@ -408,10 +361,6 @@ func readSecretInput() (string, error) {
 	return string(bytePassword), nil
 }
 
-func confirmDefaultYes() bool {
-	return confirmDefaultYesFromReader(bufio.NewReader(os.Stdin))
-}
-
 func confirmDefaultYesFromReader(reader *bufio.Reader) bool {
 	response, _ := reader.ReadString('\n')
 	response = strings.TrimSpace(strings.ToLower(response))
@@ -424,14 +373,6 @@ func validateAPIKey(key string) error {
 	}
 	// Full validation will occur during client initialization.
 	return nil
-}
-
-func persistAPIKey(apiKey string) error {
-	return persistEnvVar("OPENROUTER_API_KEY", apiKey)
-}
-
-func persistEnvVar(key, value string) error {
-	return persistEnvVars(map[string]string{key: value})
 }
 
 // persistEnvVars safely merge-updates ~/.buckley/config.env, preserving comments
@@ -589,11 +530,6 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	}
 	cleanup = false
 	return nil
-}
-
-// checkConfigEnvFile reads ~/.buckley/config.env and extracts OPENROUTER_API_KEY
-func checkConfigEnvFile() string {
-	return readConfigEnvFile()["OPENROUTER_API_KEY"]
 }
 
 func readConfigEnvFile() map[string]string {

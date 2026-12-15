@@ -178,14 +178,6 @@ func (r *ModelRouter) Select(weight Weight) (string, error) {
 	return candidates[0].ID, nil
 }
 
-func (r *ModelRouter) modelAvailable(modelID string) bool {
-	if r == nil {
-		return false
-	}
-	_, ok := r.catalog[modelID]
-	return ok
-}
-
 func (r *ModelRouter) filterCatalog(tier TierConfig) []model.ModelInfo {
 	candidates := make([]model.ModelInfo, 0, len(r.catalogList))
 	for _, info := range r.catalogList {

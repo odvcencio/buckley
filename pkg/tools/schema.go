@@ -72,19 +72,3 @@ func ArrayProperty(desc string, items Property) Property {
 		Items:       &items,
 	}
 }
-
-// IntProperty creates an integer property.
-func IntProperty(desc string) Property {
-	return Property{
-		Type:        "integer",
-		Description: desc,
-	}
-}
-
-// NumberProperty creates a number property.
-func NumberProperty(desc string) Property {
-	return Property{
-		Type:        "number",
-		Description: desc,
-	}
-}

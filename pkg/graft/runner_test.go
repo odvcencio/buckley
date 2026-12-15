@@ -2,15 +2,22 @@ package graft
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
 
+// WithBinary sets the graft binary path.
+// Test-only helper: removed from runner.go (unreachable in the binary);
+// retained here only so pkg/graft/coordination_test.go, which still calls
+// NewRunner(WithBinary("echo")), compiles until its call sites are updated
+// to assign runner.binary directly. Drop this helper with that update.
+func WithBinary(path string) RunnerOption {
+	return func(r *Runner) { r.binary = path }
+}
+
 func TestRunner_Run_RespectsTimeout(t *testing.T) {
-	r := NewRunner(
-		WithBinary("sleep"),
-		WithTimeout(500*time.Millisecond),
-	)
+	r := &Runner{binary: "sleep", timeout: 500 * time.Millisecond}
 
 	start := time.Now()
 	_, err := r.Run(context.Background(), "10")
@@ -19,7 +26,7 @@ func TestRunner_Run_RespectsTimeout(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected timeout error, got nil")
 	}
-	if !IsTimeout(err) {
+	if !errors.Is(err, ErrGraftTimeout) {
 		t.Fatalf("expected ErrGraftTimeout, got: %v", err)
 	}
 	if elapsed > 2*time.Second {
@@ -28,10 +35,7 @@ func TestRunner_Run_RespectsTimeout(t *testing.T) {
 }
 
 func TestRunner_Run_Success(t *testing.T) {
-	r := NewRunner(
-		WithBinary("echo"),
-		WithTimeout(5*time.Second),
-	)
+	r := &Runner{binary: "echo", timeout: 5 * time.Second}
 
 	out, err := r.Run(context.Background(), "hello", "world")
 	if err != nil {
@@ -57,38 +61,15 @@ func TestRunner_Defaults(t *testing.T) {
 }
 
 func TestRunner_WithOptions(t *testing.T) {
-	r := NewRunner(
-		WithBinary("/usr/local/bin/graft"),
-		WithWorkDir("/tmp"),
-		WithTimeout(60*time.Second),
-	)
-	if r.binary != "/usr/local/bin/graft" {
-		t.Errorf("binary = %q, want %q", r.binary, "/usr/local/bin/graft")
-	}
+	r := NewRunner(WithWorkDir("/tmp"))
 	if r.workDir != "/tmp" {
 		t.Errorf("workDir = %q, want %q", r.workDir, "/tmp")
 	}
-	if r.timeout != 60*time.Second {
-		t.Errorf("timeout = %v, want %v", r.timeout, 60*time.Second)
+	if r.binary == "" {
+		t.Error("binary is empty, want non-empty default")
 	}
-}
-
-func TestShellQuote(t *testing.T) {
-	tests := []struct {
-		input string
-		want  string
-	}{
-		{"simple", "'simple'"},
-		{"it's", `'it'\''s'`},
-		{"a b c", "'a b c'"},
-		{"", "''"},
-		{"$HOME", "'$HOME'"},
-	}
-	for _, tc := range tests {
-		got := shellQuote(tc.input)
-		if got != tc.want {
-			t.Errorf("shellQuote(%q) = %q, want %q", tc.input, got, tc.want)
-		}
+	if r.timeout != 30*time.Second {
+		t.Errorf("timeout = %v, want %v", r.timeout, 30*time.Second)
 	}
 }
 
@@ -118,20 +99,5 @@ func TestLimitWriter_CapsAtLimit(t *testing.T) {
 	}
 	if w.buf.Len() != 10 {
 		t.Errorf("buffer grew past limit: %d", w.buf.Len())
-	}
-}
-
-func TestIsTimeout_IsKilled(t *testing.T) {
-	if IsTimeout(nil) {
-		t.Error("IsTimeout(nil) = true")
-	}
-	if IsKilled(nil) {
-		t.Error("IsKilled(nil) = true")
-	}
-	if !IsTimeout(ErrGraftTimeout) {
-		t.Error("IsTimeout(ErrGraftTimeout) = false")
-	}
-	if !IsKilled(ErrGraftKilled) {
-		t.Error("IsKilled(ErrGraftKilled) = false")
 	}
 }

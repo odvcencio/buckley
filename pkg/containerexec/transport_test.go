@@ -97,7 +97,7 @@ func TestContainerRunner_PreservesJSONArguments(t *testing.T) {
 		t.Run(content, func(t *testing.T) {
 			runner, root := standaloneToolFixture(t, "stderr")
 			params := map[string]any{"path": "note.txt", "content": content}
-			result, err := runner.Execute(params)
+			result, err := runner.ExecuteWithContext(context.Background(), params)
 			if err != nil || result == nil || !result.Success {
 				t.Fatalf("execute=%+v err=%v", result, err)
 			}
@@ -132,7 +132,7 @@ func TestContainerRunner_RejectsUnusableResponses(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			runner, _ := standaloneToolFixture(t, mode)
 			WithOutputLimit(4096)(runner)
-			result, err := runner.Execute(map[string]any{"content": "hello"})
+			result, err := runner.ExecuteWithContext(context.Background(), map[string]any{"content": "hello"})
 			if err != nil || result == nil || result.Success || result.Error == "" {
 				t.Fatalf("expected failure: %+v %v", result, err)
 			}
@@ -153,7 +153,7 @@ func TestContainerRunner_ExactOutputBoundary(t *testing.T) {
 	runner, _ := standaloneToolFixture(t, "success")
 	response, _ := json.Marshal(&builtin.Result{Success: true, Data: map[string]any{"content": "hello", "output": "hello", "path": "/workspace/note.txt"}})
 	WithOutputLimit(len(response) + 1)(runner)
-	result, err := runner.Execute(map[string]any{"content": "hello"})
+	result, err := runner.ExecuteWithContext(context.Background(), map[string]any{"content": "hello"})
 	if err != nil || result == nil || !result.Success {
 		t.Fatalf("exact response budget rejected: %+v %v", result, err)
 	}
@@ -208,7 +208,7 @@ func TestContainerRunner_PreservesPlainOutput(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			runner, _ := standaloneToolFixture(t, mode)
 			WithOutputLimit(4096)(runner)
-			result, err := runner.Execute(map[string]any{"content": "hello"})
+			result, err := runner.ExecuteWithContext(context.Background(), map[string]any{"content": "hello"})
 			if err != nil || result == nil || !result.Success {
 				t.Fatalf("raw tool failed: %+v %v", result, err)
 			}

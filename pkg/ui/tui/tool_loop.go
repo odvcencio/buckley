@@ -266,7 +266,7 @@ func (c *Controller) continuationEligibleForRoute(route model.ModelRoute) bool {
 // round loop:
 //
 //   - BuildRequest re-derives and re-projects the request every round via
-//     buildToolLoopRequestWithState (continuation pinning, the epoch rule,
+//     buildToolLoopRequestWithStateForRoute (continuation pinning, the epoch rule,
 //     and the context-scale retry all stay exactly as they were); it also
 //     records the 1-based round number Controller assigns so CallModel can
 //     reproduce the old 0-based "iteration" the status line expects.
@@ -315,7 +315,7 @@ func (c *Controller) newToolLoopController(sess *SessionState, modelID string, s
 	}
 
 	// useContinuation (Controller's parameter) is ignored: state.useContinuation,
-	// set by buildToolLoopRequestWithState just above, already carries this
+	// set by buildToolLoopRequestWithStateForRoute just above, already carries this
 	// round's continuation decision, and callToolLoopTurn reads it directly.
 	callModel := agentloop.ModelCallerFunc(func(ctx context.Context, req model.ChatRequest, _ bool) (*model.ChatResponse, error) {
 		iteration := currentRound - 1
@@ -580,16 +580,6 @@ func toolLoopAllowedTools(sess *SessionState) []string {
 		return nil
 	}
 	return sess.SkillState.ToolFilter()
-}
-
-func (c *Controller) buildToolLoopRequestWithState(sess *SessionState, modelID string, useTools bool, allowedTools []string, state *toolLoopState) (model.ChatRequest, bool) {
-	route := model.ModelRoute{RequestedModel: modelID, SelectedModel: modelID}
-	if c != nil && c.modelMgr != nil {
-		if resolved, err := c.modelMgr.ResolveModelRoute(modelID); err == nil {
-			route = resolved
-		}
-	}
-	return c.buildToolLoopRequestWithStateForRoute(sess, route, useTools, allowedTools, state)
 }
 
 func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, route model.ModelRoute, useTools bool, allowedTools []string, state *toolLoopState) (model.ChatRequest, bool) {
@@ -969,13 +959,6 @@ func visibleReasoningDetails(details []model.ReasoningDetail) string {
 		}
 	}
 	return b.String()
-}
-
-func firstToolLoopChoice(req model.ChatRequest, resp *model.ChatResponse) (model.Choice, error) {
-	if resp == nil || len(resp.Choices) == 0 {
-		return model.Choice{}, model.NoResponseChoicesError(req, resp)
-	}
-	return resp.Choices[0], nil
 }
 
 // finishToolLoopResponse persists the turn's final assistant message and

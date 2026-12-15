@@ -86,9 +86,9 @@ func TestArtifactV1_NegotiatesNativeSchemaThenToolFallback(t *testing.T) {
 		t.Fatalf("lightweight descriptor = %+v", descriptor)
 	}
 
-	schemaBytes, err := JSONSchemaBytes()
+	schemaBytes, err := json.Marshal(JSONSchema())
 	if err != nil {
-		t.Fatalf("JSONSchemaBytes: %v", err)
+		t.Fatalf("marshal schema: %v", err)
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(schemaBytes, &schema); err != nil {
@@ -127,26 +127,6 @@ func TestArtifactV1_ProviderOutputRepairsOnlyWithinBound(t *testing.T) {
 	wrapped := append([]byte(`{"artifact":`), append(valid, '}')...)
 	if _, err := DecodeSubmitArtifact(wrapped); err != nil {
 		t.Fatalf("DecodeSubmitArtifact: %v", err)
-	}
-}
-
-func TestArtifactV1_RejectsBreakingSchemaChanges(t *testing.T) {
-	t.Parallel()
-	previous := CurrentSchemaDescriptor()
-	candidate := CurrentSchemaDescriptor()
-	candidate.Fields = cloneFieldSpecs(candidate.Fields)
-	candidate.Fields["title"] = FieldSpec{Type: "number", Required: true}
-	candidate.Fields["new_required"] = FieldSpec{Type: "string", Required: true}
-	err := CheckBackwardCompatibility(previous, candidate)
-	if err == nil {
-		t.Fatal("CheckBackwardCompatibility accepted breaking changes")
-	}
-	compatibility, ok := err.(*CompatibilityError)
-	if !ok || len(compatibility.Reasons) < 2 {
-		t.Fatalf("compatibility error = %#v", err)
-	}
-	if err := CheckBackwardCompatibility(previous, CurrentSchemaDescriptor()); err != nil {
-		t.Fatalf("same descriptor is incompatible: %v", err)
 	}
 }
 
@@ -197,12 +177,4 @@ func fullArtifact() Artifact {
 	}
 	artifact.ArtifactID = ""
 	return artifact.Normalized()
-}
-
-func cloneFieldSpecs(source map[string]FieldSpec) map[string]FieldSpec {
-	cloned := make(map[string]FieldSpec, len(source))
-	for key, value := range source {
-		cloned[key] = value
-	}
-	return cloned
 }

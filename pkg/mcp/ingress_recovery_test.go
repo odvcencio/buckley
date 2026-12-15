@@ -12,7 +12,8 @@ import (
 
 func TestManager_MessageBudgetRecoveryDoesNotReplayCall(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "calls")
-	manager := NewManager(WithRestartPolicy(RestartPolicy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, MaxRestarts: 2}))
+	manager := NewManager()
+	manager.restartPolicy = RestartPolicy{InitialBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond, Multiplier: 2, MaxRestarts: 2}
 	cfg := fakeConfig(t, "large", "-tools=0", "-call-log="+logPath)
 	cfg.MaxMessageBytes = 64 << 10
 	manager.AddServer(cfg)
