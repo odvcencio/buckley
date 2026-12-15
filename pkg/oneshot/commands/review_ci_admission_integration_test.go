@@ -66,6 +66,84 @@ func TestCIAdmissionNonApprovalUsability_SingleCommentWithZeroRequiredContexts(t
 	}
 }
 
+func TestReviewPRNestedCoverageEvidence(t *testing.T) {
+	ctx := stablePRRevalidationContext()
+	ctx.Files = []string{"pkg/imports.go", "pkg/exports.go", "pkg/exports_test.go"}
+	ctx.CIAdmission = testCIAdmissionReceipt(t, ctx, true, []reviewpolicy.CIRequiredContext{{Name: "required/unit", State: "SUCCESS"}})
+	if ctx.CIAdmission.Decision != reviewpolicy.CIAdmissionUnavailable {
+		t.Fatalf("expected unavailable CI admission, got %s", ctx.CIAdmission.Decision)
+	}
+	def := ReviewPRDef{
+		ChangedFiles:           ctx.Files,
+		CIStatus:               ctx.PR.CIStatus,
+		CIProvenance:           ctx.CIProvenance,
+		CIAdmission:            ctx.CIAdmission,
+		CIAdmissionExpectation: ctx.CIAdmissionExpectation(),
+	}
+	approval := completeReviewWithCoverage(
+		"- **File**: `pkg/imports.go`\n" +
+			"  - Hunks: moved the shared lookup.\n" +
+			"  - Evidence: the existing import test passed.\n" +
+			"- **File**: `pkg/exports.go`\n" +
+			"  - **Evidence**: the lookup retains the nil guard.\n" +
+			"- **File**: `pkg/exports_test.go`\n" +
+			"  - Evidence: the export test exercised aliases.\n" +
+			"- **Feedback disposition**: `NONE_SUPPLIED`\n" +
+			"- **Verification**: focused tests passed.",
+	)
+	comment := strings.Replace(approval, "## Grade: A", "## Grade: B", 1)
+	comment = strings.Replace(comment, "**Recommendation**: APPROVE", "**Recommendation**: NEEDS DISCUSSION", 1)
+
+	for _, tc := range []struct {
+		name   string
+		review string
+		want   string
+	}{
+		{name: "complete comment", review: comment},
+		{name: "still requires admission for approval", review: approval, want: "current canonical CI admission receipt"},
+		{
+			name:   "empty evidence cannot borrow from next file",
+			review: strings.Replace(comment, "Evidence: the existing import test passed.", "Evidence:", 1),
+			want:   "missing evidence for pkg/imports.go",
+		},
+		{
+			name:   "top-level evidence is not attached to the file",
+			review: strings.Replace(comment, "  - Evidence: the existing import test passed.", "- Evidence: the existing import test passed.", 1),
+			want:   "missing evidence for pkg/imports.go",
+		},
+		{
+			name: "evidence nested under verification is not attached to the file",
+			review: strings.Replace(strings.Replace(comment, "  - Evidence: the export test exercised aliases.\n", "", 1),
+				"- **Verification**: focused tests passed.", "- **Verification**: focused tests passed.\n  - Evidence: the export test exercised aliases.", 1),
+			want: "missing evidence for pkg/exports_test.go",
+		},
+		{
+			name:   "evidence inside a fenced example is not attached to the file",
+			review: strings.Replace(comment, "  - Evidence: the existing import test passed.", "  ```markdown\n  - Evidence: the existing import test passed.\n  ```", 1),
+			want:   "missing evidence for pkg/imports.go",
+		},
+		{
+			name:   "wrong path",
+			review: strings.Replace(comment, "`pkg/imports.go`", "`pkg/imports.go.bak`", 1),
+			want:   "missing pkg/imports.go; unexpected pkg/imports.go.bak",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := def.ParseResult(tc.review)
+			if err != nil {
+				t.Fatalf("ParseResult: %v", err)
+			}
+			err = def.ValidateResult(result)
+			if tc.want == "" && err != nil {
+				t.Fatalf("complete coverage was rejected: %v", err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("ValidateResult = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestCIAdmissionNonApprovalUsability_ShardedRequestChangesWithChangedTest(t *testing.T) {
 	ctx := stablePRRevalidationContext()
 	ctx.Files = []string{"pkg/a.go", "pkg/b_test.go"}
