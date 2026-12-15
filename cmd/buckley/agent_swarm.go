@@ -93,7 +93,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 	for k := range envelope {
 		switch k {
 		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "profile", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
-			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
+			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
 			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault":
@@ -265,6 +265,15 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request swarm_id: swarm_id must be a nonempty string")
 		}
 		params["swarm_id"] = strings.TrimSpace(s)
+	}
+	for _, optStrKey := range []string{"scratch_dir", "scratch_namespace"} {
+		if v, present := envelope[optStrKey]; present {
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("parse swarm request %s: %s must be a nonempty string", optStrKey, optStrKey)
+			}
+			params[optStrKey] = strings.TrimSpace(s)
+		}
 	}
 	for _, boolKey := range []string{"handoff", "auto_repair", "progress", "auto_commit", "commit_push"} {
 		if v, present := envelope[boolKey]; present {

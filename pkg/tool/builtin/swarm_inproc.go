@@ -67,6 +67,7 @@ var inProcSupportedTools = map[string]bool{
 	"repo_recall":            true,
 	"request_scope":          true,
 	"escalate":               true,
+	"eusocia_check":          true,
 	"run_verification":       true,
 }
 
@@ -661,6 +662,13 @@ func buildInProcTools(
 	if swarmID == "" && batch != nil {
 		swarmID = batch.swarmID
 	}
+	scratchNS := strings.TrimSpace(workerEnv["BUCKLEY_SCRATCH_NAMESPACE"])
+	if scratchNS == "" && batch != nil {
+		scratchNS = strings.TrimSpace(batch.scratchNamespace)
+	}
+	if scratchNS == "" {
+		scratchNS = swarmID
+	}
 
 	var goTmpDir string
 	var verifyEnv map[string]string
@@ -698,13 +706,13 @@ func buildInProcTools(
 		case *ScratchPutTool:
 			if batch != nil && batch.scratchStore != nil {
 				concrete.DirectStore = batch.scratchStore
-				concrete.DirectSwarmID = swarmID
+				concrete.DirectSwarmID = scratchNS
 				concrete.DirectWorkerID = workerID
 			}
 		case *ScratchQueryTool:
 			if batch != nil && batch.scratchStore != nil {
 				concrete.DirectStore = batch.scratchStore
-				concrete.DirectSwarmID = swarmID
+				concrete.DirectSwarmID = scratchNS
 			}
 		case *RequestScopeTool:
 			concrete.DirectWorkerID = workerID
@@ -812,6 +820,8 @@ func instantiateInProcTool(name string) inProcTool {
 		return NewRequestScopeTool()
 	case "escalate":
 		return newEscalateTool()
+	case "eusocia_check":
+		return &eusociaCheckTool{}
 	case "run_verification":
 		return NewWorkspaceVerificationTool(&ShellCommandTool{})
 	default:
@@ -1070,6 +1080,13 @@ func (r *buckleySubagentRunner) runInProcess(
 	swarmID := strings.TrimSpace(workerEnv["BUCKLEY_SWARM_ID"])
 	if swarmID == "" && batch != nil {
 		swarmID = batch.swarmID
+	}
+	scratchNS := strings.TrimSpace(workerEnv["BUCKLEY_SCRATCH_NAMESPACE"])
+	if scratchNS == "" && batch != nil {
+		scratchNS = strings.TrimSpace(batch.scratchNamespace)
+	}
+	if scratchNS == "" {
+		scratchNS = swarmID
 	}
 	if swarmID == "" {
 		swarmID = strings.TrimSpace(resolved.ParentSessionID)

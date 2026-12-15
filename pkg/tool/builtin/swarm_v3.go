@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -158,6 +159,7 @@ func buildSwarmDryRunPreview(
 	waves := make([][]string, maxWave)
 	initiatives := map[string][]string{}
 	workerPreviews := make([]map[string]any, 0, n)
+	var warnings []string
 	for i, w := range workers {
 		label := w.id
 		if label == "" {
@@ -190,6 +192,10 @@ func buildSwarmDryRunPreview(
 		if prof, ok := resolvedWorkerProfile(w); ok {
 			writeScope = string(prof.WriteScope)
 		}
+		claimedLOC, claimedFiles := measureClaimedResources(workDir, w.resources)
+		if warn := claimedLOCWarning(label, writeScope, claimedLOC, claimedFiles); warn != "" {
+			warnings = append(warnings, warn)
+		}
 		workerPreviews = append(workerPreviews, map[string]any{
 			"index":                w.index,
 			"id":                   label,
@@ -203,6 +209,8 @@ func buildSwarmDryRunPreview(
 			"wave":                 waveOf[i],
 			"depends_on":           w.dependsOn,
 			"resources":            w.resources,
+			"claimed_loc":          claimedLOC,
+			"claimed_files":        claimedFiles,
 			"verification_command": resolvedVC,
 			"go_packages":          pkgs,
 			"verifies":             verifies,
@@ -218,7 +226,7 @@ func buildSwarmDryRunPreview(
 		sortedInitiatives[k] = initiatives[k]
 	}
 
-	return map[string]any{
+	preview := map[string]any{
 		"dry_run":                true,
 		"execution_mode":         executionMode,
 		"worker_count":           n,
@@ -232,6 +240,152 @@ func buildSwarmDryRunPreview(
 		"initiatives":            sortedInitiatives,
 		"workers":                workerPreviews,
 	}
+	if len(warnings) > 0 {
+		preview["warnings"] = warnings
+	}
+	return preview
+}
+
+const (
+	maxMeasuredClaimFiles      = 256
+	maxMeasuredClaimFileBytes  = 4 << 20
+	writableClaimLOCWarnCutoff = 1800
+)
+
+func claimedLOCWarning(workerLabel, writeScope string, claimedLOC, claimedFiles int) string {
+	if writeScope == string(pkgeusocia.ProfileWriteNone) || claimedLOC <= writableClaimLOCWarnCutoff {
+		return ""
+	}
+	return fmt.Sprintf("worker %q claims %d LOC across %d files (>%d LOC target for cheap models; consider slicing)", workerLabel, claimedLOC, claimedFiles, writableClaimLOCWarnCutoff)
+}
+
+func measureClaimedResources(workDir string, resources []string) (int, int) {
+	if len(resources) == 0 || strings.TrimSpace(workDir) == "" {
+		return 0, 0
+	}
+	absBase, err := filepath.Abs(strings.TrimSpace(workDir))
+	if err != nil {
+		return 0, 0
+	}
+	seen := make(map[string]struct{})
+	var claimedLOC, claimedFiles int
+
+	addFile := func(path string) {
+		if claimedFiles >= maxMeasuredClaimFiles {
+			return
+		}
+		if _, dup := seen[path]; dup {
+			return
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxMeasuredClaimFileBytes {
+			return
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || bytes.IndexByte(data, 0) >= 0 {
+			return
+		}
+		seen[path] = struct{}{}
+		claimedFiles++
+		if len(data) == 0 {
+			return
+		}
+		lines := bytes.Count(data, []byte{'\n'})
+		if data[len(data)-1] != '\n' {
+			lines++
+		}
+		claimedLOC += lines
+	}
+
+	addTarget := func(target string) {
+		if claimedFiles >= maxMeasuredClaimFiles {
+			return
+		}
+		info, err := os.Lstat(target)
+		if err != nil {
+			return
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, err := resolvePath(absBase, target)
+			if err != nil {
+				return
+			}
+			target = resolved
+			info, err = os.Stat(target)
+			if err != nil {
+				return
+			}
+		}
+		if info.IsDir() {
+			_ = filepath.WalkDir(target, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return nil
+				}
+				if d.IsDir() {
+					name := d.Name()
+					if name == ".git" || name == "vendor" || name == "node_modules" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if !d.Type().IsRegular() {
+					return nil
+				}
+				addFile(p)
+				if claimedFiles >= maxMeasuredClaimFiles {
+					return filepath.SkipAll
+				}
+				return nil
+			})
+			return
+		}
+		addFile(target)
+	}
+
+	for _, raw := range resources {
+		if claimedFiles >= maxMeasuredClaimFiles {
+			break
+		}
+		res := strings.TrimSpace(raw)
+		if idx := strings.Index(res, "::decl:"); idx >= 0 {
+			res = strings.TrimSpace(res[:idx])
+		}
+		if res == "" {
+			continue
+		}
+		if res == "..." {
+			res = "."
+		} else if strings.HasSuffix(res, "/...") {
+			res = strings.TrimSuffix(res, "/...")
+			if res == "" {
+				res = "."
+			}
+		}
+		if strings.ContainsAny(res, "*?[") {
+			if filepath.IsAbs(res) {
+				continue
+			}
+			matches, gerr := filepath.Glob(filepath.Join(absBase, filepath.FromSlash(res)))
+			if gerr != nil {
+				continue
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				resolved, rerr := resolvePath(absBase, m)
+				if rerr != nil {
+					continue
+				}
+				addTarget(resolved)
+			}
+			continue
+		}
+		resolved, rerr := resolvePath(absBase, filepath.FromSlash(res))
+		if rerr != nil {
+			continue
+		}
+		addTarget(resolved)
+	}
+	return claimedLOC, claimedFiles
 }
 
 func buildWorkerEnvExtras(
@@ -253,8 +407,13 @@ func buildWorkerEnvExtras(
 		if ctrl.socketPath != "" {
 			env["BUCKLEY_SWARM_CONTROL_SOCKET"] = ctrl.socketPath
 		}
-		if ctrl.controlDir != "" && !scratchDisabled {
-			env["BUCKLEY_SCRATCH_DIR"] = ctrl.controlDir + "/scratch.csdb"
+		if !scratchDisabled {
+			if dbPath := ctrl.scratchDBPath(); dbPath != "" {
+				env["BUCKLEY_SCRATCH_DIR"] = dbPath
+			}
+			if ns := ctrl.scratchNamespace(); ns != "" {
+				env["BUCKLEY_SCRATCH_NAMESPACE"] = ns
+			}
 		}
 		if grpcAddr := ctrl.scratchGRPCAddress(); grpcAddr != "" && !scratchDisabled {
 			env["BUCKLEY_SCRATCH_GRPC_ADDR"] = grpcAddr

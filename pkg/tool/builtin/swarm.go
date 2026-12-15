@@ -1984,6 +1984,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if batch != nil {
 		batch.mu.Lock()
 		batch.swarmID = ctrl.swarmID
+		batch.scratchNamespace = ctrl.scratchNamespace()
 		if scratchEnabled {
 			batch.scratchStore = ctrl.scratchStore
 		} else {
@@ -2199,7 +2200,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 		}
 		if scratchEnabled && ctrl != nil && ctrl.scratchStore != nil {
-			if scratchBlock := buildScratchHydrationBlock(waitCtx, ctrl.scratchStore, ctrl.swarmID, workerLabel, w.task, w.resources, 4096); scratchBlock != "" {
+			if scratchBlock := buildScratchHydrationBlock(waitCtx, ctrl.scratchStore, ctrl.scratchNamespace(), workerLabel, w.task, w.resources, 4096); scratchBlock != "" {
 				promptBlocks = append(promptBlocks, scratchBlock)
 			}
 		}

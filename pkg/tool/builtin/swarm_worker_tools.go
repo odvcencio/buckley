@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	eusocia "github.com/odvcencio/eusocia"
 	"m31labs.dev/buckley/pkg/config"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/scratch"
 )
 
@@ -115,7 +117,7 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 	}
 	entry := scratch.Entry{
 		ID:       strings.TrimSpace(swarmStringParam(params, "id")),
-		SwarmID:  swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID, os.Getenv("BUCKLEY_SWARM_ID")),
+		SwarmID:  swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID, os.Getenv("BUCKLEY_SCRATCH_NAMESPACE"), os.Getenv("BUCKLEY_SWARM_ID")),
 		WorkerID: swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), directWorkerID, os.Getenv("BUCKLEY_WORKER_ID")),
 		Kind:     strings.TrimSpace(swarmStringParam(params, "kind")),
 		Symbol:   strings.TrimSpace(swarmStringParam(params, "symbol")),
@@ -280,7 +282,7 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 	}
 	opts := scratch.QueryOptions{
 		Query:       query,
-		SwarmID:     swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID),
+		SwarmID:     swarmFirstNonEmpty(swarmStringParam(params, "swarm_id"), directSwarmID, os.Getenv("BUCKLEY_SCRATCH_NAMESPACE")),
 		WorkerID:    strings.TrimSpace(swarmStringParam(params, "worker_id")),
 		Kind:        strings.TrimSpace(swarmStringParam(params, "kind")),
 		Symbol:      strings.TrimSpace(swarmStringParam(params, "symbol")),
@@ -949,4 +951,153 @@ func (t *escalateTool) ExecuteWithContext(ctx context.Context, params map[string
 			"response":  resp,
 		},
 	}, nil
+}
+
+// eusociaCheckTool validates Eusocia (.eus) configs in-process for planner
+// workers, reading edits from an active overlay session when present.
+type eusociaCheckTool struct {
+	workDirAware
+}
+
+func (t *eusociaCheckTool) Name() string { return "eusocia_check" }
+
+func (t *eusociaCheckTool) Description() string {
+	return "Validate a Eusocia (.eus) configuration in-process (syntax, dialect types, static claim disjointness, and worker claimed LOC sizing), reading active overlay edits when present."
+}
+
+func (t *eusociaCheckTool) Parameters() ParameterSchema {
+	return ParameterSchema{
+		Type: "object",
+		Properties: map[string]PropertySchema{
+			"path": {
+				Type:        "string",
+				Description: "Workspace-relative path to the .eus file to validate",
+			},
+			"check_claims": {
+				Type:        "boolean",
+				Description: "Validate static resource-claim disjointness across workers (default true)",
+				Default:     true,
+			},
+		},
+		Required: []string{"path"},
+	}
+}
+
+func (t *eusociaCheckTool) Execute(params map[string]any) (*Result, error) {
+	rawPath := strings.TrimSpace(swarmStringParam(params, "path"))
+	if rawPath == "" {
+		return &Result{Success: false, Error: "path parameter must be a non-empty string"}, nil
+	}
+	if filepath.IsAbs(rawPath) {
+		return &Result{Success: false, Error: fmt.Sprintf("path %q must be workspace-relative", rawPath)}, nil
+	}
+	absPath, err := t.resolveRead(rawPath)
+	if err != nil {
+		return &Result{Success: false, Error: err.Error()}, nil
+	}
+	src, err := os.ReadFile(absPath)
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("read %s: %v", rawPath, err)}, nil
+	}
+
+	workDir := t.currentWorkDir()
+	checkClaims := parseBool(params["check_claims"], true)
+	res, compileErr := pkgeusocia.CompileEUS(rawPath, src, pkgeusocia.CompileOptions{
+		CheckClaims: checkClaims,
+		WorkDir:     workDir,
+	})
+
+	diagSeen := make(map[string]struct{}, len(res.Diagnostics))
+	diags := make([]string, 0, len(res.Diagnostics))
+	for _, d := range res.Diagnostics {
+		formatted := strings.TrimSpace(d.Format())
+		if formatted == "" {
+			continue
+		}
+		if _, dup := diagSeen[formatted]; dup {
+			continue
+		}
+		diagSeen[formatted] = struct{}{}
+		diags = append(diags, formatted)
+	}
+
+	valid := compileErr == nil && !eusocia.HasErrors(res.Diagnostics)
+	if !valid && len(diags) == 0 && compileErr != nil {
+		diags = append(diags, compileErr.Error())
+	}
+
+	workerCount, warnings := summarizeCompiledEUSWorkers(workDir, res)
+	data := map[string]any{
+		"valid":              valid,
+		"path":               rawPath,
+		"has_swarm":          res.HasSwarm,
+		"has_pipeline_nodes": res.HasPipelineNodes,
+		"worker_count":       workerCount,
+		"diagnostics":        diags,
+	}
+	if len(warnings) > 0 {
+		data["warnings"] = warnings
+	}
+
+	errMsg := ""
+	if !valid {
+		if len(diags) > 0 {
+			errMsg = strings.Join(diags, "\n")
+		} else if compileErr != nil {
+			errMsg = compileErr.Error()
+		}
+	}
+	return &Result{
+		Success: valid,
+		Error:   errMsg,
+		Data:    data,
+	}, nil
+}
+
+func summarizeCompiledEUSWorkers(workDir string, res pkgeusocia.CompileResult) (int, []string) {
+	defaultProfile, _ := res.Params["profile"].(string)
+	var warnings []string
+	workerCount := 0
+	if rawWorkers, ok := res.Params["workers"].([]any); ok {
+		for idx, raw := range rawWorkers {
+			wm, ok := raw.(map[string]any)
+			if !ok || wm == nil {
+				continue
+			}
+			workerCount++
+			label, _ := wm["id"].(string)
+			label = strings.TrimSpace(label)
+			if label == "" {
+				label = fmt.Sprintf("workers[%d]", idx)
+			}
+			profName, _ := wm["profile"].(string)
+			if strings.TrimSpace(profName) == "" {
+				profName = defaultProfile
+			}
+			writeScope := string(pkgeusocia.ProfileWriteCode)
+			if prof, ok := pkgeusocia.ResolveWorkerProfile(profName); ok {
+				writeScope = string(prof.WriteScope)
+			}
+			resources := swarmResourcesParam(wm["resources"])
+			claimedLOC, claimedFiles := measureClaimedResources(workDir, resources)
+			if warn := claimedLOCWarning(label, writeScope, claimedLOC, claimedFiles); warn != "" {
+				warnings = append(warnings, warn)
+			}
+		}
+	}
+	if workerCount == 0 && res.IR != nil {
+		specs := pkgeusocia.CollectSwarmWorkerSpecs(res.IR, nil, workDir)
+		workerCount = len(specs)
+		writeScope := string(pkgeusocia.ProfileWriteCode)
+		if prof, ok := pkgeusocia.ResolveWorkerProfile(defaultProfile); ok {
+			writeScope = string(prof.WriteScope)
+		}
+		for _, spec := range specs {
+			claimedLOC, claimedFiles := measureClaimedResources(workDir, spec.Resources)
+			if warn := claimedLOCWarning(spec.ID, writeScope, claimedLOC, claimedFiles); warn != "" {
+				warnings = append(warnings, warn)
+			}
+		}
+	}
+	return workerCount, warnings
 }

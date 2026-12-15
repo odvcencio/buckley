@@ -197,3 +197,42 @@ func TestResolvePath_EmptyWorkDirUsesCwdFence(t *testing.T) {
 		t.Error("resolvePath empty workDir allowed relative symlink escape")
 	}
 }
+
+func TestCoordinatorVerificationCommand_BuckleyEusocia(t *testing.T) {
+	workspace := t.TempDir()
+	chdirForTest(t, workspace)
+
+	accepted := []string{
+		"buckley eusocia check planned_wave.eus",
+		"buckley eusocia check dir/wave.eus",
+		"buckley eusocia explain wave.eus",
+		"buckley eusocia fmt --check wave.eus",
+	}
+	for _, cmd := range accepted {
+		t.Run("accept/"+cmd, func(t *testing.T) {
+			if reason := CoordinatorVerificationCommandRejection(cmd); reason != "" {
+				t.Fatalf("CoordinatorVerificationCommandRejection(%q) = %q, want accepted", cmd, reason)
+			}
+		})
+	}
+
+	rejected := []string{
+		"buckley eusocia",
+		"buckley eusocia run wave.eus",
+		"buckley eusocia resume wave.eus",
+		"buckley eusocia fmt wave.eus",
+		"buckley eusocia fmt -w wave.eus",
+		"buckley eusocia fmt --write wave.eus",
+		"buckley eusocia fmt --check --write=true wave.eus",
+		"buckley eusocia check /etc/passwd",
+		"buckley eusocia check ../outside.eus",
+		"buckley eusocia check wave.eus; rm -rf .",
+	}
+	for _, cmd := range rejected {
+		t.Run("reject/"+cmd, func(t *testing.T) {
+			if reason := CoordinatorVerificationCommandRejection(cmd); reason == "" {
+				t.Fatalf("CoordinatorVerificationCommandRejection(%q) accepted, want rejected", cmd)
+			}
+		})
+	}
+}

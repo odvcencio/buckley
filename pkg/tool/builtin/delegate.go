@@ -1235,6 +1235,7 @@ type swarmOverlayBatch struct {
 	verificationWrapper string
 	executionMode       string
 	swarmID             string
+	scratchNamespace    string
 	scratchStore        scratch.Store
 	signalFn            func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
 	mu                  sync.Mutex

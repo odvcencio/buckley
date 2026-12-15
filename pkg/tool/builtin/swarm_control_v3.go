@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -86,15 +87,50 @@ func NewSwarmControlClientFromSocket(socketPath string) (*SwarmControlClient, er
 	}, nil
 }
 
+func (c *swarmController) scratchNamespace() string {
+	if c == nil {
+		return ""
+	}
+	if ns := strings.TrimSpace(c.scratchNS); ns != "" {
+		return ns
+	}
+	return c.swarmID
+}
+
+func (c *swarmController) scratchDBPath() string {
+	if c == nil {
+		return ""
+	}
+	if custom := strings.TrimSpace(c.scratchDir); custom != "" {
+		if strings.HasSuffix(strings.ToLower(custom), ".csdb") {
+			return custom
+		}
+		return filepath.Join(custom, "scratch.csdb")
+	}
+	if strings.TrimSpace(c.controlDir) == "" {
+		return ""
+	}
+	return filepath.Join(c.controlDir, "scratch.csdb")
+}
+
 func (c *swarmController) initScratchStore(disabled bool) {
 	if c == nil {
 		return
 	}
+	dbPath := c.scratchDBPath()
+	isExternal := strings.TrimSpace(c.scratchDir) != ""
 	var store scratch.Store
-	if !disabled && strings.TrimSpace(c.controlDir) != "" && !scratch.IsDisabledByEnv() {
-		opened, err := scratch.Open(filepath.Join(c.controlDir, "scratch.csdb"), configuredScratchOptions())
-		if err == nil {
-			store = opened
+	if !disabled && dbPath != "" && !scratch.IsDisabledByEnv() {
+		if isExternal {
+			if mkErr := os.MkdirAll(filepath.Dir(dbPath), 0o700); mkErr != nil {
+				dbPath = ""
+			}
+		}
+		if dbPath != "" {
+			opened, err := scratch.Open(dbPath, configuredScratchOptions())
+			if err == nil {
+				store = opened
+			}
 		}
 	}
 	var grpcSrv *scratch.GRPCServer
@@ -111,6 +147,7 @@ func (c *swarmController) initScratchStore(disabled bool) {
 	c.scratchMu.Lock()
 	prev := c.scratchStore
 	prevGRPC := c.scratchGRPC
+	c.externalScratch = isExternal
 	c.scratchStore = store
 	c.scratchGRPC = grpcSrv
 	c.scratchGRPCAddr = grpcAddr
@@ -136,13 +173,14 @@ func (c *swarmController) SetScratchDisabled(disabled bool) error {
 	return nil
 }
 
-func (c *swarmController) closeScratchStore() {
+func (c *swarmController) closeScratchStore() bool {
 	if c == nil {
-		return
+		return false
 	}
 	c.scratchMu.Lock()
 	store := c.scratchStore
 	grpcSrv := c.scratchGRPC
+	external := c.externalScratch
 	c.scratchStore = nil
 	c.scratchGRPC = nil
 	c.scratchGRPCAddr = ""
@@ -153,6 +191,7 @@ func (c *swarmController) closeScratchStore() {
 	if store != nil {
 		_ = store.Close()
 	}
+	return external
 }
 
 func (c *swarmController) scratchGRPCAddress() string {
@@ -254,7 +293,7 @@ func (c *swarmController) Diff(ctx context.Context, workerID string) (SwarmDiffR
 func (c *swarmController) ScratchPut(ctx context.Context, entry scratch.Entry) (SwarmScratchPutResult, error) {
 	store := c.currentScratchStore()
 	if strings.TrimSpace(entry.SwarmID) == "" {
-		entry.SwarmID = c.swarmID
+		entry.SwarmID = c.scratchNamespace()
 	}
 	saved, err := store.Put(ctx, entry)
 	if err != nil {
@@ -265,6 +304,9 @@ func (c *swarmController) ScratchPut(ctx context.Context, entry scratch.Entry) (
 
 func (c *swarmController) ScratchQuery(ctx context.Context, q scratch.QueryOptions) (SwarmScratchQueryResult, error) {
 	store := c.currentScratchStore()
+	if strings.TrimSpace(q.SwarmID) == "" && strings.TrimSpace(c.scratchNS) != "" {
+		q.SwarmID = strings.TrimSpace(c.scratchNS)
+	}
 	hits, err := store.Query(ctx, q)
 	if err != nil {
 		return SwarmScratchQueryResult{}, err

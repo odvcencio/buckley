@@ -19,7 +19,7 @@ pipeline "plan_wave" {
         initial_task = """
           Recon goal: ${goal}
           Inspect ${target.package} (${target.path}): map key types, public APIs, callers, and clean disjoint edit boundaries.
-          Store concise structured notes via scratch_put under keys prefixed with recon/${target.package}/.
+          Store concise structured notes via scratch_put with kind="recon" and file="${target.path}".
         """
       }
     }
@@ -41,8 +41,8 @@ pipeline "plan_wave" {
       verification_command = "buckley eusocia check ${output_eus}"
       initial_task = """
         Planning goal: ${goal}
-        Query recon findings via scratch_query (prefix "recon/"), then write a clean, minimal-claim Eusocia configuration to ${output_eus}.
-        Use appropriate worker profiles (recon, implementer, tester, docs, reviewer, verifier), explicit disjoint resources, and run_verification ("buckley eusocia check ${output_eus}") before finishing.
+        Query recon findings via scratch_query (query="recon", kind="recon", limit=20), then write a clean, minimal-claim Eusocia configuration to ${output_eus}.
+        Use appropriate worker profiles (recon, implementer, tester, docs, reviewer, verifier), explicit disjoint resources, validate with eusocia_check first, and run run_verification ("buckley eusocia check ${output_eus}") before finishing.
       """
     }
   }

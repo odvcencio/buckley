@@ -593,5 +593,38 @@ func CoordinatorVerificationCommandRejection(command string) string {
 	if stripped[0] == "docker" && len(stripped) >= 2 && (stripped[1] == "build" || stripped[1] == "compose") && !hasPrivilegedFlag(stripped) {
 		return ""
 	}
+	if reason, handled := coordinatorEusociaVerificationDecision(stripped); handled {
+		return reason
+	}
 	return VerificationCommandRejection(command)
+}
+
+func coordinatorEusociaVerificationDecision(stripped []string) (string, bool) {
+	if len(stripped) < 2 || stripped[0] != "buckley" || stripped[1] != "eusocia" {
+		return "", false
+	}
+	if len(stripped) < 3 {
+		return "buckley eusocia verification requires check, explain, or fmt --check", true
+	}
+	switch stripped[2] {
+	case "check", "explain":
+		return "", true
+	case "fmt":
+		hasCheck := false
+		for _, arg := range stripped[3:] {
+			lower := strings.ToLower(arg)
+			if lower == "-w" || lower == "--write" || strings.HasPrefix(lower, "-w=") || strings.HasPrefix(lower, "--write=") {
+				return "buckley eusocia fmt verification must not pass -w or --write; use --check", true
+			}
+			if lower == "--check" {
+				hasCheck = true
+			}
+		}
+		if !hasCheck {
+			return "buckley eusocia fmt verification requires --check", true
+		}
+		return "", true
+	default:
+		return fmt.Sprintf("buckley eusocia %s is not a read-only verification subcommand (use check, explain, or fmt --check)", stripped[2]), true
+	}
 }

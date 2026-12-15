@@ -179,3 +179,94 @@ func TestSubagentTool_SwarmControlV3_ScratchDiffGrantWait(t *testing.T) {
 		t.Fatalf("disabled ScratchPut = %+v, err=%v", disabledPut, err)
 	}
 }
+
+func TestSwarmController_SharedExternalScratchAcrossSwarms(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+
+	workDir := t.TempDir()
+	sharedScratchDir := filepath.Join(t.TempDir(), "shared-scratch")
+	sharedNamespace := "run_pipeline_shared_1"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	ctrlDir1 := shortControlDirForTest(t)
+	ctrl1, err := newSwarmController(
+		"sw_stage_1", workDir, ctrlDir1, nil, nil, ctx, cancel, nil,
+		map[string]any{
+			"scratch_dir":       sharedScratchDir,
+			"scratch_namespace": sharedNamespace,
+		},
+		swarmDefaults{}, false, false, false, false,
+		0, "", "", 1, false, false, "all", nil,
+		[]swarmWorker{{index: 0, id: "scout", model: "m1", task: "recon pkg/eusocia"}},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("newSwarmController 1: %v", err)
+	}
+	if _, err := ctrl1.ScratchPut(ctx, scratch.Entry{
+		WorkerID: "scout",
+		Kind:     "recon",
+		File:     "pkg/eusocia/dialect.go",
+		Text:     "BuckleyDialect registers swarm and worker schema attributes.",
+	}); err != nil {
+		ctrl1.close()
+		t.Fatalf("ScratchPut stage 1: %v", err)
+	}
+	ctrl1.mu.Lock()
+	now := time.Now().UTC()
+	ctrl1.finishedAt = &now
+	ctrl1.mu.Unlock()
+	ctrl1.close()
+
+	sharedDBPath := filepath.Join(sharedScratchDir, "scratch.csdb")
+	if _, err := os.Stat(sharedDBPath); err != nil {
+		t.Fatalf("expected external shared scratch DB to remain after clean stage 1 close: %v", err)
+	}
+
+	ctrlDir2 := shortControlDirForTest(t)
+	ctrl2, err := newSwarmController(
+		"sw_stage_2", workDir, ctrlDir2, nil, nil, ctx, cancel, nil,
+		map[string]any{
+			"scratch_dir":       sharedScratchDir,
+			"scratch_namespace": sharedNamespace,
+		},
+		swarmDefaults{}, false, false, false, false,
+		0, "", "", 1, false, false, "all", nil,
+		[]swarmWorker{{index: 0, id: "planner", model: "m1", task: "plan eusocia wave for pkg/eusocia"}},
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("newSwarmController 2: %v", err)
+	}
+	qRes, err := ctrl2.ScratchQuery(ctx, scratch.QueryOptions{
+		Query: "BuckleyDialect schema",
+		Kind:  "recon",
+	})
+	if err != nil {
+		ctrl2.close()
+		t.Fatalf("ScratchQuery stage 2: %v", err)
+	}
+	if qRes.Count == 0 || len(qRes.Hits) == 0 || !strings.Contains(qRes.Hits[0].Entry.Text, "BuckleyDialect") {
+		ctrl2.close()
+		t.Fatalf("expected stage 1 recon entry in stage 2 query, got %+v", qRes)
+	}
+
+	hyd := buildScratchHydrationBlock(ctx, ctrl2.scratchStore, ctrl2.scratchNamespace(), "planner", "plan BuckleyDialect dialect", []string{"pkg/eusocia/dialect.go"}, 4096)
+	if !strings.Contains(hyd, "BuckleyDialect registers swarm and worker schema attributes.") {
+		ctrl2.close()
+		t.Fatalf("expected stage 1 note in stage 2 hydration block, got %q", hyd)
+	}
+
+	ctrl2.mu.Lock()
+	now2 := time.Now().UTC()
+	ctrl2.finishedAt = &now2
+	ctrl2.mu.Unlock()
+	ctrl2.close()
+
+	if _, err := os.Stat(sharedDBPath); err != nil {
+		t.Fatalf("expected external shared scratch DB to remain after clean stage 2 close: %v", err)
+	}
+}

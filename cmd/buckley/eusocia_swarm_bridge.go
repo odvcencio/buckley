@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -35,13 +37,15 @@ func runSwarmParamsWithDefaultStores(ctx context.Context, workDir string, params
 }
 
 type eusociaSwarmSession struct {
-	mu           sync.Mutex
-	stores       *goalStores
-	closeStores  func()
-	cfg          *config.Config
-	mgr          *model.Manager
-	loadedModels map[string]struct{}
-	stderr       io.Writer
+	mu               sync.Mutex
+	stores           *goalStores
+	closeStores      func()
+	cfg              *config.Config
+	mgr              *model.Manager
+	loadedModels     map[string]struct{}
+	sharedScratchDir string
+	sharedScratchNS  string
+	stderr           io.Writer
 }
 
 func newEusociaSwarmSession(stderr io.Writer) *eusociaSwarmSession {
@@ -57,14 +61,58 @@ func (s *eusociaSwarmSession) Close() {
 	}
 	s.mu.Lock()
 	closeFn := s.closeStores
+	scratchDir := s.sharedScratchDir
 	s.closeStores = nil
 	s.stores = nil
 	s.mgr = nil
 	s.cfg = nil
+	s.sharedScratchDir = ""
+	s.sharedScratchNS = ""
 	s.mu.Unlock()
+	if scratchDir != "" {
+		_ = os.RemoveAll(scratchDir)
+	}
 	if closeFn != nil {
 		closeFn()
 	}
+}
+
+func (s *eusociaSwarmSession) ensureSharedScratch() (string, string) {
+	if s == nil {
+		return "", ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sharedScratchDir == "" {
+		dir, err := os.MkdirTemp("", "buckley-eus-scratch-")
+		if err == nil {
+			s.sharedScratchDir = dir
+			s.sharedScratchNS = filepath.Base(dir)
+		}
+	}
+	return s.sharedScratchDir, s.sharedScratchNS
+}
+
+func (s *eusociaSwarmSession) withSharedScratchParams(params map[string]any) map[string]any {
+	runParams := maps.Clone(params)
+	if runParams == nil {
+		runParams = make(map[string]any)
+	}
+	dryRun, _ := runParams["dry_run"].(bool)
+	scratchExplicit, hasScratch := runParams["scratch"].(bool)
+	if dryRun || (hasScratch && !scratchExplicit) {
+		return runParams
+	}
+	scratchDir, scratchNS := s.ensureSharedScratch()
+	if scratchDir != "" {
+		if cur, _ := runParams["scratch_dir"].(string); strings.TrimSpace(cur) == "" {
+			runParams["scratch_dir"] = scratchDir
+		}
+		if curNS, _ := runParams["scratch_namespace"].(string); strings.TrimSpace(curNS) == "" && scratchNS != "" {
+			runParams["scratch_namespace"] = scratchNS
+		}
+	}
+	return runParams
 }
 
 func (s *eusociaSwarmSession) Run(ctx context.Context, workDir string, params map[string]any) (*builtin.Result, error) {
@@ -72,10 +120,11 @@ func (s *eusociaSwarmSession) Run(ctx context.Context, workDir string, params ma
 	if err != nil {
 		return nil, err
 	}
-	if prog, _ := params["progress"].(bool); prog && s.stderr != nil {
+	runParams := s.withSharedScratchParams(params)
+	if prog, _ := runParams["progress"].(bool); prog && s.stderr != nil {
 		ctx = builtin.WithSwarmProgressWriter(ctx, s.stderr)
 	}
-	return executeLocalSwarmParamsWithManager(ctx, workDir, stores, cfg, mgr, params)
+	return executeLocalSwarmParamsWithManager(ctx, workDir, stores, cfg, mgr, runParams)
 }
 
 func (s *eusociaSwarmSession) prepare(params map[string]any) (*goalStores, *config.Config, *model.Manager, error) {
@@ -153,6 +202,9 @@ func newBuckleySwarmNodeHandler(workDir string, runner func(context.Context, str
 		params, err := validateSwarmEnvelope(compiledParams)
 		if err != nil {
 			return local.NodeResponse{}, err
+		}
+		if curNS, _ := params["scratch_namespace"].(string); strings.TrimSpace(curNS) == "" && strings.TrimSpace(req.RunID) != "" {
+			params["scratch_namespace"] = strings.TrimSpace(req.RunID)
 		}
 		res, err := run(ctx, targetWorkDir, params)
 		if err != nil {

@@ -440,3 +440,60 @@ func TestSwarmV3_ResumesPartialOverlayOnRetry(t *testing.T) {
 		t.Fatalf("calls = %d, want 2 (attempt 1 failed, attempt 2 succeeded)", calls.Load())
 	}
 }
+
+func TestSwarmV3_DryRunClaimedLOCTelemetryAndWarnings(t *testing.T) {
+	workDir := t.TempDir()
+	pkgDir := filepath.Join(workDir, "pkg", "sample")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "large.go"), []byte(strings.Repeat("// l\n", 1900)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "small.go"), []byte("package sample\nfunc F() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newSwarmQueueFake(2)
+	res, err := (&SubagentTool{workDir: workDir}).swarm(context.Background(), fake, map[string]any{
+		"dry_run": true,
+		"model":   "m1",
+		"workers": []any{
+			map[string]any{
+				"id":           "impl_big",
+				"profile":      "implementer",
+				"resources":    []any{"pkg/sample/large.go", "pkg/sample/large.go::decl:Foo"},
+				"initial_task": "modify large.go",
+			},
+			map[string]any{
+				"id":           "recon_dir",
+				"profile":      "recon",
+				"resources":    []any{"pkg/sample"},
+				"initial_task": "inspect package",
+			},
+			map[string]any{
+				"id":           "tester_small",
+				"profile":      "tester",
+				"resources":    []any{"pkg/sample/small.go"},
+				"initial_task": "check small",
+			},
+		},
+	}, false)
+	if err != nil || !res.Success {
+		t.Fatalf("dry_run failed: res=%+v err=%v", res, err)
+	}
+	previews := res.Data["workers"].([]map[string]any)
+	if previews[0]["claimed_loc"] != 1900 || previews[0]["claimed_files"] != 1 {
+		t.Fatalf("impl_big claimed = (%v, %v), want (1900, 1)", previews[0]["claimed_loc"], previews[0]["claimed_files"])
+	}
+	if previews[1]["claimed_loc"] != 1902 || previews[1]["claimed_files"] != 2 {
+		t.Fatalf("recon_dir claimed = (%v, %v), want (1902, 2)", previews[1]["claimed_loc"], previews[1]["claimed_files"])
+	}
+	if previews[2]["claimed_loc"] != 2 || previews[2]["claimed_files"] != 1 {
+		t.Fatalf("tester_small claimed = (%v, %v), want (2, 1)", previews[2]["claimed_loc"], previews[2]["claimed_files"])
+	}
+	warnings, _ := res.Data["warnings"].([]string)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], `"impl_big"`) || !strings.Contains(warnings[0], ">1800 LOC") {
+		t.Fatalf("warnings = %#v, want single warning only for writable impl_big", warnings)
+	}
+}

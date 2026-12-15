@@ -555,6 +555,9 @@ type swarmController struct {
 	commits      []swarmCommitSummary
 
 	scratchMu       sync.Mutex
+	scratchDir      string
+	scratchNS       string
+	externalScratch bool
 	scratchStore    scratch.Store
 	scratchGRPC     *scratch.GRPCServer
 	scratchGRPCAddr string
@@ -670,6 +673,14 @@ func newSwarmController(
 		wakeCh:               make(chan struct{}, 1),
 		launchWake:           make(chan struct{}, 1),
 	}
+	if rawParams != nil {
+		if dir, _ := rawParams["scratch_dir"].(string); strings.TrimSpace(dir) != "" {
+			ctrl.scratchDir = strings.TrimSpace(dir)
+		}
+		if ns, _ := rawParams["scratch_namespace"].(string); strings.TrimSpace(ns) != "" {
+			ctrl.scratchNS = strings.TrimSpace(ns)
+		}
+	}
 
 	ctrl.initScratchStore(false)
 	if controlDir != "" {
@@ -758,7 +769,7 @@ func (c *swarmController) close() {
 		c.eventsFile = nil
 	}
 	c.persistMu.Unlock()
-	c.closeScratchStore()
+	externalScratch := c.closeScratchStore()
 
 	c.mu.Lock()
 	cleanComplete := !c.aborted && c.finishedAt != nil && c.groupErr == ""
@@ -767,7 +778,9 @@ func (c *swarmController) close() {
 	if ctlDir != "" {
 		if cleanComplete {
 			_ = os.RemoveAll(filepath.Join(ctlDir, "partials"))
-			_ = os.RemoveAll(filepath.Join(ctlDir, "scratch.csdb"))
+			if !externalScratch {
+				_ = os.RemoveAll(filepath.Join(ctlDir, "scratch.csdb"))
+			}
 			_ = os.Remove(filepath.Join(ctlDir, "resume.json"))
 			_ = os.Remove(filepath.Join(ctlDir, "resume.json.zst"))
 		}

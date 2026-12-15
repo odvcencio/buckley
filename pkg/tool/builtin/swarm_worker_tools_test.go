@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
+	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/scratch"
 )
 
@@ -473,5 +475,102 @@ func TestRepoRecallTool_ReadMissingStoreAndGotchaRoundtrip(t *testing.T) {
 	}
 	if hitRes.Data["exists"] != true || hitRes.Data["count"] != 1 {
 		t.Fatalf("unexpected query result: %+v", hitRes.Data)
+	}
+}
+
+func TestEusociaCheckTool_OverlaySyntaxClaimsAndSizing(t *testing.T) {
+	workDir := t.TempDir()
+	// Create a big file >1800 lines to trigger the writable-claim sizing warning.
+	bigContent := strings.Repeat("// line\n", 1850)
+	if err := os.WriteFile(filepath.Join(workDir, "big.go"), []byte(bigContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess, err := overlay.PrepareSession(workDir, []string{"planned_wave.eus"})
+	if err != nil {
+		t.Fatalf("PrepareSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+
+	writeTool := &WriteFileTool{}
+	writeTool.SetWorkDir(workDir)
+	writeTool.SetOverlaySession(sess)
+
+	checkTool := &eusociaCheckTool{}
+	checkTool.SetWorkDir(workDir)
+	checkTool.SetOverlaySession(sess)
+
+	// 1. Valid .eus written only inside the overlay (not yet on host disk),
+	//    claiming big.go (1850 lines) so it emits a sizing warning.
+	validEUS := `
+swarm "wave_next" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  worker "w1" {
+    resources = ["big.go"]
+    initial_task = "refactor big.go"
+  }
+}
+`
+	if wres, werr := writeTool.Execute(map[string]any{"path": "planned_wave.eus", "content": validEUS}); werr != nil || !wres.Success {
+		t.Fatalf("WriteFileTool overlay: res=%+v err=%v", wres, werr)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "planned_wave.eus")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected planned_wave.eus only in overlay before commit, got stat=%v", statErr)
+	}
+
+	res, err := checkTool.Execute(map[string]any{"path": "planned_wave.eus"})
+	if err != nil || !res.Success {
+		t.Fatalf("eusocia_check valid overlay failed: res=%+v err=%v", res, err)
+	}
+	if res.Data["valid"] != true || res.Data["worker_count"] != 1 {
+		t.Fatalf("unexpected valid metadata: %+v", res.Data)
+	}
+	warnings, _ := res.Data["warnings"].([]string)
+	if len(warnings) == 0 || !strings.Contains(warnings[0], ">1800 LOC") {
+		t.Fatalf("expected >1800 LOC sizing warning, got %+v", res.Data["warnings"])
+	}
+
+	// 2. Conflicting claims (BUC1101) fail cleanly.
+	conflictEUS := `
+swarm "conflict" {
+  model = "openrouter/meta/muse-ember-1.1:free"
+  worker "w1" {
+    resources = ["big.go"]
+    initial_task = "first"
+  }
+  worker "w2" {
+    resources = ["big.go"]
+    initial_task = "second"
+  }
+}
+`
+	if wres, werr := writeTool.Execute(map[string]any{"path": "planned_wave.eus", "content": conflictEUS}); werr != nil || !wres.Success {
+		t.Fatalf("WriteFileTool conflict: res=%+v err=%v", wres, werr)
+	}
+	conflictRes, err := checkTool.Execute(map[string]any{"path": "planned_wave.eus"})
+	if err != nil || conflictRes.Success {
+		t.Fatalf("expected conflict check failure, got res=%+v err=%v", conflictRes, err)
+	}
+	if !strings.Contains(conflictRes.Error, "BUC1101") {
+		t.Fatalf("expected BUC1101 in conflict error, got %q", conflictRes.Error)
+	}
+
+	// 3. Syntax error returns structured pinpoint diagnostics.
+	syntaxEUS := "swarm \"broken\" {\n  model = \n}\n"
+	if wres, werr := writeTool.Execute(map[string]any{"path": "planned_wave.eus", "content": syntaxEUS}); werr != nil || !wres.Success {
+		t.Fatalf("WriteFileTool syntax: res=%+v err=%v", wres, werr)
+	}
+	syntaxRes, err := checkTool.Execute(map[string]any{"path": "planned_wave.eus"})
+	if err != nil || syntaxRes.Success {
+		t.Fatalf("expected syntax failure, got res=%+v err=%v", syntaxRes, err)
+	}
+	if diags, _ := syntaxRes.Data["diagnostics"].([]string); len(diags) == 0 {
+		t.Fatalf("expected formatted diagnostics on syntax error, got %+v", syntaxRes.Data)
+	}
+
+	// 4. Escaping workspace path is rejected.
+	escapeRes, err := checkTool.Execute(map[string]any{"path": "../outside.eus"})
+	if err != nil || escapeRes.Success {
+		t.Fatalf("expected workspace escape rejection, got res=%+v err=%v", escapeRes, err)
 	}
 }

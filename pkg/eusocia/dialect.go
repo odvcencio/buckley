@@ -81,6 +81,8 @@ func BuckleyDialect() eusocia.Dialect {
 		"execution_mode":           executionModeSpec,
 		"verification_wrapper":     spec(strType),
 		"swarm_id":                 spec(strType),
+		"scratch_dir":              spec(pathType),
+		"scratch_namespace":        spec(strType),
 		"handoff":                  spec(boolType),
 		"max_retries":              spec(intType),
 		"fallback_model":           spec(strType),

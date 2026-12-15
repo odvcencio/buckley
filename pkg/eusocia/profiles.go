@@ -65,10 +65,10 @@ var canonicalWorkerProfiles = []WorkerProfile{
 		Category:                    "planning",
 		Description:                 "Drafts and validates Eusocia (.eus) swarm wave specifications from recon scratch findings, write-scoped strictly to *.eus.",
 		WriteScope:                  ProfileWriteEUS,
-		AllowedTools:                []string{"read_file", "read_decl", "write_file", "edit_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "code_refs", "code_callgraph", "code_impact", "run_verification", "scratch_put", "scratch_query", "repo_recall", "request_scope"},
+		AllowedTools:                []string{"read_file", "read_decl", "write_file", "edit_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "code_refs", "code_callgraph", "code_impact", "eusocia_check", "run_verification", "scratch_put", "scratch_query", "repo_recall", "request_scope"},
 		DefaultContextFoldToolCalls: 10,
 		DefaultOnScopeFault:         "escalate",
-		PromptGuidance:              "Eusocia planner role: read recon findings from scratch_query and relevant files, then author minimal, disjoint-claim *.eus swarm configs. You may modify ONLY *.eus files; validate configs cleanly via run_verification.",
+		PromptGuidance:              "Eusocia planner role: read recon findings from scratch_query and relevant files, then author minimal, disjoint-claim *.eus swarm configs. You may modify ONLY *.eus files; validate configs cleanly via eusocia_check and run_verification.",
 	},
 	{
 		Name:           "implementer",
