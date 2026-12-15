@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,48 @@ import (
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/telemetry"
 )
+
+// errPreDispatchAdmission marks a failure to obtain a local pacing /
+// admission slot before any upstream HTTP dispatch (free-model pacing,
+// shared rate-limiter wait, or a shared 429 cooldown re-check). Such
+// waits say nothing about upstream health, so CircuitBreaker treats
+// them as neutral -- neither incrementing nor resetting the failure
+// count -- unlike a bare context.DeadlineExceeded returned by an
+// actual upstream call, which still counts as a failure.
+var errPreDispatchAdmission = errors.New("local admission wait before dispatch")
+
+// wrapPreDispatchAdmission tags a pre-dispatch admission wait error so
+// the circuit breaker can exempt it from failure accounting while
+// preserving the underlying (usually context) cause for callers.
+func wrapPreDispatchAdmission(err error) error {
+	if err == nil {
+		return errPreDispatchAdmission
+	}
+	return fmt.Errorf("%w: %w", errPreDispatchAdmission, err)
+}
+
+// isPreDispatchAdmissionError reports whether err is a local
+// pacing/admission wait that timed out before upstream dispatch. The
+// sentinel is the primary signal; the specific waiting phrases are a
+// fallback for errors wrapped at call sites that only preserved the
+// context cause.
+func isPreDispatchAdmissionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errPreDispatchAdmission) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "waiting for free-model pacing") {
+		return true
+	}
+	if strings.Contains(msg, "rate limit wait") &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		return true
+	}
+	return false
+}
 
 // CircuitState represents the state of the circuit breaker
 type CircuitState int
@@ -201,16 +244,23 @@ func (cb *CircuitBreaker) finishCall(generation uint64, ownsHalfOpenProbe bool, 
 	}
 
 	// Caller-initiated cancellation is neutral: it says nothing about
-	// service health. DeadlineExceeded is NOT exempt and still counts
-	// as a failure. A canceled half-open probe returns to open so it can
-	// be retried, but it does not update the failure timestamp.
-	if errors.Is(err, context.Canceled) {
+	// service health. A bare DeadlineExceeded is NOT exempt and still
+	// counts as a failure, but a local pacing/admission wait that timed
+	// out before upstream dispatch (isPreDispatchAdmissionError) is
+	// neutral for the same reason as cancellation: no upstream call was
+	// ever made. A neutral half-open probe returns to open so it can be
+	// retried, but it does not update the failure timestamp.
+	if errors.Is(err, context.Canceled) || isPreDispatchAdmissionError(err) {
+		reason := "probe canceled"
+		if isPreDispatchAdmissionError(err) {
+			reason = "probe admission wait"
+		}
 		var transition *circuitBreakerTransition
 		if cb.state == CircuitHalfOpen && ownsHalfOpenProbe {
 			transition = &circuitBreakerTransition{
 				oldState: cb.state,
 				newState: CircuitOpen,
-				reason:   "probe canceled",
+				reason:   reason,
 			}
 			cb.state = CircuitOpen
 			cb.generation++

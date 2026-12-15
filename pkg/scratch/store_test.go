@@ -2,11 +2,13 @@ package scratch_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"m31labs.dev/buckley/pkg/scratch"
 )
@@ -426,5 +428,142 @@ func TestStartGRPCServerRejectsRemoteStore(t *testing.T) {
 	}
 	if err := srv.Close(); err != nil {
 		t.Fatalf("repeated GRPCServer Close: %v", err)
+	}
+}
+
+func TestStore_CancelledContext(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	saved, err := s.Put(ctx, scratch.Entry{ID: "cancel-keep", SwarmID: "s-cancel", Text: "cancelkeep uniquetoken"})
+	if err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	defer cancel()
+	deadlineCtx, deadlineCancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer deadlineCancel()
+
+	cases := []struct {
+		name string
+		slug string
+		ctx  context.Context
+		want error
+	}{
+		{name: "canceled", slug: "canceled", ctx: cancelled, want: context.Canceled},
+		{name: "deadline exceeded", slug: "deadline", ctx: deadlineCtx, want: context.DeadlineExceeded},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			putID := "cancelled-put-" + tc.slug
+			if _, err := s.Put(tc.ctx, scratch.Entry{ID: putID, SwarmID: "s-cancel", Text: "cancelledput uniquetoken"}); !errors.Is(err, tc.want) {
+				t.Fatalf("Put with %s ctx err = %v, want %v", tc.name, err, tc.want)
+			}
+			if _, err := s.Query(tc.ctx, scratch.QueryOptions{Query: "uniquetoken", SwarmID: "s-cancel"}); !errors.Is(err, tc.want) {
+				t.Fatalf("Query with %s ctx err = %v, want %v", tc.name, err, tc.want)
+			}
+			if _, err := s.History(tc.ctx, saved.ID); !errors.Is(err, tc.want) {
+				t.Fatalf("History with %s ctx err = %v, want %v", tc.name, err, tc.want)
+			}
+			if err := s.Delete(tc.ctx, saved.ID); !errors.Is(err, tc.want) {
+				t.Fatalf("Delete with %s ctx err = %v, want %v", tc.name, err, tc.want)
+			}
+			// The cancelled Put must not have persisted anything.
+			hist, err := s.History(ctx, putID)
+			if err != nil {
+				t.Fatalf("History(%s): %v", putID, err)
+			}
+			if len(hist) != 0 {
+				t.Fatalf("cancelled (%s) Put persisted %d history entries, want 0", tc.name, len(hist))
+			}
+			// The cancelled Delete must not have removed the seed entry.
+			hist, err = s.History(ctx, saved.ID)
+			if err != nil {
+				t.Fatalf("History(%s): %v", saved.ID, err)
+			}
+			if len(hist) == 0 {
+				t.Fatalf("cancelled (%s) Delete removed entry %s", tc.name, saved.ID)
+			}
+		})
+	}
+
+	// Live operations still work after cancelled attempts.
+	hits, err := s.Query(ctx, scratch.QueryOptions{Query: "uniquetoken", LexicalOnly: true, SwarmID: "s-cancel"})
+	if err != nil {
+		t.Fatalf("Query after cancelled ops: %v", err)
+	}
+	found := false
+	for _, h := range hits {
+		if h.Entry.ID == saved.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("Query after cancelled ops missing %s: %+v", saved.ID, hits)
+	}
+}
+
+func TestStore_ConcurrentPutQueryHistory(t *testing.T) {
+	s := openTest(t)
+	ctx := context.Background()
+	seed, err := s.Put(ctx, scratch.Entry{ID: "conc-seed", SwarmID: "s-conc", Text: "seed concurrenttoken hello"})
+	if err != nil {
+		t.Fatalf("seed Put: %v", err)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	defer cancel()
+
+	var wg sync.WaitGroup
+	const workers = 8
+	const iterations = 5
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				id := fmt.Sprintf("conc-%d-%d", w, i)
+				if _, err := s.Put(ctx, scratch.Entry{ID: id, SwarmID: "s-conc", Text: fmt.Sprintf("concurrenttoken worker%d iteration%d hello", w, i)}); err != nil {
+					t.Errorf("Put %s: %v", id, err)
+					continue
+				}
+				if _, err := s.Query(ctx, scratch.QueryOptions{Query: "concurrenttoken hello", SwarmID: "s-conc", Limit: 10}); err != nil {
+					t.Errorf("Query: %v", err)
+				}
+				if _, err := s.Query(ctx, scratch.QueryOptions{Query: "concurrenttoken", LexicalOnly: true, SwarmID: "s-conc"}); err != nil {
+					t.Errorf("Query lexical: %v", err)
+				}
+				if hist, err := s.History(ctx, id); err != nil || len(hist) == 0 {
+					t.Errorf("History(%s): %v len=%d", id, err, len(hist))
+				}
+				if hist, err := s.History(ctx, seed.ID); err != nil || len(hist) == 0 {
+					t.Errorf("History(seed): %v len=%d", err, len(hist))
+				}
+				// Cancelled ops interleaved with live ones must fail
+				// with the ctx error and not disturb the store.
+				if _, err := s.Put(cancelled, scratch.Entry{ID: id + "-cancelled", Text: "nope"}); !errors.Is(err, context.Canceled) {
+					t.Errorf("cancelled Put err = %v, want context.Canceled", err)
+				}
+				if _, err := s.Query(cancelled, scratch.QueryOptions{Query: "concurrenttoken"}); !errors.Is(err, context.Canceled) {
+					t.Errorf("cancelled Query err = %v, want context.Canceled", err)
+				}
+				if err := s.Delete(ctx, id); err != nil {
+					t.Errorf("Delete(%s): %v", id, err)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// The seed entry survives the concurrent churn (including deletes
+	// of other IDs).
+	hist, err := s.History(ctx, seed.ID)
+	if err != nil {
+		t.Fatalf("History(seed) after concurrent ops: %v", err)
+	}
+	if len(hist) == 0 {
+		t.Fatal("seed entry missing after concurrent ops")
 	}
 }

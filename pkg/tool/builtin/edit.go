@@ -460,7 +460,7 @@ func (t *InsertTextTool) Execute(params map[string]any) (*Result, error) {
 		linesInserted, pluralize(linesInserted),
 		lineNum, filepath.Base(absPath))
 
-	return &Result{
+	res := &Result{
 		Success:       true,
 		ShouldAbridge: true,
 		DiffPreview:   diffPreview,
@@ -474,7 +474,9 @@ func (t *InsertTextTool) Execute(params map[string]any) (*Result, error) {
 			"summary": summary,
 			"diff":    diffPreview.Preview,
 		},
-	}, nil
+	}
+	attachPostEditDiagnostics(res, absPath)
+	return res, nil
 }
 
 // DeleteLinesool deletes a range of lines from a file
@@ -602,7 +604,7 @@ func (t *DeleteLinesTool) Execute(params map[string]any) (*Result, error) {
 		linesDeleted, pluralize(linesDeleted),
 		startLine, endLine, filepath.Base(absPath))
 
-	return &Result{
+	res := &Result{
 		Success:       true,
 		ShouldAbridge: true,
 		DiffPreview:   diffPreview,
@@ -617,7 +619,9 @@ func (t *DeleteLinesTool) Execute(params map[string]any) (*Result, error) {
 			"summary": summary,
 			"diff":    diffPreview.Preview,
 		},
-	}, nil
+	}
+	attachPostEditDiagnostics(res, absPath)
+	return res, nil
 }
 
 const editsRetryHint = "Send either `edits` or old_string/new_string, not both; retry with only `edits`."

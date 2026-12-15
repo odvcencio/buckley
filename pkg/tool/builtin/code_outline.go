@@ -73,8 +73,8 @@ func (t *CodeOutlineTool) ExecuteWithContext(ctx context.Context, params map[str
 	}
 
 	explicitCanopy := t.hasExplicitCanopyBin()
-	if t.overlaySession != nil && !explicitCanopy {
-		if hostPath, _, hErr := t.overlaySession.ResolveHostPath(relative); hErr == nil && hostPath != "" {
+	if sess := t.currentOverlaySession(); sess != nil {
+		if hostPath, _, hErr := sess.ResolveHostPath(relative); hErr == nil && hostPath != "" {
 			return t.runInProcessOutline(hostPath, relative, limit, cursor), nil
 		}
 	}

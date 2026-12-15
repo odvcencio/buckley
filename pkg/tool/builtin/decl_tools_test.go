@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -174,5 +175,56 @@ func TestEditDeclTool_DeleteAndBatchEditDeclsGuard(t *testing.T) {
 	}
 	if guard.unlocks != 2 || !strings.Contains(guard.after, "return 99") {
 		t.Fatalf("expected second guard cycle with return 99, got unlocks=%d after=%q", guard.unlocks, guard.after)
+	}
+}
+
+type declLockOrderGuard struct {
+	mu sync.Mutex
+}
+
+func (g *declLockOrderGuard) ValidateEdit(string, string, string) error { return nil }
+func (g *declLockOrderGuard) LockEdit(string) (func() error, error) {
+	g.mu.Lock()
+	return func() error {
+		g.mu.Unlock()
+		return nil
+	}, nil
+}
+
+func TestEditDeclTool_LockBeforeReadConcurrentSafe(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "c.go")
+	orig := "package sample\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n"
+	if err := os.WriteFile(file, []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guard := &declLockOrderGuard{}
+	var wg sync.WaitGroup
+	for _, spec := range []struct {
+		sym  string
+		body string
+	}{
+		{"One", "func One() int {\n\treturn 10\n}"},
+		{"Two", "func Two() int {\n\treturn 20\n}"},
+	} {
+		wg.Add(1)
+		go func(sym, body string) {
+			defer wg.Done()
+			tool := &EditDeclTool{Guard: guard}
+			tool.SetWorkDir(dir)
+			res, err := tool.Execute(map[string]any{"path": "c.go", "symbol": sym, "replacement": body})
+			if err != nil || !res.Success {
+				t.Errorf("concurrent EditDecl(%s) failed: res=%+v err=%v", sym, res, err)
+			}
+		}(spec.sym, spec.body)
+	}
+	wg.Wait()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(raw)
+	if !strings.Contains(got, "return 10") || !strings.Contains(got, "return 20") {
+		t.Fatalf("concurrent EditDecl lost an update:\n%s", got)
 	}
 }

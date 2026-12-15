@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
@@ -64,5 +66,33 @@ func TestWriteMutationFile_WriteError(t *testing.T) {
 	err := writeMutationFile("/dev/full", "content", 0600)
 	if !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("write error = %v, want ENOSPC", err)
+	}
+}
+
+func TestWriteMutationFile_AtomicNoLeftoverTempAndRace(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "atom.txt")
+	if err := os.WriteFile(target, []byte("seed\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := writeMutationFile(target, "updated\n", 0o640); err != nil {
+				t.Errorf("writeMutationFile: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp-") {
+			t.Fatalf("leftover temp file %q after atomic writeMutationFile", entry.Name())
+		}
 	}
 }

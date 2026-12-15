@@ -1778,3 +1778,49 @@ func TestSessionExecSchema_BaseAndMigrationsParity(t *testing.T) {
 		t.Fatalf("base/migrated schema mismatch:\nbase=%#v\nmigrated=%#v", baseObjects, migratedObjects)
 	}
 }
+
+func TestClaimNext_EmptyReadProbeSkipsWriteLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "claim-probe.db")
+	holder, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = holder.Close() })
+	contender, err := New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = contender.Close() })
+
+	now := time.UnixMilli(1_700_000_000_000)
+	holder.sessionExecClock = func() int64 { return now.UnixMilli() }
+	contender.sessionExecClock = holder.sessionExecClock
+	if err := createTestSession(holder, "sess-probe"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an exclusive SQLite writer transaction on holder. If ClaimNext attempted
+	// BEGIN IMMEDIATE, it would block/fail with context deadline; with the WAL read
+	// probe it returns ErrNotFound immediately without acquiring a write lock.
+	conn, err := holder.db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), `ROLLBACK`) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	_, err = contender.ClaimNext(ctx, sessionexec.ClaimRequest{
+		SessionID:     "sess-probe",
+		Lane:          sessionexec.LaneWork,
+		Owner:         "runner-1",
+		LeaseDuration: 30 * time.Second,
+	})
+	if !errors.Is(err, sessionexec.ErrNotFound) {
+		t.Fatalf("ClaimNext under held writer lock = %v, want ErrNotFound via read probe", err)
+	}
+}

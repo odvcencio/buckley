@@ -3,6 +3,8 @@ package eusocia
 import (
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -979,5 +981,177 @@ swarm "s" {
 	}
 	if b["pause_before"] != false {
 		t.Fatalf("b.pause_before = %#v, want explicit false preserved", b["pause_before"])
+	}
+}
+
+func TestBuckleyDialectStaticTypesAndEnums(t *testing.T) {
+	badInt := `swarm "s" {
+  worker "w" {
+    max_retries = "two"
+    resources = ["a.go"]
+  }
+}`
+	if _, err := CompileEUS("bad_int.eus", []byte(badInt), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "EUS1201") {
+		t.Fatalf("expected EUS1201 for bad max_retries type, got %v", err)
+	}
+
+	badElem := `swarm "s" {
+  worker "w" {
+    resources = [123]
+  }
+}`
+	if _, err := CompileEUS("bad_elem.eus", []byte(badElem), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "EUS1201") {
+		t.Fatalf("expected EUS1201 for non-path list element, got %v", err)
+	}
+
+	badStrategy := `swarm "s" {
+  worker "w" {
+    strategy = "unknown"
+    resources = ["a.go"]
+  }
+}`
+	if _, err := CompileEUS("bad_enum.eus", []byte(badStrategy), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "EUS1202") {
+		t.Fatalf("expected EUS1202 for invalid strategy enum, got %v", err)
+	}
+
+	okCombinator := `swarm "s" {
+  execution_mode = "INPROC"
+  commit_policy = "COMPLETED"
+  hydrate = "auto"
+  worker "w" {
+    strategy = "tournament"
+    tournament_n = 3
+    verify_mode = "adversarial"
+    context_fold_tool_calls = 10
+    turn_window = 8
+    on_scope_fault = "escalate"
+    hydrate = false
+    resources = ["a.go"]
+    initial_task = "fix"
+  }
+}`
+	res, err := CompileEUS("ok_comb.eus", []byte(okCombinator), CompileOptions{CheckClaims: true})
+	if err != nil {
+		t.Fatalf("expected valid combinator config, got %v", err)
+	}
+	workers := res.Params["workers"].([]any)
+	w0 := workers[0].(map[string]any)
+	if w0["strategy"] != "tournament" || w0["verify_mode"] != "adversarial" || w0["on_scope_fault"] != "escalate" {
+		t.Fatalf("unexpected combinator fields: %+v", w0)
+	}
+}
+
+func TestFormatDiagnosticsSummaryCoalescingAndHints(t *testing.T) {
+	diags := []eusocia.Diagnostic{
+		{
+			Code:     "EUS1001",
+			Severity: eusocia.SeverityError,
+			Message:  "syntax error",
+			Hint:     "use triple quotes \"\"\"...\"\"\"",
+			Primary:  eusocia.Span{File: "swarm.eus", StartLine: 4, StartCol: 3},
+		},
+		{
+			Code:     "EUS1001",
+			Severity: eusocia.SeverityError,
+			Message:  "syntax error recovery 1",
+			Primary:  eusocia.Span{File: "swarm.eus", StartLine: 5, StartCol: 1},
+		},
+		{
+			Code:     "EUS1001",
+			Severity: eusocia.SeverityError,
+			Message:  "syntax error recovery 2",
+			Primary:  eusocia.Span{File: "swarm.eus", StartLine: 6, StartCol: 1},
+		},
+		{
+			Code:     "EUS1202",
+			Severity: eusocia.SeverityError,
+			Message:  "bad enum",
+			Hint:     "allowed values: fail, escalate",
+			Primary:  eusocia.Span{File: "swarm.eus", StartLine: 9, StartCol: 5},
+		},
+	}
+	out := formatDiagnosticsSummary(diags)
+	if !strings.Contains(out, "swarm.eus:4:3") || !strings.Contains(out, "EUS1001") {
+		t.Fatalf("expected file:line:col formatting, got %q", out)
+	}
+	if !strings.Contains(out, "use triple quotes") {
+		t.Fatalf("expected diagnostic hint preserved, got %q", out)
+	}
+	if strings.Contains(out, "recovery 1") || strings.Contains(out, "recovery 2") {
+		t.Fatalf("expected adjacent EUS1001 cascade coalesced, got %q", out)
+	}
+	if !strings.Contains(out, "EUS1202") || !strings.Contains(out, "allowed values") {
+		t.Fatalf("expected distinct trailing diagnostic kept, got %q", out)
+	}
+}
+
+func TestCompileEUSDynamicForEachCanopyPlanAndTemplates(t *testing.T) {
+	ws := t.TempDir()
+	for _, rel := range []string{"pkg/alpha/a.go", "pkg/beta/b.go"} {
+		full := filepath.Join(ws, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		src := "package " + filepath.Base(filepath.Dir(rel)) + "\nfunc Hello() int { return 1 }\n"
+		if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	src := `swarm "pkg_fanout" {
+  for_each target in canopy.plan(path = "pkg", mode = "package") {
+    worker "${target.id}" {
+      resources = [target.resource]
+      fold_tool_calls = 6
+      initial_task = "Check ${target.package} (${target.path})"
+    }
+  }
+}`
+	res, err := CompileEUS("fanout.eus", []byte(src), CompileOptions{WorkDir: ws, CheckClaims: true})
+	if err != nil {
+		t.Fatalf("CompileEUS for_each canopy.plan: %v", err)
+	}
+	workers := res.Params["workers"].([]any)
+	if len(workers) < 2 {
+		t.Fatalf("expected >= 2 expanded workers, got %d (%+v)", len(workers), workers)
+	}
+	first := workers[0].(map[string]any)
+	if first["context_fold_tool_calls"] != int64(6) {
+		t.Fatalf("fold_tool_calls normalization = %#v, want 6", first["context_fold_tool_calls"])
+	}
+	specs := CollectSwarmWorkerSpecs(res.IR, nil, ws)
+	if len(specs) != len(workers) {
+		t.Fatalf("CollectSwarmWorkerSpecs len = %d, want %d", len(specs), len(workers))
+	}
+
+	// Overlapping non-readonly claim across dynamic fanout triggers Stage-2 CheckClaims error.
+	overlap := `swarm "overlap_fanout" {
+  for_each target in canopy.plan(path = "pkg", mode = "package") {
+    worker "${target.id}" {
+      resources = ["pkg/shared.go"]
+      initial_task = "collide"
+    }
+  }
+}`
+	if _, err := CompileEUS("overlap.eus", []byte(overlap), CompileOptions{WorkDir: ws, CheckClaims: true}); err == nil || !strings.Contains(err.Error(), "BUC1101") {
+		t.Fatalf("expected BUC1101 claim barrier error, got %v", err)
+	}
+
+	templates := ListTemplates()
+	if len(templates) != 3 {
+		t.Fatalf("ListTemplates count = %d, want 3", len(templates))
+	}
+	for _, tpl := range templates {
+		name, body, ok, rerr := ResolveTemplate("@" + tpl.Name)
+		if !ok || rerr != nil || len(body) == 0 {
+			t.Fatalf("ResolveTemplate(%q) = (%q, len=%d, %v, %v)", tpl.Name, name, len(body), ok, rerr)
+		}
+		var params map[string]eusocia.Value
+		if tpl.Name == "package-sweep" {
+			params = map[string]eusocia.Value{"target_dir": {Kind: eusocia.ValueString, String: "pkg"}}
+		}
+		if _, err := CompileEUS(name, body, CompileOptions{WorkDir: ws, CheckClaims: true, Params: params}); err != nil {
+			t.Fatalf("CompileEUS(template %q): %v", tpl.Name, err)
+		}
 	}
 }

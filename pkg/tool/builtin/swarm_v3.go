@@ -253,6 +253,18 @@ func buildWorkerEnvExtras(
 	if scratchDisabled {
 		env["BUCKLEY_SCRATCH_DISABLED"] = "1"
 	}
+	if w.role != "" {
+		env["BUCKLEY_WORKER_ROLE"] = w.role
+	}
+	if w.contextFoldToolCalls != nil {
+		env["BUCKLEY_CONTEXT_FOLD_TOOL_CALLS"] = fmt.Sprintf("%d", *w.contextFoldToolCalls)
+	}
+	if w.turnWindow > 0 {
+		env["BUCKLEY_TURN_WINDOW"] = fmt.Sprintf("%d", w.turnWindow)
+	}
+	if w.onScopeFault != "" {
+		env["BUCKLEY_ON_SCOPE_FAULT"] = w.onScopeFault
+	}
 
 	var childEnv subagent.DelegationEnvelope
 	if parentEnv, ok, err := subagent.EnvelopeFromEnv(); err == nil && ok {

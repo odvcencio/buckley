@@ -1,0 +1,36 @@
+param adapter_path: string = "pkg/model/adapter_new.go"
+param test_path: string = "pkg/model/adapter_new_test.go"
+param model: string = "openrouter/meta/muse-ember-1.1:free"
+param verify_cmd: command = "go test -race ./pkg/model/..."
+
+pipeline "provider_adapter" {
+  swarm "impl" {
+    model = model
+    fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    execution_mode = "inproc"
+    isolation = "overlay"
+    commit_policy = "completed"
+    max_concurrency = 3
+    timeout = 15m
+
+    worker "implement_adapter" {
+      resources = [adapter_path, test_path]
+      verification_command = verify_cmd
+      strategy = "tournament"
+      tournament_n = 3
+      verify_mode = "adversarial"
+      context_fold_tool_calls = 10
+      turn_window = 8
+      on_scope_fault = "escalate"
+      initial_task = """
+        Implement the provider adapter in adapter_path and comprehensive contract tests in test_path.
+        Ensure streaming, usage extraction, and error classification match sibling adapters.
+      """
+    }
+  }
+
+  buckley.fw.exec "gate" {
+    after impl
+    argv = ["go", "vet", "./pkg/model/..."]
+  }
+}

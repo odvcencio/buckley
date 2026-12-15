@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -221,6 +222,19 @@ func (db *sessionExecConn) queryRow(query string, args ...any) *sql.Row {
 	return db.conn.QueryRowContext(db.ctx, query, args...)
 }
 
+const sessionExecAttemptBusyTimeout = 250 * time.Millisecond
+
+func jitterSessionExecRetryDelay(base time.Duration) time.Duration {
+	if base <= 0 {
+		base = 10 * time.Millisecond
+	}
+	half := base / 2
+	if half < time.Millisecond {
+		return base
+	}
+	return half + time.Duration(rand.Int64N(int64(base)+1))
+}
+
 func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecConn) error) error {
 	if s == nil || s.db == nil {
 		return ErrStoreClosed
@@ -236,6 +250,7 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 			return fmt.Errorf("acquire session command connection: %w", err)
 		}
 		restoreBusyTimeout := false
+		busyWait := sessionExecAttemptBusyTimeout
 		if deadline, ok := ctx.Deadline(); ok {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
@@ -245,10 +260,11 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 				}
 				return context.DeadlineExceeded
 			}
-			busyWait := sqliteWALBusyTimeout
 			if remaining < busyWait {
 				busyWait = remaining
 			}
+		}
+		if busyWait < sqliteWALBusyTimeout {
 			busyMillis := busyWait.Milliseconds()
 			if busyMillis < 1 {
 				busyMillis = 1
@@ -297,7 +313,7 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 		if !IsSQLiteBusyError(err) {
 			return err
 		}
-		timer := time.NewTimer(delay)
+		timer := time.NewTimer(jitterSessionExecRetryDelay(delay))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -1114,6 +1130,9 @@ func (s *Store) ClaimNext(ctx context.Context, request sessionexec.ClaimRequest)
 	if err := sessionexec.ValidateClaimRequest(request); err != nil {
 		return sessionexec.Command{}, err
 	}
+	if s != nil && s.db != nil && s.canSkipEmptyClaimWrite(ctx, request) {
+		return sessionexec.Command{}, sessionexec.ErrNotFound
+	}
 	var command sessionexec.Command
 	var committedErr error
 	err := s.withSessionExecWrite(ctx, func(db *sessionExecConn) error {
@@ -1269,6 +1288,29 @@ func (s *Store) ClaimNext(ctx context.Context, request sessionexec.ClaimRequest)
 		return command, err
 	}
 	return command, committedErr
+}
+
+func (s *Store) canSkipEmptyClaimWrite(ctx context.Context, request sessionexec.ClaimRequest) bool {
+	if s == nil || s.db == nil || ctx.Err() != nil {
+		return false
+	}
+	now := time.Now().UTC().UnixMilli()
+	if s.sessionExecClock != nil {
+		now = s.sessionExecClock()
+	}
+	var canSkip int
+	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN
+		EXISTS(SELECT 1 FROM sessions WHERE session_id = ?)
+		AND NOT EXISTS(SELECT 1 FROM session_execution_state WHERE session_id = ? AND mode != ?)
+		AND NOT EXISTS(SELECT 1 FROM session_effect_permits WHERE session_id = ? AND (state = 'ambiguous' OR (state = 'active' AND expires_at_ms <= ?)))
+		AND NOT EXISTS(SELECT 1 FROM session_commands WHERE session_id = ? AND lane = ? AND (state = ? OR (state = ? AND lease_expires_at_ms <= ?)))
+		THEN 1 ELSE 0 END`,
+		request.SessionID,
+		request.SessionID, sessionexec.ExecutionModeHeadless,
+		request.SessionID, now,
+		request.SessionID, request.Lane, sessionexec.StateAccepted, sessionexec.StateRunning, now,
+	).Scan(&canSkip)
+	return err == nil && canSkip == 1
 }
 
 func (s *Store) Heartbeat(ctx context.Context, ref sessionexec.LeaseRef, duration time.Duration) (sessionexec.LeaseRef, error) {

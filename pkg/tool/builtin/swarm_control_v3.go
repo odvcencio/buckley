@@ -34,6 +34,7 @@ type SwarmDiffResult struct {
 type SwarmWorkerSignalRequest struct {
 	WorkerID  string   `json:"worker_id,omitempty"`
 	Action    string   `json:"action"`
+	Kind      string   `json:"kind,omitempty"`
 	Message   string   `json:"message"`
 	Resources []string `json:"resources,omitempty"`
 }
@@ -295,15 +296,19 @@ func (c *swarmController) WorkerSignal(ctx context.Context, req SwarmWorkerSigna
 		evType = "worker.question"
 	case "blocked":
 		evType = "worker.blocked"
+	case "escalate":
+		evType = "worker.faulted"
 	default:
-		return SwarmControlActionResult{}, fmt.Errorf("action must be expand_scope, ask, or blocked")
+		return SwarmControlActionResult{}, fmt.Errorf("action must be expand_scope, ask, blocked, or escalate")
 	}
 
 	idx := -1
 	runID := ""
 	workerLabel := strings.TrimSpace(req.WorkerID)
+	var faultDigest *SwarmFaultDigest
+	var pausedDeps []string
+	c.mu.Lock()
 	if workerLabel != "" {
-		c.mu.Lock()
 		if targets, err := c.resolveTargetsLocked(workerLabel); err == nil && len(targets) > 0 {
 			idx = targets[0]
 			runID = c.records[idx].RunID
@@ -311,17 +316,37 @@ func (c *swarmController) WorkerSignal(ctx context.Context, req SwarmWorkerSigna
 				workerLabel = label
 			}
 		}
-		snap := c.snapshotLocked()
-		c.mu.Unlock()
+	}
+	if action == "escalate" && idx >= 0 {
+		fd := c.recordWorkerFaultLocked(idx, req.Kind, msg, req.Resources)
+		faultDigest = &fd
+		pausedDeps = fd.PausedDependents
+	}
+	snap := c.snapshotLocked()
+	coord := c.coordinator
+	c.mu.Unlock()
+	if action == "escalate" && runID != "" && coord != nil {
+		_, _ = coord.Cancel(context.Background(), runID, "escalated fault: "+truncateFaultText(msg, 120))
+	}
+	if action == "escalate" {
+		c.poke()
+	}
+	if workerLabel != "" || action == "escalate" {
 		c.writeSnapshot(snap)
 	}
 	data := map[string]any{"action": action}
+	if faultDigest != nil {
+		data["fault"] = *faultDigest
+	}
+	if len(pausedDeps) > 0 {
+		data["paused_dependents"] = pausedDeps
+	}
 	if len(req.Resources) > 0 {
 		data["resources"] = append([]string(nil), req.Resources...)
 	}
 	c.emitEvent(evType, workerLabel, idx, runID, msg, data)
 	c.mu.Lock()
-	snap := c.snapshotLocked()
+	snap = c.snapshotLocked()
 	c.mu.Unlock()
 	return SwarmControlActionResult{
 		Success:  true,
@@ -330,6 +355,82 @@ func (c *swarmController) WorkerSignal(ctx context.Context, req SwarmWorkerSigna
 		Message:  msg,
 		Snapshot: snap,
 	}, nil
+}
+
+const maxSwarmFaultDigestChars = 1200
+
+func truncateFaultText(raw string, limit int) string {
+	trimmed := strings.TrimSpace(raw)
+	if limit <= 0 || len(trimmed) <= limit {
+		return trimmed
+	}
+	if limit <= 3 {
+		return trimmed[:limit]
+	}
+	return trimmed[:limit-3] + "..."
+}
+
+func (c *swarmController) recordWorkerFaultLocked(idx int, kind, reason string, requested []string) SwarmFaultDigest {
+	workerLabel := c.workerIDOrIndex(idx)
+	if strings.TrimSpace(kind) == "" {
+		kind = "scope_fault"
+	}
+	c.done[idx] = true
+	c.failed[idx] = true
+	c.records[idx].State = "faulted"
+	c.records[idx].Error = fmt.Sprintf("fault (%s): %s", kind, truncateFaultText(reason, 240))
+
+	// Pause ONLY transitive downstream dependents; unrelated branches continue running.
+	n := len(c.workers)
+	dependents := make([][]int, n)
+	for childIdx, deps := range c.depIndices {
+		for _, depIdx := range deps {
+			if c.waivedDeps[childIdx][depIdx] {
+				continue
+			}
+			dependents[depIdx] = append(dependents[depIdx], childIdx)
+		}
+	}
+	visited := map[int]bool{idx: true}
+	queue := append([]int(nil), dependents[idx]...)
+	var paused []string
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		queue = append(queue, dependents[cur]...)
+		if c.done[cur] || c.launched[cur] {
+			continue
+		}
+		c.removeFromPendingLocked(cur)
+		c.pausedByFault[cur] = workerLabel
+		c.records[cur].State = "paused"
+		c.records[cur].Error = fmt.Sprintf("paused: upstream worker %q faulted", workerLabel)
+		paused = append(paused, c.workerIDOrIndex(cur))
+	}
+	c.removeFromPendingLocked(idx)
+
+	reqCopy := append([]string(nil), requested...)
+	if len(reqCopy) > 8 {
+		reqCopy = reqCopy[:8]
+	}
+	budget := maxSwarmFaultDigestChars - len(workerLabel) - len(kind) - len(strings.Join(reqCopy, ",")) - len(strings.Join(paused, ",")) - 64
+	if budget < 120 {
+		budget = 120
+	}
+	fd := SwarmFaultDigest{
+		WorkerID:           workerLabel,
+		Kind:               kind,
+		Reason:             truncateFaultText(reason, budget),
+		RequestedResources: reqCopy,
+		PausedDependents:   paused,
+		Timestamp:          time.Now().UTC(),
+	}
+	c.faults = append(c.faults, fd)
+	return fd
 }
 
 func (c *swarmController) GrantScope(ctx context.Context, req SwarmGrantScopeRequest) (SwarmControlActionResult, error) {

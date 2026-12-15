@@ -19,11 +19,20 @@ var errClosed = errors.New("scratch: store is closed")
 
 // corkscrewStore wraps m31labs.dev/corkscrewdb.
 type corkscrewStore struct {
-	db        *corkscrewdb.DB
-	coll      *corkscrewdb.Collection
-	provider  corkscrewdb.EmbeddingProvider
-	remote    bool
-	mu        sync.RWMutex
+	db       *corkscrewdb.DB
+	coll     *corkscrewdb.Collection
+	provider corkscrewdb.EmbeddingProvider
+	remote   bool
+	// mu guards closed and closeErr only. It is held briefly and never
+	// across underlying DB work, so a slow operation cannot stall
+	// unrelated operations through mu.
+	mu sync.RWMutex
+	// gate is held in shared (read) mode by in-flight operations for the
+	// duration of an underlying DB call and in exclusive mode by Close
+	// while it closes the DB/provider. Concurrent operations therefore
+	// proceed in parallel, while Close cannot close the DB under an
+	// in-flight operation.
+	gate      sync.RWMutex
 	closed    bool
 	closeOnce sync.Once
 	closeErr  error
@@ -35,6 +44,43 @@ func (s *corkscrewStore) isClosed() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.closed
+}
+
+// ctxErr returns ctx.Err(), treating a nil context as not cancelled.
+// The underlying corkscrewdb Collection exposes no context-aware calls,
+// so operations check ctxErr before starting work, before committing
+// to the DB, and again before returning results.
+func ctxErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
+// beginOp snapshots the collection for a single operation and acquires
+// gate in shared mode. mu is released before any underlying DB work, so
+// concurrent Put/Query/History/Delete calls do not stall one another
+// through mu; gate only excludes Close, which takes it exclusively while
+// closing the DB/provider. The returned release func must be called
+// exactly once when the operation finishes using the collection.
+func (s *corkscrewStore) beginOp(ctx context.Context) (*corkscrewdb.Collection, func(), error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, nil, err
+	}
+	s.gate.RLock()
+	s.mu.RLock()
+	closed := s.closed
+	coll := s.coll
+	s.mu.RUnlock()
+	if closed || coll == nil {
+		s.gate.RUnlock()
+		return nil, nil, errClosed
+	}
+	if err := ctxErr(ctx); err != nil {
+		s.gate.RUnlock()
+		return nil, nil, err
+	}
+	return coll, func() { s.gate.RUnlock() }, nil
 }
 
 func ParseEmbedderSpec(spec string, explicitDim int) (name string, dim int, err error) {
@@ -181,7 +227,10 @@ func entryFromMetadata(id, text string, md map[string]string, version uint64, up
 	return e
 }
 
-func (s *corkscrewStore) Put(_ context.Context, entry Entry) (Entry, error) {
+func (s *corkscrewStore) Put(ctx context.Context, entry Entry) (Entry, error) {
+	if err := ctxErr(ctx); err != nil {
+		return Entry{}, err
+	}
 	if strings.TrimSpace(entry.ID) == "" {
 		entry.ID = newID()
 	}
@@ -192,17 +241,23 @@ func (s *corkscrewStore) Put(_ context.Context, entry Entry) (Entry, error) {
 	setIfNotEmpty(md, "symbol", entry.Symbol)
 	setIfNotEmpty(md, "file", entry.File)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return Entry{}, errClosed
+	coll, release, err := s.beginOp(ctx)
+	if err != nil {
+		return Entry{}, err
 	}
-	if err := s.coll.Put(entry.ID, corkscrewdb.Entry{Text: entry.Text, Metadata: md}); err != nil {
+	defer release()
+	if err := ctxErr(ctx); err != nil {
+		return Entry{}, err
+	}
+	if err := coll.Put(entry.ID, corkscrewdb.Entry{Text: entry.Text, Metadata: md}); err != nil {
 		return Entry{}, fmt.Errorf("scratch: put %s: %w", entry.ID, err)
+	}
+	if err := ctxErr(ctx); err != nil {
+		return Entry{}, err
 	}
 	out := entry
 	out.Metadata = md
-	if hist, err := s.coll.History(entry.ID); err == nil && len(hist) > 0 {
+	if hist, err := coll.History(entry.ID); err == nil && len(hist) > 0 {
 		last := hist[len(hist)-1]
 		out.Version = last.LamportClock
 		out.UpdatedAt = last.WallClock
@@ -214,10 +269,16 @@ func (s *corkscrewStore) Put(_ context.Context, entry Entry) (Entry, error) {
 			}
 		}
 	}
+	if err := ctxErr(ctx); err != nil {
+		return Entry{}, err
+	}
 	return out, nil
 }
 
-func (s *corkscrewStore) Query(_ context.Context, q QueryOptions) ([]Hit, error) {
+func (s *corkscrewStore) Query(ctx context.Context, q QueryOptions) ([]Hit, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	k := q.Limit
 	if k <= 0 {
 		k = 10
@@ -234,41 +295,67 @@ func (s *corkscrewStore) Query(_ context.Context, q QueryOptions) ([]Hit, error)
 	add("symbol", q.Symbol)
 	add("file", q.File)
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, errClosed
+	coll, release, err := s.beginOp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
 	}
 	var results []corkscrewdb.SearchResult
-	var err error
 	if q.LexicalOnly {
-		results, err = s.coll.SearchBM25(q.Query, k, filters...)
+		results, err = coll.SearchBM25(q.Query, k, filters...)
 	} else {
-		results, err = s.coll.SearchMulti(corkscrewdb.MultiQuery{Text: q.Query, Filters: filters}, k)
+		results, err = coll.SearchMulti(corkscrewdb.MultiQuery{Text: q.Query, Filters: filters}, k)
 		if err != nil {
-			results, err = s.coll.SearchBM25(q.Query, k, filters...)
+			if cerr := ctxErr(ctx); cerr != nil {
+				return nil, cerr
+			}
+			results, err = coll.SearchBM25(q.Query, k, filters...)
 		}
 	}
 	if err != nil {
+		if cerr := ctxErr(ctx); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("scratch: query: %w", err)
+	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
 	}
 	hits := make([]Hit, 0, len(results))
 	for _, r := range results {
 		e := entryFromMetadata(r.ID, r.Text, r.Metadata, r.Version, time.Time{})
 		hits = append(hits, Hit{Entry: e, Score: r.Score})
 	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	return hits, nil
 }
 
-func (s *corkscrewStore) History(_ context.Context, id string) ([]Entry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, errClosed
+func (s *corkscrewStore) History(ctx context.Context, id string) ([]Entry, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
 	}
-	hist, err := s.coll.History(id)
+	coll, release, err := s.beginOp(ctx)
 	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	hist, err := coll.History(id)
+	if err != nil {
+		if cerr := ctxErr(ctx); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("scratch: history %s: %w", id, err)
+	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
 	}
 	out := make([]Entry, 0, len(hist))
 	for _, v := range hist {
@@ -278,19 +365,31 @@ func (s *corkscrewStore) History(_ context.Context, id string) ([]Entry, error) 
 		}
 		out = append(out, entryFromMetadata(id, v.Text, v.Metadata, v.LamportClock, v.WallClock))
 	}
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
-func (s *corkscrewStore) Delete(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return errClosed
+func (s *corkscrewStore) Delete(ctx context.Context, id string) error {
+	if err := ctxErr(ctx); err != nil {
+		return err
 	}
-	if err := s.coll.Delete(id); err != nil {
+	coll, release, err := s.beginOp(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctxErr(ctx); err != nil {
+		return err
+	}
+	if err := coll.Delete(id); err != nil {
+		if cerr := ctxErr(ctx); cerr != nil {
+			return cerr
+		}
 		return fmt.Errorf("scratch: delete %s: %w", id, err)
 	}
-	return nil
+	return ctxErr(ctx)
 }
 
 func (s *corkscrewStore) Close() error {
@@ -304,6 +403,11 @@ func (s *corkscrewStore) Close() error {
 		provider := s.provider
 		s.mu.Unlock()
 
+		// Wait for in-flight operations (holding gate shared) to finish
+		// using the collection before closing the DB/provider underneath
+		// them. New operations block on gate until this completes, then
+		// observe closed and fail with errClosed.
+		s.gate.Lock()
 		var err error
 		if db != nil {
 			err = db.Close()
@@ -313,6 +417,8 @@ func (s *corkscrewStore) Close() error {
 				err = cerr
 			}
 		}
+		s.gate.Unlock()
+
 		s.mu.Lock()
 		s.closeErr = err
 		s.mu.Unlock()

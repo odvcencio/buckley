@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -233,5 +234,89 @@ func TestSwarmV4_SpeculativeRaceModelsWinnerCancelsLoser(t *testing.T) {
 	coord.mu.Unlock()
 	if canceledCount != 1 {
 		t.Fatalf("expected 1 loser canceled, got %d (%v)", canceledCount, coord.canceled)
+	}
+}
+
+func TestSelectTournamentWinner_DeterministicRanking(t *testing.T) {
+	cands := []tournamentCandidateResult{
+		{idx: 0, model: "m0", passed: false, diffLines: 1, diffFiles: 1, costUSD: 0.0001, durationMS: 10},
+		{idx: 1, model: "m1", passed: true, diffLines: 12, diffFiles: 2, costUSD: 0.0010, durationMS: 200},
+		{idx: 2, model: "m2", passed: true, diffLines: 4, diffFiles: 1, costUSD: 0.0020, durationMS: 150},
+		{idx: 3, model: "m3", passed: true, diffLines: 4, diffFiles: 1, costUSD: 0.0010, durationMS: 300},
+	}
+	win, ok := selectTournamentWinner(cands)
+	if !ok {
+		t.Fatal("expected winner")
+	}
+	if win.idx != 3 || win.model != "m3" {
+		t.Fatalf("selected winner = %+v, want idx=3 (same minimal diff=4, lower cost than m2)", win)
+	}
+}
+
+func TestSubgraphFaultTrap_PausesOnlyDependents(t *testing.T) {
+	coord := newFakeRaceCoordinator()
+	workers := []swarmWorker{
+		{index: 0, id: "a", model: "m1", resources: []string{"a.go"}, task: "a"},
+		{index: 1, id: "b", model: "m1", dependsOn: []string{"a"}, resources: []string{"b.go"}, task: "b"},
+		{index: 2, id: "c", model: "m1", dependsOn: []string{"b"}, resources: []string{"c.go"}, task: "c"},
+		{index: 3, id: "independent", model: "m1", resources: []string{"ind.go"}, task: "ind"},
+	}
+	depIndices, _, err := validateSwarmDAG(workers)
+	if err != nil {
+		t.Fatalf("validateSwarmDAG: %v", err)
+	}
+	ctrl, err := newSwarmController(
+		"sw_fault", t.TempDir(), "",
+		coord, nil, context.Background(), func() {}, nil,
+		map[string]any{}, swarmDefaults{},
+		false, false, false, false,
+		0, "", "", 2,
+		false, false, "all", nil,
+		workers, depIndices,
+	)
+	if err != nil {
+		t.Fatalf("newSwarmController: %v", err)
+	}
+	defer ctrl.close()
+
+	ctrl.mu.Lock()
+	ctrl.records[0].RunID = "run-a"
+	ctrl.launched[0] = true
+	ctrl.mu.Unlock()
+
+	res, err := ctrl.WorkerSignal(context.Background(), SwarmWorkerSignalRequest{
+		WorkerID:  "a",
+		Action:    "escalate",
+		Kind:      "scope_fault",
+		Message:   "needs interface tweak in shared/api.go",
+		Resources: []string{"shared/api.go"},
+	})
+	if err != nil || !res.Success {
+		t.Fatalf("WorkerSignal escalate: res=%+v err=%v", res, err)
+	}
+
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	if ctrl.records[0].State != "faulted" {
+		t.Errorf("worker a state = %q, want faulted", ctrl.records[0].State)
+	}
+	if ctrl.records[1].State != "paused" || ctrl.records[2].State != "paused" {
+		t.Errorf("transitive dependents b/c states = (%q, %q), want paused", ctrl.records[1].State, ctrl.records[2].State)
+	}
+	if ctrl.canLaunchLocked(1) || ctrl.canLaunchLocked(2) {
+		t.Errorf("paused dependents should not be launchable")
+	}
+	if !ctrl.canLaunchLocked(3) || ctrl.paused {
+		t.Errorf("independent branch should remain launchable (canLaunch=%v, globalPaused=%v)", ctrl.canLaunchLocked(3), ctrl.paused)
+	}
+	snap := ctrl.snapshotLocked()
+	if len(snap.Faults) != 1 || snap.Faults[0].WorkerID != "a" || !slices.Equal(snap.Faults[0].PausedDependents, []string{"b", "c"}) {
+		t.Fatalf("unexpected Faults snapshot: %+v", snap.Faults)
+	}
+	if len(snap.Faults[0].Reason) > maxSwarmFaultDigestChars {
+		t.Fatalf("fault digest reason too long: %d", len(snap.Faults[0].Reason))
+	}
+	if !strings.Contains(snap.Faults[0].Kind, "scope_fault") {
+		t.Fatalf("unexpected fault kind: %+v", snap.Faults[0])
 	}
 }

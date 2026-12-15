@@ -359,7 +359,7 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, ctx.Err()
+				return nil, wrapPreDispatchAdmission(ctx.Err())
 			case <-timer.C:
 			}
 			continue
@@ -369,7 +369,7 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 			select {
 			case p.sem <- struct{}{}:
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, wrapPreDispatchAdmission(ctx.Err())
 			}
 		}
 		var once sync.Once
@@ -384,7 +384,7 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 		if p.limiter != nil {
 			if err := p.limiter.Wait(ctx); err != nil {
 				release()
-				return nil, err
+				return nil, wrapPreDispatchAdmission(err)
 			}
 		}
 
@@ -398,6 +398,40 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 			continue
 		}
 		return release, nil
+	}
+}
+
+// waitOutFreeCooldown blocks until the shared :free cooldown expires,
+// re-checking after every wakeup. Callers invoke it immediately before
+// upstream dispatch -- after the shared (paid) limiter wait -- so a 429
+// observed by a concurrent worker while this caller waited on that
+// limiter still cools down this dispatch instead of racing into the
+// upstream during the shared backoff window. A context failure while
+// waiting is a pre-dispatch admission error (see
+// wrapPreDispatchAdmission), exempt from circuit-breaker accounting.
+func (c *Client) waitOutFreeCooldown(ctx context.Context, modelID string) error {
+	if !c.shouldUseFreePacer(modelID) {
+		return nil
+	}
+	p := c.freePacerOrInit()
+	if p == nil {
+		return nil
+	}
+	for {
+		p.mu.Lock()
+		cooldownUntil := p.cooldownUntil
+		p.mu.Unlock()
+		wait := time.Until(cooldownUntil)
+		if wait <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(wait + freePacerJitter())
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return wrapPreDispatchAdmission(ctx.Err())
+		case <-timer.C:
+		}
 	}
 }
 
@@ -773,8 +807,16 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 			if c.rateLimiter != nil {
 				if err := c.rateLimiter.Wait(ctx); err != nil {
 					releaseFree()
-					return fmt.Errorf("rate limit wait: %w", err)
+					return wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
 				}
+			}
+
+			// Re-check the shared :free cooldown after the paid
+			// limiter wait: a concurrent worker's 429 during that
+			// wait must still delay this dispatch.
+			if err := c.waitOutFreeCooldown(ctx, req.Model); err != nil {
+				releaseFree()
+				return fmt.Errorf("waiting for free-model pacing: %w", err)
 			}
 
 			resp, err := c.httpClient.Do(httpReq)
@@ -949,8 +991,16 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 		if c.rateLimiter != nil {
 			if err := c.rateLimiter.Wait(ctx); err != nil {
 				releaseFree()
-				return fmt.Errorf("rate limit wait: %w", err)
+				return wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
 			}
+		}
+
+		// Re-check the shared :free cooldown after the paid limiter
+		// wait: a concurrent worker's 429 during that wait must still
+		// delay this dispatch.
+		if err := c.waitOutFreeCooldown(ctx, req.Model); err != nil {
+			releaseFree()
+			return fmt.Errorf("waiting for free-model pacing: %w", err)
 		}
 
 		resp, err := c.httpClient.Do(httpReq)

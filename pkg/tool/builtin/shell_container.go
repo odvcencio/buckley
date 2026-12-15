@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
 )
 
@@ -80,7 +79,7 @@ type containerCommandState struct {
 	stopped   bool
 }
 
-func (t *ShellCommandTool) runContainerCommand(ctx context.Context, source string, stdout, stderr io.Writer) (containerCommandState, error) {
+func runContainerCommandWithConfig(ctx context.Context, snap shellExecSnapshot, source string, stdout, stderr io.Writer) (containerCommandState, error) {
 	if err := ctx.Err(); err != nil {
 		return containerCommandState{}, err
 	}
@@ -97,18 +96,18 @@ func (t *ShellCommandTool) runContainerCommand(ctx context.Context, source strin
 	defer writer.Close()
 	runCtx, forceCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer forceCancel()
-	args := []string{"compose", "-f", t.composeFile, "exec", "-T"}
-	for _, pair := range envPairs(t.env) {
+	args := []string{"compose", "-f", snap.composeFile, "exec", "-T"}
+	for _, pair := range envPairs(snap.env) {
 		args = append(args, "-e", pair)
 	}
-	service := t.containerService
+	service := snap.containerService
 	if service == "" {
 		service = "dev"
 	}
 	args = append(args, service, "bash", "-c", containerSupervisor, "buckley-command", source, nonce)
 	command := exec.CommandContext(runCtx, "docker", args...)
-	command.Dir = strings.TrimSpace(t.workDir)
-	command.Env = mergeEnv(command.Env, t.env)
+	command.Dir = snap.workDir
+	command.Env = mergeEnv(command.Env, snap.env)
 	configureCommandCancellation(command)
 	state := containerCommandState{}
 	admitted := false

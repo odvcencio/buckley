@@ -1,11 +1,13 @@
 package overlay
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -791,5 +793,329 @@ func TestSession_WrapCommandCachesPrefixAndResolvesSeededReadOnly(t *testing.T) 
 	}
 	if len(args3) != len(prefix)+1 || !slices.Equal(args3[:len(prefix)], prefix) || args3[len(prefix)] != "true" {
 		t.Fatalf("third WrapCommand args = %q, want prefix %q + [true]", args3, prefix)
+	}
+}
+
+func TestSession_ClosedRejectsResolveAndWrapConcurrently(t *testing.T) {
+	oldForce := forceBackend
+	forceBackend = BackendSnapshotDir
+	t.Cleanup(func() { forceBackend = oldForce })
+
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "original a\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "b.txt"), "original b\n", 0o644)
+
+	s, err := PrepareSession(root, []string{"a.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-close sanity: resolution and wrapping work normally.
+	if p, writable, err := s.ResolveHostPath("a.txt"); err != nil || !writable || p != filepath.Join(s.snapshotTree, "a.txt") {
+		t.Fatalf("ResolveHostPath before Close = (%q, %v, %v)", p, writable, err)
+	}
+	if bin, _, cwd := s.WrapCommand("echo", []string{"hi"}); bin != "echo" || cwd != s.snapshotTree {
+		t.Fatalf("WrapCommand before Close = (%q, cwd %q), want (echo, snapshot tree)", bin, cwd)
+	}
+
+	// Hammer ResolveHostPath/WrapCommand from many goroutines while
+	// Close lands. Under -race this proves no unsynchronised access
+	// to closed/cached state; every observation must be either the
+	// pre-close result or the explicit closed result.
+	const workers = 8
+	stop := make(chan struct{})
+	started := make(chan struct{}, workers)
+	errCh := make(chan string, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started <- struct{}{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if _, _, err := s.ResolveHostPath("a.txt"); err != nil && !errors.Is(err, errSessionClosed) {
+					errCh <- "ResolveHostPath error: " + err.Error()
+					return
+				}
+				bin, args, _ := s.WrapCommand("echo", []string{"hi"})
+				switch {
+				case bin == "echo":
+					if len(args) != 1 || args[0] != "hi" {
+						errCh <- "WrapCommand pre-close args mismatch"
+						return
+					}
+				case bin == "false":
+					if len(args) != 1 || args[0] != "overlay: session closed" {
+						errCh <- "WrapCommand closed args mismatch"
+						return
+					}
+				default:
+					errCh <- "WrapCommand unexpected bin " + bin
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		<-started
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
+	}
+
+	// Deterministic post-close behaviour.
+	if _, _, err := s.ResolveHostPath("a.txt"); !errors.Is(err, errSessionClosed) {
+		t.Errorf("ResolveHostPath after Close err = %v, want errSessionClosed", err)
+	}
+	if _, err := s.ReadFile("a.txt"); !errors.Is(err, errSessionClosed) {
+		t.Errorf("ReadFile after Close err = %v, want errSessionClosed", err)
+	}
+	bin, args, cwd := s.WrapCommand("echo", []string{"hi"})
+	if bin != "false" || len(args) != 1 || args[0] != "overlay: session closed" || cwd != "" {
+		t.Errorf("WrapCommand after Close = (%q, %q, %q), want closed failure", bin, args, cwd)
+	}
+	if err := s.Close(); err != nil {
+		t.Errorf("second Close = %v, want nil (idempotent)", err)
+	}
+}
+
+func TestSession_WrapCommandConcurrentWithCloseBwrapDirs(t *testing.T) {
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "claimed.txt"), "original claimed\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "other.txt"), "original other\n", 0o644)
+	shadowDir := filepath.Join(t.TempDir(), "sub")
+	mustWriteOverlayTestFile(t, filepath.Join(shadowDir, "claimed.txt"), "original claimed\n", 0o644)
+
+	s := &Session{
+		absRoot:      root,
+		scratchDir:   t.TempDir(),
+		backend:      BackendBwrapDirs,
+		bwrapPath:    "bwrap",
+		claimedFiles: []string{"sub/claimed.txt"},
+		claimedSet:   map[string]bool{"sub/claimed.txt": true},
+		shadowDirs: []shadowDirSpec{{
+			relDir:    "sub",
+			hostDir:   filepath.Join(root, "sub"),
+			shadowDir: shadowDir,
+		}},
+	}
+
+	// Concurrent WrapCommand calls race to populate the cached bwrap
+	// prefix while Close lands; results must be either the bwrap
+	// prefix or the explicit closed failure, never a torn mix.
+	const workers = 8
+	stop := make(chan struct{})
+	started := make(chan struct{}, workers)
+	errCh := make(chan string, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			started <- struct{}{}
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				bin, args, _ := s.WrapCommand("echo", []string{"hi"})
+				switch bin {
+				case "bwrap":
+					if len(args) < 2 || args[len(args)-2] != "echo" || args[len(args)-1] != "hi" {
+						errCh <- "WrapCommand bwrap args mismatch"
+						return
+					}
+				case "false":
+					if len(args) != 1 || args[0] != "overlay: session closed" {
+						errCh <- "WrapCommand closed args mismatch"
+						return
+					}
+				default:
+					errCh <- "WrapCommand unexpected bin " + bin
+					return
+				}
+			}
+		}()
+	}
+	for i := 0; i < workers; i++ {
+		<-started
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(stop)
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
+	}
+
+	if bin, args, _ := s.WrapCommand("echo", []string{"hi"}); bin != "false" || len(args) != 1 || args[0] != "overlay: session closed" {
+		t.Errorf("WrapCommand after Close = (%q, %q), want closed failure", bin, args)
+	}
+	if _, _, err := s.ResolveHostPath("sub/claimed.txt"); !errors.Is(err, errSessionClosed) {
+		t.Errorf("ResolveHostPath after Close err = %v, want errSessionClosed", err)
+	}
+}
+
+func TestSession_SnapshotInPlaceEditsNeverMutateLiveFiles(t *testing.T) {
+	oldForce := forceBackend
+	forceBackend = BackendSnapshotDir
+	t.Cleanup(func() { forceBackend = oldForce })
+
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "claimed.txt"), "original claimed\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "unclaimed.txt"), "original unclaimed\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "readonly.txt"), "original readonly\n", 0o444)
+
+	s, err := PrepareSession(root, []string{"claimed.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	sameFile := func(liveRel, snapRel string) bool {
+		liveInfo, err := os.Stat(filepath.Join(root, liveRel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		snapInfo, err := os.Stat(filepath.Join(s.snapshotTree, snapRel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return os.SameFile(liveInfo, snapInfo)
+	}
+	// Writable paths (claimed or not) must be isolated copies, never
+	// hardlinks: an in-place edit truncates the shared inode and
+	// would otherwise mutate the live repo file.
+	if sameFile("claimed.txt", "claimed.txt") {
+		t.Fatal("snapshot claimed.txt is hardlinked to the live file")
+	}
+	if sameFile("unclaimed.txt", "unclaimed.txt") {
+		t.Fatal("snapshot unclaimed.txt is hardlinked to the live file")
+	}
+
+	// In-place (O_TRUNC) edits inside the snapshot tree.
+	if err := os.WriteFile(filepath.Join(s.snapshotTree, "claimed.txt"), []byte("edited claimed\n"), 0o644); err != nil {
+		t.Fatalf("edit snapshot claimed.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(s.snapshotTree, "unclaimed.txt"), []byte("edited unclaimed\n"), 0o644); err != nil {
+		t.Fatalf("edit snapshot unclaimed.txt: %v", err)
+	}
+	// Read-only snapshot files may reject the edit; either way the
+	// live file must be untouched (content and mode).
+	_ = os.WriteFile(filepath.Join(s.snapshotTree, "readonly.txt"), []byte("hacked readonly\n"), 0o644)
+
+	if got := readOverlayTestFile(t, filepath.Join(root, "claimed.txt")); got != "original claimed\n" {
+		t.Errorf("live claimed.txt = %q, want original (snapshot edit leaked)", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "unclaimed.txt")); got != "original unclaimed\n" {
+		t.Errorf("live unclaimed.txt = %q, want original (snapshot edit leaked)", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(root, "readonly.txt")); got != "original readonly\n" {
+		t.Errorf("live readonly.txt = %q, want original (snapshot edit leaked)", got)
+	}
+	if info, err := os.Stat(filepath.Join(root, "readonly.txt")); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o444 {
+		t.Errorf("live readonly.txt mode = %v, want 0444 (snapshot chmod leaked)", info.Mode().Perm())
+	}
+
+	// The unclaimed edit is still detected fail-closed.
+	if _, err := s.Changes(); err == nil || !strings.Contains(err.Error(), "unclaimed.txt") {
+		t.Errorf("Changes() err = %v, want fail-closed error for unclaimed.txt", err)
+	}
+}
+
+func TestSession_SnapshotManifestSharedAndRevalidated(t *testing.T) {
+	oldForce := forceBackend
+	forceBackend = BackendSnapshotDir
+	t.Cleanup(func() { forceBackend = oldForce })
+
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "version one\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "sub", "b.txt"), "original b\n", 0o644)
+	canonicalRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m1, err := getSnapshotManifest(canonicalRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2, err := getSnapshotManifest(canonicalRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m1 != m2 {
+		t.Fatal("second getSnapshotManifest did not reuse the shared cached manifest")
+	}
+
+	// Concurrent snapshot prepares share the manifest walk and each
+	// materialises its own isolated tree.
+	const workers = 8
+	errCh := make(chan string, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s, err := PrepareSession(root, []string{"a.txt"})
+			if err != nil {
+				errCh <- "PrepareSession: " + err.Error()
+				return
+			}
+			defer s.Close()
+			data, err := os.ReadFile(filepath.Join(s.snapshotTree, "a.txt"))
+			if err != nil {
+				errCh <- "read snapshot a.txt: " + err.Error()
+				return
+			}
+			if string(data) != "version one\n" {
+				errCh <- "snapshot a.txt = " + string(data)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Error(msg)
+	}
+
+	// Live edits (different size) and creations must invalidate the
+	// cached manifest via per-entry stat validation.
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "version two is longer\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "new.txt"), "brand new\n", 0o644)
+	m3, err := getSnapshotManifest(canonicalRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m3 == m1 {
+		t.Fatal("getSnapshotManifest after live edits returned the stale cached manifest")
+	}
+
+	s, err := PrepareSession(root, []string{"a.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if got := readOverlayTestFile(t, filepath.Join(s.snapshotTree, "a.txt")); got != "version two is longer\n" {
+		t.Errorf("snapshot a.txt after live edit = %q, want revalidated contents", got)
+	}
+	if got := readOverlayTestFile(t, filepath.Join(s.snapshotTree, "new.txt")); got != "brand new\n" {
+		t.Errorf("snapshot new.txt = %q, want newly created live file", got)
 	}
 }

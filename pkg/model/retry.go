@@ -80,7 +80,9 @@ var transientProviderErrorMarkers = []string{
 	"rate_limit",
 	"ratelimit",
 	"retry shortly",
-	"try again",
+	"please try again",
+	"try again later",
+	"try again in",
 	"temporarily unavailable",
 	"temporarily rate",
 	"overloaded",
@@ -111,6 +113,27 @@ func looksLikeTransientProviderError(detail *ErrorDetail) bool {
 	return false
 }
 
+// jitterRetryDelay applies bounded positive jitter (0-20% above base)
+// so concurrent retrying callers spread across the window without ever
+// retrying before the computed delay. When base already reaches the
+// ceiling, jitter instead spreads the delay over the top 20% below the
+// ceiling ([ceiling*0.8, ceiling]) so capped backoffs still vary
+// between callers while never exceeding the cap. A non-positive
+// ceiling means uncapped positive jitter.
+func jitterRetryDelay(base, ceiling time.Duration) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if ceiling > 0 && base >= ceiling {
+		return ceiling - time.Duration(rand.Float64()*float64(ceiling)*0.2)
+	}
+	delay := base + time.Duration(rand.Float64()*float64(base)*0.2)
+	if ceiling > 0 && delay > ceiling {
+		return ceiling
+	}
+	return delay
+}
+
 func (c RetryConfig) retryDelay(attempt int, lastErr error) time.Duration {
 	// Check if error has Retry-After header
 	var apiErr *APIError
@@ -119,29 +142,38 @@ func (c RetryConfig) retryDelay(attempt int, lastErr error) time.Duration {
 		// Retry-After is the provider's earliest acceptable retry time, not a
 		// backoff suggestion. The caller's context remains the upper bound,
 		// and the honored delay is capped so a huge/absurd provider hint
-		// cannot park a request indefinitely.
-		return min(apiErr.RetryAfter, maxHonoredRetryAfter)
+		// cannot park a request indefinitely. Sub-cap hints get bounded
+		// positive jitter (never before the provider's earliest time); a
+		// hint at or beyond the cap returns exactly maxHonoredRetryAfter.
+		if apiErr.RetryAfter >= maxHonoredRetryAfter {
+			return maxHonoredRetryAfter
+		}
+		return jitterRetryDelay(apiErr.RetryAfter, maxHonoredRetryAfter)
 	}
 
 	initial := c.InitialInterval
 	if hasAPIError && apiErr.StatusCode == http.StatusServiceUnavailable && c.ServiceUnavailableInitialInterval > 0 {
 		initial = c.ServiceUnavailableInitialInterval
 	}
-	if attempt <= 0 {
-		return initial
-	}
 
-	// Exponential backoff with positive jitter avoids retrying before the
-	// calculated delay while spreading concurrent clients across the window.
+	// Exponential backoff. Attempt <= 0 uses the initial interval as the
+	// base; jitter applies at every bound (initial, exponential, and the
+	// MaxInterval clamp) via jitterRetryDelay.
+	multiplier := c.Multiplier
+	if multiplier <= 0 {
+		multiplier = 1
+	}
 	delay := float64(initial)
 	for i := 0; i < attempt-1; i++ {
-		delay *= c.Multiplier
+		if c.MaxInterval > 0 && delay >= float64(c.MaxInterval) {
+			break
+		}
+		delay *= multiplier
 	}
-	delay = min(delay, float64(c.MaxInterval))
-	if delay < float64(c.MaxInterval) {
-		delay += rand.Float64() * delay * 0.2
+	if c.MaxInterval > 0 && delay >= float64(c.MaxInterval) {
+		return jitterRetryDelay(c.MaxInterval, c.MaxInterval)
 	}
-	return min(time.Duration(delay), c.MaxInterval)
+	return jitterRetryDelay(time.Duration(delay), c.MaxInterval)
 }
 
 // isTransientBodyReadError reports whether decoding a response body failed

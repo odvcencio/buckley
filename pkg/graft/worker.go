@@ -3,6 +3,7 @@ package graft
 import (
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +26,10 @@ type Worker struct {
 	owns          bool
 	stopHeartbeat chan struct{}
 	heartbeatDone chan struct{}
+
+	// feedMu guards feedCursor (see worker_feed.go Inbox).
+	feedMu     sync.Mutex
+	feedCursor inboxCursorState
 }
 
 func openWorkerCoordinator(root string) (*coord.Coordinator, string, error) {
@@ -61,19 +66,21 @@ func BeginWorker(root, runID, group string, resources []string) (*Worker, error)
 		return nil, fmt.Errorf("parsing graft targets: %w", err)
 	}
 	w := &Worker{c: c, root: absRoot, runID: runID, group: group, targets: targets, owns: true}
-	if len(targets) > 0 {
-		release, err := acquireRepoLock(c, absRoot, "buckley claims")
-		if err != nil {
-			return nil, fmt.Errorf("acquiring repository lock: %w", err)
-		}
-		defer func() { _ = release() }()
-	}
+	// Check entity targets (file reads / AST parsing) before taking the
+	// workspace lock so that disk and parse work does not hold it.
 	if err := w.checkTargets(); err != nil {
 		return nil, fmt.Errorf("checking graft targets: %w", err)
 	}
 	hostname, err := os.Hostname()
 	if err != nil {
 		return nil, fmt.Errorf("getting hostname: %w", err)
+	}
+	if len(targets) > 0 {
+		release, err := acquireRepoLock(c, absRoot, "buckley claims")
+		if err != nil {
+			return nil, fmt.Errorf("acquiring repository lock: %w", err)
+		}
+		defer func() { _ = release() }()
 	}
 	agentID, err := c.RegisterAgent(coord.AgentInfo{Name: workerPrefix(group) + runID, Workspace: filepath.Base(absRoot), Host: hostname})
 	if err != nil {
@@ -86,9 +93,13 @@ func BeginWorker(root, runID, group string, resources []string) (*Worker, error)
 		}
 		return nil, cause
 	}
-	for _, file := range slices.Sorted(maps.Keys(targets)) {
-		if err := w.claimLocked(file, slices.Sorted(maps.Keys(targets[file]))); err != nil {
-			return rollback(fmt.Errorf("acquiring graft claims for %q: %w", file, err))
+	if len(targets) > 0 {
+		items := make([]claimBatchItem, 0, len(targets))
+		for _, file := range slices.Sorted(maps.Keys(targets)) {
+			items = append(items, claimBatchItem{rel: file, keys: slices.Sorted(maps.Keys(targets[file]))})
+		}
+		if err := w.claimBatchLocked(items); err != nil {
+			return rollback(fmt.Errorf("acquiring graft claims: %w", err))
 		}
 	}
 	w.startHeartbeat(agentID)
@@ -123,6 +134,19 @@ func AttachWorker(root, runID, group, agentID string, resources []string) (*Work
 	return &Worker{c: c, root: absRoot, runID: runID, group: group, targets: targets}, nil
 }
 
+const (
+	workerHeartbeatInterval = 30 * time.Second
+	workerHeartbeatJitter   = 3 * time.Second
+)
+
+// heartbeatDelay returns the next heartbeat interval, jittered by up to
+// +/-workerHeartbeatJitter so workers created together do not beat in
+// lockstep.
+func heartbeatDelay() time.Duration {
+	jitter := time.Duration(rand.Int64N(int64(2*workerHeartbeatJitter)+1)) - workerHeartbeatJitter
+	return workerHeartbeatInterval + jitter
+}
+
 func (w *Worker) startHeartbeat(agentID string) {
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -130,15 +154,15 @@ func (w *Worker) startHeartbeat(agentID string) {
 	w.heartbeatDone = done
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
 		for {
+			timer := time.NewTimer(heartbeatDelay())
 			select {
 			case <-stop:
+				timer.Stop()
 				return
-			case <-ticker.C:
-				_ = w.c.Heartbeat(agentID)
+			case <-timer.C:
 			}
+			_ = w.c.Heartbeat(agentID)
 		}
 	}()
 }

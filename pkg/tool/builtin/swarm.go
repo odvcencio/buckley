@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -35,32 +36,39 @@ const (
 )
 
 type swarmWorker struct {
-	index               int
-	task                string
-	model               string
-	effort              string
-	allowedTools        []string
-	maxModelRequests    int
-	maxToolCalls        int
-	maxCostUSD          float64
-	timeoutSeconds      int
-	verificationCommand string
-	resources           []string
-	isolation           string
-	id                  string
-	dependsOn           []string
-	hydrate             *bool
-	role                string
-	gate                *bool
-	handoff             *bool
-	maxRetries          *int
-	fallbackModel       string
-	pauseBefore         bool
-	autoCommit          *bool
-	initiative          string
-	autoContext         *bool
-	raceModels          []string
-	fromModelPool       bool
+	index                int
+	task                 string
+	model                string
+	effort               string
+	allowedTools         []string
+	maxModelRequests     int
+	maxToolCalls         int
+	maxCostUSD           float64
+	timeoutSeconds       int
+	verificationCommand  string
+	resources            []string
+	isolation            string
+	id                   string
+	dependsOn            []string
+	hydrate              *bool
+	role                 string
+	gate                 *bool
+	handoff              *bool
+	maxRetries           *int
+	fallbackModel        string
+	pauseBefore          bool
+	autoCommit           *bool
+	initiative           string
+	autoContext          *bool
+	raceModels           []string
+	fromModelPool        bool
+	strategy             string
+	tournamentN          int
+	tournamentModels     []string
+	verifyMode           string
+	turnWindow           int
+	contextFoldToolCalls *int
+	onScopeFault         string
 }
 
 type swarmRecord struct {
@@ -135,7 +143,9 @@ var swarmWorkerFields = map[string]bool{
 	"role": true, "gate": true, "handoff": true,
 	"max_retries": true, "fallback_model": true, "pause_before": true,
 	"auto_commit": true, "initiative": true, "auto_context": true,
-	"race_models": true,
+	"race_models": true, "strategy": true, "tournament_n": true,
+	"tournament_models": true, "verify_mode": true, "turn_window": true,
+	"context_fold_tool_calls": true, "fold_tool_calls": true, "on_scope_fault": true,
 }
 
 var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
@@ -190,9 +200,16 @@ func swarmStringSlice(value any, name string) ([]string, error) {
 }
 
 type swarmDefaults struct {
-	model               string
-	effort              string
-	verificationCommand string
+	model                string
+	effort               string
+	verificationCommand  string
+	strategy             string
+	tournamentN          int
+	tournamentModels     []string
+	verifyMode           string
+	turnWindow           int
+	contextFoldToolCalls *int
+	onScopeFault         string
 }
 
 func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
@@ -450,6 +467,92 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			w.isolation = strings.TrimSpace(s)
 		default:
 			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, or cell", index)
+		}
+	}
+	w.strategy = defaults.strategy
+	if v, present := m["strategy"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].strategy must be default or tournament", index)
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		switch trimmed {
+		case "", "default", "tournament":
+			w.strategy = trimmed
+		default:
+			return swarmWorker{}, fmt.Errorf("workers[%d].strategy must be default or tournament", index)
+		}
+	}
+	w.tournamentN = defaults.tournamentN
+	if v, present := m["tournament_n"]; present {
+		n, _, ierr := swarmIntValue(v, "tournament_n")
+		if ierr != nil || n < 1 || n > 8 {
+			return swarmWorker{}, fmt.Errorf("workers[%d].tournament_n must be an integer between 1 and 8", index)
+		}
+		w.tournamentN = n
+	}
+	if v, present := m["tournament_models"]; present && v != nil {
+		tm, err := swarmStringSlice(v, fmt.Sprintf("workers[%d].tournament_models", index))
+		if err != nil {
+			return swarmWorker{}, err
+		}
+		for _, item := range tm {
+			if strings.TrimSpace(item) == "" {
+				return swarmWorker{}, fmt.Errorf("workers[%d].tournament_models must not contain empty model strings", index)
+			}
+			w.tournamentModels = append(w.tournamentModels, strings.TrimSpace(item))
+		}
+	} else if len(defaults.tournamentModels) > 0 {
+		w.tournamentModels = append([]string(nil), defaults.tournamentModels...)
+	}
+	w.verifyMode = defaults.verifyMode
+	if v, present := m["verify_mode"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard or adversarial", index)
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		switch trimmed {
+		case "", "standard", "adversarial":
+			w.verifyMode = trimmed
+		default:
+			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard or adversarial", index)
+		}
+	}
+	w.turnWindow = defaults.turnWindow
+	if v, present := m["turn_window"]; present {
+		n, _, ierr := swarmIntValue(v, "turn_window")
+		if ierr != nil || n < 0 {
+			return swarmWorker{}, fmt.Errorf("workers[%d].turn_window must be a non-negative integer", index)
+		}
+		w.turnWindow = n
+	}
+	if defaults.contextFoldToolCalls != nil {
+		cp := *defaults.contextFoldToolCalls
+		w.contextFoldToolCalls = &cp
+	}
+	for _, foldKey := range []string{"fold_tool_calls", "context_fold_tool_calls"} {
+		if v, present := m[foldKey]; present && v != nil {
+			n, _, ierr := swarmIntValue(v, foldKey)
+			if ierr != nil {
+				return swarmWorker{}, fmt.Errorf("workers[%d].%s must be an integer", index, foldKey)
+			}
+			cp := n
+			w.contextFoldToolCalls = &cp
+		}
+	}
+	w.onScopeFault = defaults.onScopeFault
+	if v, present := m["on_scope_fault"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].on_scope_fault must be fail or escalate", index)
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		switch trimmed {
+		case "", "fail", "escalate":
+			w.onScopeFault = trimmed
+		default:
+			return swarmWorker{}, fmt.Errorf("workers[%d].on_scope_fault must be fail or escalate", index)
 		}
 	}
 	return w, nil
@@ -1182,6 +1285,75 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		defaults.effort = parsed
 	}
+	if v, present := params["strategy"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "strategy must be default or tournament"), nil
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" && trimmed != "default" && trimmed != "tournament" {
+			return swarmResult(nil, "strategy must be default or tournament"), nil
+		}
+		defaults.strategy = trimmed
+	}
+	if v, present := params["tournament_n"]; present {
+		n, _, ierr := swarmIntValue(v, "tournament_n")
+		if ierr != nil || n < 1 || n > 8 {
+			return swarmResult(nil, "tournament_n must be an integer between 1 and 8"), nil
+		}
+		defaults.tournamentN = n
+	}
+	if v, present := params["tournament_models"]; present && v != nil {
+		tm, terr := swarmStringSlice(v, "tournament_models")
+		if terr != nil {
+			return swarmResult(nil, terr.Error()), nil
+		}
+		for _, item := range tm {
+			if strings.TrimSpace(item) == "" {
+				return swarmResult(nil, "tournament_models must not contain empty strings"), nil
+			}
+			defaults.tournamentModels = append(defaults.tournamentModels, strings.TrimSpace(item))
+		}
+	}
+	if v, present := params["verify_mode"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "verify_mode must be standard or adversarial"), nil
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" && trimmed != "standard" && trimmed != "adversarial" {
+			return swarmResult(nil, "verify_mode must be standard or adversarial"), nil
+		}
+		defaults.verifyMode = trimmed
+	}
+	if v, present := params["turn_window"]; present {
+		n, _, ierr := swarmIntValue(v, "turn_window")
+		if ierr != nil || n < 0 {
+			return swarmResult(nil, "turn_window must be a non-negative integer"), nil
+		}
+		defaults.turnWindow = n
+	}
+	for _, foldKey := range []string{"fold_tool_calls", "context_fold_tool_calls"} {
+		if v, present := params[foldKey]; present && v != nil {
+			n, _, ierr := swarmIntValue(v, foldKey)
+			if ierr != nil {
+				return swarmResult(nil, fmt.Sprintf("%s must be an integer", foldKey)), nil
+			}
+			cp := n
+			defaults.contextFoldToolCalls = &cp
+		}
+	}
+	if v, present := params["on_scope_fault"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "on_scope_fault must be fail or escalate"), nil
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" && trimmed != "fail" && trimmed != "escalate" {
+			return swarmResult(nil, "on_scope_fault must be fail or escalate"), nil
+		}
+		defaults.onScopeFault = trimmed
+	}
 	if v, present := params["verification_command"]; present {
 		s, ok := v.(string)
 		if !ok || strings.TrimSpace(s) == "" {
@@ -1435,12 +1607,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		promoteByInitiative = b
 	}
 	maxVerifyConcurrency := 0
+	maxVerifyConcurrencyExplicit := false
 	if v, present := params["max_verify_concurrency"]; present {
 		n, _, ierr := swarmIntValue(v, "max_verify_concurrency")
 		if ierr != nil || n < 0 {
 			return swarmResult(nil, "max_verify_concurrency must be a non-negative integer"), nil
 		}
 		maxVerifyConcurrency = n
+		maxVerifyConcurrencyExplicit = true
 	}
 	modelPool, err := parseSwarmModelPool(params)
 	if err != nil {
@@ -1530,6 +1704,28 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if hasDAG && send != nil {
 		return swarmResult(nil, "depends_on is not supported with peer swarms"), nil
 	}
+	if send == nil && !economy && !autoRepair && topIsolation != overlay.ModeNone && len(workers) > 1 {
+		claimWorkers := make([]any, 0, len(workers))
+		for idx, w := range workers {
+			id := strings.TrimSpace(w.id)
+			if id == "" {
+				id = fmt.Sprintf("workers[%d]", idx)
+			}
+			cw := map[string]any{
+				"id":         id,
+				"role":       w.role,
+				"depends_on": w.dependsOn,
+				"resources":  w.resources,
+			}
+			if w.allowedTools != nil {
+				cw["allowed_tools"] = w.allowedTools
+			}
+			claimWorkers = append(claimWorkers, cw)
+		}
+		if claimDiags := pkgeusocia.CheckClaims(claimWorkers); eusocia.HasErrors(claimDiags) {
+			return swarmResult(nil, formatClaimDiagnostics(claimDiags)), nil
+		}
+	}
 	pauseAfterMap := make(map[string]bool, len(pauseAfterList))
 	if len(pauseAfterList) > 0 {
 		validIDs := make(map[string]bool, len(workers))
@@ -1573,6 +1769,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	concurrency = min(concurrency, len(workers))
+	if !maxVerifyConcurrencyExplicit && concurrency > 4 {
+		maxVerifyConcurrency = min(4, max(2, runtime.GOMAXPROCS(0)/2))
+	}
 	overlayCapable := runner != nil && runner.OverlaySupported()
 	if !overlayCapable && coordinator != nil {
 		if oc, ok := coordinator.(OverlayCapable); ok {
@@ -1650,11 +1849,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
 	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess) {
+		poolSize := max(2, min(4, concurrency))
+		if maxVerifyConcurrency > 0 {
+			poolSize = maxVerifyConcurrency
+		}
 		batch = &swarmOverlayBatch{
 			verificationWrapper: verificationWrapper,
 			executionMode:       executionMode,
 			swarmID:             swarmID,
 			workerReceipts:      make(map[string]overlay.OverlayReceipt),
+			verifyTmpPool:       make(chan string, poolSize),
 		}
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
@@ -1665,6 +1869,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		runner.setBatch(batch)
 		defer runner.clearBatch(batch)
+		defer batch.cleanupVerifyTmpDirs()
 	}
 	if swarmID == "" && (strings.TrimSpace(workDir) != "" || strings.TrimSpace(controlDir) != "") {
 		swarmID = generateSwarmID()
@@ -1928,6 +2133,26 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		promptBlocks = append(promptBlocks, w.task)
 		launchParams["initial_task"] = strings.Join(promptBlocks, "\n\n")
 
+		if strings.EqualFold(w.strategy, "tournament") && !economy && overlayEnabled {
+			if len(depRunIDs) > 0 {
+				launchParams["dependencies"] = depRunIDs
+			}
+			return launchTournament(
+				waitCtx, t, coordinator, runner, batch, ctrl, workDir, i, attemptNum, token,
+				w, launchParams, depRunIDs, seedChanges, partialChanges, !scratchEnabled, userInitiated,
+				verifySem, defaults.verificationCommand, verificationWrapper, emitRecord, completions,
+			)
+		}
+		if strings.EqualFold(w.verifyMode, "adversarial") && !economy && overlayEnabled {
+			if len(depRunIDs) > 0 {
+				launchParams["dependencies"] = depRunIDs
+			}
+			return launchAdversarialPair(
+				waitCtx, t, coordinator, runner, batch, ctrl, workDir, i, attemptNum, token,
+				w, launchParams, depRunIDs, seedChanges, partialChanges, !scratchEnabled, userInitiated,
+				verifySem, defaults.verificationCommand, verificationWrapper, emitRecord, completions,
+			)
+		}
 		if len(w.raceModels) >= 2 && !economy {
 			if len(depRunIDs) > 0 {
 				launchParams["dependencies"] = depRunIDs
@@ -2045,12 +2270,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	for {
 		ctrl.mu.Lock()
 		skipped := ctrl.cascadeSkippedLocked()
+		var toLaunch []int
 		for {
-			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || ctrl.running >= concurrency {
+			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || (ctrl.running+ctrl.launching) >= concurrency {
 				break
 			}
-			launchedAny := false
-			for pos := 0; pos < len(ctrl.pending) && ctrl.running < concurrency; {
+			picked := false
+			for pos := 0; pos < len(ctrl.pending) && (ctrl.running+ctrl.launching) < concurrency; {
 				idx := ctrl.pending[pos]
 				if !ctrl.canLaunchLocked(idx) {
 					pos++
@@ -2058,21 +2284,18 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 				ctrl.pending = append(ctrl.pending[:pos], ctrl.pending[pos+1:]...)
 				ctrl.acquirePkgsLocked(idx)
-				ctrl.mu.Unlock()
-				ok := launchOne(idx)
-				ctrl.mu.Lock()
-				if !ok {
-					ctrl.releasePkgsLocked(idx)
-				}
-				launchedAny = true
+				ctrl.launching++
+				toLaunch = append(toLaunch, idx)
+				picked = true
 			}
-			if !launchedAny {
+			if !picked {
 				break
 			}
 		}
 		moreSkipped := ctrl.cascadeSkippedLocked()
 		skipped = append(skipped, moreSkipped...)
 		runningNow := ctrl.running
+		launchingNow := ctrl.launching
 		pendingLen := len(ctrl.pending)
 		pausedNow := ctrl.paused
 		abortedNow := ctrl.aborted
@@ -2091,6 +2314,46 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		ctrl.mu.Unlock()
 
+		for _, launchIdx := range toLaunch {
+			ctrl.mu.Lock()
+			lw := ctrl.workers[launchIdx]
+			ctrl.mu.Unlock()
+			asyncLaunch := !economy && overlayEnabled && (strings.EqualFold(lw.strategy, "tournament") || strings.EqualFold(lw.verifyMode, "adversarial"))
+			if asyncLaunch {
+				go func(idx int) {
+					ok := launchOne(idx)
+					ctrl.mu.Lock()
+					ctrl.launching--
+					if !ok {
+						ctrl.releasePkgsLocked(idx)
+					}
+					ctrl.mu.Unlock()
+					select {
+					case ctrl.launchWake <- struct{}{}:
+					default:
+					}
+				}(launchIdx)
+				continue
+			}
+			ok := launchOne(launchIdx)
+			ctrl.mu.Lock()
+			ctrl.launching--
+			if !ok {
+				ctrl.releasePkgsLocked(launchIdx)
+			}
+			ctrl.mu.Unlock()
+		}
+
+		if len(toLaunch) > 0 {
+			ctrl.mu.Lock()
+			runningNow = ctrl.running
+			launchingNow = ctrl.launching
+			pendingLen = len(ctrl.pending)
+			pausedNow = ctrl.paused
+			abortedNow = ctrl.aborted
+			ctrl.mu.Unlock()
+		}
+
 		for _, se := range skippedEvts {
 			ctrl.emitEvent("worker.skipped", se.label, se.idx, "", se.err, nil)
 			emitRecord(se.idx)
@@ -2103,11 +2366,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			// Drain any completions that are already finishing (e.g. fast peers
 			// or Wait calls unblocked by waitCtx cancellation) before running
 			// cleanup Cancel on remaining non-terminal runs.
-			if runningNow > 0 {
+			if runningNow > 0 || launchingNow > 0 {
 				drainTimer := time.NewTimer(50 * time.Millisecond)
 			drainLoop:
-				for runningNow > 0 {
+				for runningNow > 0 || launchingNow > 0 {
 					select {
+					case <-ctrl.launchWake:
+						ctrl.mu.Lock()
+						runningNow = ctrl.running
+						launchingNow = ctrl.launching
+						ctrl.mu.Unlock()
 					case c := <-completions:
 						ctrl.mu.Lock()
 						if c.token == ctrl.activeAttemptToken[c.index] {
@@ -2135,6 +2403,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 								}
 							}
 						}
+						launchingNow = ctrl.launching
 						ctrl.mu.Unlock()
 					case <-drainTimer.C:
 						break drainLoop
@@ -2144,11 +2413,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			break
 		}
-		if runningNow == 0 && (!pausedNow || pendingLen == 0) {
+		if runningNow == 0 && launchingNow == 0 && (!pausedNow || pendingLen == 0) {
 			break
 		}
 
 		select {
+		case <-ctrl.launchWake:
+			continue
 		case c := <-completions:
 			ctrl.mu.Lock()
 			if c.token != ctrl.activeAttemptToken[c.index] {
@@ -2157,6 +2428,29 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			ctrl.running--
 			ctrl.releasePkgsLocked(c.index)
+			if ctrl.records[c.index].State == "faulted" {
+				if c.run.Result.Usage != nil {
+					savedState := ctrl.records[c.index].State
+					savedErr := ctrl.records[c.index].Error
+					ctrl.records[c.index].applyRun(c.run)
+					ctrl.records[c.index].State = savedState
+					ctrl.records[c.index].Error = savedErr
+				}
+				ctrl.done[c.index] = true
+				ctrl.failed[c.index] = true
+				label := ctrl.workerIDOrIndex(c.index)
+				snap, writeSnap := ctrl.maybeSnapshotLocked(true)
+				ctrl.mu.Unlock()
+				if writeSnap {
+					ctrl.writeSnapshot(snap)
+				}
+				if overlayEnabled && c.run.ID != "" {
+					releaseCoordinatorClaims(context.Background(), coordinator, c.run.ID, "faulted worker ended")
+				}
+				ctrl.emitEvent("worker.faulted", label, c.index, c.run.ID, ctrl.records[c.index].Error, nil)
+				emitRecord(c.index)
+				continue
+			}
 			if c.winnerModel != "" {
 				ctrl.workers[c.index].model = c.winnerModel
 				ctrl.records[c.index].Model = c.winnerModel
@@ -2722,6 +3016,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if len(qualityGateResults) > 0 {
 		res.Data["quality_gate_results"] = qualityGateResults
 	}
+	if len(finalSnap.Faults) > 0 {
+		res.Data["faults"] = finalSnap.Faults
+	}
 	if bisectRes != nil && bisectRes.Bisected {
 		res.Data["bisected"] = true
 		if len(bisectRes.CulpritWorkers) > 0 {
@@ -2739,4 +3036,21 @@ func errString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func formatClaimDiagnostics(diags []eusocia.Diagnostic) string {
+	if len(diags) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(diags))
+	for _, d := range diags {
+		if f := d.Format(); f != "" {
+			parts = append(parts, f)
+		} else if d.Code != "" {
+			parts = append(parts, fmt.Sprintf("[%s] %s", d.Code, d.Message))
+		} else {
+			parts = append(parts, d.Message)
+		}
+	}
+	return "stage-2 claim barrier failed: " + strings.Join(parts, "; ")
 }

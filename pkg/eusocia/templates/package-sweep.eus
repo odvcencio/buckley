@@ -1,0 +1,26 @@
+param target_dir: string = "pkg/eusocia"
+param goal: string = "Audit invariants, fix concrete defects, and verify tests"
+param model: string = "openrouter/meta/muse-ember-1.1:free"
+
+swarm "package_sweep" {
+  model = model
+  fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  execution_mode = "inproc"
+  isolation = "overlay"
+  commit_policy = "completed"
+  max_concurrency = 4
+  context_fold_tool_calls = 10
+  on_scope_fault = "escalate"
+  timeout = 20m
+
+  for_each target in canopy.plan(path = target_dir, mode = "package") {
+    worker "${target.id}" {
+      resources = [target.resource]
+      verification_command = "auto"
+      initial_task = """
+        Package goal: ${goal}
+        Inspect and tighten ${target.package} (${target.path}): ${target.initial_task}
+      """
+    }
+  }
+}

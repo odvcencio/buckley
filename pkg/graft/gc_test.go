@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -227,5 +228,215 @@ func TestMaybeAutoGCBackingRepo_IgnoresNativeRepo(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(nativeRepo, ".graft", ".buckley-gc-stamp")); !os.IsNotExist(err) {
 		t.Fatalf("maybeAutoGCBackingRepo wrote gc stamp in native repo")
+	}
+}
+
+func TestClaimAutoGCStamp_ConcurrentClaimantsSingleWinner(t *testing.T) {
+	setupTestCacheEnv(t)
+	coordBase := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "buckley", "coord")
+	repoDir := filepath.Join(coordBase, "repo-stamp")
+	if _, err := repo.Init(repoDir); err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+
+	const n = 16
+	start := make(chan struct{})
+	results := make(chan bool, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, claimed := claimAutoGCStamp(repoDir)
+			results <- claimed
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	winners := 0
+	for claimed := range results {
+		if claimed {
+			winners++
+		}
+	}
+	if winners != 1 {
+		t.Fatalf("concurrent stamp claimants: got %d winners, want exactly 1", winners)
+	}
+
+	stamp := filepath.Join(repoDir, ".graft", ".buckley-gc-stamp")
+	lease := stamp + ".lease"
+	if _, err := os.Stat(stamp); err != nil {
+		t.Fatalf("stamp not written by winner: %v", err)
+	}
+	if _, claimed := claimAutoGCStamp(repoDir); claimed {
+		t.Fatal("second claim succeeded while winner lease/stamp is fresh")
+	}
+	// Removing the lease alone must not allow a reclaim while the stamp is fresh.
+	if err := os.Remove(lease); err != nil {
+		t.Fatalf("removing lease: %v", err)
+	}
+	if _, claimed := claimAutoGCStamp(repoDir); claimed {
+		t.Fatal("claim succeeded while stamp is fresh")
+	}
+	// A stale stamp allows a new claim.
+	old := time.Now().Add(-2 * coordAutoGCInterval)
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	lease2, claimed := claimAutoGCStamp(repoDir)
+	if !claimed || lease2 != lease {
+		t.Fatalf("claim after stamp aged out: lease=%q claimed=%v", lease2, claimed)
+	}
+	// A stale (abandoned) lease may be reclaimed once the stamp is stale too.
+	if err := os.Chtimes(stamp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(lease, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, claimed := claimAutoGCStamp(repoDir); !claimed {
+		t.Fatal("stale lease was not reclaimed")
+	}
+}
+
+func TestMaybeAutoGCBackingRepo_ConcurrentCallsPreserveLiveAgent(t *testing.T) {
+	setupTestCacheEnv(t)
+	coordBase := filepath.Join(os.Getenv("XDG_CACHE_HOME"), "buckley", "coord")
+	repoDir := filepath.Join(coordBase, "repo-auto-live")
+	r, err := repo.Init(repoDir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	c := coord.New(r, coord.DefaultConfig)
+	liveID, err := c.RegisterAgent(coord.AgentInfo{Name: "buckley-live", Workspace: "ws", Host: "host"})
+	if err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	c.AgentID = liveID
+	if err := c.AcquireClaim(liveID, coord.ClaimRequest{EntityKey: "file:a.go", File: "a.go", Mode: coord.ClaimEditing}); err != nil {
+		t.Fatalf("AcquireClaim: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			maybeAutoGCBackingRepo(repoDir)
+		}()
+	}
+	wg.Wait()
+
+	agents, err := c.ListAgents()
+	if err != nil || len(agents) != 1 || agents[0].ID != liveID {
+		t.Fatalf("live agent lost after concurrent auto-GC: %+v err=%v", agents, err)
+	}
+	claims, err := c.ListClaims()
+	if err != nil || len(claims) != 1 || claims[0].Agent != liveID {
+		t.Fatalf("live claim lost after concurrent auto-GC: %+v err=%v", claims, err)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".graft", ".buckley-gc-stamp")); err != nil {
+		t.Fatalf("auto-GC stamp missing: %v", err)
+	}
+}
+
+func TestResetOrRemoveIdleBackingRepo_KeepsRecentUnreachableLooseObjects(t *testing.T) {
+	repoDir := t.TempDir()
+	r, err := repo.Init(repoDir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	c := coord.New(r, coord.DefaultConfig)
+
+	reachableHash, err := r.Store.Write(object.TypeBlob, []byte("reachable payload"))
+	if err != nil {
+		t.Fatalf("Store.Write reachable: %v", err)
+	}
+	recentHash, err := r.Store.Write(object.TypeBlob, []byte("recent unreachable payload"))
+	if err != nil {
+		t.Fatalf("Store.Write recent: %v", err)
+	}
+	oldHash, err := r.Store.Write(object.TypeBlob, []byte("old unreachable payload"))
+	if err != nil {
+		t.Fatalf("Store.Write old: %v", err)
+	}
+	// A non-feed ref puts resetOrRemoveIdleBackingRepo on the
+	// prune-unreachable-loose-objects path instead of clearing objects.
+	refDir := filepath.Join(repoDir, ".graft", "refs", "heads")
+	if err := os.MkdirAll(refDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(refDir, "main"), []byte(string(reachableHash)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(repoDir, ".graft", "objects", string(oldHash)[:2], string(oldHash)[2:])
+	oldTime := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(oldPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	removed, reset, _, err := resetOrRemoveIdleBackingRepo(r, c, repoDir, false)
+	if err != nil {
+		t.Fatalf("resetOrRemoveIdleBackingRepo: %v", err)
+	}
+	if removed || reset {
+		t.Fatalf("expected neither removal nor reset when non-feed refs remain, got removed=%v reset=%v", removed, reset)
+	}
+	if !r.Store.Has(reachableHash) {
+		t.Fatal("reachable loose object was pruned")
+	}
+	if !r.Store.Has(recentHash) {
+		t.Fatal("recent unreachable loose object was pruned inside the grace period")
+	}
+	if r.Store.Has(oldHash) {
+		t.Fatal("old unreachable loose object survived pruning")
+	}
+}
+
+func TestPruneSingleBackingRepo_CorruptClaimsFailsClosed(t *testing.T) {
+	repoDir := t.TempDir()
+	r, err := repo.Init(repoDir)
+	if err != nil {
+		t.Fatalf("repo.Init: %v", err)
+	}
+	c := coord.New(r, coord.DefaultConfig)
+	agentID, err := c.RegisterAgent(coord.AgentInfo{Name: "buckley-corrupt", Workspace: "ws", Host: "host"})
+	if err != nil {
+		t.Fatalf("RegisterAgent: %v", err)
+	}
+	c.AgentID = agentID
+	if err := c.AcquireClaim(agentID, coord.ClaimRequest{EntityKey: "file:a.go", File: "a.go", Mode: coord.ClaimEditing}); err != nil {
+		t.Fatalf("AcquireClaim: %v", err)
+	}
+
+	claimsDir := filepath.Join(repoDir, ".graft", "refs", "coord", "claims")
+	corrupted := 0
+	walkErr := filepath.WalkDir(claimsDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if werr := os.WriteFile(path, []byte("garbage-not-a-claim\n"), 0o644); werr != nil {
+			return werr
+		}
+		corrupted++
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walking claims: %v", walkErr)
+	}
+	if corrupted == 0 {
+		t.Fatalf("no claim ref files found under %q to corrupt", claimsDir)
+	}
+
+	if _, err := pruneSingleBackingRepo(repoDir, true, false, time.Now()); err == nil {
+		t.Fatal("dry-run prune with corrupt claims: expected fail-closed error, got nil")
+	}
+	if _, err := pruneSingleBackingRepo(repoDir, false, false, time.Now()); err == nil {
+		t.Fatal("prune with corrupt claims: expected fail-closed error, got nil")
+	}
+	if _, _, _, err := resetOrRemoveIdleBackingRepo(r, c, repoDir, false); err == nil {
+		t.Fatal("idle reset with corrupt claims: expected fail-closed error, got nil")
 	}
 }

@@ -18,43 +18,180 @@ func (d buckleyDialect) Schema() eusocia.Schema { return d.schema }
 // BuckleyDialect returns the Eusocia dialect schema describing Buckley swarms,
 // workers, and companion coordination kinds.
 func BuckleyDialect() eusocia.Dialect {
-	anyAttr := func() eusocia.AttrSpec {
-		return eusocia.AttrSpec{Type: eusocia.Type{Kind: eusocia.TypeKind("any")}}
+	strType := eusocia.Type{Kind: eusocia.TypeString}
+	boolType := eusocia.Type{Kind: eusocia.TypeBool}
+	intType := eusocia.Type{Kind: eusocia.TypeInt}
+	decimalType := eusocia.Type{Kind: eusocia.TypeDecimal}
+	durationType := eusocia.Type{Kind: eusocia.TypeDuration}
+	moneyType := eusocia.Type{Kind: eusocia.TypeMoney}
+	pathType := eusocia.Type{Kind: eusocia.TypePath}
+	commandType := eusocia.Type{Kind: eusocia.TypeCommand}
+	artifactType := eusocia.Type{Kind: eusocia.TypeArtifact}
+	evidenceType := eusocia.Type{Kind: eusocia.TypeEvidence}
+	mapType := eusocia.Type{Kind: eusocia.TypeMap}
+	anyType := eusocia.Type{Kind: eusocia.TypeKind("any")}
+
+	listOf := func(elem eusocia.Type) eusocia.Type {
+		e := elem
+		return eusocia.Type{Kind: eusocia.TypeList, Elem: &e}
 	}
-	makeAttrs := func(names ...string) map[string]eusocia.AttrSpec {
-		attrs := make(map[string]eusocia.AttrSpec, len(names))
-		for _, name := range names {
-			attrs[name] = anyAttr()
-		}
-		return attrs
+	stringListType := listOf(strType)
+	pathListType := listOf(pathType)
+	mapListType := listOf(mapType)
+
+	spec := func(t eusocia.Type) eusocia.AttrSpec {
+		return eusocia.AttrSpec{Type: t}
+	}
+	enumSpec := func(t eusocia.Type, values ...string) eusocia.AttrSpec {
+		return eusocia.AttrSpec{Type: t, Enum: append([]string{}, values...)}
 	}
 
-	swarmAttrs := makeAttrs(
-		"action", "workers", "timeout_seconds", "max_concurrency", "economy",
-		"model", "effort", "verification_command", "overlay", "hydrate",
-		"isolation", "execution_mode", "verification_wrapper", "swarm_id",
-		"handoff", "max_retries", "fallback_model", "auto_repair",
-		"repair_model", "max_repair_attempts", "commit_policy", "pause_after",
-		"progress", "auto_commit", "commit_push", "worker_defaults", "dry_run",
-		"scratch", "max_verify_concurrency", "model_pool",
-		"promote_by_initiative", "auto_context", "quality_gates",
-		"bisect_on_verify_failure", "allow_self_spawn",
-		"artifact", "evidence", "inputs", "outputs",
-		// Native Eusocia / control aliases
-		"control_dir", "timeout", "retry", "budget", "concurrency", "description",
-	)
+	isolationSpec := enumSpec(strType, "none", "shared", "overlay", "cell")
+	executionModeSpec := enumSpec(strType, "auto", "inproc", "process", "AUTO", "INPROC", "PROCESS")
+	commitPolicySpec := enumSpec(strType, "all", "completed", "ALL", "COMPLETED")
+	strategySpec := enumSpec(strType, "default", "tournament")
+	verifyModeSpec := enumSpec(strType, "standard", "adversarial")
+	onScopeFaultSpec := enumSpec(strType, "fail", "escalate")
 
-	workerAttrs := makeAttrs(
-		"initial_task", "model", "effort", "allowed_tools",
-		"max_model_requests", "max_tool_calls", "max_cost_usd",
-		"timeout_seconds", "resources", "verification_command", "isolation",
-		"id", "depends_on", "hydrate", "role", "gate", "handoff",
-		"max_retries", "fallback_model", "pause_before", "auto_commit",
-		"initiative", "auto_context", "race_models",
-		"artifact", "evidence", "inputs", "outputs",
-		// Native Eusocia / control aliases
-		"after", "timeout", "retry", "budget", "description",
-	)
+	// Combinator attributes shared by swarms and workers.
+	combinatorAttrs := func(attrs map[string]eusocia.AttrSpec) {
+		attrs["strategy"] = strategySpec
+		attrs["tournament_n"] = spec(intType)
+		attrs["tournament_models"] = spec(stringListType)
+		attrs["verify_mode"] = verifyModeSpec
+		attrs["turn_window"] = spec(intType)
+		attrs["context_fold_tool_calls"] = spec(intType)
+		attrs["fold_tool_calls"] = spec(intType)
+		attrs["on_scope_fault"] = onScopeFaultSpec
+	}
+
+	swarmAttrs := map[string]eusocia.AttrSpec{
+		"action":                   spec(strType),
+		"workers":                  spec(mapListType),
+		"timeout_seconds":          spec(decimalType),
+		"max_concurrency":          spec(intType),
+		"economy":                  spec(boolType),
+		"model":                    spec(strType),
+		"effort":                   spec(strType),
+		"verification_command":     spec(commandType),
+		"overlay":                  spec(anyType),
+		"hydrate":                  spec(anyType),
+		"isolation":                isolationSpec,
+		"execution_mode":           executionModeSpec,
+		"verification_wrapper":     spec(strType),
+		"swarm_id":                 spec(strType),
+		"handoff":                  spec(boolType),
+		"max_retries":              spec(intType),
+		"fallback_model":           spec(strType),
+		"auto_repair":              spec(boolType),
+		"repair_model":             spec(strType),
+		"max_repair_attempts":      spec(intType),
+		"commit_policy":            commitPolicySpec,
+		"pause_after":              spec(stringListType),
+		"progress":                 spec(boolType),
+		"auto_commit":              spec(boolType),
+		"commit_push":              spec(boolType),
+		"worker_defaults":          spec(mapType),
+		"dry_run":                  spec(boolType),
+		"scratch":                  spec(boolType),
+		"max_verify_concurrency":   spec(intType),
+		"model_pool":               spec(stringListType),
+		"promote_by_initiative":    spec(boolType),
+		"auto_context":             spec(anyType),
+		"quality_gates":            spec(mapListType),
+		"bisect_on_verify_failure": spec(boolType),
+		"allow_self_spawn":         spec(boolType),
+		"artifact":                 spec(artifactType),
+		"evidence":                 spec(evidenceType),
+		"inputs":                   spec(pathListType),
+		"outputs":                  spec(pathListType),
+		"control_dir":              spec(pathType),
+		"timeout":                  spec(durationType),
+		"retry":                    spec(intType),
+		"budget":                   spec(moneyType),
+		"concurrency":              spec(intType),
+		"description":              spec(strType),
+	}
+	combinatorAttrs(swarmAttrs)
+
+	workerAttrs := map[string]eusocia.AttrSpec{
+		"initial_task":         spec(strType),
+		"model":                spec(strType),
+		"effort":               spec(strType),
+		"allowed_tools":        spec(stringListType),
+		"max_model_requests":   spec(intType),
+		"max_tool_calls":       spec(intType),
+		"max_cost_usd":         spec(moneyType),
+		"timeout_seconds":      spec(decimalType),
+		"resources":            spec(pathListType),
+		"verification_command": spec(commandType),
+		"isolation":            isolationSpec,
+		"id":                   spec(strType),
+		"depends_on":           spec(stringListType),
+		"hydrate":              spec(anyType),
+		"role":                 spec(strType),
+		"gate":                 spec(boolType),
+		"handoff":              spec(boolType),
+		"max_retries":          spec(intType),
+		"fallback_model":       spec(strType),
+		"pause_before":         spec(boolType),
+		"auto_commit":          spec(boolType),
+		"initiative":           spec(strType),
+		"auto_context":         spec(anyType),
+		"race_models":          spec(stringListType),
+		"artifact":             spec(artifactType),
+		"evidence":             spec(evidenceType),
+		"inputs":               spec(pathListType),
+		"outputs":              spec(pathListType),
+		"after":                spec(stringListType),
+		"timeout":              spec(durationType),
+		"retry":                spec(intType),
+		"budget":               spec(moneyType),
+		"description":          spec(strType),
+	}
+	combinatorAttrs(workerAttrs)
+
+	agentAttrs := map[string]eusocia.AttrSpec{
+		"agent":         spec(strType),
+		"spec":          spec(strType),
+		"persona":       spec(strType),
+		"model":         spec(strType),
+		"effort":        spec(strType),
+		"prompt":        spec(strType),
+		"initial_task":  spec(strType),
+		"allowed_tools": spec(stringListType),
+		"resources":     spec(pathListType),
+		"timeout":       spec(durationType),
+	}
+
+	canopyPlanAttrs := map[string]eusocia.AttrSpec{
+		"path":        spec(pathType),
+		"targets":     spec(pathListType),
+		"action":      spec(strType),
+		"mode":        spec(strType),
+		"goal":        spec(strType),
+		"entities":    spec(stringListType),
+		"plan":        spec(stringListType),
+		"scope":       spec(strType),
+		"description": spec(strType),
+	}
+
+	fwExecAttrs := map[string]eusocia.AttrSpec{
+		"argv":        spec(stringListType),
+		"command":     spec(commandType),
+		"working_dir": spec(pathType),
+		"env":         spec(mapType),
+		"description": spec(strType),
+	}
+
+	hyphaSporeAttrs := map[string]eusocia.AttrSpec{
+		"space":       spec(strType),
+		"path":        spec(pathType),
+		"title":       spec(strType),
+		"status":      spec(strType),
+		"summary":     spec(strType),
+		"description": spec(strType),
+	}
 
 	genericControls := eusocia.ControlSet{
 		Timeout:   true,
@@ -63,21 +200,18 @@ func BuckleyDialect() eusocia.Dialect {
 		Condition: true,
 	}
 
-	stringListType := func() eusocia.Type {
-		return eusocia.Type{Kind: eusocia.TypeList, Elem: &eusocia.Type{Kind: eusocia.TypeString}}
-	}
 	commonOutputs := func() []eusocia.PortSpec {
 		return []eusocia.PortSpec{
 			{Name: "ok", Type: eusocia.Type{Kind: eusocia.TypeBool}},
 			{Name: "summary", Type: eusocia.Type{Kind: eusocia.TypeString}},
-			{Name: "changed_files", Type: stringListType()},
+			{Name: "changed_files", Type: listOf(strType)},
 			{Name: "artifact", Type: eusocia.Type{Kind: eusocia.TypeArtifact}},
 			{Name: "evidence", Type: eusocia.Type{Kind: eusocia.TypeEvidence}},
 		}
 	}
 	swarmOutputs := append(commonOutputs(), eusocia.PortSpec{
 		Name: "workers",
-		Type: eusocia.Type{Kind: eusocia.TypeList, Elem: &eusocia.Type{Kind: eusocia.TypeKind("any")}},
+		Type: eusocia.Type{Kind: eusocia.TypeList, Elem: &eusocia.Type{Kind: eusocia.TypeMap}},
 	})
 
 	return buckleyDialect{
@@ -98,22 +232,22 @@ func BuckleyDialect() eusocia.Dialect {
 				},
 				"agent": {
 					Description: "Generic Buckley agent invocation",
-					Attributes:  makeAttrs("agent", "spec", "persona", "model", "effort", "prompt", "initial_task", "allowed_tools", "resources", "timeout"),
+					Attributes:  agentAttrs,
 					Controls:    genericControls,
 				},
 				"canopy.plan": {
 					Description: "Canopy structural plan target",
-					Attributes:  makeAttrs("path", "action", "entities", "plan", "scope", "description"),
+					Attributes:  canopyPlanAttrs,
 					Controls:    genericControls,
 				},
 				"fw.exec": {
 					Description: "Ferrous Wheel execution step",
-					Attributes:  makeAttrs("argv", "command", "working_dir", "env", "description"),
+					Attributes:  fwExecAttrs,
 					Controls:    genericControls,
 				},
 				"hypha.spore": {
 					Description: "Hyphae architectural decision/knowledge spore reference",
-					Attributes:  makeAttrs("space", "path", "title", "status", "summary", "description"),
+					Attributes:  hyphaSporeAttrs,
 					Controls:    genericControls,
 				},
 			},

@@ -1,7 +1,9 @@
 package model
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -282,5 +284,56 @@ func TestNewCircuitBreaker_WithCustomConfig(t *testing.T) {
 	}
 	if cb.config.ResetTimeout != 1*time.Minute {
 		t.Errorf("ResetTimeout = %v, want 1m", cb.config.ResetTimeout)
+	}
+}
+
+func TestCircuitBreaker_PreDispatchAdmissionExempt(t *testing.T) {
+	cb := NewCircuitBreaker(CircuitBreakerConfig{MaxFailures: 5, ResetTimeout: time.Minute})
+
+	// Seed real failures so preservation (not just non-increment) is visible.
+	for range 2 {
+		_ = cb.Call(func() error { return errors.New("upstream boom") })
+	}
+	if got := cb.FailureCount(); got != 2 {
+		t.Fatalf("FailureCount after real failures = %d, want 2", got)
+	}
+
+	exempt := []struct {
+		name string
+		err  error
+	}{
+		{"wrapped admission deadline", wrapPreDispatchAdmission(context.DeadlineExceeded)},
+		{"free pacing phrase", fmt.Errorf("waiting for free-model pacing: %w", wrapPreDispatchAdmission(context.DeadlineExceeded))},
+		{"rate limit wait phrase", fmt.Errorf("rate limit wait: %w", context.DeadlineExceeded)},
+		{"wrapped admission canceled", wrapPreDispatchAdmission(context.Canceled)},
+	}
+	for _, tt := range exempt {
+		t.Run(tt.name, func(t *testing.T) {
+			if !isPreDispatchAdmissionError(tt.err) {
+				t.Fatalf("isPreDispatchAdmissionError(%v) = false, want true", tt.err)
+			}
+			_ = cb.Call(func() error { return tt.err })
+			if got := cb.FailureCount(); got != 2 {
+				t.Fatalf("FailureCount = %d, want preserved 2 (not incremented, not reset)", got)
+			}
+			if cb.State() != "closed" {
+				t.Fatalf("State = %q, want closed", cb.State())
+			}
+		})
+	}
+
+	// A bare upstream deadline is not admission: it still counts.
+	_ = cb.Call(func() error { return context.DeadlineExceeded })
+	if got := cb.FailureCount(); got != 3 {
+		t.Fatalf("FailureCount after bare DeadlineExceeded = %d, want 3", got)
+	}
+	if isPreDispatchAdmissionError(context.DeadlineExceeded) {
+		t.Fatal("bare DeadlineExceeded reported as admission, want false")
+	}
+
+	// And a real success still resets (pre-existing behavior).
+	_ = cb.Call(func() error { return nil })
+	if got := cb.FailureCount(); got != 0 {
+		t.Fatalf("FailureCount after success = %d, want 0", got)
 	}
 }

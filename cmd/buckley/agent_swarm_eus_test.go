@@ -1,8 +1,10 @@
 package main
 
 import (
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -114,5 +116,80 @@ swarm "old" {
 	}
 	if _, err := os.Stat(filepath.Join(workDir, ".eusocia", "history")); err != nil {
 		t.Fatalf("expected .eusocia/history dir: %v", err)
+	}
+}
+
+func TestValidateSwarmEnvelopeAndBridgeHygieneWave4(t *testing.T) {
+	params, err := validateSwarmEnvelope(map[string]any{
+		"workers":           []any{},
+		"timeout_seconds":   float64(30),
+		"max_concurrency":   float64(4),
+		"strategy":          "Tournament",
+		"tournament_n":      3,
+		"tournament_models": []any{"m-a", "m-b"},
+		"verify_mode":       "Adversarial",
+		"turn_window":       8,
+		"fold_tool_calls":   10,
+		"on_scope_fault":    "Escalate",
+	})
+	if err != nil {
+		t.Fatalf("validateSwarmEnvelope valid combinators: %v", err)
+	}
+	if params["strategy"] != "tournament" || params["verify_mode"] != "adversarial" ||
+		params["context_fold_tool_calls"] != 10 || params["on_scope_fault"] != "escalate" {
+		t.Fatalf("normalized combinator params = %+v", params)
+	}
+
+	for name, env := range map[string]map[string]any{
+		"neg_timeout":     {"workers": []any{}, "timeout_seconds": -1.0},
+		"nan_timeout":     {"workers": []any{}, "timeout_seconds": math.NaN()},
+		"inf_timeout":     {"workers": []any{}, "timeout_seconds": math.Inf(1)},
+		"frac_concur":     {"workers": []any{}, "max_concurrency": 2.5},
+		"neg_concur":      {"workers": []any{}, "max_concurrency": -1},
+		"bad_strategy":    {"workers": []any{}, "strategy": "random"},
+		"bad_verify_mode": {"workers": []any{}, "verify_mode": "chaos"},
+		"bad_fault_mode":  {"workers": []any{}, "on_scope_fault": "ignore"},
+		"bad_tourn_n":     {"workers": []any{}, "tournament_n": 9},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := validateSwarmEnvelope(env); err == nil {
+				t.Fatalf("expected validation error for %s", name)
+			}
+		})
+	}
+
+	models := extractSwarmModels(map[string]any{
+		"model":             "m-top",
+		"fallback_model":    "openrouter/deepseek/deepseek-v4.1-flash-1214",
+		"tournament_models": []string{"m-t1", "m-top"},
+		"workers": []any{
+			map[string]any{
+				"model":             "m-w1",
+				"tournament_models": []any{"m-t2", "m-t1"},
+			},
+		},
+	})
+	wantModels := []string{"m-top", "openrouter/deepseek/deepseek-v4.1-flash-1214", "m-t1", "m-w1", "m-t2"}
+	if !reflect.DeepEqual(models, wantModels) {
+		t.Fatalf("extractSwarmModels = %v, want %v", models, wantModels)
+	}
+
+	// Negative cost clamping & explicit cost_known: false preservation.
+	if got := eusSwarmCostMicros(map[string]any{"cost_usd": -1.25}); got != 0 {
+		t.Fatalf("negative cost_usd micros = %d, want 0", got)
+	}
+	if usd, known := swarmDataCostUSD(map[string]any{
+		"cost":     map[string]any{"total_cost_usd": 0.05, "cost_known": false},
+		"cost_usd": 0.99,
+	}); known || usd != 0.05 {
+		t.Fatalf("explicit cost_known=false = (usd=%v, known=%v), want (0.05, false)", usd, known)
+	}
+
+	// Evidence ref deduplication and whitespace/empty trimming.
+	refs := eusSwarmEvidenceRefs(map[string]any{
+		"evidence_refs": []any{" ev-1 ", "", "ev-2", "ev-1", "   "},
+	})
+	if !reflect.DeepEqual(refs, []string{"ev-1", "ev-2"}) {
+		t.Fatalf("eusSwarmEvidenceRefs = %v, want [ev-1 ev-2]", refs)
 	}
 }

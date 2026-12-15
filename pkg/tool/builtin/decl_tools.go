@@ -175,10 +175,6 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 	}
 
 	if guard := t.effectiveGuard(); guard != nil {
-		beforeBytes, err := os.ReadFile(hostPath)
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("failed to read file: %v", err)}, nil
-		}
 		unlock, err := guard.LockEdit(hostPath)
 		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
@@ -188,16 +184,13 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 				_ = unlock()
 			}
 		}()
-		currentBytes, err := os.ReadFile(hostPath)
+		beforeBytes, err := os.ReadFile(hostPath)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("failed to read file: %v", err)}, nil
 		}
-		if string(currentBytes) != string(beforeBytes) {
-			return &Result{Success: false, Error: fmt.Sprintf("file changed since it was read (stale edit): %s", hostPath)}, nil
-		}
 		var span overlay.DeclSpan
-		if t.overlaySession != nil {
-			span, err = overlay.ReadDeclInSession(t.overlaySession, rel, symbol)
+		if sess := t.currentOverlaySession(); sess != nil {
+			span, err = overlay.ReadDeclInSession(sess, rel, symbol)
 		} else {
 			span, err = overlay.ReadDecl(root, rel, symbol)
 		}
@@ -219,11 +212,12 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 	}
 
 	var result overlay.DeclEditResult
+	sess := t.currentOverlaySession()
 	switch {
-	case t.overlaySession != nil && deleteMode:
-		result, err = overlay.DeleteDeclInSession(t.overlaySession, rel, symbol)
-	case t.overlaySession != nil:
-		result, err = overlay.EditDeclInSession(t.overlaySession, rel, symbol, replacement)
+	case sess != nil && deleteMode:
+		result, err = overlay.DeleteDeclInSession(sess, rel, symbol)
+	case sess != nil:
+		result, err = overlay.EditDeclInSession(sess, rel, symbol, replacement)
 	case deleteMode:
 		result, err = overlay.DeleteDecl(root, rel, symbol)
 	default:
@@ -243,10 +237,17 @@ func (t *EditDeclTool) Execute(params map[string]any) (*Result, error) {
 	if result.Deleted {
 		data["deleted"] = true
 	}
-	return &Result{
+	res := &Result{
 		Success: true,
 		Data:    data,
-	}, nil
+	}
+	if strings.TrimSpace(result.Diagnostics) == "" && !result.Deleted {
+		attachPostEditDiagnostics(res, hostPath)
+		if diag, ok := res.Data["diagnostics"].(string); ok && diag != "" {
+			result.Diagnostics = diag
+		}
+	}
+	return res, nil
 }
 
 func (t *EditDeclTool) effectiveGuard() EditGuard {

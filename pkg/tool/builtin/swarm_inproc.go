@@ -65,6 +65,7 @@ var inProcSupportedTools = map[string]bool{
 	"scratch_query":          true,
 	"repo_recall":            true,
 	"request_scope":          true,
+	"escalate":               true,
 	"run_verification":       true,
 }
 
@@ -190,11 +191,13 @@ func (r *buckleySubagentRunner) ensureModelManagerForModel(modelID string) (*con
 }
 
 type inProcScopeGuard struct {
-	mu          sync.Mutex
-	workDir     string
-	sess        *overlay.Session
-	allowedRel  map[string]bool
-	dirPrefixes []string
+	mu           sync.Mutex
+	workDir      string
+	sess         *overlay.Session
+	allowedRel   map[string]bool
+	dirPrefixes  []string
+	pathFilter   func(rel string) error
+	onScopeFault func(rel, msg string)
 }
 
 func newInProcScopeGuard(workDir string, claims []string, sess *overlay.Session) EditGuard {
@@ -253,18 +256,72 @@ func (g *inProcScopeGuard) normalizeRel(absPath string) (string, error) {
 }
 
 func (g *inProcScopeGuard) checkRel(rel string) error {
-	if g == nil || len(g.allowedRel) == 0 {
+	if g == nil {
+		return nil
+	}
+	if len(g.allowedRel) == 0 {
+		if g.pathFilter != nil {
+			if err := g.pathFilter(rel); err != nil {
+				if g.onScopeFault != nil {
+					g.onScopeFault(rel, err.Error())
+				}
+				return err
+			}
+		}
 		return nil
 	}
 	if g.allowedRel[rel] {
+		if g.pathFilter != nil {
+			if err := g.pathFilter(rel); err != nil {
+				if g.onScopeFault != nil {
+					g.onScopeFault(rel, err.Error())
+				}
+				return err
+			}
+		}
 		return nil
 	}
 	for _, prefix := range g.dirPrefixes {
 		if strings.HasPrefix(rel, prefix) {
+			if g.pathFilter != nil {
+				if err := g.pathFilter(rel); err != nil {
+					if g.onScopeFault != nil {
+						g.onScopeFault(rel, err.Error())
+					}
+					return err
+				}
+			}
 			return nil
 		}
 	}
-	return fmt.Errorf("inproc scope: path %q outside claimed resources", rel)
+	err := fmt.Errorf("inproc scope: path %q outside claimed resources", rel)
+	if g.onScopeFault != nil {
+		g.onScopeFault(rel, err.Error())
+	}
+	return err
+}
+
+func adversarialRoleFilter(role string) func(rel string) error {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "red":
+		return func(rel string) error {
+			norm := filepath.ToSlash(strings.TrimSpace(rel))
+			if strings.HasSuffix(norm, "_test.go") {
+				return nil
+			}
+			return fmt.Errorf("adversarial red role may only modify *_test.go files (got %q)", norm)
+		}
+	case "blue":
+		return func(rel string) error {
+			norm := filepath.ToSlash(strings.TrimSpace(rel))
+			if strings.HasSuffix(norm, "_test.go") {
+				return fmt.Errorf("adversarial blue role may not modify *_test.go files (got %q)", norm)
+			}
+			return nil
+		}
+	default:
+		return nil
+	}
 }
 
 func (g *inProcScopeGuard) acquireLock() func() error {
@@ -350,9 +407,13 @@ func inProcPromptCacheKey(swarmID, roleLabel string, entityMode bool) string {
 }
 
 type inProcOverlayGuard struct {
-	root   string
-	worker *graft.Worker
-	sess   *overlay.Session
+	root         string
+	worker       *graft.Worker
+	sess         *overlay.Session
+	pathMu       sync.Mutex
+	pathLocks    map[string]*sync.Mutex
+	pathFilter   func(rel string) error
+	onScopeFault func(rel, msg string)
 }
 
 func newInProcOverlayGuard(workDir string, worker, snapshotWorker *graft.Worker, sess *overlay.Session) EditGuard {
@@ -367,27 +428,86 @@ func newInProcOverlayGuard(workDir string, worker, snapshotWorker *graft.Worker,
 	if sess != nil && sess.Backend() == overlay.BackendSnapshotDir {
 		root = sess.Root()
 	}
-	return &inProcOverlayGuard{root: root, worker: active, sess: sess}
+	return &inProcOverlayGuard{
+		root:      root,
+		worker:    active,
+		sess:      sess,
+		pathLocks: make(map[string]*sync.Mutex),
+	}
 }
 
-func (g *inProcOverlayGuard) mapTarget(absPath string) (string, error) {
+func (g *inProcOverlayGuard) mapTarget(absPath string) (string, string, error) {
 	if g == nil || g.worker == nil {
-		return absPath, nil
+		return absPath, absPath, nil
 	}
+	live := absPath
 	if g.sess != nil && g.sess.Backend() != overlay.BackendSnapshotDir {
-		if live, ok := g.sess.HostPathToLive(absPath); ok {
-			return live, nil
+		if mapped, ok := g.sess.HostPathToLive(absPath); ok {
+			live = mapped
 		}
 	}
-	return absPath, nil
+	rel := live
+	if base := strings.TrimSpace(g.root); base != "" {
+		if r, err := filepath.Rel(base, live); err == nil {
+			rel = filepath.ToSlash(r)
+		}
+	} else {
+		rel = filepath.ToSlash(live)
+	}
+	return live, rel, nil
+}
+
+func (g *inProcOverlayGuard) lockLocalPath(key string) *sync.Mutex {
+	g.pathMu.Lock()
+	if g.pathLocks == nil {
+		g.pathLocks = make(map[string]*sync.Mutex)
+	}
+	mu := g.pathLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		g.pathLocks[key] = mu
+	}
+	g.pathMu.Unlock()
+	mu.Lock()
+	return mu
+}
+
+func (g *inProcOverlayGuard) notifyFaultIfOutOfScope(rel string, err error) {
+	if err != nil && g.onScopeFault != nil {
+		g.onScopeFault(rel, err.Error())
+	}
 }
 
 func (g *inProcOverlayGuard) LockEdit(absPath string) (func() error, error) {
-	mapped, err := g.mapTarget(absPath)
+	mapped, rel, err := g.mapTarget(absPath)
 	if err != nil {
 		return nil, err
 	}
-	return g.worker.LockEdit(mapped)
+	if g.pathFilter != nil {
+		if ferr := g.pathFilter(rel); ferr != nil {
+			g.notifyFaultIfOutOfScope(rel, ferr)
+			return nil, ferr
+		}
+	}
+	if g.sess != nil {
+		// Isolated worker overlay: enforce claim validation without grabbing
+		// workspace-wide Graft filesystem locks on every edit_file.
+		if verr := g.worker.ValidateEdit(mapped, "", ""); verr != nil {
+			g.notifyFaultIfOutOfScope(rel, verr)
+			return nil, verr
+		}
+		mu := g.lockLocalPath(mapped)
+		return sync.OnceValue(func() error {
+			mu.Unlock()
+			return nil
+		}), nil
+	}
+	unlock, lerr := g.worker.LockEdit(mapped)
+	if lerr != nil {
+		g.notifyFaultIfOutOfScope(rel, lerr)
+		return nil, lerr
+	}
+	return unlock, nil
 }
 
 func (g *inProcOverlayGuard) LockFiles(paths []string) (func() error, error) {
@@ -396,21 +516,62 @@ func (g *inProcOverlayGuard) LockFiles(paths []string) (func() error, error) {
 	}
 	mapped := make([]string, 0, len(paths))
 	for _, p := range paths {
-		m, err := g.mapTarget(p)
+		m, rel, err := g.mapTarget(p)
 		if err != nil {
 			return nil, err
 		}
+		if g.pathFilter != nil {
+			if ferr := g.pathFilter(rel); ferr != nil {
+				g.notifyFaultIfOutOfScope(rel, ferr)
+				return nil, ferr
+			}
+		}
 		mapped = append(mapped, m)
+	}
+	if g.sess != nil {
+		for _, m := range mapped {
+			if verr := g.worker.ValidateEdit(m, "", ""); verr != nil {
+				g.notifyFaultIfOutOfScope(m, verr)
+				return nil, verr
+			}
+		}
+		sorted := slices.Clone(mapped)
+		sort.Strings(sorted)
+		var locked []*sync.Mutex
+		var prev string
+		for _, m := range sorted {
+			if m == prev && len(locked) > 0 {
+				continue
+			}
+			prev = m
+			locked = append(locked, g.lockLocalPath(m))
+		}
+		return sync.OnceValue(func() error {
+			for i := len(locked) - 1; i >= 0; i-- {
+				locked[i].Unlock()
+			}
+			return nil
+		}), nil
 	}
 	return g.worker.LockFiles(mapped)
 }
 
 func (g *inProcOverlayGuard) ValidateEdit(absPath, before, after string) error {
-	mapped, err := g.mapTarget(absPath)
+	mapped, rel, err := g.mapTarget(absPath)
 	if err != nil {
 		return err
 	}
-	return g.worker.ValidateEdit(mapped, before, after)
+	if g.pathFilter != nil {
+		if ferr := g.pathFilter(rel); ferr != nil {
+			g.notifyFaultIfOutOfScope(rel, ferr)
+			return ferr
+		}
+	}
+	verr := g.worker.ValidateEdit(mapped, before, after)
+	if verr != nil {
+		g.notifyFaultIfOutOfScope(rel, verr)
+	}
+	return verr
 }
 
 func buildInProcTools(
@@ -451,6 +612,11 @@ func buildInProcTools(
 	workerID := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ID"])
 	if workerID == "" {
 		workerID = strings.TrimSpace(request.TaskID)
+	}
+	if strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_ON_SCOPE_FAULT"]), "escalate") && !seen["escalate"] {
+		seen["escalate"] = true
+		sortedNames = append(sortedNames, "escalate")
+		sort.Strings(sortedNames)
 	}
 	swarmID := strings.TrimSpace(workerEnv["BUCKLEY_SWARM_ID"])
 	if swarmID == "" && batch != nil {
@@ -506,6 +672,11 @@ func buildInProcTools(
 			if batch != nil && batch.signalFn != nil {
 				concrete.DirectSignalFn = batch.signalFn
 			}
+		case *escalateTool:
+			concrete.DirectWorkerID = workerID
+			if batch != nil && batch.signalFn != nil {
+				concrete.DirectSignalFn = batch.signalFn
+			}
 		case *WorkspaceVerificationTool:
 			if strings.TrimSpace(request.VerificationCommand) != "" {
 				concrete.SetDeclaredCommand(request.VerificationCommand)
@@ -521,13 +692,15 @@ func buildInProcTools(
 			} else if sess != nil {
 				concrete.SetCommandWrapper(sess.WrapCommand)
 				if goTmpDir == "" {
-					dir, err := os.MkdirTemp("", "buckley-inproc-gotmp-")
+					dir, release, err := batch.acquireVerifyTmpDir()
 					if err != nil {
 						runCleanup()
 						return nil, nil, nil, fmt.Errorf("create inproc GOTMPDIR: %w", err)
 					}
 					goTmpDir = dir
-					cleanupFns = append(cleanupFns, func() { _ = os.RemoveAll(dir) })
+					if release != nil {
+						cleanupFns = append(cleanupFns, release)
+					}
 				}
 				if verifyEnv == nil {
 					verifyEnv = maps.Clone(workerEnv)
@@ -598,6 +771,8 @@ func instantiateInProcTool(name string) inProcTool {
 		return NewRepoRecallTool()
 	case "request_scope":
 		return NewRequestScopeTool()
+	case "escalate":
+		return newEscalateTool()
 	case "run_verification":
 		return NewWorkspaceVerificationTool(&ShellCommandTool{})
 	default:
@@ -656,13 +831,18 @@ func (a inProcModelCallerAdapter) Call(ctx context.Context, req model.ChatReques
 }
 
 type inProcToolDispatcherAdapter struct {
-	tools map[string]inProcTool
+	tools  map[string]inProcTool
+	folder *diffCheckpointFolder
 }
 
 func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
 	outcomes := make([]agentloop.ToolOutcome, 0, len(calls))
 	for _, tc := range calls {
-		outcomes = append(outcomes, dispatchInProcToolCall(ctx, d.tools, tc))
+		outcome := dispatchInProcToolCall(ctx, d.tools, tc)
+		if d.folder != nil {
+			d.folder.RecordToolOutcome(tc.Function.Name, outcome)
+		}
+		outcomes = append(outcomes, outcome)
 	}
 	return outcomes, nil
 }
@@ -721,6 +901,32 @@ func (r *buckleySubagentRunner) runInProcess(
 	if guard == nil {
 		guard = newInProcScopeGuard(workDir, request.WorkspaceClaims, sess)
 	}
+	roleFilter := adversarialRoleFilter(workerEnv["BUCKLEY_ADVERSARIAL_ROLE"])
+	var faultOnce sync.Once
+	var scopeFaultHandler func(rel, msg string)
+	if strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_ON_SCOPE_FAULT"]), "escalate") && batch != nil && batch.signalFn != nil {
+		wid := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ID"])
+		sigFn := batch.signalFn
+		scopeFaultHandler = func(rel, msg string) {
+			if wid == "" {
+				return
+			}
+			faultOnce.Do(func() {
+				var resList []string
+				if strings.TrimSpace(rel) != "" {
+					resList = []string{rel}
+				}
+				_, _ = sigFn(context.Background(), wid, "escalate", msg, resList)
+			})
+		}
+	}
+	if og, ok := guard.(*inProcOverlayGuard); ok {
+		og.pathFilter = roleFilter
+		og.onScopeFault = scopeFaultHandler
+	} else if sg, ok := guard.(*inProcScopeGuard); ok {
+		sg.pathFilter = roleFilter
+		sg.onScopeFault = scopeFaultHandler
+	}
 	tools, toolDefs, cleanupTools, err := buildInProcTools(workDir, sess, guard, request, batch, workerEnv)
 	if err != nil {
 		return subagent.CapturedOutput{}, err
@@ -752,6 +958,8 @@ func (r *buckleySubagentRunner) runInProcess(
 	conv := conversation.New("inproc-" + resolved.RunID)
 	conv.AddSystemMessage(staticPrompt)
 	conv.AddUserMessage(buildCacheAlignedWorkerPrompt("", workerContext, strings.TrimSpace(request.Task)))
+	basePrefixLen := len(conv.Messages)
+	folder := newDiffCheckpointFolderFromEnv(workerEnv, sess != nil)
 
 	govCfg := agentloop.DefaultConfig()
 	if resolved.Budget.MaxToolCalls > 0 {
@@ -802,6 +1010,7 @@ func (r *buckleySubagentRunner) runInProcess(
 					prefix = "Priority steer from swarm coordinator"
 				}
 				conv.AddUserMessage(prefix + ":\n" + content)
+				folder.RecordCoordinatorNote(prefix, content)
 				delivery.Acknowledge(nil)
 			default:
 				return
@@ -839,6 +1048,7 @@ func (r *buckleySubagentRunner) runInProcess(
 		TaskID:             request.TaskID,
 		BuildRequest: func(_ context.Context, _ int) (model.ChatRequest, error) {
 			drainCommands()
+			folder.MaybeFold(conv, sess, basePrefixLen)
 			req := model.ChatRequest{
 				Model:          request.Model,
 				Messages:       conv.ToModelMessages(),
@@ -854,7 +1064,7 @@ func (r *buckleySubagentRunner) runInProcess(
 			return req, nil
 		},
 		CallModel:     caller,
-		DispatchTools: inProcToolDispatcherAdapter{tools: tools},
+		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder},
 	}
 	if mgr != nil {
 		ctrlCfg.CostForUsage = func(usage model.Usage) (float64, error) {
@@ -1072,4 +1282,254 @@ func formatInProcToolOutput(res *Result, execErr error) string {
 		cut--
 	}
 	return string(raw[:cut]) + "\n... [output truncated]"
+}
+
+const (
+	defaultContextFoldToolCalls = 10
+	maxDiffCheckpointBytes      = 16 * 1024
+	maxFoldDiagBytes            = 2 * 1024
+	maxFoldCoordinatorNotes     = 8
+)
+
+type diffCheckpointFolder struct {
+	mu                 sync.Mutex
+	foldEveryToolCalls int
+	turnWindow         int
+	toolCallsSinceFold int
+	turnsSinceFold     int
+	lastFailureDiag    string
+	coordinatorNotes   []string
+	foldCount          int
+}
+
+func newDiffCheckpointFolderFromEnv(workerEnv map[string]string, hasOverlay bool) *diffCheckpointFolder {
+	foldTools := 0
+	if hasOverlay {
+		foldTools = defaultContextFoldToolCalls
+	}
+	if raw := strings.TrimSpace(os.Getenv("BUCKLEY_CONTEXT_FOLD_TOOL_CALLS")); raw != "" {
+		if n, err := parsePositiveOrZeroInt(raw); err == nil {
+			foldTools = n
+		}
+	}
+	if workerEnv != nil {
+		if raw := strings.TrimSpace(workerEnv["BUCKLEY_CONTEXT_FOLD_TOOL_CALLS"]); raw != "" {
+			if n, err := parsePositiveOrZeroInt(raw); err == nil {
+				foldTools = n
+			}
+		}
+	}
+	turnWindow := 0
+	if workerEnv != nil {
+		if raw := strings.TrimSpace(workerEnv["BUCKLEY_TURN_WINDOW"]); raw != "" {
+			if n, err := parsePositiveOrZeroInt(raw); err == nil && n > 0 {
+				turnWindow = n
+			}
+		}
+	}
+	return &diffCheckpointFolder{
+		foldEveryToolCalls: foldTools,
+		turnWindow:         turnWindow,
+	}
+}
+
+func parsePositiveOrZeroInt(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, fmt.Errorf("empty")
+	}
+	var n int
+	if _, err := fmt.Sscanf(trimmed, "%d", &n); err != nil {
+		return 0, err
+	}
+	if n < 0 {
+		n = 0
+	}
+	return n, nil
+}
+
+func (f *diffCheckpointFolder) RecordToolOutcome(toolName string, outcome agentloop.ToolOutcome) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.toolCallsSinceFold++
+	if toolName == "run_verification" {
+		if outcome.VerificationObserved && outcome.VerificationPassed {
+			f.lastFailureDiag = ""
+			return
+		}
+		if outcome.VerificationObserved && !outcome.VerificationPassed || outcome.Error != "" || !outcome.Success {
+			f.lastFailureDiag = boundFoldText(outcome.Content, maxFoldDiagBytes)
+		}
+		return
+	}
+	if isMutatingInProcTool(toolName) && strings.Contains(outcome.Content, "diagnostics") {
+		f.lastFailureDiag = boundFoldText(outcome.Content, maxFoldDiagBytes)
+	}
+}
+
+func (f *diffCheckpointFolder) RecordCoordinatorNote(prefix, content string) {
+	if f == nil {
+		return
+	}
+	text := strings.TrimSpace(prefix)
+	if c := strings.TrimSpace(content); c != "" {
+		if text != "" {
+			text += ": " + c
+		} else {
+			text = c
+		}
+	}
+	if text == "" {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.coordinatorNotes = append(f.coordinatorNotes, boundFoldText(text, 512))
+	if len(f.coordinatorNotes) > maxFoldCoordinatorNotes {
+		f.coordinatorNotes = f.coordinatorNotes[len(f.coordinatorNotes)-maxFoldCoordinatorNotes:]
+	}
+}
+
+func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *overlay.Session, basePrefixLen int) bool {
+	if f == nil || conv == nil || basePrefixLen <= 0 || len(conv.Messages) <= basePrefixLen {
+		return false
+	}
+	f.mu.Lock()
+	f.turnsSinceFold++
+	byTools := f.foldEveryToolCalls > 0 && f.toolCallsSinceFold >= f.foldEveryToolCalls
+	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
+	if !byTools && !byTurns {
+		f.mu.Unlock()
+		return false
+	}
+	diag := f.lastFailureDiag
+	notes := append([]string(nil), f.coordinatorNotes...)
+	foldNum := f.foldCount + 1
+	f.toolCallsSinceFold = 0
+	f.turnsSinceFold = 0
+	f.foldCount = foldNum
+	f.mu.Unlock()
+
+	var changes []overlay.FileChange
+	if sess != nil {
+		changes, _ = sess.Changes()
+	}
+	diffText := formatOverlayChangesUnifiedDiff(changes, maxDiffCheckpointBytes)
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "[DIFF CHECKPOINT #%d]\n", foldNum)
+	b.WriteString("Previous intermediate tool chatter was folded. The system prompt and original task above remain authoritative.\n\n")
+	if diffText != "" {
+		b.WriteString("Current overlay changes vs workspace base:\n```diff\n")
+		b.WriteString(diffText)
+		if !strings.HasSuffix(diffText, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("```\n")
+	} else {
+		b.WriteString("Current overlay changes: (none yet)\n")
+	}
+	if diag != "" {
+		b.WriteString("\nLatest failing check/diagnostic:\n")
+		b.WriteString(diag)
+		b.WriteByte('\n')
+	}
+	if len(notes) > 0 {
+		b.WriteString("\nCoordinator updates / granted scope:\n")
+		for _, note := range notes {
+			b.WriteString("- ")
+			b.WriteString(note)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteString("\nContinue cleanly from this checkpoint toward completing and verifying the task.")
+
+	// Preserve conv.Messages[:basePrefixLen] untouched for KV prefix caching.
+	prefix := make([]conversation.Message, basePrefixLen)
+	copy(prefix, conv.Messages[:basePrefixLen])
+	conv.Messages = prefix
+	conv.TokenCount = 0
+	for _, msg := range prefix {
+		conv.TokenCount += msg.Tokens
+	}
+	conv.AddUserMessage(b.String())
+	return true
+}
+
+func boundFoldText(raw string, maxBytes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if maxBytes <= 0 || len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	keep := trimmed[len(trimmed)-maxBytes:]
+	for len(keep) > 0 && !utf8.ValidString(keep) {
+		keep = keep[1:]
+	}
+	return "... " + keep
+}
+
+func formatOverlayChangesUnifiedDiff(changes []overlay.FileChange, budget int) string {
+	if len(changes) == 0 || budget <= 0 {
+		return ""
+	}
+	sorted := cloneOverlayChanges(changes)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].RelPath < sorted[j].RelPath })
+
+	var b strings.Builder
+	for _, ch := range sorted {
+		if b.Len() >= budget {
+			break
+		}
+		beforeLines := overlayTextLines(string(ch.Base))
+		afterLines := overlayTextLines(string(ch.After))
+		if !ch.BaseExists {
+			beforeLines = nil
+		}
+		if ch.Deleted {
+			afterLines = nil
+		}
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n@@ -1,%d +1,%d @@\n", ch.RelPath, ch.RelPath, len(beforeLines), len(afterLines))
+		for _, ln := range beforeLines {
+			if b.Len() >= budget {
+				break
+			}
+			b.WriteByte('-')
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+		for _, ln := range afterLines {
+			if b.Len() >= budget {
+				break
+			}
+			b.WriteByte('+')
+			b.WriteString(ln)
+			b.WriteByte('\n')
+		}
+	}
+	out := b.String()
+	if len(out) <= budget {
+		return out
+	}
+	cut := budget - 32
+	if cut < 0 {
+		cut = budget
+	}
+	for cut > 0 && !utf8.ValidString(out[:cut]) {
+		cut--
+	}
+	return out[:cut] + "\n... [diff truncated]"
+}
+
+func overlayTextLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	trimmed := strings.TrimSuffix(s, "\n")
+	if trimmed == "" {
+		return []string{""}
+	}
+	return strings.Split(trimmed, "\n")
 }

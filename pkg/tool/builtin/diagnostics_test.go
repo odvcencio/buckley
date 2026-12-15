@@ -4,7 +4,10 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -66,5 +69,50 @@ func TestPostEditDiagnostics_SourceContextAndOverlayFallback(t *testing.T) {
 	}
 	if clean := postEditDiagnostics(context.Background(), goodShadow); clean != "" {
 		t.Fatalf("expected no diagnostics for clean Go file without go.mod, got: %q", clean)
+	}
+}
+
+func TestPostEditDiagnostics_CoalescesConcurrentPackageProbes(t *testing.T) {
+	var group diagFlightGroup
+	var runs atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var wg sync.WaitGroup
+	results := make([]string, 4)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		results[0] = group.do("pkg|false", func() string {
+			runs.Add(1)
+			close(started)
+			<-release
+			return "shared-diag"
+		})
+	}()
+	<-started
+	for i := 1; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = group.do("pkg|false", func() string {
+				runs.Add(1)
+				return "shared-diag"
+			})
+		}(i)
+	}
+	for group.joined.Load() < 3 {
+		runtime.Gosched()
+	}
+	close(release)
+	wg.Wait()
+
+	if got := runs.Load(); got != 1 {
+		t.Fatalf("coalesced runs = %d, want 1", got)
+	}
+	for i, r := range results {
+		if r != "shared-diag" {
+			t.Fatalf("result[%d] = %q, want shared-diag", i, r)
+		}
 	}
 }

@@ -544,8 +544,12 @@ type swarmController struct {
 	workerVerifies []bool
 	activePkgs     map[string]pkgLockCount
 
-	pending []int
-	running int
+	pending   []int
+	running   int
+	launching int
+
+	faults        []SwarmFaultDigest
+	pausedByFault map[int]string
 
 	batchOverlay *overlay.OverlayReceipt
 	commits      []swarmCommitSummary
@@ -558,7 +562,8 @@ type swarmController struct {
 	recentEvents    []swarmControlEvent
 	eventNotifyCh   chan struct{}
 
-	wakeCh chan struct{}
+	wakeCh     chan struct{}
+	launchWake chan struct{}
 }
 
 func newSwarmController(
@@ -659,8 +664,10 @@ func newSwarmController(
 		workerVerifies:       workerVerifies,
 		activePkgs:           make(map[string]pkgLockCount),
 		pending:              pending,
+		pausedByFault:        make(map[int]string),
 		eventNotifyCh:        make(chan struct{}),
 		wakeCh:               make(chan struct{}, 1),
+		launchWake:           make(chan struct{}, 1),
 	}
 
 	ctrl.initScratchStore(false)
@@ -851,6 +858,11 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 	if len(c.commits) > 0 {
 		commitsCopy = append([]swarmCommitSummary(nil), c.commits...)
 	}
+	var faultsCopy []SwarmFaultDigest
+	if len(c.faults) > 0 {
+		faultsCopy = make([]SwarmFaultDigest, len(c.faults))
+		copy(faultsCopy, c.faults)
+	}
 	executionMode := ""
 	if c.batch != nil {
 		executionMode = c.batch.executionMode
@@ -876,6 +888,7 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 		Cost:           &cost,
 		Overlay:        overlayCopy,
 		Commits:        commitsCopy,
+		Faults:         faultsCopy,
 	}
 }
 
@@ -2176,7 +2189,7 @@ func (c *swarmController) acquirePkgsLocked(idx int) {
 }
 
 func (c *swarmController) canLaunchLocked(idx int) bool {
-	if idx < 0 || idx >= len(c.workers) || c.done[idx] || c.launched[idx] {
+	if idx < 0 || idx >= len(c.workers) || c.done[idx] || c.launched[idx] || c.pausedByFault[idx] != "" {
 		return false
 	}
 	for _, depIdx := range c.depIndices[idx] {
@@ -2205,6 +2218,11 @@ func (c *swarmController) cascadeSkippedLocked() []int {
 		changed := false
 		for pos := 0; pos < len(c.pending); {
 			idx := c.pending[pos]
+			if c.pausedByFault[idx] != "" {
+				c.pending = append(c.pending[:pos], c.pending[pos+1:]...)
+				changed = true
+				continue
+			}
 			failedDep := -1
 			for _, depIdx := range c.depIndices[idx] {
 				if c.waivedDeps[idx][depIdx] {

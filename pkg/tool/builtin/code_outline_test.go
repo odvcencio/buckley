@@ -184,4 +184,16 @@ func TestCodeOutlineTool_InProcessFallbackAndOverlaySession(t *testing.T) {
 	if len(ovRows) != 3 || ovRows[2].(map[string]any)["name"] != "AddedInOverlay" {
 		t.Fatalf("expected AddedInOverlay in overlay outline, got %+v", ovRows)
 	}
+
+	// Even when CANOPY_BIN points to a working external CLI returning bogus symbols,
+	// overlay sessions stay routed in-process against the overlay file.
+	newCanopyStub(t, "#!/bin/sh\nprintf '{\"format_version\":1,\"symbols\":[{\"kind\":\"function\",\"name\":\"MainDiskOnly\",\"start_line\":1,\"end_line\":1,\"depth\":0,\"parent_index\":-1}]}'\n")
+	ovStubRes, err := op.Execute(map[string]any{"path": "engine.go"})
+	if err != nil || !ovStubRes.Success {
+		t.Fatalf("overlay outline with CANOPY_BIN failed: res=%+v err=%v", ovStubRes, err)
+	}
+	ovStubRows := ovStubRes.Data["symbols"].([]any)
+	if len(ovStubRows) != 3 || ovStubRows[2].(map[string]any)["name"] != "AddedInOverlay" {
+		t.Fatalf("expected overlay symbols even with CANOPY_BIN set, got %+v", ovStubRows)
+	}
 }

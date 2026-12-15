@@ -270,12 +270,18 @@ func TestCompileSwarmRequest_OverlayIsolationVerificationWrapper(t *testing.T) {
 swarm {
   workers = []
   overlay = true
-  isolation = " overlay "
+  isolation = "overlay"
   verification_wrapper = "local-heavy"
 }
 `)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if envParams, envErr := validateSwarmEnvelope(map[string]any{
+		"workers":   []any{},
+		"isolation": " overlay ",
+	}); envErr != nil || envParams["isolation"] != "overlay" {
+		t.Fatalf("validateSwarmEnvelope whitespace trim = (%+v, %v), want isolation=overlay", envParams, envErr)
 	}
 	if params["overlay"] != true {
 		t.Fatalf("overlay = %#v, want true", params["overlay"])

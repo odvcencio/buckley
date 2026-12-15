@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"m31labs.dev/buckley/pkg/evidence"
@@ -35,19 +36,39 @@ func WithShellOutputSink(ctx context.Context, sink ShellOutputSink) context.Cont
 }
 
 type shellProgressWriter struct {
+	mu        *sync.Mutex
 	sink      ShellOutputSink
 	stream    string
 	remaining int
 }
 
+func wrapSerializedShellSink(sink ShellOutputSink) ShellOutputSink {
+	if sink == nil {
+		return nil
+	}
+	var mu sync.Mutex
+	return func(stream, text string) {
+		mu.Lock()
+		defer mu.Unlock()
+		sink(stream, text)
+	}
+}
+
 func newShellProgressWriter(ctx context.Context, stream string) *shellProgressWriter {
 	sink, _ := ctx.Value(shellOutputSinkKey{}).(ShellOutputSink)
-	return &shellProgressWriter{sink: sink, stream: stream, remaining: maxShellProgressBytes}
+	return &shellProgressWriter{mu: &sync.Mutex{}, sink: sink, stream: stream, remaining: maxShellProgressBytes}
 }
 
 func (w *shellProgressWriter) Write(p []byte) (int, error) {
 	written := len(p)
-	if w == nil || w.sink == nil || w.remaining <= 0 || len(p) == 0 {
+	if w == nil || w.sink == nil || len(p) == 0 {
+		return written, nil
+	}
+	if w.mu != nil {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+	}
+	if w.remaining <= 0 {
 		return written, nil
 	}
 	visible := p
@@ -70,6 +91,7 @@ const (
 // ShellCommandTool runs bash commands (assumed to be sandboxed in container)
 type ShellCommandTool struct {
 	workDirAware
+	shellMu          sync.RWMutex
 	containerEnabled bool
 	composeFile      string
 	containerService string
@@ -82,22 +104,66 @@ type ShellCommandTool struct {
 	commandExecutor  func(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error)
 }
 
+type shellExecSnapshot struct {
+	containerEnabled bool
+	composeFile      string
+	containerService string
+	sandboxConfig    sandbox.Config
+	sandboxEnabled   bool
+	outputEvidence   evidence.Store
+	outputSessionID  string
+	commandWrapper   func(bin string, args []string) (string, []string, string)
+	commandExecutor  func(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error)
+	workDir          string
+	env              map[string]string
+	maxOutputBytes   int
+}
+
+func (t *ShellCommandTool) snapshotExecConfig() shellExecSnapshot {
+	t.shellMu.RLock()
+	snap := shellExecSnapshot{
+		containerEnabled: t.containerEnabled,
+		composeFile:      t.composeFile,
+		containerService: t.containerService,
+		sandboxConfig:    t.sandboxConfig,
+		sandboxEnabled:   t.sandboxEnabled,
+		outputEvidence:   t.outputEvidence,
+		outputSessionID:  t.outputSessionID,
+		commandWrapper:   t.commandWrapper,
+		commandExecutor:  t.commandExecutor,
+	}
+	t.shellMu.RUnlock()
+	snap.workDir = strings.TrimSpace(t.currentWorkDir())
+	snap.env = t.currentEnv()
+	snap.maxOutputBytes = t.currentMaxOutputBytes()
+	return snap
+}
+
 func (t *ShellCommandTool) SetCommandWrapper(fn func(bin string, args []string) (string, []string, string)) {
 	if t != nil {
+		t.shellMu.Lock()
 		t.commandWrapper = fn
+		t.shellMu.Unlock()
 	}
 }
 
 func (t *ShellCommandTool) SetCommandExecutor(fn func(ctx context.Context, command, dir string, env []string, stdout, stderr io.Writer) (int, error)) {
 	if t != nil {
+		t.shellMu.Lock()
 		t.commandExecutor = fn
+		t.shellMu.Unlock()
 	}
 }
 
 // SetOutputEvidence configures durable capture for shell output beyond the preview.
 func (t *ShellCommandTool) SetOutputEvidence(store evidence.Store, sessionID string) {
+	if t == nil {
+		return
+	}
+	t.shellMu.Lock()
 	t.outputEvidence = store
 	t.outputSessionID = sessionID
+	t.shellMu.Unlock()
 }
 
 // ConfigureContainerMode enables docker compose execution for commands.
@@ -105,6 +171,8 @@ func (t *ShellCommandTool) ConfigureContainerMode(composeFile, service, workDir 
 	if t == nil {
 		return
 	}
+	t.shellMu.Lock()
+	defer t.shellMu.Unlock()
 	if composeFile == "" {
 		t.containerEnabled = false
 		t.composeFile = ""
@@ -177,8 +245,10 @@ func (t *ShellCommandTool) SetSandboxConfig(cfg any) {
 	if !ok {
 		return
 	}
+	t.shellMu.Lock()
 	t.sandboxConfig = sc
 	t.sandboxEnabled = true
+	t.shellMu.Unlock()
 }
 
 func (t *ShellCommandTool) Execute(params map[string]any) (*Result, error) {
@@ -203,15 +273,16 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 		timeout = 0 // allow long-lived interactive sessions unless user overrides
 	}
 
-	if t.sandboxEnabled && !t.containerEnabled {
-		sandboxCfg := t.sandboxConfigForCommand()
+	snap := t.snapshotExecConfig()
+	if snap.sandboxEnabled && !snap.containerEnabled {
+		sandboxCfg := sandboxConfigFromSnapshot(snap)
 		if err := sandbox.New(sandboxCfg).Validate(cmd); err != nil {
 			return &Result{Success: false, Error: "sandbox blocked command: " + err.Error()}, nil
 		}
 	}
 
 	if interactive {
-		if t.containerEnabled {
+		if snap.containerEnabled {
 			return &Result{
 				Success: false,
 				Error:   "interactive shell sessions are not supported when container execution is enabled",
@@ -249,11 +320,14 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	ctx, cancel := timeoutContext(ctx, timeout)
 	defer cancel()
 
+	if sink, ok := ctx.Value(shellOutputSinkKey{}).(ShellOutputSink); ok && sink != nil {
+		ctx = WithShellOutputSink(ctx, wrapSerializedShellSink(sink))
+	}
 	scope := evidence.CommandOutputScopeFromContext(ctx)
 	if scope.Store == nil {
-		scope = evidence.CommandOutputScope{Store: t.outputEvidence, SessionID: t.outputSessionID}
+		scope = evidence.CommandOutputScope{Store: snap.outputEvidence, SessionID: snap.outputSessionID}
 	}
-	previewBytes := t.maxOutputBytes
+	previewBytes := snap.maxOutputBytes
 	if scope.Store != nil && (previewBytes <= 0 || previewBytes > maxShellEvidencePreviewBytes) {
 		previewBytes = maxShellEvidencePreviewBytes
 	}
@@ -267,16 +341,16 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	var remote containerCommandState
 	var execExitCode int
 	var hasExecCode bool
-	if t.containerEnabled {
-		remote, err = t.runContainerCommand(ctx, cmd, out, diagnostic)
-	} else if t.commandExecutor != nil {
-		execExitCode, err = t.commandExecutor(ctx, cmd, strings.TrimSpace(t.workDir), mergeEnv(nil, t.env), out, diagnostic)
+	if snap.containerEnabled {
+		remote, err = runContainerCommandWithConfig(ctx, snap, cmd, out, diagnostic)
+	} else if snap.commandExecutor != nil {
+		execExitCode, err = snap.commandExecutor(ctx, cmd, snap.workDir, mergeEnv(nil, snap.env), out, diagnostic)
 		hasExecCode = true
 	} else {
 		bin, args := "bash", []string{"-lc", cmd}
-		dir := strings.TrimSpace(t.workDir)
-		if t.commandWrapper != nil {
-			wBin, wArgs, wDir := t.commandWrapper(bin, args)
+		dir := snap.workDir
+		if snap.commandWrapper != nil {
+			wBin, wArgs, wDir := snap.commandWrapper(bin, args)
 			if wBin != "" {
 				bin = wBin
 				args = wArgs
@@ -288,15 +362,15 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 		command := exec.CommandContext(ctx, bin, args...)
 		command.Dir = dir
 		configureCommandCancellation(command)
-		command.Env = mergeEnv(command.Env, t.env)
+		command.Env = mergeEnv(command.Env, snap.env)
 		command.Stdout, command.Stderr = out, diagnostic
 		err = command.Run()
 	}
 	cause := ctx.Err()
-	if t.containerEnabled && remote.complete && remote.accepted {
+	if snap.containerEnabled && remote.complete && remote.accepted {
 		cause = nil
 	}
-	if t.containerEnabled && cause != nil && err == nil {
+	if snap.containerEnabled && cause != nil && err == nil {
 		err = cause
 	}
 
@@ -343,7 +417,7 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	if err != nil && cause == context.DeadlineExceeded {
 		data["timed_out"] = true
 	}
-	if t.containerEnabled && remote.attempted && (cause != nil || !remote.complete) {
+	if snap.containerEnabled && remote.attempted && (cause != nil || !remote.complete) {
 		data["remote_stopped"] = remote.stopped
 		data["outcome_unknown"] = true
 		if !remote.stopped {
@@ -370,14 +444,14 @@ func (t *ShellCommandTool) ExecuteWithContext(ctx context.Context, params map[st
 	return result, nil
 }
 
-func (t *ShellCommandTool) sandboxConfigForCommand() sandbox.Config {
-	cfg := t.sandboxConfig
+func sandboxConfigFromSnapshot(snap shellExecSnapshot) sandbox.Config {
+	cfg := snap.sandboxConfig
 	cfg.AllowedPaths = append([]string{}, cfg.AllowedPaths...)
 	cfg.DeniedPaths = append([]string{}, cfg.DeniedPaths...)
 	cfg.AllowedCommands = append([]string{}, cfg.AllowedCommands...)
 	cfg.DeniedCommands = append([]string{}, cfg.DeniedCommands...)
 
-	workDir := strings.TrimSpace(t.workDir)
+	workDir := strings.TrimSpace(snap.workDir)
 	if cfg.WorkspacePath == "" && workDir != "" {
 		cfg.WorkspacePath = workDir
 	}

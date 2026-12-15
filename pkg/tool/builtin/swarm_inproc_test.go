@@ -13,6 +13,7 @@ import (
 
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/agentloop"
+	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/overlay"
@@ -607,5 +608,100 @@ func TestInProcReasoningConfig_EffortModes(t *testing.T) {
 	got := inProcReasoningConfig("low")
 	if got == nil || got.Effort != "low" || got.Enabled != nil {
 		t.Fatalf("low = %#v, want Effort=low", got)
+	}
+}
+
+func TestDiffCheckpointFolder_PreservesPrefixAndState(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "foo.go"), []byte("package demo\nfunc Foo() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sess, err := overlay.PrepareSession(dir, []string{"foo.go"})
+	if err != nil {
+		t.Fatalf("PrepareSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	hostPath, _, err := sess.ResolveHostPath("foo.go")
+	if err != nil {
+		t.Fatalf("ResolveHostPath: %v", err)
+	}
+	if err := os.WriteFile(hostPath, []byte("package demo\nfunc Foo() int { return 42 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	conv := conversation.New("fold-test")
+	sysText := "Static worker system prompt"
+	userText := "Base task prompt with hydrated AST"
+	conv.AddSystemMessage(sysText)
+	conv.AddUserMessage(userText)
+	basePrefixLen := len(conv.Messages)
+
+	folder := newDiffCheckpointFolderFromEnv(map[string]string{"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2"}, true)
+	conv.AddToolCallMessage([]model.ToolCall{{ID: "tc1", Type: "function", Function: model.FunctionCall{Name: "read_file"}}})
+	conv.AddToolResponseMessage("tc1", "read_file", "contents")
+	folder.RecordToolOutcome("read_file", agentloop.ToolOutcome{Success: true, Content: "ok"})
+
+	if folded := folder.MaybeFold(conv, sess, basePrefixLen); folded {
+		t.Fatal("should not fold before tool threshold")
+	}
+
+	conv.AddUserMessage("intermediate noise")
+	folder.RecordToolOutcome("run_verification", agentloop.ToolOutcome{
+		VerificationObserved: true,
+		VerificationPassed:   false,
+		Content:              "FAIL TestFoo: expected 42",
+	})
+	folder.RecordCoordinatorNote("Priority steer", "keep API surface unchanged")
+
+	if folded := folder.MaybeFold(conv, sess, basePrefixLen); !folded {
+		t.Fatal("expected fold once tool threshold reached")
+	}
+	if len(conv.Messages) != basePrefixLen+1 {
+		t.Fatalf("len(Messages) = %d, want %d", len(conv.Messages), basePrefixLen+1)
+	}
+	if conv.Messages[0].Role != "system" || conv.Messages[0].Content != sysText {
+		t.Fatalf("system prefix mutated: %+v", conv.Messages[0])
+	}
+	if conv.Messages[1].Role != "user" || conv.Messages[1].Content != userText {
+		t.Fatalf("user prefix mutated: %+v", conv.Messages[1])
+	}
+	chk, _ := conv.Messages[basePrefixLen].Content.(string)
+	for _, want := range []string{"[DIFF CHECKPOINT #1]", "foo.go", "+func Foo() int { return 42 }", "FAIL TestFoo: expected 42", "keep API surface unchanged"} {
+		if !strings.Contains(chk, want) {
+			t.Fatalf("checkpoint missing %q:\n%s", want, chk)
+		}
+	}
+
+	// Passing verification clears stale diagnostic on next fold.
+	conv.AddUserMessage("more turns")
+	folder.RecordToolOutcome("run_verification", agentloop.ToolOutcome{
+		VerificationObserved: true,
+		VerificationPassed:   true,
+		Content:              "PASS",
+	})
+	folder.RecordToolOutcome("read_file", agentloop.ToolOutcome{Success: true})
+	if folded := folder.MaybeFold(conv, sess, basePrefixLen); !folded {
+		t.Fatal("expected second fold")
+	}
+	chk2, _ := conv.Messages[basePrefixLen].Content.(string)
+	if strings.Contains(chk2, "FAIL TestFoo") {
+		t.Fatalf("expected passing run_verification to clear prior failure diagnostic:\n%s", chk2)
+	}
+}
+
+func TestAdversarialRoleScopeFilter(t *testing.T) {
+	red := adversarialRoleFilter("red")
+	if err := red("pkg/foo/bar_test.go"); err != nil {
+		t.Fatalf("red should allow *_test.go: %v", err)
+	}
+	if err := red("pkg/foo/bar.go"); err == nil {
+		t.Fatal("red must reject non-test file")
+	}
+	blue := adversarialRoleFilter("blue")
+	if err := blue("pkg/foo/bar.go"); err != nil {
+		t.Fatalf("blue should allow non-test file: %v", err)
+	}
+	if err := blue("pkg/foo/bar_test.go"); err == nil {
+		t.Fatal("blue must reject *_test.go")
 	}
 }

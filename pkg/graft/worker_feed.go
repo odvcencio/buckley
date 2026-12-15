@@ -115,6 +115,24 @@ func (w *Worker) Peers() ([]Peer, error) {
 	}
 	prefix := workerPrefix(w.group)
 	selfName := w.workerName()
+	// Index claims by owning agent once, instead of rescanning the full
+	// claim list for every agent.
+	claimsByAgent := make(map[string]map[string]bool, len(claims))
+	for _, cl := range claims {
+		if cl.File == "" || cl.EntityKey == "" {
+			continue
+		}
+		rel := cl.File
+		if cl.EntityKey != "file:"+cl.File {
+			rel += "::" + cl.EntityKey
+		}
+		set := claimsByAgent[cl.Agent]
+		if set == nil {
+			set = make(map[string]bool)
+			claimsByAgent[cl.Agent] = set
+		}
+		set[rel] = true
+	}
 	peers := make([]Peer, 0)
 	for _, a := range agents {
 		if !strings.HasPrefix(a.Name, prefix) || a.Name == selfName {
@@ -124,16 +142,7 @@ func (w *Worker) Peers() ([]Peer, error) {
 		if strings.TrimSpace(runID) == "" || runID == w.runID {
 			continue
 		}
-		resourceSet := map[string]bool{}
-		for _, cl := range claims {
-			if cl.Agent == a.ID && cl.File != "" && cl.EntityKey != "" {
-				rel := cl.File
-				if cl.EntityKey != "file:"+cl.File {
-					rel += "::" + cl.EntityKey
-				}
-				resourceSet[rel] = true
-			}
-		}
+		resourceSet := claimsByAgent[a.ID]
 		resources := make([]string, 0, len(resourceSet))
 		for r := range resourceSet {
 			resources = append(resources, r)
@@ -153,43 +162,127 @@ func (w *Worker) Status() (*Status, error) {
 	return WorkspaceStatus(w.root)
 }
 
+// inboxCursorState caches the leading feed prefix processed by Inbox so
+// repeated polls only filter events published since the previous poll.
+// headHash/tailHash anchor the cached prefix in WalkFeed's newest-first
+// order; if either anchor is absent from a later walk, the cache is
+// discarded and the feed is rescanned from scratch.
+type inboxCursorState struct {
+	headHash  string
+	tailHash  string
+	processed int
+	messages  []Message
+}
+
 // Inbox returns the latest messages addressed to this worker. It is non-destructive.
 func (w *Worker) Inbox() ([]Message, error) {
 	if err := w.validate(); err != nil {
 		return nil, err
 	}
+	w.feedMu.Lock()
+	defer w.feedMu.Unlock()
 	events, err := w.c.WalkFeed("", 128)
 	if err != nil {
 		return nil, fmt.Errorf("graft worker: walking feed: %w", err)
 	}
+	if len(events) == 0 {
+		w.feedCursor = inboxCursorState{}
+		return []Message{}, nil
+	}
 	prefix := workerPrefix(w.group)
 	selfName := w.workerName()
-	messages := make([]Message, 0)
-	for _, ev := range events {
+	matchAt := func(i int) (Message, bool) {
+		ev := events[i]
 		if ev.Event != workerFeedEvent {
-			continue
+			return Message{}, false
 		}
 		if !strings.HasPrefix(ev.AgentName, prefix) || ev.AgentName == selfName {
-			continue
+			return Message{}, false
 		}
 		from := strings.TrimPrefix(ev.AgentName, prefix)
 		if strings.TrimSpace(from) == "" || from == w.runID {
-			continue
+			return Message{}, false
 		}
 		to, _ := ev.Detail["to"].(string)
 		if to != w.runID && to != "*" {
-			continue
+			return Message{}, false
 		}
 		text, _ := ev.Detail["text"].(string)
 		if len(text) > maxWorkerMessageBytes {
-			continue
+			return Message{}, false
 		}
-		messages = append(messages, Message{From: from, To: to, Text: text, FeedHash: ev.FeedHash})
-		if len(messages) >= 16 {
+		return Message{From: from, To: to, Text: text, FeedHash: ev.FeedHash}, true
+	}
+
+	// Locate the previously processed prefix in the current walk. Events
+	// before freshEnd are newly published; the cached region between
+	// freshEnd and tailStart has already been filtered and is reused
+	// without rescanning.
+	cursor := w.feedCursor
+	freshEnd, tailStart := 0, 0
+	matched := false
+	if cursor.headHash != "" && cursor.processed > 0 {
+		for i := range events {
+			if events[i].FeedHash != cursor.headHash {
+				continue
+			}
+			candidateTail := i + cursor.processed - 1
+			if candidateTail < len(events) && events[candidateTail].FeedHash == cursor.tailHash {
+				matched = true
+				freshEnd = i
+				tailStart = candidateTail + 1
+			}
 			break
 		}
 	}
-	return messages, nil
+
+	messages := make([]Message, 0)
+	processed := 0
+	if matched {
+		for i := 0; i < freshEnd; i++ {
+			if m, ok := matchAt(i); ok {
+				messages = append(messages, m)
+			}
+		}
+		messages = append(messages, cursor.messages...)
+		processed = tailStart
+		// Fill from the previously unprocessed tail only when the fresh
+		// and cached records yield fewer than 16 messages, mirroring the
+		// scan-until-16 behaviour of a full rescan.
+		for processed < len(events) && len(messages) < 16 {
+			if m, ok := matchAt(processed); ok {
+				messages = append(messages, m)
+			}
+			processed++
+		}
+	} else {
+		for processed < len(events) && len(messages) < 16 {
+			if m, ok := matchAt(processed); ok {
+				messages = append(messages, m)
+			}
+			processed++
+		}
+	}
+
+	tailHash := ""
+	if processed > 0 {
+		tailHash = events[processed-1].FeedHash
+	}
+	w.feedCursor = inboxCursorState{
+		headHash:  events[0].FeedHash,
+		tailHash:  tailHash,
+		processed: processed,
+		messages:  messages,
+	}
+
+	result := make([]Message, 0, min(len(messages), 16))
+	for _, m := range messages {
+		if len(result) >= 16 {
+			break
+		}
+		result = append(result, m)
+	}
+	return result, nil
 }
 
 // RunID returns this worker's run ID.

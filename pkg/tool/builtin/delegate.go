@@ -1242,6 +1242,55 @@ type swarmOverlayBatch struct {
 	workerModes         map[string]string
 	launches            map[string]swarmWorkerLaunch
 	partialChanges      map[string][]overlay.FileChange
+	verifyTmpPool       chan string
+	verifyTmpDirs       []string
+}
+
+func (b *swarmOverlayBatch) acquireVerifyTmpDir() (string, func(), error) {
+	if b != nil && b.verifyTmpPool != nil {
+		select {
+		case dir := <-b.verifyTmpPool:
+			return dir, func() {
+				select {
+				case b.verifyTmpPool <- dir:
+				default:
+				}
+			}, nil
+		default:
+		}
+	}
+	dir, err := os.MkdirTemp("", "buckley-inproc-gotmp-")
+	if err != nil {
+		return "", nil, err
+	}
+	if b != nil {
+		b.mu.Lock()
+		b.verifyTmpDirs = append(b.verifyTmpDirs, dir)
+		b.mu.Unlock()
+		return dir, func() {
+			if b.verifyTmpPool != nil {
+				select {
+				case b.verifyTmpPool <- dir:
+					return
+				default:
+				}
+			}
+		}, nil
+	}
+	return dir, func() { _ = os.RemoveAll(dir) }, nil
+}
+
+func (b *swarmOverlayBatch) cleanupVerifyTmpDirs() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	dirs := b.verifyTmpDirs
+	b.verifyTmpDirs = nil
+	b.mu.Unlock()
+	for _, d := range dirs {
+		_ = os.RemoveAll(d)
+	}
 }
 
 func cloneOverlayChanges(changes []overlay.FileChange) []overlay.FileChange {

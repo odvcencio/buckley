@@ -1,0 +1,28 @@
+param target_file: string = "pkg/tool/builtin/edit.go"
+param test_file: string = "pkg/tool/builtin/edit_test.go"
+param goal: string = "Reproduce defect with test, implement minimal fix, and pass race checks"
+param model: string = "openrouter/meta/muse-ember-1.1:free"
+param verify_cmd: command = "go test -race ./pkg/tool/builtin/..."
+
+swarm "adversarial_fix" {
+  model = model
+  fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+  execution_mode = "inproc"
+  isolation = "overlay"
+  commit_policy = "completed"
+  max_concurrency = 2
+  verify_mode = "adversarial"
+  context_fold_tool_calls = 10
+  turn_window = 8
+  on_scope_fault = "escalate"
+  timeout = 15m
+
+  worker "fix_pair" {
+    resources = [target_file, test_file]
+    verification_command = verify_cmd
+    initial_task = """
+      Task goal: ${goal}
+      Red writes failing reproduction tests in *_test.go only; Blue implements the fix in non-test files only.
+    """
+  }
+}

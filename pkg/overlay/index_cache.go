@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"container/list"
 	"context"
 	"hash/fnv"
 	"io"
@@ -26,29 +27,101 @@ type cachedFileSummary struct {
 type fileSummaryCache struct {
 	mu      sync.Mutex
 	entries map[string]cachedFileSummary
+	// elems maps a key to its element in lru (front = most recently
+	// used, back = eviction candidate). Values stored in the list are
+	// the cache keys (string).
+	elems map[string]*list.Element
+	lru   *list.List
 }
 
 var indexCache = &fileSummaryCache{
 	entries: make(map[string]cachedFileSummary),
+	elems:   make(map[string]*list.Element),
+	lru:     list.New(),
+}
+
+// initLocked lazily (re)initialises the LRU structures. It tolerates a
+// zero-value cache and a cache whose entries map was reset externally
+// (as some test helpers do) by dropping list elements with no entry.
+func (c *fileSummaryCache) initLocked() {
+	if c.entries == nil {
+		c.entries = make(map[string]cachedFileSummary)
+	}
+	if c.elems == nil {
+		c.elems = make(map[string]*list.Element)
+	}
+	if c.lru == nil {
+		c.lru = list.New()
+	}
+	if len(c.elems) != len(c.entries) || len(c.elems) != c.lru.Len() {
+		// Structures disagree (e.g. entries was replaced externally):
+		// drop stale elements, then re-add any entry missing a node.
+		for key, el := range c.elems {
+			if _, ok := c.entries[key]; !ok {
+				c.lru.Remove(el)
+				delete(c.elems, key)
+			}
+		}
+		for key := range c.entries {
+			if _, ok := c.elems[key]; !ok {
+				c.elems[key] = c.lru.PushFront(key)
+			}
+		}
+	}
 }
 
 func (c *fileSummaryCache) get(key string) (cachedFileSummary, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.initLocked()
 	entry, ok := c.entries[key]
-	return entry, ok
+	if !ok {
+		return entry, false
+	}
+	if el, ok := c.elems[key]; ok {
+		c.lru.MoveToFront(el)
+	}
+	return entry, true
 }
 
 func (c *fileSummaryCache) store(key string, entry cachedFileSummary) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.entries == nil {
-		c.entries = make(map[string]cachedFileSummary)
+	c.initLocked()
+	if el, exists := c.elems[key]; exists {
+		if _, has := c.entries[key]; has {
+			c.entries[key] = entry
+			c.lru.MoveToFront(el)
+			return
+		}
+		c.lru.Remove(el)
+		delete(c.elems, key)
 	}
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxCachedFileSummaries {
-		c.entries = make(map[string]cachedFileSummary)
+	// Bounded LRU eviction: drop least-recently-used entries (back of
+	// the list) one at a time, preserving hot entries, instead of
+	// clearing the whole cache when the bound is reached.
+	for len(c.entries) >= maxCachedFileSummaries {
+		back := c.lru.Back()
+		if back == nil {
+			break
+		}
+		victim, _ := back.Value.(string)
+		c.lru.Remove(back)
+		delete(c.elems, victim)
+		delete(c.entries, victim)
+	}
+	if len(c.entries) >= maxCachedFileSummaries {
+		// Fallback for an inconsistent list: never exceed the bound.
+		for k := range c.entries {
+			delete(c.entries, k)
+			if el, ok := c.elems[k]; ok {
+				c.lru.Remove(el)
+				delete(c.elems, k)
+			}
+		}
 	}
 	c.entries[key] = entry
+	c.elems[key] = c.lru.PushFront(key)
 }
 
 var hashBufPool = sync.Pool{
@@ -94,6 +167,44 @@ type cachedFileStat struct {
 	size            int64
 	modTime         time.Time
 	modTimeUnixNano int64
+}
+
+// pathBuildCall coalesces concurrent builds of the same file: the
+// leader fills summary/hasSummary (or err) before closing done, and
+// followers read those fields only after done is closed.
+type pathBuildCall struct {
+	done       chan struct{}
+	summary    model.FileSummary
+	hasSummary bool
+	err        error
+}
+
+var pathBuildFlights struct {
+	mu    sync.Mutex
+	calls map[string]*pathBuildCall
+}
+
+func tryStartPathBuild(key string) (*pathBuildCall, bool) {
+	pathBuildFlights.mu.Lock()
+	defer pathBuildFlights.mu.Unlock()
+	if pathBuildFlights.calls == nil {
+		pathBuildFlights.calls = make(map[string]*pathBuildCall)
+	}
+	if call, ok := pathBuildFlights.calls[key]; ok {
+		return call, false
+	}
+	call := &pathBuildCall{done: make(chan struct{})}
+	pathBuildFlights.calls[key] = call
+	return call, true
+}
+
+func finishPathBuild(key string, call *pathBuildCall) {
+	pathBuildFlights.mu.Lock()
+	if pathBuildFlights.calls[key] == call {
+		delete(pathBuildFlights.calls, key)
+	}
+	pathBuildFlights.mu.Unlock()
+	close(call.done)
 }
 
 // cachedBuildPaths returns an index for relPaths, reusing cached
@@ -172,56 +283,138 @@ func cachedBuildPaths(ctx context.Context, builder *index.Builder, absRoot strin
 
 	builtByClean := make(map[string]model.FileSummary)
 	var builtOrder []string
-	if len(missRels) > 0 {
-		builtIdx, err := builder.BuildPaths(ctx, absRoot, missRels)
-		if err != nil {
-			return nil, err
-		}
-		if builtIdx != nil {
-			for _, f := range builtIdx.Files {
-				requestedClean := cleanOverlayRel(f.Path)
-				if filepath.IsAbs(f.Path) {
-					if relToRoot, rerr := filepath.Rel(absRoot, f.Path); rerr == nil {
-						requestedClean = cleanOverlayRel(relToRoot)
-					}
-				}
-				summary := f
-				summary.Path = requestedClean
-				if _, dup := builtByClean[requestedClean]; !dup {
-					builtOrder = append(builtOrder, requestedClean)
-				}
-				builtByClean[requestedClean] = summary
 
-				stat, hasStat := statByClean[requestedClean]
-				if !hasStat {
-					freshAbs := filepath.Join(absRoot, filepath.FromSlash(requestedClean))
-					if info, serr := os.Stat(freshAbs); serr == nil && info.Mode().IsRegular() {
-						stat = cachedFileStat{
-							cleanRel:        requestedClean,
-							absPath:         freshAbs,
-							size:            info.Size(),
-							modTime:         info.ModTime(),
-							modTimeUnixNano: info.ModTime().UnixNano(),
-						}
-						hasStat = true
-					}
-				}
-				if hasStat {
-					var h uint64
-					var hasHash bool
-					if time.Since(stat.modTime) < 2*time.Second {
-						h, hasHash = hashFileFNV64a(stat.absPath)
-					}
-					indexCache.store(stat.absPath, cachedFileSummary{
-						size:            stat.size,
-						modTimeUnixNano: stat.modTimeUnixNano,
-						contentHash:     h,
-						hasHash:         hasHash,
-						summary:         summary,
-					})
-				}
+	// Per-path singleflight: concurrent callers missing the same file
+	// coalesce onto one leader's BuildPaths call instead of each
+	// re-parsing the identical file. A caller claims leadership of the
+	// misses it can, builds those in one batch, releases the followers
+	// waiting on them, and only then waits for files owned by others
+	// (claiming ownership itself on a later pass if a leader failed).
+	// Building owned files before waiting prevents cyclic waits.
+	type pendingMiss struct {
+		rel     string
+		clean   string
+		absPath string
+	}
+	type waitItem struct {
+		item pendingMiss
+		call *pathBuildCall
+	}
+	pending := make([]pendingMiss, 0, len(missRels))
+	for _, rel := range missRels {
+		cleanRel := cleanOverlayRel(rel)
+		pending = append(pending, pendingMiss{
+			rel: rel, clean: cleanRel,
+			absPath: filepath.Join(absRoot, filepath.FromSlash(cleanRel)),
+		})
+	}
+	for len(pending) > 0 {
+		var owned []pendingMiss
+		ownedCalls := make(map[string]*pathBuildCall, len(pending))
+		var waits []waitItem
+		for _, p := range pending {
+			call, leader := tryStartPathBuild(p.absPath)
+			if leader {
+				owned = append(owned, p)
+				ownedCalls[p.clean] = call
+			} else {
+				waits = append(waits, waitItem{item: p, call: call})
 			}
 		}
+
+		if len(owned) > 0 {
+			ownedRels := make([]string, 0, len(owned))
+			for _, p := range owned {
+				ownedRels = append(ownedRels, p.rel)
+			}
+			builtIdx, err := builder.BuildPaths(ctx, absRoot, ownedRels)
+			if err != nil {
+				for _, p := range owned {
+					call := ownedCalls[p.clean]
+					call.err = err
+					finishPathBuild(p.absPath, call)
+				}
+				return nil, err
+			}
+			if builtIdx != nil {
+				for _, f := range builtIdx.Files {
+					requestedClean := cleanOverlayRel(f.Path)
+					if filepath.IsAbs(f.Path) {
+						if relToRoot, rerr := filepath.Rel(absRoot, f.Path); rerr == nil {
+							requestedClean = cleanOverlayRel(relToRoot)
+						}
+					}
+					summary := f
+					summary.Path = requestedClean
+					if _, dup := builtByClean[requestedClean]; !dup {
+						builtOrder = append(builtOrder, requestedClean)
+					}
+					builtByClean[requestedClean] = summary
+
+					stat, hasStat := statByClean[requestedClean]
+					if !hasStat {
+						freshAbs := filepath.Join(absRoot, filepath.FromSlash(requestedClean))
+						if info, serr := os.Stat(freshAbs); serr == nil && info.Mode().IsRegular() {
+							stat = cachedFileStat{
+								cleanRel:        requestedClean,
+								absPath:         freshAbs,
+								size:            info.Size(),
+								modTime:         info.ModTime(),
+								modTimeUnixNano: info.ModTime().UnixNano(),
+							}
+							hasStat = true
+						}
+					}
+					if hasStat {
+						var h uint64
+						var hasHash bool
+						if time.Since(stat.modTime) < 2*time.Second {
+							h, hasHash = hashFileFNV64a(stat.absPath)
+						}
+						indexCache.store(stat.absPath, cachedFileSummary{
+							size:            stat.size,
+							modTimeUnixNano: stat.modTimeUnixNano,
+							contentHash:     h,
+							hasHash:         hasHash,
+							summary:         summary,
+						})
+					}
+				}
+			}
+			for _, p := range owned {
+				call := ownedCalls[p.clean]
+				if summary, ok := builtByClean[p.clean]; ok {
+					call.summary = summary
+					call.hasSummary = true
+				}
+				finishPathBuild(p.absPath, call)
+			}
+		}
+
+		var next []pendingMiss
+		for _, w := range waits {
+			select {
+			case <-w.call.done:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if w.call.err != nil {
+				next = append(next, w.item)
+				continue
+			}
+			if w.call.hasSummary {
+				summary := w.call.summary
+				summary.Path = w.item.clean
+				if _, dup := builtByClean[w.item.clean]; !dup {
+					builtOrder = append(builtOrder, w.item.clean)
+				}
+				builtByClean[w.item.clean] = summary
+			}
+			// No summary and no error: the leader attempted this path
+			// and produced no file (missing/unsupported), so drop it
+			// rather than rebuilding it in every waiter.
+		}
+		pending = next
 	}
 
 	combined := make([]model.FileSummary, 0, len(orderedClean))

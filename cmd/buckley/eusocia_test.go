@@ -16,6 +16,7 @@ import (
 
 	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/journal"
 	"github.com/odvcencio/eusocia/target/local"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
@@ -773,5 +774,291 @@ func TestEusociaRenderReceiptCostAndLiveRPCNonFallback(t *testing.T) {
 	}
 	if calledColdFallback {
 		t.Fatal("must not fall back to cold-launching swarm on live RPC error")
+	}
+}
+
+func TestEusociaCLITemplatesAndExplainAdvisories(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"templates"}, &out, &errBuf); err != nil {
+		t.Fatalf("templates text: %v (stderr: %s)", err, errBuf.String())
+	}
+	for _, ref := range []string{"@package-sweep", "@adversarial-fix", "@provider-adapter"} {
+		if !strings.Contains(out.String(), ref) {
+			t.Fatalf("templates text missing %s:\n%s", ref, out.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"templates", "--format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("templates json: %v", err)
+	}
+	var tplList []struct {
+		Name string `json:"name"`
+		Ref  string `json:"ref"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &tplList); err != nil || len(tplList) < 3 {
+		t.Fatalf("templates json decode = (%+v, %v)", tplList, err)
+	}
+
+	// Verify check & explain against @template refs (using local temp workspace for @package-sweep).
+	pkgWS := t.TempDir()
+	for _, rel := range []string{"pkg/one/a.go", "pkg/two/b.go"} {
+		full := filepath.Join(pkgWS, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package "+filepath.Base(filepath.Dir(rel))+"\nfunc F() {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tpl := range []string{"@adversarial-fix", "@provider-adapter"} {
+		out.Reset()
+		errBuf.Reset()
+		if err := runEusociaCLI([]string{"check", tpl}, &out, &errBuf); err != nil {
+			t.Fatalf("check %s failed: %v (stderr: %s)", tpl, err, errBuf.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if err := runEusociaCLI([]string{"explain", tpl}, &out, &errBuf); err != nil {
+			t.Fatalf("explain %s failed: %v (stderr: %s)", tpl, err, errBuf.String())
+		}
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "@package-sweep", "--dir", pkgWS, "--param", "target_dir=pkg"}, &out, &errBuf); err != nil {
+		t.Fatalf("explain @package-sweep failed: %v (stderr: %s)", err, errBuf.String())
+	}
+
+	// Corkscrew sizing advisor: pure explain (never creates .eusocia) + empirical bucket warning.
+	ws := t.TempDir()
+	bigSrc := strings.Repeat("// line\n", 2000)
+	if err := os.WriteFile(filepath.Join(ws, "big.go"), []byte("package big\n"+bigSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eusPath := filepath.Join(ws, "oversized.eus")
+	src := `swarm "oversized" {
+  model = "m-cheap"
+  worker "w_big" {
+    resources = ["big.go"]
+    initial_task = "refactor big.go"
+  }
+}`
+	if err := os.WriteFile(eusPath, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain zero-history failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Sizing Advisories:") || !strings.Contains(out.String(), ">1800") {
+		t.Fatalf("expected >1800 LOC sizing advisory in output:\n%s", out.String())
+	}
+	if _, err := os.Stat(filepath.Join(ws, ".eusocia")); !os.IsNotExist(err) {
+		t.Fatalf("explain must remain pure and not create .eusocia (stat err: %v)", err)
+	}
+
+	histDir := filepath.Join(ws, ".eusocia", "history")
+	store, err := history.NewStore(histDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	now := time.Now().UTC()
+	for i := 0; i < 2; i++ {
+		if _, err := store.RecordRun(eusocia.RunDiagnostic{
+			PipelineID: "oversized",
+			Status:     "domain_failed",
+			StartedAt:  now.Format(time.RFC3339Nano),
+			FinishedAt: now.Add(time.Second).Format(time.RFC3339Nano),
+			Steps: []eusocia.StepDiagnostic{
+				{NodeID: fmt.Sprintf("fail_%d", i), Kind: "buckley.worker", Model: "m-cheap", ClaimedLOC: 2100, Attempt: 1, Status: "domain_failed"},
+				{NodeID: fmt.Sprintf("ok_%d", i), Kind: "buckley.worker", Model: "m-cheap", ClaimedLOC: 450, Attempt: 1, Status: "ok"},
+			},
+		}); err != nil {
+			t.Fatalf("RecordRun: %v", err)
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, "--history-dir", histDir, eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain calibrated failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "0% pass rate") || !strings.Contains(out.String(), "100%") {
+		t.Fatalf("expected calibrated history pass rates in advisory:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, "--history-dir", histDir, "--format", "json", eusPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain calibrated json failed: %v", err)
+	}
+	var explainDoc map[string]any
+	if err := json.Unmarshal(out.Bytes(), &explainDoc); err != nil {
+		t.Fatalf("explain json unmarshal: %v\n%s", err, out.String())
+	}
+	advs, ok := explainDoc["sizing_advisories"].([]any)
+	if !ok || len(advs) == 0 {
+		t.Fatalf("expected non-empty sizing_advisories in JSON explain: %+v", explainDoc)
+	}
+}
+
+func TestEusociaCLIEmitSlurmAndHandlersAndFaultPatchResume(t *testing.T) {
+	ws := t.TempDir()
+	slurmEus := filepath.Join(ws, "cluster.eus")
+	if err := os.WriteFile(slurmEus, []byte(`
+pipeline "train_eval" {
+  shell "prep" {
+    command = "echo ready"
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"emit", "--target", "slurm", slurmEus}, &out, &errBuf); err != nil {
+		t.Fatalf("emit slurm failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "#SBATCH") {
+		t.Fatalf("expected #SBATCH directives in slurm output:\n%s", out.String())
+	}
+
+	// canopy.plan + buckley.fw.exec local execution + --workspace-digest none
+	pkgDir := filepath.Join(ws, "pkg", "mod1")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "mod.go"), []byte("package mod1\nfunc Ping() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	handlersEus := filepath.Join(ws, "handlers.eus")
+	if err := os.WriteFile(handlersEus, []byte(`
+pipeline "handlers_demo" {
+  buckley.canopy.plan "plan_step" {
+    path = "pkg/mod1"
+    goal = "audit mod1"
+  }
+  buckley.fw.exec "gate_step" {
+    after plan_step
+    command = "printf fw_ok > fw_out.txt"
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", ws, "--workspace-digest", "none", "--no-cache", handlersEus}, &out, &errBuf); err != nil {
+		t.Fatalf("handlers run failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "fw_out.txt")); err != nil || string(got) != "fw_ok" {
+		t.Fatalf("fw_out.txt = (%q, %v), want fw_ok", string(got), err)
+	}
+
+	// Fault trap propagation -> durable waiting -> patched .eus -> resume --allow-patch.
+	runsDir := filepath.Join(ws, "runs")
+	histDir := filepath.Join(ws, "hist")
+	faultEus := filepath.Join(ws, "fault_flow.eus")
+	if err := os.WriteFile(faultEus, []byte(`
+pipeline "fault_flow" {
+  swarm "work" {
+    model = "m-cheap"
+    worker "w1" {
+      resources = ["a.go"]
+      initial_task = "fix a"
+    }
+  }
+  shell "done" {
+    after work
+    command = "printf resumed_ok > done.txt"
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevRunner := eusociaSwarmRunner
+	t.Cleanup(func() { eusociaSwarmRunner = prevRunner })
+	attempt := 0
+	eusociaSwarmRunner = func(ctx context.Context, wd string, params map[string]any) (*builtin.Result, error) {
+		attempt++
+		if attempt == 1 {
+			return &builtin.Result{
+				Success: false,
+				Error:   "scope fault on pkg/extra.go",
+				Data: map[string]any{
+					"workers": []any{map[string]any{"id": "w1", "state": "faulted"}},
+					"faults": []builtin.SwarmFaultDigest{{
+						WorkerID:           "w1",
+						Kind:               "scope_fault",
+						Reason:             "needs pkg/extra.go",
+						RequestedResources: []string{"pkg/extra.go"},
+						PausedDependents:   []string{"w2"},
+					}},
+				},
+			}, nil
+		}
+		return &builtin.Result{
+			Success: true,
+			Data: map[string]any{
+				"workers": []any{map[string]any{"id": "w1", "state": "completed"}},
+				"summary": "widened and completed",
+			},
+		}, nil
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"run", "--dir", ws, "--runs-dir", runsDir, "--history-dir", histDir, "--workspace-digest", "none", "--format", "json", faultEus}, &out, &errBuf); err != nil {
+		t.Fatalf("fault run failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	var faultRun struct {
+		RunID    string `json:"run_id"`
+		Status   string `json:"status"`
+		WaitKind string `json:"wait_kind"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &faultRun); err != nil || faultRun.Status != "waiting" || faultRun.WaitKind != "scope_fault" {
+		t.Fatalf("fault run receipt = (%+v, %v)", faultRun, err)
+	}
+	jStore, err := journal.NewStore(runsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := jStore.LoadState(faultRun.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, ok := st.Faults["root.fault_flow.work"]
+	if !ok || rec.FaultKind != "scope_fault" || len(rec.Resources) != 1 || rec.Resources[0] != "pkg/extra.go" {
+		t.Fatalf("recorded journal faults = %+v", st.Faults)
+	}
+
+	// Patch .eus (widening claim -> different SemanticPlanHash) and resume with --allow-patch.
+	if err := os.WriteFile(faultEus, []byte(`
+pipeline "fault_flow" {
+  swarm "work" {
+    model = "m-cheap"
+    worker "w1" {
+      resources = ["a.go", "pkg/extra.go"]
+      initial_task = "fix a and extra"
+    }
+  }
+  shell "done" {
+    after work
+    command = "printf resumed_ok > done.txt"
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"resume", "--dir", ws, "--runs-dir", runsDir, "--history-dir", histDir, "--workspace-digest", "none", "--allow-patch", "--format", "json", faultRun.RunID, faultEus}, &out, &errBuf); err != nil {
+		t.Fatalf("resume --allow-patch failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"succeeded": true`) {
+		t.Fatalf("expected resume --allow-patch to succeed, got:\n%s", out.String())
+	}
+	if got, err := os.ReadFile(filepath.Join(ws, "done.txt")); err != nil || string(got) != "resumed_ok" {
+		t.Fatalf("done.txt = (%q, %v), want resumed_ok", string(got), err)
 	}
 }

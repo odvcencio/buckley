@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/odvcencio/cells"
 )
@@ -280,9 +282,11 @@ type Session struct {
 	snapshotHashes    map[string][32]byte
 	snapshotModes     map[string]os.FileMode
 	cachedBwrapPrefix []string
-	mu                sync.Mutex
+	mu                sync.RWMutex
 	closed            bool
 }
+
+var errSessionClosed = fmt.Errorf("overlay: session closed")
 
 // PrepareSession creates an isolated copy-on-write session rooted at
 // workDir with the given claimed files writable.
@@ -825,20 +829,139 @@ func (s *Session) tryFuseMount() bool {
 	return true
 }
 
-func (s *Session) buildSnapshot() error {
-	tree := filepath.Join(s.scratchDir, "tree")
-	if err := os.MkdirAll(tree, 0o755); err != nil {
-		return fmt.Errorf("overlay: create snapshot tree: %w", err)
-	}
-	s.snapshotTree = tree
-	s.snapshotHashes = make(map[string][32]byte)
-	s.snapshotModes = make(map[string]os.FileMode)
+// snapshotManifest is a shared, bounded cache of one repo walk:
+// the entry list (with per-file SHA-256) needed to materialise a
+// snapshot tree, so concurrent workers preparing snapshots of the
+// same root do not each repeat a full WalkDir + hash of the repo.
+// A manifest is reused only while it is younger than
+// snapshotManifestTTL, its git-index/root stamp still matches, and
+// every recorded dir/file still stats identically (which also
+// catches creations, edits and renames since the walk).
+type snapshotEntryKind uint8
 
-	err := filepath.WalkDir(s.absRoot, func(p string, d fs.DirEntry, err error) error {
+const (
+	snapshotEntryDir snapshotEntryKind = iota
+	snapshotEntryFile
+	snapshotEntrySymlink
+	// snapshotEntryGitSymlinkDir is a .git/node_modules directory
+	// symlinked into the snapshot as a whole instead of copied.
+	snapshotEntryGitSymlinkDir
+)
+
+type snapshotManifestEntry struct {
+	rel             string
+	kind            snapshotEntryKind
+	mode            os.FileMode
+	size            int64
+	modTimeUnixNano int64
+	hash            [32]byte
+	hasHash         bool
+	linkTarget      string
+}
+
+type snapshotManifest struct {
+	root    string
+	stamp   string
+	builtAt time.Time
+	entries []snapshotManifestEntry
+}
+
+const (
+	maxSnapshotManifestEntries = 16384
+	maxSnapshotManifests       = 4
+)
+
+// snapshotManifestTTL bounds how long a shared walk may be reused.
+// It is a variable (not a constant) so tests can shrink it.
+var snapshotManifestTTL = 2 * time.Second
+
+type snapshotManifestCall struct {
+	done     chan struct{}
+	manifest *snapshotManifest
+	err      error
+}
+
+var snapshotManifests struct {
+	mu       sync.Mutex
+	cache    map[string]*snapshotManifest
+	inflight map[string]*snapshotManifestCall
+}
+
+// snapshotManifestStamp is a cheap change stamp for a repo root: the
+// root directory plus the git index/HEAD stats. Per-entry stat
+// validation in (*snapshotManifest).validate covers the rest.
+func snapshotManifestStamp(absRoot string) string {
+	var b strings.Builder
+	writeStat := func(p string) {
+		if info, err := os.Stat(p); err == nil {
+			fmt.Fprintf(&b, "%d:%d;", info.Size(), info.ModTime().UnixNano())
+		} else {
+			b.WriteString("-;")
+		}
+	}
+	writeStat(absRoot)
+	writeStat(filepath.Join(absRoot, ".git", "index"))
+	writeStat(filepath.Join(absRoot, ".git", "HEAD"))
+	return b.String()
+}
+
+func (m *snapshotManifest) validate(absRoot string) bool {
+	if m == nil || snapshotManifestStamp(absRoot) != m.stamp {
+		return false
+	}
+	if time.Since(m.builtAt) > snapshotManifestTTL {
+		return false
+	}
+	for _, e := range m.entries {
+		info, err := os.Lstat(joinRel(absRoot, e.rel))
+		if err != nil {
+			return false
+		}
+		switch e.kind {
+		case snapshotEntryDir, snapshotEntryGitSymlinkDir:
+			if !info.IsDir() || info.ModTime().UnixNano() != e.modTimeUnixNano {
+				return false
+			}
+		case snapshotEntrySymlink:
+			if info.Mode()&os.ModeSymlink == 0 || info.ModTime().UnixNano() != e.modTimeUnixNano {
+				return false
+			}
+		case snapshotEntryFile:
+			if !info.Mode().IsRegular() || info.Size() != e.size ||
+				info.ModTime().UnixNano() != e.modTimeUnixNano ||
+				info.Mode().Perm() != e.mode.Perm() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hashFileSha256(path string) ([32]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return [32]byte{}, err
+	}
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum, nil
+}
+
+// buildSnapshotManifest walks absRoot once, recording every entry
+// needed to materialise a snapshot tree (mirroring the exclusions
+// buildSnapshot has always applied) and hashing regular files.
+func buildSnapshotManifest(absRoot string) (*snapshotManifest, error) {
+	m := &snapshotManifest{root: absRoot, stamp: snapshotManifestStamp(absRoot)}
+	err := filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(s.absRoot, p)
+		rel, err := filepath.Rel(absRoot, p)
 		if err != nil {
 			return err
 		}
@@ -849,13 +972,14 @@ func (s *Session) buildSnapshot() error {
 
 		// Symlink .git and node_modules dirs instead of copying them.
 		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules") {
-			dest := joinRel(tree, relSlash)
-			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return fmt.Errorf("overlay: snapshot parent for %q: %w", relSlash, err)
+			info, err := os.Lstat(p)
+			if err != nil {
+				return fmt.Errorf("overlay: snapshot stat %q: %w", relSlash, err)
 			}
-			if err := os.Symlink(p, dest); err != nil {
-				return fmt.Errorf("overlay: symlink snapshot %q: %w", relSlash, err)
-			}
+			m.entries = append(m.entries, snapshotManifestEntry{
+				rel: relSlash, kind: snapshotEntryGitSymlinkDir,
+				mode: info.Mode(), modTimeUnixNano: info.ModTime().UnixNano(),
+			})
 			return filepath.SkipDir
 		}
 
@@ -866,13 +990,20 @@ func (s *Session) buildSnapshot() error {
 			return nil
 		}
 
-		dest := joinRel(tree, relSlash)
 		if d.IsDir() {
 			mode := os.FileMode(0o755)
-			if info, err := d.Info(); err == nil && info.Mode().Perm() != 0 {
-				mode = info.Mode().Perm()
+			var modTimeUnixNano int64
+			if info, err := d.Info(); err == nil {
+				if info.Mode().Perm() != 0 {
+					mode = info.Mode().Perm()
+				}
+				modTimeUnixNano = info.ModTime().UnixNano()
 			}
-			return os.MkdirAll(dest, mode)
+			m.entries = append(m.entries, snapshotManifestEntry{
+				rel: relSlash, kind: snapshotEntryDir,
+				mode: mode, modTimeUnixNano: modTimeUnixNano,
+			})
+			return nil
 		}
 		info, err := os.Lstat(p)
 		if err != nil {
@@ -883,39 +1014,242 @@ func (s *Session) buildSnapshot() error {
 			if err != nil {
 				return fmt.Errorf("overlay: snapshot readlink %q: %w", relSlash, err)
 			}
-			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-				return err
-			}
-			return os.Symlink(target, dest)
+			m.entries = append(m.entries, snapshotManifestEntry{
+				rel: relSlash, kind: snapshotEntrySymlink,
+				mode: info.Mode(), modTimeUnixNano: info.ModTime().UnixNano(),
+				linkTarget: target,
+			})
+			return nil
 		}
 		if !info.Mode().IsRegular() {
 			return nil
 		}
-		data, err := os.ReadFile(p)
+		hash, err := hashFileSha256(p)
 		if err != nil {
 			return fmt.Errorf("overlay: snapshot read %q: %w", relSlash, err)
 		}
-		mode := info.Mode().Perm()
-		if mode == 0 {
-			mode = 0o644
-		}
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
-		// dest is a freshly created copy (never a hardlink to the host
-		// file), so chmod here cannot affect the host inode.
-		if err := os.WriteFile(dest, data, mode); err != nil {
-			return fmt.Errorf("overlay: snapshot write %q: %w", relSlash, err)
-		}
-		if err := os.Chmod(dest, mode); err != nil {
-			return fmt.Errorf("overlay: snapshot chmod %q: %w", relSlash, err)
-		}
-		s.snapshotHashes[relSlash] = sha256.Sum256(data)
-		s.snapshotModes[relSlash] = info.Mode()
+		m.entries = append(m.entries, snapshotManifestEntry{
+			rel: relSlash, kind: snapshotEntryFile,
+			mode: info.Mode(), size: info.Size(),
+			modTimeUnixNano: info.ModTime().UnixNano(),
+			hash:            hash, hasHash: true,
+		})
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	m.builtAt = time.Now()
+	return m, nil
+}
+
+// getSnapshotManifest returns a valid shared manifest for absRoot,
+// coalescing concurrent builders onto a single walk (singleflight)
+// and bounding the cache to maxSnapshotManifests roots (oldest
+// evicted first). Manifests over the entry bound are built and
+// returned to their caller but not cached.
+func getSnapshotManifest(absRoot string) (*snapshotManifest, error) {
+	for {
+		snapshotManifests.mu.Lock()
+		if snapshotManifests.cache == nil {
+			snapshotManifests.cache = make(map[string]*snapshotManifest)
+		}
+		if snapshotManifests.inflight == nil {
+			snapshotManifests.inflight = make(map[string]*snapshotManifestCall)
+		}
+		candidate := snapshotManifests.cache[absRoot]
+		if call := snapshotManifests.inflight[absRoot]; call != nil {
+			snapshotManifests.mu.Unlock()
+			<-call.done
+			if call.err != nil {
+				return nil, call.err
+			}
+			if call.manifest != nil {
+				return call.manifest, nil
+			}
+			continue
+		}
+		snapshotManifests.mu.Unlock()
+
+		if candidate != nil && candidate.validate(absRoot) {
+			return candidate, nil
+		}
+
+		snapshotManifests.mu.Lock()
+		if snapshotManifests.inflight == nil {
+			snapshotManifests.inflight = make(map[string]*snapshotManifestCall)
+		}
+		if call := snapshotManifests.inflight[absRoot]; call != nil {
+			snapshotManifests.mu.Unlock()
+			<-call.done
+			if call.err != nil {
+				return nil, call.err
+			}
+			if call.manifest != nil {
+				return call.manifest, nil
+			}
+			continue
+		}
+		call := &snapshotManifestCall{done: make(chan struct{})}
+		snapshotManifests.inflight[absRoot] = call
+		snapshotManifests.mu.Unlock()
+
+		manifest, err := buildSnapshotManifest(absRoot)
+		call.manifest = manifest
+		call.err = err
+
+		snapshotManifests.mu.Lock()
+		delete(snapshotManifests.inflight, absRoot)
+		if err == nil && manifest != nil && len(manifest.entries) <= maxSnapshotManifestEntries {
+			if snapshotManifests.cache == nil {
+				snapshotManifests.cache = make(map[string]*snapshotManifest)
+			}
+			snapshotManifests.cache[absRoot] = manifest
+			for len(snapshotManifests.cache) > maxSnapshotManifests {
+				var oldestKey string
+				var oldest time.Time
+				first := true
+				for k, v := range snapshotManifests.cache {
+					if first || v.builtAt.Before(oldest) {
+						oldestKey, oldest, first = k, v.builtAt, false
+					}
+				}
+				delete(snapshotManifests.cache, oldestKey)
+			}
+		}
+		snapshotManifests.mu.Unlock()
+		close(call.done)
+		if err != nil {
+			return nil, err
+		}
+		return manifest, nil
+	}
+}
+
+// materializeSnapshotFile places src's contents at dest in a fresh
+// snapshot tree and returns the file's SHA-256.
+//
+// Hardlinking (os.Link) is used only when it cannot let a snapshot
+// edit mutate the live repo file: the path must be unclaimed
+// (logically read-only in the snapshot), the source mode must
+// already be read-only (a chmod on a hardlink would also chmod the
+// live inode, so it is never used to make a link read-only), and
+// the process must not be root (root bypasses write permission).
+// Claimed/writable paths are always isolated copies. Any link
+// failure (EXDEV across devices, unsupported FS, ...) falls back
+// cleanly to a streaming copy.
+func materializeSnapshotFile(src, dest string, e snapshotManifestEntry, claimed bool) ([32]byte, error) {
+	mode := e.mode.Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	readOnly := e.mode.Perm()&0o222 == 0
+	if !claimed && readOnly && os.Geteuid() != 0 {
+		if err := os.Link(src, dest); err == nil {
+			return e.hash, nil
+		}
+		// Fall through to the streaming copy below.
+	}
+	return copySnapshotFile(src, dest, e, mode)
+}
+
+// copySnapshotFile streams src to a brand-new dest inode (never a
+// hardlink to the live file, so in-place edits in the snapshot can
+// never mutate the live repo file), hashing as it goes. When the
+// source still stats identically to the manifest entry, the
+// manifest hash is reused and only the data copy is streamed.
+func copySnapshotFile(src, dest string, e snapshotManifestEntry, mode os.FileMode) ([32]byte, error) {
+	srcF, err := os.Open(src)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("overlay: snapshot read %q: %w", e.rel, err)
+	}
+	defer srcF.Close()
+
+	reuseHash := false
+	if e.hasHash {
+		if info, serr := srcF.Stat(); serr == nil && info.Size() == e.size &&
+			info.ModTime().UnixNano() == e.modTimeUnixNano {
+			reuseHash = true
+		}
+	}
+
+	dstF, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("overlay: snapshot write %q: %w", e.rel, err)
+	}
+	var hash [32]byte
+	if reuseHash {
+		_, err = io.Copy(dstF, srcF)
+		hash = e.hash
+	} else {
+		h := sha256.New()
+		_, err = io.Copy(io.MultiWriter(dstF, h), srcF)
+		copy(hash[:], h.Sum(nil))
+	}
+	if cerr := dstF.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("overlay: snapshot write %q: %w", e.rel, err)
+	}
+	// dest is a freshly created copy (never a hardlink to the host
+	// file), so chmod here cannot affect the host inode.
+	if err := os.Chmod(dest, mode); err != nil {
+		return [32]byte{}, fmt.Errorf("overlay: snapshot chmod %q: %w", e.rel, err)
+	}
+	return hash, nil
+}
+
+func (s *Session) buildSnapshot() error {
+	tree := filepath.Join(s.scratchDir, "tree")
+	if err := os.MkdirAll(tree, 0o755); err != nil {
+		return fmt.Errorf("overlay: create snapshot tree: %w", err)
+	}
+	s.snapshotTree = tree
+	s.snapshotHashes = make(map[string][32]byte)
+	s.snapshotModes = make(map[string]os.FileMode)
+
+	manifest, err := getSnapshotManifest(s.absRoot)
+	if err != nil {
 		return fmt.Errorf("overlay: build snapshot: %w", err)
+	}
+	for _, e := range manifest.entries {
+		src := joinRel(s.absRoot, e.rel)
+		dest := joinRel(tree, e.rel)
+		switch e.kind {
+		case snapshotEntryGitSymlinkDir:
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return fmt.Errorf("overlay: snapshot parent for %q: %w", e.rel, err)
+			}
+			if err := os.Symlink(src, dest); err != nil {
+				return fmt.Errorf("overlay: symlink snapshot %q: %w", e.rel, err)
+			}
+		case snapshotEntryDir:
+			mode := e.mode.Perm()
+			if mode == 0 {
+				mode = 0o755
+			}
+			if err := os.MkdirAll(dest, mode); err != nil {
+				return err
+			}
+		case snapshotEntrySymlink:
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(e.linkTarget, dest); err != nil {
+				return fmt.Errorf("overlay: snapshot symlink %q: %w", e.rel, err)
+			}
+		case snapshotEntryFile:
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				return err
+			}
+			hash, err := materializeSnapshotFile(src, dest, e, s.claimedSet[e.rel])
+			if err != nil {
+				return err
+			}
+			s.snapshotHashes[e.rel] = hash
+			s.snapshotModes[e.rel] = e.mode
+		}
 	}
 
 	seededKeys := make([]string, 0, len(s.seedByRel))
@@ -1198,7 +1532,33 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 	if err := ValidateRelPath(rel); err != nil {
 		return "", false, fmt.Errorf("overlay: invalid path %q: %w", rel, err)
 	}
-	switch s.backend {
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return "", false, errSessionClosed
+	}
+	backend := s.backend
+	if backend == BackendCells {
+		// resolveCellHostPath acquires s.mu.Lock() itself, so the read
+		// lock must be dropped first to avoid self-deadlock. Close
+		// takes the write lock, so it cannot interleave with the
+		// cell resolution; the re-check below reports a close that
+		// landed between the two lock holds.
+		s.mu.RUnlock()
+		p, writable, err := s.resolveCellHostPath(rel)
+		if err != nil {
+			return "", false, err
+		}
+		s.mu.RLock()
+		closed := s.closed
+		s.mu.RUnlock()
+		if closed {
+			return "", false, errSessionClosed
+		}
+		return p, writable, nil
+	}
+	defer s.mu.RUnlock()
+	switch backend {
 	case BackendSnapshotDir:
 		p := joinRel(s.snapshotTree, rel)
 		if err := ensureConfinedHostTarget(s.snapshotTree, p); err != nil {
@@ -1211,8 +1571,6 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 			return "", false, err
 		}
 		return p, true, nil
-	case BackendCells:
-		return s.resolveCellHostPath(rel)
 	case BackendBwrapDirs:
 		if s.seededReadOnlySet[rel] {
 			return filepath.Join(s.scratchDir, "seeds", dirKey(rel)), false, nil
@@ -1343,25 +1701,65 @@ func (s *Session) WrapCommand(command string, args []string) (string, []string, 
 	if s == nil {
 		return command, args, ""
 	}
+	// WrapCommand has no error return, so a closed session yields a
+	// command that fails immediately and clearly instead of a bwrap
+	// prefix (or snapshot path) pointing at scratch space that
+	// Close is concurrently removing. Running the raw command
+	// unwrapped in the live repo would silently bypass isolation.
+	closedResult := func() (string, []string, string) {
+		return "false", []string{"overlay: session closed"}, ""
+	}
+	bin := s.bwrapPath
+	if bin == "" && (s.backend == BackendBwrapDirs || s.backend == BackendFuseBwrap) {
+		bin = getBwrapPath()
+	}
+
+	s.mu.RLock()
+	if s.closed {
+		s.mu.RUnlock()
+		return closedResult()
+	}
 	switch s.backend {
-	case BackendBwrapDirs:
-		bin := s.bwrapPath
-		if bin == "" {
-			bin = getBwrapPath()
+	case BackendBwrapDirs, BackendFuseBwrap:
+		if s.cachedBwrapPrefix != nil {
+			prefix := s.cachedBwrapPrefix
+			root := s.absRoot
+			out := make([]string, 0, len(prefix)+1+len(args))
+			out = append(out, prefix...)
+			out = append(out, command)
+			out = append(out, args...)
+			s.mu.RUnlock()
+			return bin, out, root
 		}
+		s.mu.RUnlock()
+
+		// Slow path: populate the cached prefix under the write lock,
+		// re-checking closed because Close may have won the race
+		// after the read lock was dropped.
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return closedResult()
+		}
 		if s.cachedBwrapPrefix == nil {
 			out := s.bwrapBaseArgs()
 			out = append(out, s.credentialMaskArgs()...)
-			out = append(out, "--ro-bind", s.absRoot, s.absRoot)
-			for _, sd := range s.shadowDirs {
-				out = append(out, "--bind", sd.shadowDir, sd.hostDir)
-				for _, b := range sd.binds {
-					flag := "--ro-bind"
-					if b.rw {
-						flag = "--bind"
+			if s.backend == BackendFuseBwrap {
+				out = append(out, "--bind", s.fuseMerged, s.absRoot)
+				if p := joinRel(s.absRoot, ".git"); dirExists(p) {
+					out = append(out, "--ro-bind", p, p)
+				}
+			} else {
+				out = append(out, "--ro-bind", s.absRoot, s.absRoot)
+				for _, sd := range s.shadowDirs {
+					out = append(out, "--bind", sd.shadowDir, sd.hostDir)
+					for _, b := range sd.binds {
+						flag := "--ro-bind"
+						if b.rw {
+							flag = "--bind"
+						}
+						out = append(out, flag, b.src, b.dst)
 					}
-					out = append(out, flag, b.src, b.dst)
 				}
 			}
 			for _, name := range []string{".graft", ".buckley"} {
@@ -1374,47 +1772,20 @@ func (s *Session) WrapCommand(command string, args []string) (string, []string, 
 			s.cachedBwrapPrefix = out
 		}
 		prefix := s.cachedBwrapPrefix
-		s.mu.Unlock()
+		root := s.absRoot
 		out := make([]string, 0, len(prefix)+1+len(args))
 		out = append(out, prefix...)
 		out = append(out, command)
 		out = append(out, args...)
-		return bin, out, s.absRoot
-	case BackendFuseBwrap:
-		bin := s.bwrapPath
-		if bin == "" {
-			bin = getBwrapPath()
-		}
-		s.mu.Lock()
-		if s.cachedBwrapPrefix == nil {
-			out := s.bwrapBaseArgs()
-			out = append(out, s.credentialMaskArgs()...)
-			out = append(out, "--bind", s.fuseMerged, s.absRoot)
-			if p := joinRel(s.absRoot, ".git"); dirExists(p) {
-				out = append(out, "--ro-bind", p, p)
-			}
-			for _, name := range []string{".graft", ".buckley"} {
-				p := joinRel(s.absRoot, name)
-				if dirExists(p) {
-					out = append(out, "--bind", p, p)
-				}
-			}
-			out = append(out, "--chdir", s.absRoot, "--")
-			s.cachedBwrapPrefix = out
-		}
-		prefix := s.cachedBwrapPrefix
 		s.mu.Unlock()
-		out := make([]string, 0, len(prefix)+1+len(args))
-		out = append(out, prefix...)
-		out = append(out, command)
-		out = append(out, args...)
-		return bin, out, s.absRoot
+		return bin, out, root
 	default:
 		cp := append([]string(nil), args...)
 		root := s.snapshotTree
 		if root == "" {
 			root = s.absRoot
 		}
+		s.mu.RUnlock()
 		return command, cp, root
 	}
 }

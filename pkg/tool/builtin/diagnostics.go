@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -69,57 +71,130 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 		return ""
 	}
 
-	ctx, cancel := context.WithTimeout(parent, postEditDiagnosticsTimeout)
-	defer cancel()
-	scratch, err := os.MkdirTemp(os.Getenv("GOTMPDIR"), "buckley-diagnostics-")
-	if err != nil {
-		text := fmt.Sprintf("diagnostics probe unavailable: create scratch directory: %v", err)
-		return boundDiagnostics(text, int64(len(text)))
-	}
-	defer os.RemoveAll(scratch)
-	scratch, err = filepath.Abs(scratch)
-	if err != nil {
-		text := fmt.Sprintf("diagnostics probe unavailable: resolve scratch directory: %v", err)
-		return boundDiagnostics(text, int64(len(text)))
-	}
-
-	var cmd *exec.Cmd
-	if strings.HasSuffix(absPath, "_test.go") {
-		cmd = exec.CommandContext(ctx, "go", "test", "-c", "-o", os.DevNull, ".")
-	} else {
-		cmd = exec.CommandContext(ctx, "go", "build", "-o", os.DevNull, ".")
-	}
-	cmd.Dir = packageDir
-	cmd.Env = mergeEnv(nil, map[string]string{"GOTMPDIR": scratch, "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
-	configureCommandCancellation(cmd)
-	defer func() {
-		if cmd.Process != nil {
-			_ = cmd.Cancel()
+	isTest := strings.HasSuffix(absPath, "_test.go")
+	key := packageDir + "|" + strconv.FormatBool(isTest)
+	return postEditDiagFlight.do(key, func() string {
+		ctx, cancel := context.WithTimeout(parent, postEditDiagnosticsTimeout)
+		defer cancel()
+		var scratch string
+		var err error
+		if envTmp := strings.TrimSpace(os.Getenv("GOTMPDIR")); envTmp != "" {
+			scratch, err = os.MkdirTemp(envTmp, "buckley-diagnostics-")
+			if err == nil {
+				defer os.RemoveAll(scratch)
+				scratch, err = filepath.Abs(scratch)
+			}
+		} else {
+			scratch, err = sharedDiagnosticsTmpDir()
 		}
-	}()
-	output := newLimitedBuffer(postEditDiagnosticsMaxBytes)
-	cmd.Stdout, cmd.Stderr = output, output
-	err = cmd.Run()
-	if err == nil {
-		return ""
-	}
-	if ctx.Err() != nil {
-		return "diagnostics probe canceled: " + ctx.Err().Error()
-	}
+		if err != nil {
+			text := fmt.Sprintf("diagnostics probe unavailable: %v", err)
+			return boundDiagnostics(text, int64(len(text)))
+		}
 
-	text := strings.TrimSpace(output.String())
-	total := output.TotalBytes()
-	if text == "" {
-		text = err.Error()
-		total = max(total, int64(len(text)))
-	} else {
-		enriched := appendDiagnosticSourceContext(text, absPath)
-		if enriched != text {
-			text = enriched
+		var cmd *exec.Cmd
+		if isTest {
+			cmd = exec.CommandContext(ctx, "go", "test", "-c", "-o", os.DevNull, ".")
+		} else {
+			cmd = exec.CommandContext(ctx, "go", "build", "-o", os.DevNull, ".")
+		}
+		cmd.Dir = packageDir
+		cmd.Env = mergeEnv(nil, map[string]string{"GOTMPDIR": scratch, "TMPDIR": scratch, "TMP": scratch, "TEMP": scratch})
+		configureCommandCancellation(cmd)
+		defer func() {
+			if cmd.Process != nil {
+				_ = cmd.Cancel()
+			}
+		}()
+		output := newLimitedBuffer(postEditDiagnosticsMaxBytes)
+		cmd.Stdout, cmd.Stderr = output, output
+		err = cmd.Run()
+		if err == nil {
+			return ""
+		}
+		if ctx.Err() != nil {
+			return "diagnostics probe canceled: " + ctx.Err().Error()
+		}
+
+		text := strings.TrimSpace(output.String())
+		total := output.TotalBytes()
+		if text == "" {
+			text = err.Error()
 			total = max(total, int64(len(text)))
+		} else {
+			enriched := appendDiagnosticSourceContext(text, absPath)
+			if enriched != text {
+				text = enriched
+				total = max(total, int64(len(text)))
+			}
+		}
+		return boundDiagnostics(text, total)
+	})
+}
+
+type diagFlightCall struct {
+	wg  sync.WaitGroup
+	out string
+}
+
+type diagFlightGroup struct {
+	mu     sync.Mutex
+	calls  map[string]*diagFlightCall
+	joined atomic.Int32
+}
+
+func (g *diagFlightGroup) do(key string, fn func() string) string {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*diagFlightCall)
+	}
+	if c, ok := g.calls[key]; ok {
+		g.joined.Add(1)
+		g.mu.Unlock()
+		c.wg.Wait()
+		return c.out
+	}
+	c := &diagFlightCall{}
+	c.wg.Add(1)
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	c.out = fn()
+	c.wg.Done()
+
+	g.mu.Lock()
+	delete(g.calls, key)
+	g.mu.Unlock()
+	return c.out
+}
+
+var (
+	postEditDiagFlight diagFlightGroup
+	diagScratchMu      sync.Mutex
+	diagScratchDir     string
+)
+
+func sharedDiagnosticsTmpDir() (string, error) {
+	base := strings.TrimSpace(os.Getenv("GOTMPDIR"))
+	diagScratchMu.Lock()
+	defer diagScratchMu.Unlock()
+	if diagScratchDir != "" {
+		if info, err := os.Stat(diagScratchDir); err == nil && info.IsDir() {
+			if base == "" || strings.HasPrefix(diagScratchDir, filepath.Clean(base)+string(filepath.Separator)) || diagScratchDir == filepath.Clean(base) {
+				return diagScratchDir, nil
+			}
 		}
 	}
-	return boundDiagnostics(text, total)
+	dir, err := os.MkdirTemp(base, "buckley-diagnostics-")
+	if err != nil {
+		return "", fmt.Errorf("create scratch directory: %w", err)
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve scratch directory: %w", err)
+	}
+	diagScratchDir = abs
+	return diagScratchDir, nil
 }
 
 func syntaxDiagnosticsForFile(absPath string) string {

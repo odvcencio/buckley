@@ -23,6 +23,11 @@ var repoLockMu sync.Map
 
 func repoMutexFor(root string) *sync.Mutex {
 	key := filepath.Clean(strings.TrimSpace(root))
+	if trimmed := strings.TrimSpace(root); trimmed != "" {
+		if canonical, err := canonicalPathOrClean(trimmed); err == nil {
+			key = canonical
+		}
+	}
 	mu, _ := repoLockMu.LoadOrStore(key, &sync.Mutex{})
 	return mu.(*sync.Mutex)
 }
@@ -31,11 +36,22 @@ func isRepoLockedError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "repository is locked")
 }
 
+// repoLockRoot picks the canonical mutex key for a repository lock. The
+// coordinator's backing repo dir is authoritative: callers pass either a
+// workspace workdir (workers) or the backing repo dir itself (GC), and
+// both must serialize on the same in-process mutex for the same repo.
+func repoLockRoot(c *coord.Coordinator, root string) string {
+	if c != nil && c.Repo != nil && strings.TrimSpace(c.Repo.RootDir) != "" {
+		return c.Repo.RootDir
+	}
+	return root
+}
+
 func acquireRepoLock(c *coord.Coordinator, root, reason string) (func() error, error) {
 	if c == nil || c.Repo == nil {
 		return nil, fmt.Errorf("worker not configured")
 	}
-	mu := repoMutexFor(root)
+	mu := repoMutexFor(repoLockRoot(c, root))
 	mu.Lock()
 
 	deadline := time.Now().Add(repoLockRetryBudget)
@@ -50,8 +66,8 @@ func acquireRepoLock(c *coord.Coordinator, root, reason string) (func() error, e
 			var relErr error
 			return func() error {
 				once.Do(func() {
+					defer mu.Unlock()
 					relErr = lock.Release()
-					mu.Unlock()
 				})
 				return relErr
 			}, nil

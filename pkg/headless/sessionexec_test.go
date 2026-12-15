@@ -1479,3 +1479,87 @@ func durableCountRoles(messages []conversation.Message) string {
 func errorsIsSessionExecNotFound(err error) bool {
 	return errors.Is(err, sessionexec.ErrNotFound)
 }
+
+type fakeSQLiteBusyError struct {
+	code int
+	msg  string
+}
+
+func (e fakeSQLiteBusyError) Error() string { return e.msg }
+func (e fakeSQLiteBusyError) Code() int     { return e.code }
+
+type busyOnceMonitorJournal struct {
+	sessionexec.Journal
+	mu            sync.Mutex
+	heartbeatErrs int
+	stateErrs     int
+	cancelErrs    int
+	heartbeats    int
+}
+
+func (b *busyOnceMonitorJournal) Heartbeat(_ context.Context, lease sessionexec.LeaseRef, dur time.Duration) (sessionexec.LeaseRef, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.heartbeats++
+	if b.heartbeatErrs > 0 {
+		b.heartbeatErrs--
+		return sessionexec.LeaseRef{}, fakeSQLiteBusyError{code: 5, msg: "database is locked (SQLITE_BUSY)"}
+	}
+	lease.ExpiresAt = time.Now().Add(dur)
+	return lease, nil
+}
+func (b *busyOnceMonitorJournal) CancellationRequested(context.Context, string, string) (bool, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cancelErrs > 0 {
+		b.cancelErrs--
+		return false, fakeSQLiteBusyError{code: 6, msg: "database table is locked (SQLITE_LOCKED)"}
+	}
+	return false, nil
+}
+func (b *busyOnceMonitorJournal) GetExecutionState(context.Context, string) (sessionexec.ExecutionState, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stateErrs > 0 {
+		b.stateErrs--
+		return sessionexec.ExecutionState{}, context.DeadlineExceeded
+	}
+	return sessionexec.ExecutionState{Mode: sessionexec.ExecutionModeHeadless}, nil
+}
+
+func TestStartDurableClaimMonitor_ToleratesTransientSQLiteBusy(t *testing.T) {
+	journal := &busyOnceMonitorJournal{heartbeatErrs: 2, stateErrs: 1, cancelErrs: 1}
+	r := &Runner{
+		sessionID:      "sess-busy",
+		commandJournal: journal,
+		commandStop:    make(chan struct{}),
+		durableTiming: DurableTiming{
+			LeaseDuration:        5 * time.Second,
+			HeartbeatInterval:    15 * time.Millisecond,
+			CancellationInterval: 15 * time.Millisecond,
+			OperationTimeout:     time.Second,
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cmd := sessionexec.Command{
+		Identity: sessionexec.Identity{
+			SessionID: "sess-busy",
+			CommandID: "cmd-1",
+		},
+		Lease: sessionexec.LeaseRef{
+			SessionID: "sess-busy",
+			CommandID: "cmd-1",
+			ExpiresAt: time.Now().Add(5 * time.Second),
+		},
+	}
+	mon := r.startDurableClaimMonitor(cancel, cmd)
+	time.Sleep(120 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatalf("claim monitor cancelled command on transient SQLITE_BUSY: %v", ctx.Err())
+	}
+	if err := stopDurableClaimMonitor(mon); err != nil {
+		t.Fatalf("stopDurableClaimMonitor returned error after transient busy: %v", err)
+	}
+}

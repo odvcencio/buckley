@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -93,7 +95,8 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
 			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
-			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn":
+			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
+			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -135,17 +138,17 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 	}
 	if v, present := envelope["timeout_seconds"]; present {
 		timeout, ok := swarmEnvelopeNumber(v)
-		if !ok {
-			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a number")
+		if !ok || math.IsNaN(timeout) || math.IsInf(timeout, 0) || timeout < 0 {
+			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a finite non-negative number")
 		}
 		params["timeout_seconds"] = timeout
 	}
 	if v, present := envelope["max_concurrency"]; present {
-		maxConcurrency, ok := swarmEnvelopeNumber(v)
-		if !ok {
-			return nil, fmt.Errorf("parse swarm request max_concurrency: max_concurrency must be a number")
+		maxConcurrency, ok := swarmEnvelopeInt(v)
+		if !ok || maxConcurrency < 0 {
+			return nil, fmt.Errorf("parse swarm request max_concurrency: max_concurrency must be a non-negative integer")
 		}
-		params["max_concurrency"] = maxConcurrency
+		params["max_concurrency"] = float64(maxConcurrency)
 	}
 	if v, present := envelope["economy"]; present {
 		economy, ok := v.(bool)
@@ -350,6 +353,71 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request auto_context: auto_context must be a boolean or \"auto\"")
 		}
 	}
+	if v, present := envelope["strategy"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request strategy: strategy must be \"single\" or \"tournament\"")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "single" && trimmed != "tournament" {
+			return nil, fmt.Errorf("parse swarm request strategy: strategy must be \"single\" or \"tournament\"")
+		}
+		params["strategy"] = trimmed
+	}
+	if v, present := envelope["tournament_n"]; present {
+		n, ok := swarmEnvelopeInt(v)
+		if !ok || n < 0 || n > 5 {
+			return nil, fmt.Errorf("parse swarm request tournament_n: tournament_n must be an integer between 0 and 5")
+		}
+		params["tournament_n"] = n
+	}
+	if v, present := envelope["tournament_models"]; present {
+		models, err := swarmEnvelopeStringSlice(v, "tournament_models")
+		if err != nil {
+			return nil, err
+		}
+		params["tournament_models"] = models
+	}
+	if v, present := envelope["verify_mode"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\" or \"adversarial\"")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "standard" && trimmed != "adversarial" {
+			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\" or \"adversarial\"")
+		}
+		params["verify_mode"] = trimmed
+	}
+	for _, intKey := range []string{"turn_window", "context_fold_tool_calls"} {
+		if v, present := envelope[intKey]; present {
+			n, ok := swarmEnvelopeInt(v)
+			if !ok || n < 0 {
+				return nil, fmt.Errorf("parse swarm request %s: %s must be a non-negative integer", intKey, intKey)
+			}
+			params[intKey] = n
+		}
+	}
+	if v, present := envelope["fold_tool_calls"]; present {
+		n, ok := swarmEnvelopeInt(v)
+		if !ok || n < 0 {
+			return nil, fmt.Errorf("parse swarm request fold_tool_calls: fold_tool_calls must be a non-negative integer")
+		}
+		if _, hasFold := params["context_fold_tool_calls"]; !hasFold {
+			params["context_fold_tool_calls"] = n
+		}
+	}
+	if v, present := envelope["on_scope_fault"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request on_scope_fault: on_scope_fault must be \"fail\" or \"escalate\"")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "fail" && trimmed != "escalate" {
+			return nil, fmt.Errorf("parse swarm request on_scope_fault: on_scope_fault must be \"fail\" or \"escalate\"")
+		}
+		params["on_scope_fault"] = trimmed
+	}
 	return params, nil
 }
 
@@ -436,6 +504,8 @@ func runAgentSwarm(args []string) error {
 	commitPushSet := false
 	dryRunSet := false
 	noScratchSet := false
+	maxConcurrency := 0
+	maxConcurrencySet := false
 	maxVerifyConcurrency := 0
 	maxVerifyConcurrencySet := false
 	promoteByInitiativeSet := false
@@ -711,6 +781,25 @@ func runAgentSwarm(args []string) error {
 			dryRunSet = true
 		case args[i] == "--no-scratch":
 			noScratchSet = true
+		case args[i] == "--max-concurrency":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --max-concurrency N")
+			}
+			i++
+			n, perr := strconv.Atoi(strings.TrimSpace(args[i]))
+			if perr != nil || n < 0 {
+				return fmt.Errorf("invalid --max-concurrency %q: must be >= 0", args[i])
+			}
+			maxConcurrency = n
+			maxConcurrencySet = true
+		case strings.HasPrefix(args[i], "--max-concurrency="):
+			raw := strings.TrimSpace(strings.TrimPrefix(args[i], "--max-concurrency="))
+			n, perr := strconv.Atoi(raw)
+			if perr != nil || n < 0 {
+				return fmt.Errorf("invalid --max-concurrency %q: must be >= 0", raw)
+			}
+			maxConcurrency = n
+			maxConcurrencySet = true
 		case args[i] == "--promote-by-initiative":
 			promoteByInitiativeSet = true
 		case args[i] == "--max-verify-concurrency":
@@ -772,7 +861,7 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
 			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
 			fmt.Println("Live steering & control subcommands: list, status, watch, wait, steer, enrich, redirect, recall, pause, resume, add, abort, plan, diff, scratch, grant-scope.")
-			fmt.Println("Control/resilience flags: --swarm-id ID, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-verify-concurrency N, --promote-by-initiative.")
+			fmt.Println("Control/resilience flags: --swarm-id ID, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-concurrency N, --max-verify-concurrency N, --promote-by-initiative.")
 			return nil
 		default:
 			if (!strings.HasPrefix(args[i], "-") || args[i] == "-") && !fileSet {
@@ -807,12 +896,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
+	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
+			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -927,6 +1016,9 @@ func runAgentSwarm(args []string) error {
 		if commitPushSet {
 			overrides["commit_push"] = true
 		}
+		if maxConcurrencySet {
+			overrides["max_concurrency"] = float64(maxConcurrency)
+		}
 		params, err = builtin.PrepareResumeParams(workDir, resumeID, overrides)
 		if err != nil {
 			return err
@@ -935,6 +1027,12 @@ func runAgentSwarm(args []string) error {
 		var data []byte
 		if file == "-" {
 			data, err = io.ReadAll(io.LimitReader(os.Stdin, maxSwarmRequestSize+1))
+		} else if tplName, tplSrc, isTpl, tplErr := pkgeusocia.ResolveTemplate(file); isTpl {
+			if tplErr != nil {
+				return tplErr
+			}
+			swarmSourceName = tplName
+			data = tplSrc
 		} else {
 			var f *os.File
 			f, err = os.Open(file)
@@ -946,7 +1044,7 @@ func runAgentSwarm(args []string) error {
 		if err != nil {
 			return fmt.Errorf("read swarm request: %w", err)
 		}
-		if fileSet && file != "-" {
+		if fileSet && file != "-" && !strings.HasPrefix(strings.TrimSpace(file), "@") {
 			swarmSourceName = file
 		}
 		eusParams, err := parseEusParams(rawParams)
@@ -1011,6 +1109,9 @@ func runAgentSwarm(args []string) error {
 		}
 		if dryRunSet {
 			params["dry_run"] = true
+		}
+		if maxConcurrencySet {
+			params["max_concurrency"] = float64(maxConcurrency)
 		}
 		if maxVerifyConcurrencySet {
 			params["max_verify_concurrency"] = maxVerifyConcurrency
@@ -1189,12 +1290,16 @@ func extractSwarmModels(params map[string]any) []string {
 	add(params["fallback_model"])
 	add(params["repair_model"])
 	addList(params["model_pool"])
+	addList(params["tournament_models"])
 
 	switch defaults := params["worker_defaults"].(type) {
 	case map[string]any:
 		add(defaults["model"])
+		add(defaults["fallback_model"])
+		addList(defaults["tournament_models"])
 	case map[string]string:
 		add(defaults["model"])
+		add(defaults["fallback_model"])
 	}
 
 	var workers []map[string]any
@@ -1212,28 +1317,60 @@ func extractSwarmModels(params map[string]any) []string {
 		add(w["model"])
 		add(w["fallback_model"])
 		addList(w["race_models"])
+		addList(w["tournament_models"])
 	}
 	return models
 }
 
+func initSwarmModelManager(models []string) (*config.Config, *model.Manager, error) {
+	cfg, err := config.Load()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load config for inproc swarm: %w", err)
+	}
+	if cfg == nil || !cfg.Providers.HasReadyProvider() {
+		return cfg, nil, fmt.Errorf("no ready model provider configured for inproc swarm")
+	}
+	mgr, err := model.NewManager(cfg)
+	if err != nil {
+		return cfg, nil, fmt.Errorf("create model manager: %w", err)
+	}
+	if err := mgr.InitializeForModels(models); err != nil {
+		return cfg, nil, fmt.Errorf("initialize models: %w", err)
+	}
+	return cfg, mgr, nil
+}
+
 func executeLocalSwarmParams(ctx context.Context, workDir string, stores *goalStores, params map[string]any) (*builtin.Result, error) {
+	var cfg *config.Config
+	var mgr *model.Manager
+	if dryRun, _ := params["dry_run"].(bool); !dryRun {
+		mode, _ := params["execution_mode"].(string)
+		trimmedMode := strings.ToLower(strings.TrimSpace(mode))
+		if trimmedMode != "process" {
+			loadedCfg, loadedMgr, err := initSwarmModelManager(extractSwarmModels(params))
+			if err != nil {
+				if trimmedMode == "inproc" {
+					return nil, err
+				}
+			} else {
+				cfg, mgr = loadedCfg, loadedMgr
+			}
+		}
+	}
+	return executeLocalSwarmParamsWithManager(ctx, workDir, stores, cfg, mgr, params)
+}
+
+func executeLocalSwarmParamsWithManager(ctx context.Context, workDir string, stores *goalStores, cfg *config.Config, mgr *model.Manager, params map[string]any) (*builtin.Result, error) {
 	registry := tool.NewEmptyRegistry()
 	defer registry.Close()
 	subagentTool := &builtin.SubagentTool{}
 	sessionID := ulid.Make().String()
 	subagentTool.SetTelemetry(nil, sessionID)
-	subagentTool.SetDurability(stores.ledger, stores.evidence)
-	if dryRun, _ := params["dry_run"].(bool); !dryRun {
-		mode, _ := params["execution_mode"].(string)
-		if !strings.EqualFold(strings.TrimSpace(mode), "process") {
-			if cfg, err := config.Load(); err == nil && cfg != nil && cfg.Providers.HasReadyProvider() {
-				if mgr, err := model.NewManager(cfg); err == nil {
-					if initErr := mgr.InitializeForModels(extractSwarmModels(params)); initErr == nil {
-						subagentTool.SetModelManager(cfg, mgr)
-					}
-				}
-			}
-		}
+	if stores != nil {
+		subagentTool.SetDurability(stores.ledger, stores.evidence)
+	}
+	if cfg != nil && mgr != nil {
+		subagentTool.SetModelManager(cfg, mgr)
 	}
 	registry.Register(subagentTool)
 	registry.SetWorkDir(workDir)
@@ -1297,7 +1434,7 @@ func recordSwarmEusociaHistoryTo(workDir, histDir, backend, pipelineOverride, so
 		totalDur = 0
 	}
 
-	steps := extractSwarmStepDiagnostics(result, startedAt, finishedAt, totalDur)
+	steps := extractSwarmStepDiagnostics(workDir, result, startedAt, finishedAt, totalDur)
 	totalCostMicrosUSD := int64(0)
 	if result != nil {
 		if usd, known := swarmDataCostUSD(result.Data); known || usd > 0 {
@@ -1350,7 +1487,7 @@ func recordSwarmEusociaHistoryTo(workDir, histDir, backend, pipelineOverride, so
 	return nil
 }
 
-func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt time.Time, runDurMS int64) []eusocia.StepDiagnostic {
+func extractSwarmStepDiagnostics(workDir string, result *builtin.Result, startedAt, finishedAt time.Time, runDurMS int64) []eusocia.StepDiagnostic {
 	if result == nil || result.Data == nil {
 		return nil
 	}
@@ -1378,7 +1515,7 @@ func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt t
 		stepStatus := "ok"
 		if skipped, _ := w["skipped"].(bool); skipped {
 			stepStatus = "skipped"
-		} else if state != "completed" && state != "" {
+		} else if state == "faulted" || (state != "completed" && state != "") {
 			stepStatus = "domain_failed"
 		} else if errMsg, _ := w["error"].(string); errMsg != "" {
 			stepStatus = "domain_failed"
@@ -1399,9 +1536,19 @@ func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt t
 		if costMicrosUSD == 0 {
 			costMicrosUSD = swarmUsageCostMicros(w)
 		}
+		modelStr, _ := w["model"].(string)
+		scopeRefs := eusSwarmStringList(w["resources"])
+		if len(scopeRefs) == 0 {
+			scopeRefs = eusSwarmStringList(w["changed_files"])
+		}
+		claimedLOC, claimedFiles := measureClaimedScope(workDir, scopeRefs)
 		steps = append(steps, eusocia.StepDiagnostic{
 			NodeID:          nodeID,
 			Kind:            "buckley.worker",
+			Model:           strings.TrimSpace(modelStr),
+			WorkerID:        nodeID,
+			ClaimedLOC:      claimedLOC,
+			ClaimedFiles:    claimedFiles,
 			Attempt:         attempts,
 			Status:          stepStatus,
 			StartedAt:       startStr,
@@ -1412,4 +1559,63 @@ func extractSwarmStepDiagnostics(result *builtin.Result, startedAt, finishedAt t
 		})
 	}
 	return steps
+}
+
+const maxMeasureClaimFileBytes = 4 << 20
+
+// measureClaimedScope counts unique existing regular files and their lines
+// under workDir for the provided resource specs (pure, zero execution).
+func measureClaimedScope(workDir string, resources []string) (claimedLOC, claimedFiles int) {
+	if len(resources) == 0 {
+		return 0, 0
+	}
+	baseDir := strings.TrimSpace(workDir)
+	if baseDir == "" {
+		baseDir = "."
+	}
+	seen := make(map[string]struct{}, len(resources))
+	for _, raw := range resources {
+		target := strings.TrimSpace(raw)
+		if target == "" {
+			continue
+		}
+		if idx := strings.Index(target, "::decl:"); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		if idx := strings.Index(target, "::"); idx >= 0 {
+			target = strings.TrimSpace(target[:idx])
+		}
+		target = strings.TrimSuffix(target, ":ro")
+		target = strings.TrimSuffix(target, ":rw")
+		if target == "" {
+			continue
+		}
+		full := target
+		if !filepath.IsAbs(full) {
+			full = filepath.Join(baseDir, target)
+		}
+		full = filepath.Clean(full)
+		if _, dup := seen[full]; dup {
+			continue
+		}
+		seen[full] = struct{}{}
+		info, err := os.Stat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		claimedFiles++
+		if info.Size() == 0 || info.Size() > maxMeasureClaimFileBytes {
+			continue
+		}
+		data, err := os.ReadFile(full)
+		if err != nil {
+			continue
+		}
+		lines := bytes.Count(data, []byte{'\n'})
+		if len(data) > 0 && data[len(data)-1] != '\n' {
+			lines++
+		}
+		claimedLOC += lines
+	}
+	return claimedLOC, claimedFiles
 }

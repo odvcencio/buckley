@@ -74,6 +74,16 @@ type swarmControlEvent struct {
 	Data      map[string]any `json:"data,omitempty"`
 }
 
+// SwarmFaultDigest records a compact fault trap emitted by a worker.
+type SwarmFaultDigest struct {
+	WorkerID           string    `json:"worker_id"`
+	Kind               string    `json:"kind,omitempty"`
+	Reason             string    `json:"reason"`
+	RequestedResources []string  `json:"requested_resources,omitempty"`
+	PausedDependents   []string  `json:"paused_dependents,omitempty"`
+	Timestamp          time.Time `json:"timestamp"`
+}
+
 // SwarmStateSnapshot is the live state persisted to state.json and served over
 // GET /v1/status by the swarm control server.
 type SwarmStateSnapshot struct {
@@ -96,6 +106,7 @@ type SwarmStateSnapshot struct {
 	Cost           *SwarmCostSummary       `json:"cost,omitempty"`
 	Overlay        *overlay.OverlayReceipt `json:"overlay,omitempty"`
 	Commits        []swarmCommitSummary    `json:"commits,omitempty"`
+	Faults         []SwarmFaultDigest      `json:"faults,omitempty"`
 }
 
 // SwarmSummary describes a discovered live or recent swarm under the user cache.

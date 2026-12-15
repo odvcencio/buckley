@@ -30,6 +30,58 @@ type CompileResult struct {
 	HasPipelineNodes bool
 }
 
+// WorkerClaimSummary captures the static resource claims of one lowered worker
+// for pure preflight analysis and Corkscrew history sizing advice.
+type WorkerClaimSummary struct {
+	ID        string
+	Model     string
+	Resources []string
+}
+
+// CollectSwarmWorkerSpecs lowers worker specs from ir and params purely
+// (without executing any commands) and returns each worker's ID, effective model,
+// and declared resources.
+func CollectSwarmWorkerSpecs(ir *eusocia.IR, params map[string]eusocia.Value, workDir string) []WorkerClaimSummary {
+	if ir == nil {
+		return nil
+	}
+	env := buildParamEnv(ir, params)
+	swarmObj, workers, _, err := extractSwarmAndWorkers(ir, env, CompileOptions{WorkDir: workDir})
+	if err != nil {
+		return nil
+	}
+	defaultModel, _ := swarmObj["model"].(string)
+	defaultModel = strings.TrimSpace(defaultModel)
+	if len(workers) == 0 {
+		if raw, ok := swarmObj["workers"].([]any); ok {
+			workers = raw
+		}
+	}
+	out := make([]WorkerClaimSummary, 0, len(workers))
+	for i, raw := range workers {
+		wm, ok := raw.(map[string]any)
+		if !ok || wm == nil {
+			continue
+		}
+		id, _ := wm["id"].(string)
+		id = strings.TrimSpace(id)
+		if id == "" {
+			id = fmt.Sprintf("workers[%d]", i)
+		}
+		m, _ := wm["model"].(string)
+		m = strings.TrimSpace(m)
+		if m == "" {
+			m = defaultModel
+		}
+		out = append(out, WorkerClaimSummary{
+			ID:        id,
+			Model:     m,
+			Resources: swarmStringList(wm["resources"]),
+		})
+	}
+	return out
+}
+
 // PipelineName chooses a stable pipeline identifier from IR and fallback source path.
 func PipelineName(ir *eusocia.IR, fallbackPath string) string {
 	if ir != nil {
@@ -848,7 +900,20 @@ func (l *swarmLowerer) handleScatterRegion(reg *eusocia.Region, defaultVerify st
 	maxBound := int(reg.MaxBound)
 	planNode := swarmFindRegionNode(reg, "canopy.plan")
 	var items []any
-	if reg.Collection != nil {
+	var plannedWorkers []overlay.PlannedWorker
+	havePlan := false
+	isCanopyCall := reg.Collection != nil && reg.Collection.Kind == eusocia.ExprCall &&
+		(reg.Collection.Callee == "canopy.plan" || reg.Collection.Callee == "buckley.canopy.plan")
+	if isCanopyCall {
+		if l.opts.WorkDir != "" {
+			pws, err := l.plannedWorkersForCanopyCall(reg.Collection, label)
+			if err != nil {
+				return err
+			}
+			plannedWorkers = pws
+			havePlan = true
+		}
+	} else if reg.Collection != nil {
 		v, err := exprToGoValue(*reg.Collection, "from", l.paramEnv, l.upstream)
 		if err != nil {
 			if planNode == nil {
@@ -858,9 +923,7 @@ func (l *swarmLowerer) handleScatterRegion(reg *eusocia.Region, defaultVerify st
 			items = swarmGoValueToItems(v)
 		}
 	}
-	var plannedWorkers []overlay.PlannedWorker
-	havePlan := false
-	if len(items) == 0 && planNode != nil && l.opts.WorkDir != "" {
+	if !havePlan && len(items) == 0 && planNode != nil && l.opts.WorkDir != "" {
 		pws, err := l.plannedWorkersForScatter(planNode, reg)
 		if err != nil {
 			return err
@@ -877,35 +940,44 @@ func (l *swarmLowerer) handleScatterRegion(reg *eusocia.Region, defaultVerify st
 	}
 	templates := swarmRegionWorkerNodes(reg)
 	if havePlan && len(templates) == 0 {
+		refNode := eusocia.Node{}
+		if planNode != nil {
+			refNode = *planNode
+		}
 		for _, pw := range plannedWorkers {
-			l.addWorker(*planNode, swarmPlannedWorkerFields(pw), reg.ID)
+			l.addWorker(refNode, swarmPlannedWorkerFields(pw), reg.ID)
 		}
 		return nil
 	}
 	if havePlan {
 		items = make([]any, 0, len(plannedWorkers))
 		for _, pw := range plannedWorkers {
-			item := pw.InitialTask
-			if item == "" {
-				item = pw.ID
-			}
-			items = append(items, item)
+			items = append(items, swarmPlannedBindValue(pw))
 		}
 	}
+	bindVar := strings.TrimSpace(reg.BindVar)
 	before := len(l.workers)
 	for idx, itemAny := range items {
 		envClone := swarmCloneValueEnv(l.paramEnv)
-		envClone["item"] = swarmAnyToEusociaValue(itemAny)
+		boundVal := swarmAnyToEusociaValue(itemAny)
+		envClone["item"] = boundVal
+		if bindVar != "" {
+			envClone[bindVar] = boundVal
+		}
 		envClone["index"] = eusocia.Value{Kind: eusocia.ValueInt, Int: int64(idx)}
 		for _, tn := range templates {
 			fields, err := l.compileWorkerFields(tn, envClone, defaultVerify)
 			if err != nil {
 				return err
 			}
-			baseID, _ := fields["id"].(string)
-			baseID = strings.TrimSpace(baseID)
+			rawID, _ := fields["id"].(string)
+			hadInterpolation := strings.Contains(rawID, "${")
+			if hadInterpolation {
+				rawID = strings.TrimSpace(interpolateSwarmString(rawID, envClone))
+			}
+			baseID := strings.TrimSpace(rawID)
 			if baseID == "" {
-				baseID = strings.TrimSpace(tn.Label)
+				baseID = strings.TrimSpace(interpolateSwarmString(strings.TrimSpace(tn.Label), envClone))
 			}
 			if baseID == "" {
 				baseID = label
@@ -913,17 +985,125 @@ func (l *swarmLowerer) handleScatterRegion(reg *eusocia.Region, defaultVerify st
 			if baseID == "" {
 				baseID = "worker"
 			}
-			fields["id"] = fmt.Sprintf("%s-%d", baseID, idx+1)
+			if hadInterpolation && rawID != "" && len(templates) == 1 {
+				fields["id"] = baseID
+			} else {
+				fields["id"] = fmt.Sprintf("%s-%d", baseID, idx+1)
+			}
 			cw := l.addWorker(tn, fields, tn.ID)
 			if havePlan {
 				swarmMergePlannedWorker(cw.fields, plannedWorkers[idx])
 			}
 		}
 	}
+	if l.opts.CheckClaims && len(l.workers)-before > 1 {
+		var regionWorkers []any
+		for _, cw := range l.workers[before:] {
+			regionWorkers = append(regionWorkers, cw.fields)
+		}
+		if claimDiags := CheckClaims(regionWorkers); eusocia.HasErrors(claimDiags) {
+			return fmt.Errorf("EUS1405: %s", formatDiagnosticsSummary(claimDiags))
+		}
+	}
 	if reg.ID != "" && len(l.workers) > before {
 		l.byNodeID[reg.ID] = append(l.byNodeID[reg.ID], l.workers[before:]...)
 	}
 	return nil
+}
+
+func (l *swarmLowerer) plannedWorkersForCanopyCall(call *eusocia.Expr, fallbackGoal string) ([]overlay.PlannedWorker, error) {
+	if call == nil {
+		return nil, nil
+	}
+	argVal := func(name string, pos int) (any, bool, error) {
+		if expr, ok := call.NamedArgs[name]; ok {
+			v, err := exprToGoValue(expr, name, l.paramEnv, l.upstream)
+			return v, true, err
+		}
+		if pos >= 0 && pos < len(call.Args) {
+			v, err := exprToGoValue(call.Args[pos], name, l.paramEnv, l.upstream)
+			return v, true, err
+		}
+		return nil, false, nil
+	}
+	var targets []string
+	for idx, key := range []string{"path", "targets", "entities"} {
+		pos := -1
+		if idx == 0 {
+			pos = 0
+		}
+		if v, ok, err := argVal(key, pos); err != nil {
+			return nil, fmt.Errorf("canopy.plan %s: %w", key, err)
+		} else if ok {
+			targets = append(targets, swarmStringList(v)...)
+		}
+	}
+	mode := ""
+	if v, ok, err := argVal("mode", -1); err != nil {
+		return nil, fmt.Errorf("canopy.plan mode: %w", err)
+	} else if ok {
+		if s, ok := v.(string); ok {
+			mode = strings.ToLower(strings.TrimSpace(s))
+		}
+	}
+	goal := strings.TrimSpace(fallbackGoal)
+	for _, key := range []string{"goal", "description"} {
+		if v, ok, err := argVal(key, -1); err == nil && ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				goal = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+	if goal == "" {
+		goal = "scatter"
+	}
+	var plan overlay.SwarmPlan
+	var err error
+	if mode == "decl" || mode == "entity" {
+		plan, err = overlay.PlanEntitySlices(l.opts.WorkDir, goal, targets, overlay.PlanOptions{})
+	} else {
+		plan, err = overlay.PlanSwarmDAG(l.opts.WorkDir, goal, targets, overlay.PlanOptions{})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("canopy.plan scatter: %w", err)
+	}
+	return plan.Workers, nil
+}
+
+func swarmPlannedBindValue(pw overlay.PlannedWorker) eusocia.Value {
+	res := ""
+	if len(pw.Resources) > 0 {
+		res = pw.Resources[0]
+	}
+	cleanRes := strings.TrimPrefix(res, "readonly:")
+	filePath, symbol, _ := strings.Cut(cleanRes, "#")
+	pkgDir := ""
+	if filePath != "" {
+		slash := filepath.ToSlash(filePath)
+		if idx := strings.LastIndex(slash, "/"); idx > 0 {
+			pkgDir = slash[:idx]
+		} else {
+			pkgDir = "."
+		}
+	}
+	resList := make([]eusocia.Value, 0, len(pw.Resources))
+	for _, r := range pw.Resources {
+		resList = append(resList, eusocia.Value{Kind: eusocia.ValueString, String: r})
+	}
+	return eusocia.Value{
+		Kind: eusocia.ValueMap,
+		Map: map[string]eusocia.Value{
+			"id":                   {Kind: eusocia.ValueString, String: pw.ID},
+			"resource":             {Kind: eusocia.ValueString, String: res},
+			"resources":            {Kind: eusocia.ValueList, List: resList},
+			"path":                 {Kind: eusocia.ValueString, String: filePath},
+			"symbol":               {Kind: eusocia.ValueString, String: symbol},
+			"package":              {Kind: eusocia.ValueString, String: pkgDir},
+			"initial_task":         {Kind: eusocia.ValueString, String: pw.InitialTask},
+			"verification_command": {Kind: eusocia.ValueString, String: pw.VerificationCommand},
+		},
+	}
 }
 
 func swarmPlannedWorkerFields(pw overlay.PlannedWorker) map[string]any {
@@ -1135,6 +1315,12 @@ func compileConfigAndControls(attrs []eusocia.Attribute, controls eusocia.Contro
 			out["max_concurrency"] = *controls.Concurrency
 		}
 	}
+	if foldAlias, ok := out["fold_tool_calls"]; ok {
+		if !explicit["context_fold_tool_calls"] {
+			out["context_fold_tool_calls"] = foldAlias
+		}
+		delete(out, "fold_tool_calls")
+	}
 
 	return out, nil
 }
@@ -1178,6 +1364,9 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 		if e.Literal == nil {
 			return nil, nil
 		}
+		if e.Literal.Kind == eusocia.ValueString && strings.Contains(e.Literal.String, "${") && len(paramEnv) > 0 {
+			return interpolateSwarmString(e.Literal.String, paramEnv), nil
+		}
 		return valueToGoValue(*e.Literal, attrName)
 	case eusocia.ExprIdent:
 		if pv, ok := paramEnv[e.Ident]; ok {
@@ -1207,6 +1396,11 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 	case eusocia.ExprPort:
 		if strings.TrimSpace(e.Ident) == "" || strings.TrimSpace(e.Port) == "" {
 			return nil, fmt.Errorf("unresolved port reference %q.%q in Buckley swarm config", e.Ident, e.Port)
+		}
+		if pv, ok := paramEnv[e.Ident]; ok && pv.Kind == eusocia.ValueMap && pv.Map != nil {
+			if fieldVal, ok := pv.Map[e.Port]; ok {
+				return valueToGoValue(fieldVal, attrName)
+			}
 		}
 		if v, ok := swarmLookupPort(e.Ident, e.Port, upstreamOutputs); ok {
 			return valueToGoValue(v, attrName)
@@ -1462,13 +1656,115 @@ func swarmAnyStringSlice(values []string) []any {
 }
 
 func formatDiagnosticsSummary(diags []eusocia.Diagnostic) string {
-	parts := make([]string, 0, len(diags))
-	for _, d := range diags {
-		if d.Code != "" {
-			parts = append(parts, fmt.Sprintf("[%s] %s", d.Code, d.Message))
-		} else {
-			parts = append(parts, d.Message)
-		}
+	if len(diags) == 0 {
+		return ""
 	}
-	return strings.Join(parts, "; ")
+	var entries []string
+	var prevFormatted string
+	var prevCode string
+	var prevMessage string
+	inEUS1001Run := false
+	for _, d := range diags {
+		formatted := d.Format()
+		if formatted == "" {
+			if d.Code != "" {
+				formatted = fmt.Sprintf("[%s] %s", d.Code, d.Message)
+			} else {
+				formatted = d.Message
+			}
+		}
+		isEUS1001 := d.Code == "EUS1001"
+		if len(entries) > 0 {
+			// Coalesce duplicate adjacent diagnostics.
+			if formatted == prevFormatted || (d.Code != "" && d.Code == prevCode && d.Message == prevMessage) {
+				inEUS1001Run = isEUS1001
+				continue
+			}
+			// Coalesce cascading EUS1001 syntax-recovery errors: after the
+			// first EUS1001 in a contiguous run, drop the recovery cascade.
+			if isEUS1001 && inEUS1001Run {
+				continue
+			}
+		}
+		entries = append(entries, formatted)
+		prevFormatted = formatted
+		prevCode = d.Code
+		prevMessage = d.Message
+		inEUS1001Run = isEUS1001
+	}
+	if len(entries) > 8 {
+		extra := len(entries) - 8
+		entries = entries[:8]
+		entries = append(entries, fmt.Sprintf("(+%d more)", extra))
+	}
+	return strings.Join(entries, "; ")
+}
+
+func interpolateSwarmString(s string, paramEnv map[string]eusocia.Value) string {
+	if !strings.Contains(s, "${") || len(paramEnv) == 0 {
+		return s
+	}
+	var b strings.Builder
+	rest := s
+	for {
+		idx := strings.Index(rest, "${")
+		if idx < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:idx])
+		after := rest[idx+2:]
+		end := strings.IndexByte(after, '}')
+		if end < 0 {
+			b.WriteString(rest[idx:])
+			break
+		}
+		expr := strings.TrimSpace(after[:end])
+		replacement, ok := lookupInterpolatedParam(expr, paramEnv)
+		if ok {
+			b.WriteString(replacement)
+		} else {
+			b.WriteString(rest[idx : idx+2+end+1])
+		}
+		rest = after[end+1:]
+	}
+	return b.String()
+}
+
+func lookupInterpolatedParam(expr string, paramEnv map[string]eusocia.Value) (string, bool) {
+	if val, ok := paramEnv[expr]; ok {
+		return swarmValueAsString(val), true
+	}
+	base, field, hasDot := strings.Cut(expr, ".")
+	if !hasDot {
+		return "", false
+	}
+	pv, ok := paramEnv[base]
+	if !ok || pv.Kind != eusocia.ValueMap || pv.Map == nil {
+		return "", false
+	}
+	fv, ok := pv.Map[field]
+	if !ok {
+		return "", false
+	}
+	return swarmValueAsString(fv), true
+}
+
+func swarmValueAsString(v eusocia.Value) string {
+	switch v.Kind {
+	case eusocia.ValueString:
+		return v.String
+	case eusocia.ValuePath:
+		return v.Path
+	case eusocia.ValueCommand:
+		return v.Command
+	case eusocia.ValueInt:
+		return strconv.FormatInt(v.Int, 10)
+	case eusocia.ValueDecimal:
+		return v.Decimal
+	case eusocia.ValueBool:
+		return strconv.FormatBool(v.Bool)
+	default:
+		return v.String
+	}
 }

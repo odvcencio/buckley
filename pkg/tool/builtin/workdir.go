@@ -3,15 +3,20 @@ package builtin
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"m31labs.dev/buckley/pkg/overlay"
 )
 
 type workDirAware struct {
+	muPtr            unsafe.Pointer // *sync.RWMutex lazily initialized via CAS so shallow tool copies pass go vet
 	editGuard        EditGuard
 	previewMutation  bool
 	workDir          string
@@ -24,18 +29,35 @@ type workDirAware struct {
 	overlaySession   *overlay.Session
 }
 
+func (w *workDirAware) rwmu() *sync.RWMutex {
+	if p := atomic.LoadPointer(&w.muPtr); p != nil {
+		return (*sync.RWMutex)(p)
+	}
+	m := new(sync.RWMutex)
+	if atomic.CompareAndSwapPointer(&w.muPtr, nil, unsafe.Pointer(m)) {
+		return m
+	}
+	return (*sync.RWMutex)(atomic.LoadPointer(&w.muPtr))
+}
+
 func (w *workDirAware) SetEditGuard(g EditGuard) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	w.editGuard = g
+	mu.Unlock()
 }
 
 func (w *workDirAware) SetWorkDir(dir string) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	w.workDir = strings.TrimSpace(dir)
+	mu.Unlock()
 }
 
 // SetOverlaySession routes read/write path resolution through the overlay
@@ -44,25 +66,76 @@ func (w *workDirAware) SetOverlaySession(s *overlay.Session) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	w.overlaySession = s
+	mu.Unlock()
+}
+
+func (w *workDirAware) currentWorkDir() string {
+	if w == nil {
+		return ""
+	}
+	mu := w.rwmu()
+	mu.RLock()
+	dir := w.workDir
+	mu.RUnlock()
+	return dir
+}
+
+func (w *workDirAware) currentEnv() map[string]string {
+	if w == nil {
+		return nil
+	}
+	mu := w.rwmu()
+	mu.RLock()
+	env := maps.Clone(w.env)
+	mu.RUnlock()
+	return env
+}
+
+func (w *workDirAware) currentOverlaySession() *overlay.Session {
+	if w == nil {
+		return nil
+	}
+	mu := w.rwmu()
+	mu.RLock()
+	s := w.overlaySession
+	mu.RUnlock()
+	return s
+}
+
+func (w *workDirAware) currentMaxOutputBytes() int {
+	if w == nil {
+		return 0
+	}
+	mu := w.rwmu()
+	mu.RLock()
+	n := w.maxOutputBytes
+	mu.RUnlock()
+	return n
 }
 
 // resolveOverlayWritePath resolves raw for a write: through the overlay
 // session's host path when a session is configured (refusing read-only
 // paths outside claimed resources), otherwise the live workspace path.
 func (w *workDirAware) resolveOverlayWritePath(raw string) (string, error) {
-	if w == nil || w.overlaySession == nil {
-		workDir := ""
-		if w != nil {
-			workDir = w.workDir
-		}
+	if w == nil {
+		return resolvePath("", raw)
+	}
+	mu := w.rwmu()
+	mu.RLock()
+	sess := w.overlaySession
+	workDir := w.workDir
+	mu.RUnlock()
+	if sess == nil {
 		return resolvePath(workDir, raw)
 	}
-	_, rel, err := resolveRelPath(w.workDir, raw)
+	_, rel, err := resolveRelPath(workDir, raw)
 	if err != nil {
 		return "", err
 	}
-	hostPath, writable, err := w.overlaySession.ResolveHostPath(rel)
+	hostPath, writable, err := sess.ResolveHostPath(rel)
 	if err != nil {
 		return "", err
 	}
@@ -76,40 +149,53 @@ func (w *workDirAware) SetEnv(env map[string]string) {
 	if w == nil {
 		return
 	}
-	w.env = sanitizeEnvMap(env)
+	sanitized := sanitizeEnvMap(env)
+	mu := w.rwmu()
+	mu.Lock()
+	w.env = sanitized
+	mu.Unlock()
 }
 
 func (w *workDirAware) SetMaxFileSizeBytes(max int64) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	if max <= 0 {
 		w.maxFileSizeBytes = 0
-		return
+	} else {
+		w.maxFileSizeBytes = max
 	}
-	w.maxFileSizeBytes = max
+	mu.Unlock()
 }
 
 func (w *workDirAware) SetMaxExecTimeSeconds(seconds int32) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	if seconds <= 0 {
 		w.maxExecTime = 0
-		return
+	} else {
+		w.maxExecTime = time.Duration(seconds) * time.Second
 	}
-	w.maxExecTime = time.Duration(seconds) * time.Second
+	mu.Unlock()
 }
 
 func (w *workDirAware) SetMaxOutputBytes(max int) {
 	if w == nil {
 		return
 	}
+	mu := w.rwmu()
+	mu.Lock()
 	if max <= 0 {
 		w.maxOutputBytes = 0
-		return
+	} else {
+		w.maxOutputBytes = max
 	}
-	w.maxOutputBytes = max
+	mu.Unlock()
 }
 
 func (w *workDirAware) execContext() (context.Context, context.CancelFunc) {

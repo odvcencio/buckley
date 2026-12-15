@@ -148,31 +148,48 @@ func (r *Runner) startDurablePumps() {
 
 func (r *Runner) durablePump(lane sessionexec.Lane, wake <-chan struct{}) {
 	defer r.durableWG.Done()
-	timer := time.NewTimer(r.durableTiming.ScanInterval)
+	baseInterval := r.durableTiming.ScanInterval
+	if baseInterval <= 0 {
+		baseInterval = defaultDurableScanInterval
+	}
+	maxIdle := baseInterval * 4
+	curInterval := baseInterval
+	timer := time.NewTimer(curInterval)
 	defer timer.Stop()
 	for {
 		select {
 		case <-r.commandStop:
 			return
 		case <-wake:
+			curInterval = baseInterval
 		case <-timer.C:
 		}
-		if !r.drainDurableLane(lane) {
+		keepGoing, claimed := r.drainDurableLane(lane)
+		if !keepGoing {
 			return
 		}
-		timer.Reset(r.durableTiming.ScanInterval)
+		if claimed {
+			curInterval = baseInterval
+		} else if curInterval < maxIdle {
+			curInterval *= 2
+			if curInterval > maxIdle {
+				curInterval = maxIdle
+			}
+		}
+		timer.Reset(curInterval)
 	}
 }
 
-func (r *Runner) drainDurableLane(lane sessionexec.Lane) bool {
+func (r *Runner) drainDurableLane(lane sessionexec.Lane) (bool, bool) {
+	claimedAny := false
 	for {
 		select {
 		case <-r.commandStop:
-			return false
+			return false, claimedAny
 		default:
 		}
 		if lane == sessionexec.LaneWork && r.durableWorkClaimsPaused() {
-			return true
+			return true, claimedAny
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), r.durableTiming.OperationTimeout)
 		claimed, err := r.commandJournal.ClaimNext(ctx, sessionexec.ClaimRequest{
@@ -181,15 +198,16 @@ func (r *Runner) drainDurableLane(lane sessionexec.Lane) bool {
 		})
 		cancel()
 		if errors.Is(err, sessionexec.ErrNotFound) {
-			return true
+			return true, claimedAny
 		}
 		if err != nil {
 			r.emitDurableJournalError("claim command", err)
 			if storage.IsStorageBudgetError(err) {
 				r.pauseForResourceBudget(err)
 			}
-			return true
+			return true, claimedAny
 		}
+		claimedAny = true
 		r.executeDurableClaim(claimed)
 	}
 }
@@ -214,9 +232,24 @@ type durableClaimMonitor struct {
 	err  chan error
 }
 
+func isTransientMonitorErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return storage.IsSQLiteBusyError(err) || errors.Is(err, context.DeadlineExceeded)
+}
+
 func (r *Runner) startDurableClaimMonitor(cancel context.CancelFunc, command sessionexec.Command) *durableClaimMonitor {
 	monitor := &durableClaimMonitor{
 		stop: make(chan struct{}), done: make(chan struct{}), err: make(chan error, 1),
+	}
+	leaseExpiry := command.Lease.ExpiresAt
+	if leaseExpiry.IsZero() {
+		leaseExpiry = time.Now().Add(r.durableTiming.LeaseDuration)
+	}
+	safetyMargin := r.durableTiming.HeartbeatInterval / 2
+	if safetyMargin <= 0 {
+		safetyMargin = 50 * time.Millisecond
 	}
 	go func() {
 		defer close(monitor.done)
@@ -231,6 +264,9 @@ func (r *Runner) startDurableClaimMonitor(cancel context.CancelFunc, command ses
 			}
 			cancel()
 		}
+		shouldRetryTransient := func(err error) bool {
+			return isTransientMonitorErr(err) && time.Now().Before(leaseExpiry.Add(-safetyMargin))
+		}
 		for {
 			select {
 			case <-monitor.stop:
@@ -240,11 +276,20 @@ func (r *Runner) startDurableClaimMonitor(cancel context.CancelFunc, command ses
 				return
 			case <-heartbeat.C:
 				ctx, done := context.WithTimeout(context.Background(), r.durableTiming.OperationTimeout)
-				_, err := r.commandJournal.Heartbeat(ctx, command.Lease, r.durableTiming.LeaseDuration)
+				renewed, err := r.commandJournal.Heartbeat(ctx, command.Lease, r.durableTiming.LeaseDuration)
 				done()
 				if err != nil {
+					if shouldRetryTransient(err) {
+						r.emitDurableJournalError("transient heartbeat error", err)
+						continue
+					}
 					signal(err)
 					return
+				}
+				if !renewed.ExpiresAt.IsZero() {
+					leaseExpiry = renewed.ExpiresAt
+				} else {
+					leaseExpiry = time.Now().Add(r.durableTiming.LeaseDuration)
 				}
 			case <-cancellation.C:
 				ctx, done := context.WithTimeout(context.Background(), r.durableTiming.OperationTimeout)
@@ -256,12 +301,20 @@ func (r *Runner) startDurableClaimMonitor(cancel context.CancelFunc, command ses
 				}
 				if err != nil {
 					done()
+					if shouldRetryTransient(err) {
+						r.emitDurableJournalError("transient execution state read error", err)
+						continue
+					}
 					signal(err)
 					return
 				}
 				requested, err := r.commandJournal.CancellationRequested(ctx, command.SessionID, command.CommandID)
 				done()
 				if err != nil {
+					if shouldRetryTransient(err) {
+						r.emitDurableJournalError("transient cancellation check error", err)
+						continue
+					}
 					signal(err)
 					return
 				}

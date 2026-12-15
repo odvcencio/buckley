@@ -824,3 +824,129 @@ func swarmResourcesParam(v any) []string {
 	}
 	return resources
 }
+
+type escalateTool struct {
+	workDirAware
+	DirectWorkerID string
+	DirectSignalFn func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+}
+
+func newEscalateTool() *escalateTool {
+	return &escalateTool{}
+}
+
+func (t *escalateTool) Name() string { return "escalate" }
+
+func (t *escalateTool) Description() string {
+	return "Emit a typed fault escalation trap when work cannot safely proceed within claimed resources or contract boundaries, pausing only dependent downstream workers while unrelated branches continue."
+}
+
+func (t *escalateTool) Parameters() ParameterSchema {
+	return ParameterSchema{
+		Type: "object",
+		Properties: map[string]PropertySchema{
+			"reason": {
+				Type:        "string",
+				Description: "Concise diagnostic explaining the boundary or contract fault",
+			},
+			"kind": {
+				Type:        "string",
+				Description: "Fault category (defaults to scope_fault)",
+			},
+			"requested_resources": {
+				Type:        "array",
+				Description: "Optional resources needed to unblock this subgraph",
+				Items:       &PropertySchema{Type: "string"},
+			},
+		},
+		Required: []string{"reason"},
+	}
+}
+
+func (t *escalateTool) Execute(params map[string]any) (*Result, error) {
+	return t.ExecuteWithContext(context.Background(), params)
+}
+
+func (t *escalateTool) ExecuteWithContext(ctx context.Context, params map[string]any) (*Result, error) {
+	reason, _ := params["reason"].(string)
+	if strings.TrimSpace(reason) == "" {
+		reason, _ = params["message"].(string)
+	}
+	if strings.TrimSpace(reason) == "" {
+		return &Result{Success: false, Error: "reason parameter must be a non-empty string"}, nil
+	}
+	kind := swarmStringParam(params, "kind")
+	if kind == "" {
+		kind = "scope_fault"
+	}
+	resources := swarmResourcesParam(params["requested_resources"])
+	if len(resources) == 0 {
+		resources = swarmResourcesParam(params["resources"])
+	}
+
+	var directWorkerID string
+	var directSignalFn func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+	if t != nil {
+		directWorkerID = t.DirectWorkerID
+		directSignalFn = t.DirectSignalFn
+	}
+	workerID := swarmFirstNonEmpty(swarmStringParam(params, "worker_id"), directWorkerID, os.Getenv("BUCKLEY_WORKER_ID"))
+	msg := reason
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(msg)), "["+strings.ToLower(kind)+"]") {
+		msg = fmt.Sprintf("[%s] %s", kind, strings.TrimSpace(reason))
+	}
+
+	if directSignalFn != nil {
+		callCtx, cancel := swarmExecContext(t)
+		defer cancel()
+		resp, err := directSignalFn(callCtx, workerID, "escalate", msg, resources)
+		if err != nil {
+			return &Result{Success: false, Error: fmt.Sprintf("escalate: %v", err)}, nil
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"escalated": true,
+				"kind":      kind,
+				"response":  resp,
+			},
+		}, nil
+	}
+
+	sock := swarmControlSocket()
+	if sock == "" {
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"escalated": false,
+				"kind":      kind,
+				"reason":    "no parent swarm control socket",
+			},
+		}, nil
+	}
+
+	callCtx, cancel := swarmExecContext(t)
+	defer cancel()
+	cli, err := NewSwarmControlClientFromSocket(sock)
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("escalate via swarm control socket: %v", err)}, nil
+	}
+	resp, err := cli.WorkerSignal(callCtx, SwarmWorkerSignalRequest{
+		WorkerID:  workerID,
+		Action:    "escalate",
+		Kind:      kind,
+		Message:   msg,
+		Resources: resources,
+	})
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("escalate via swarm control socket: %v", err)}, nil
+	}
+	return &Result{
+		Success: true,
+		Data: map[string]any{
+			"escalated": true,
+			"kind":      kind,
+			"response":  resp,
+		},
+	}, nil
+}

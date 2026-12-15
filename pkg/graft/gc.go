@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -141,7 +142,10 @@ func pruneSingleBackingRepo(repoDir string, dryRun, removeIdle bool, now time.Ti
 				report.DeadFeedRefsRemoved++
 			}
 		}
-		claims, _ := c.ListClaims()
+		claims, err := c.ListClaims()
+		if err != nil {
+			return report, fmt.Errorf("listing graft claims in %q: %w", repoDir, err)
+		}
 		liveClaims := 0
 		for _, cl := range claims {
 			if liveIDs[cl.Agent] {
@@ -164,6 +168,30 @@ func pruneSingleBackingRepo(repoDir string, dryRun, removeIdle bool, now time.Ti
 		return report, nil
 	}
 
+	// Hold the repo lock for stale eviction and live-repo pruning so GC
+	// cannot race worker registration/claims in another process. The idle
+	// branch below releases this lock before delegating to
+	// resetOrRemoveIdleBackingRepo, which acquires the same lock itself
+	// (holding it across that call would deadlock on the in-process mutex)
+	// and re-checks agents/claims/watches under its own lock. The release
+	// func is once-guarded, so the deferred call after an explicit release
+	// is a no-op.
+	//
+	// Capture idle removability before acquiring the repo lock / evicting
+	// stale agents: those operations create lock files and delete refs,
+	// which freshen the mtimes isIdleBackingRepoRemovable inspects and
+	// would wrongly keep an aged idle repo from ever being removed.
+	// Liveness is still re-checked under the lock below (and again in
+	// resetOrRemoveIdleBackingRepo), so a repo that became active in the
+	// meantime is not removed.
+	idleRemovable := removeIdle && isIdleBackingRepoRemovable(repoDir, now, coordIdleRemoveGrace)
+
+	release, err := acquireRepoLock(c, repoDir, "buckley coord gc")
+	if err != nil {
+		return report, fmt.Errorf("locking graft coord repo %q: %w", repoDir, err)
+	}
+	defer func() { _ = release() }()
+
 	evicted, err := c.GCStaleAgents()
 	if err != nil {
 		return report, fmt.Errorf("evicting stale graft agents in %q: %w", repoDir, err)
@@ -182,9 +210,13 @@ func pruneSingleBackingRepo(repoDir string, dryRun, removeIdle bool, now time.Ti
 		}
 	}
 
-	claims, _ := c.ListClaims()
+	claims, err := c.ListClaims()
+	if err != nil {
+		return report, fmt.Errorf("listing graft claims in %q: %w", repoDir, err)
+	}
 	if len(liveAgents) == 0 && len(claims) == 0 {
-		removable := removeIdle && isIdleBackingRepoRemovable(repoDir, now, coordIdleRemoveGrace)
+		removable := idleRemovable
+		_ = release()
 		removed, reset, feedDeleted, err := resetOrRemoveIdleBackingRepo(r, c, repoDir, removable)
 		if err != nil {
 			return report, err
@@ -238,13 +270,23 @@ func resetOrRemoveIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir st
 	}
 	defer unlock()
 
-	if agents, err := c.ListAgents(); err == nil && len(agents) > 0 {
-		return false, false, 0, nil
+	// Fail closed on any query error: a listing error must never be
+	// mistaken for an empty (idle) repo. Query all three listings before
+	// any early return so a corrupt claim/watch store errors even when a
+	// live agent exists.
+	agents, qerr := c.ListAgents()
+	if qerr != nil {
+		return false, false, 0, fmt.Errorf("listing graft agents in %q: %w", repoDir, qerr)
 	}
-	if claims, err := c.ListClaims(); err == nil && len(claims) > 0 {
-		return false, false, 0, nil
+	claims, qerr := c.ListClaims()
+	if qerr != nil {
+		return false, false, 0, fmt.Errorf("listing graft claims in %q: %w", repoDir, qerr)
 	}
-	if watches, err := c.ListWatches(); err == nil && len(watches) > 0 {
+	watches, qerr := c.ListWatches()
+	if qerr != nil {
+		return false, false, 0, fmt.Errorf("listing graft watches in %q: %w", repoDir, qerr)
+	}
+	if len(agents) > 0 || len(claims) > 0 || len(watches) > 0 {
 		return false, false, 0, nil
 	}
 
@@ -258,7 +300,7 @@ func resetOrRemoveIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir st
 	// Only clear objects or delete repo if zero non-feed refs remain.
 	if hasNonFeedRefs(r) {
 		_ = removeGraftLogs(repoDir)
-		_ = pruneUnreachableLooseObjects(r, time.Now().Add(time.Minute))
+		_ = pruneUnreachableLooseObjects(r, time.Now().Add(-coordLooseObjectGraceAge))
 		return false, false, feedDeleted, nil
 	}
 
@@ -338,14 +380,67 @@ func maybeAutoGCBackingRepo(repoDir string) {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
 		return
 	}
-	stamp := filepath.Join(cleanRepo, ".graft", ".buckley-gc-stamp")
-	if info, err := os.Stat(stamp); err == nil && time.Since(info.ModTime()) < coordAutoGCInterval {
+	lease, claimed := claimAutoGCStamp(cleanRepo)
+	if !claimed {
 		return
 	}
-	_ = os.WriteFile(stamp, []byte("ok\n"), 0o600)
+	defer func() {
+		if data, err := os.ReadFile(lease); err == nil && strings.TrimSpace(string(data)) == strconv.Itoa(os.Getpid()) {
+			_ = os.Remove(lease)
+		}
+	}()
 	now := time.Now()
-	_ = os.Chtimes(stamp, now, now)
 	_, _ = pruneSingleBackingRepo(cleanRepo, false, false, now)
+}
+
+// claimAutoGCStamp atomically claims the right to run one auto-GC pass for
+// cleanRepo. The in-process repo mutex serializes the check-and-claim
+// between goroutines in this process (concurrent Worker.Close calls), and
+// an O_CREATE|O_EXCL lease file extends the same guarantee across
+// processes. The mutex is released before the caller runs GC:
+// pruneSingleBackingRepo acquires the same repo mutex, so holding it
+// across the GC run would deadlock. The fresh stamp written here (plus
+// the lease's presence) makes concurrent callers stand down meanwhile.
+// A lease older than the GC interval is treated as abandoned by a crashed
+// claimant and may be reclaimed.
+func claimAutoGCStamp(cleanRepo string) (lease string, claimed bool) {
+	mu := repoMutexFor(cleanRepo)
+	mu.Lock()
+	defer mu.Unlock()
+
+	stamp := filepath.Join(cleanRepo, ".graft", ".buckley-gc-stamp")
+	if info, err := os.Stat(stamp); err == nil && time.Since(info.ModTime()) < coordAutoGCInterval {
+		return "", false
+	}
+	leasePath := stamp + ".lease"
+	for attempt := 0; attempt < 2; attempt++ {
+		f, err := os.OpenFile(leasePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			_, _ = fmt.Fprintln(f, os.Getpid())
+			_ = f.Close()
+			now := time.Now()
+			_ = os.WriteFile(stamp, []byte("ok\n"), 0o600)
+			_ = os.Chtimes(stamp, now, now)
+			return leasePath, true
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", false
+		}
+		info, serr := os.Stat(leasePath)
+		if serr != nil {
+			if errors.Is(serr, os.ErrNotExist) {
+				continue
+			}
+			return "", false
+		}
+		if time.Since(info.ModTime()) < coordAutoGCInterval {
+			return "", false
+		}
+		if rerr := os.Remove(leasePath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func canonicalPathOrClean(p string) (string, error) {
@@ -353,10 +448,28 @@ func canonicalPathOrClean(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	abs = filepath.Clean(abs)
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved), nil
 	}
-	return filepath.Clean(abs), nil
+	// The full path may not exist yet (e.g. a not-yet-created child of a
+	// symlinked parent). Resolve the nearest existing ancestor and append
+	// the remaining components so such paths canonicalize consistently
+	// with existing ones.
+	var rest []string
+	dir := abs
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return abs, nil
+		}
+		rest = append([]string{filepath.Base(dir)}, rest...)
+		dir = parent
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			parts := append([]string{resolved}, rest...)
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+	}
 }
 
 func sanitizeFeedShardID(agentID string) string {
