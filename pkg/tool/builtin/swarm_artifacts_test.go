@@ -248,4 +248,32 @@ func TestPruneSwarmControlDirs_RetentionAndLiveProtection(t *testing.T) {
 			t.Fatalf("expected %s removed, err=%v", mustDrop, err)
 		}
 	}
+
+	// Orphaned workspace swarm dir is pruned even when fresh and within maxKeep; empty repo root is cleaned up.
+	orphanRepoDir := filepath.Join(cacheBase, "repo_orphan")
+	orphanSwarmDir := filepath.Join(orphanRepoDir, "swarm_orphan")
+	if err := os.MkdirAll(orphanSwarmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	missingWS := filepath.Join(t.TempDir(), "deleted-workspace")
+	orphanRaw, _ := json.Marshal(SwarmStateSnapshot{
+		SwarmID:   "swarm_orphan",
+		WorkDir:   missingWS,
+		State:     "completed",
+		PID:       os.Getpid(),
+		UpdatedAt: now,
+	})
+	if err := os.WriteFile(filepath.Join(orphanSwarmDir, "state.json"), orphanRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphanReport, err := PruneAllSwarmControlDirs(cacheBase, 10, 7*24*time.Hour, false)
+	if err != nil {
+		t.Fatalf("PruneAllSwarmControlDirs(orphan): %v", err)
+	}
+	if orphanReport.DirsRemoved != 1 {
+		t.Fatalf("expected 1 orphaned dir removed, got %+v", orphanReport)
+	}
+	if _, err := os.Stat(orphanRepoDir); !os.IsNotExist(err) {
+		t.Fatalf("expected empty orphan repo dir removed, got err=%v", err)
+	}
 }

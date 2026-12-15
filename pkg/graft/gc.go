@@ -18,6 +18,7 @@ const (
 	coordAutoGCInterval      = 10 * time.Minute
 	coordStaleTempMaxAge     = 1 * time.Hour
 	coordLooseObjectGraceAge = 1 * time.Hour
+	coordIdleRemoveGrace     = 30 * time.Second
 	coordIdleDryRunFloor     = 64 * 1024
 	coordIdleResidualBytes   = 16 * 1024
 )
@@ -27,6 +28,7 @@ type PruneReport struct {
 	ReposScanned        int   `json:"repos_scanned"`
 	ReposCompacted      int   `json:"repos_compacted"`
 	ReposReset          int   `json:"repos_reset"`
+	ReposRemoved        int   `json:"repos_removed"`
 	StaleAgentsRemoved  int   `json:"stale_agents_removed"`
 	DeadFeedRefsRemoved int   `json:"dead_feed_refs_removed"`
 	TempDirsRemoved     int   `json:"temp_dirs_removed"`
@@ -92,12 +94,13 @@ func PruneAllCoordinationRepos(cacheBaseDir string, dryRun bool) (PruneReport, e
 			continue
 		}
 		report.ReposScanned++
-		single, perr := pruneSingleBackingRepo(fullPath, dryRun, now)
+		single, perr := pruneSingleBackingRepo(fullPath, dryRun, true, now)
 		if perr != nil {
 			return report, perr
 		}
 		report.ReposCompacted += single.ReposCompacted
 		report.ReposReset += single.ReposReset
+		report.ReposRemoved += single.ReposRemoved
 		report.StaleAgentsRemoved += single.StaleAgentsRemoved
 		report.DeadFeedRefsRemoved += single.DeadFeedRefsRemoved
 		report.BytesReclaimed += single.BytesReclaimed
@@ -105,7 +108,7 @@ func PruneAllCoordinationRepos(cacheBaseDir string, dryRun bool) (PruneReport, e
 	return report, nil
 }
 
-func pruneSingleBackingRepo(repoDir string, dryRun bool, now time.Time) (PruneReport, error) {
+func pruneSingleBackingRepo(repoDir string, dryRun, removeIdle bool, now time.Time) (PruneReport, error) {
 	report := PruneReport{DryRun: dryRun, ReposScanned: 1}
 	preBytes := dirSizeBytes(repoDir)
 
@@ -146,7 +149,10 @@ func pruneSingleBackingRepo(repoDir string, dryRun bool, now time.Time) (PruneRe
 			}
 		}
 		if len(liveIDs) == 0 && liveClaims == 0 {
-			if preBytes > coordIdleDryRunFloor {
+			if removeIdle && !hasNonFeedRefs(r) && isIdleBackingRepoRemovable(repoDir, now, coordIdleRemoveGrace) {
+				report.ReposRemoved++
+				report.BytesReclaimed += preBytes
+			} else if preBytes > coordIdleDryRunFloor {
 				report.ReposReset++
 				report.BytesReclaimed += preBytes - coordIdleResidualBytes
 			}
@@ -178,11 +184,17 @@ func pruneSingleBackingRepo(repoDir string, dryRun bool, now time.Time) (PruneRe
 
 	claims, _ := c.ListClaims()
 	if len(liveAgents) == 0 && len(claims) == 0 {
-		reset, feedDeleted, err := resetIdleBackingRepo(r, c, repoDir)
+		removable := removeIdle && isIdleBackingRepoRemovable(repoDir, now, coordIdleRemoveGrace)
+		removed, reset, feedDeleted, err := resetOrRemoveIdleBackingRepo(r, c, repoDir, removable)
 		if err != nil {
 			return report, err
 		}
 		report.DeadFeedRefsRemoved += feedDeleted
+		if removed {
+			report.ReposRemoved++
+			report.BytesReclaimed += preBytes
+			return report, nil
+		}
 		if reset {
 			report.ReposReset++
 		}
@@ -212,39 +224,53 @@ func pruneSingleBackingRepo(repoDir string, dryRun bool, now time.Time) (PruneRe
 	return report, nil
 }
 
-func resetIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir string) (bool, int, error) {
+func resetOrRemoveIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir string, removeIdle bool) (removed bool, reset bool, feedDeleted int, err error) {
 	release, err := acquireRepoLock(c, repoDir, "buckley coord gc")
 	if err != nil {
-		return false, 0, fmt.Errorf("locking idle coord repo %q: %w", repoDir, err)
+		return false, false, 0, fmt.Errorf("locking idle coord repo %q: %w", repoDir, err)
 	}
-	defer func() { _ = release() }()
+	released := false
+	unlock := func() {
+		if !released {
+			released = true
+			_ = release()
+		}
+	}
+	defer unlock()
 
 	if agents, err := c.ListAgents(); err == nil && len(agents) > 0 {
-		return false, 0, nil
+		return false, false, 0, nil
 	}
 	if claims, err := c.ListClaims(); err == nil && len(claims) > 0 {
-		return false, 0, nil
+		return false, false, 0, nil
 	}
 	if watches, err := c.ListWatches(); err == nil && len(watches) > 0 {
-		return false, 0, nil
+		return false, false, 0, nil
 	}
 
 	feedRefs := listCoordFeedRefsSafe(r)
-	feedDeleted := 0
-	for shard, h := range feedRefs {
-		if r.DeleteRefCAS("refs/coord/feeds/"+shard, h) == nil {
-			feedDeleted++
-		}
+	feedDeleted = len(feedRefs)
+	feedsDir := filepath.Join(repoDir, ".graft", "refs", "coord", "feeds")
+	if rerr := os.RemoveAll(feedsDir); rerr != nil {
+		return false, false, 0, fmt.Errorf("removing idle feed refs in %q: %w", repoDir, rerr)
 	}
 
-	// Only clear objects if zero refs remain after cleanup.
-	remainingRefs := listAllRefsSafe(r)
-	if len(remainingRefs) > 0 {
+	// Only clear objects or delete repo if zero non-feed refs remain.
+	if hasNonFeedRefs(r) {
 		_ = removeGraftLogs(repoDir)
 		_ = pruneUnreachableLooseObjects(r, time.Now().Add(time.Minute))
-		return false, feedDeleted, nil
+		return false, false, feedDeleted, nil
 	}
 
+	if removeIdle {
+		unlock()
+		if rerr := os.RemoveAll(repoDir); rerr != nil {
+			return false, false, feedDeleted, fmt.Errorf("removing idle coord repo %q: %w", repoDir, rerr)
+		}
+		return true, false, feedDeleted, nil
+	}
+
+	_ = os.MkdirAll(feedsDir, 0o755)
 	_ = removeGraftLogs(repoDir)
 	objRoot := filepath.Join(repoDir, ".graft", "objects")
 	if entries, rerr := os.ReadDir(objRoot); rerr == nil {
@@ -252,14 +278,44 @@ func resetIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir string) (b
 			name := e.Name()
 			if name == "pack" || isTwoHexDir(name) {
 				if err := os.RemoveAll(filepath.Join(objRoot, name)); err != nil {
-					return false, feedDeleted, fmt.Errorf("cleaning objects in %q: %w", repoDir, err)
+					return false, false, feedDeleted, fmt.Errorf("cleaning objects in %q: %w", repoDir, err)
 				}
 			}
 		}
 	}
 	_ = os.RemoveAll(filepath.Join(objRoot, "info"))
 	_ = os.MkdirAll(filepath.Join(objRoot, "pack"), 0o755)
-	return true, feedDeleted, nil
+	return false, true, feedDeleted, nil
+}
+
+func hasNonFeedRefs(r *repo.Repo) bool {
+	for ref := range listAllRefsSafe(r) {
+		if !strings.HasPrefix(ref, "coord/feeds/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isIdleBackingRepoRemovable(repoDir string, now time.Time, grace time.Duration) bool {
+	if grace <= 0 {
+		return true
+	}
+	for _, p := range []string{
+		repoDir,
+		filepath.Join(repoDir, ".graft"),
+		filepath.Join(repoDir, ".graft", "refs"),
+		filepath.Join(repoDir, ".graft", "refs", "coord"),
+	} {
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) < grace {
+			return false
+		}
+	}
+	return true
 }
 
 func maybeAutoGCBackingRepo(repoDir string) {
@@ -289,7 +345,7 @@ func maybeAutoGCBackingRepo(repoDir string) {
 	_ = os.WriteFile(stamp, []byte("ok\n"), 0o600)
 	now := time.Now()
 	_ = os.Chtimes(stamp, now, now)
-	_, _ = pruneSingleBackingRepo(cleanRepo, false, now)
+	_, _ = pruneSingleBackingRepo(cleanRepo, false, false, now)
 }
 
 func canonicalPathOrClean(p string) (string, error) {
@@ -503,12 +559,17 @@ func isTwoHexDir(name string) bool {
 
 func dirSizeBytes(root string) int64 {
 	var total int64
-	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || d.IsDir() {
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
 			return nil
 		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
+		if d.IsDir() {
+			total += 4096
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.Size() > 0 {
+			blocks := (info.Size() + 4095) / 4096
+			total += blocks * 4096
 		}
 		return nil
 	})

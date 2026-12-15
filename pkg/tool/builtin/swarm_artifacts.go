@@ -172,8 +172,9 @@ func PruneSwarmControlDirs(repoRoot string, maxKeep int, maxAge time.Duration, d
 	report.ReposScanned = 1
 
 	type candidate struct {
-		path string
-		ts   time.Time
+		path            string
+		ts              time.Time
+		orphanedWorkDir bool
 	}
 	candidates := make([]candidate, 0, len(entries))
 	for _, entry := range entries {
@@ -183,6 +184,7 @@ func PruneSwarmControlDirs(repoRoot string, maxKeep int, maxAge time.Duration, d
 			continue
 		}
 		ts := info.ModTime()
+		orphaned := false
 		if snap, serr := ReadSwarmStateFile(filepath.Join(full, "state.json")); serr == nil {
 			if !snap.UpdatedAt.IsZero() {
 				ts = snap.UpdatedAt
@@ -191,8 +193,13 @@ func PruneSwarmControlDirs(repoRoot string, maxKeep int, maxAge time.Duration, d
 			if activeState && swarmProcessAlive(snap.PID) {
 				continue
 			}
+			if wd := strings.TrimSpace(snap.WorkDir); wd != "" {
+				if _, werr := os.Stat(wd); errors.Is(werr, os.ErrNotExist) {
+					orphaned = true
+				}
+			}
 		}
-		candidates = append(candidates, candidate{path: full, ts: ts})
+		candidates = append(candidates, candidate{path: full, ts: ts, orphanedWorkDir: orphaned})
 	}
 
 	slices.SortFunc(candidates, func(a, b candidate) int {
@@ -207,7 +214,7 @@ func PruneSwarmControlDirs(repoRoot string, maxKeep int, maxAge time.Duration, d
 
 	now := time.Now()
 	for idx, item := range candidates {
-		if idx < maxKeep && now.Sub(item.ts) <= maxAge {
+		if !item.orphanedWorkDir && idx < maxKeep && now.Sub(item.ts) <= maxAge {
 			continue
 		}
 		bytes := swarmDirSizeBytes(item.path)
@@ -218,6 +225,11 @@ func PruneSwarmControlDirs(repoRoot string, maxKeep int, maxAge time.Duration, d
 		}
 		report.DirsRemoved++
 		report.BytesReclaimed += bytes
+	}
+	if !dryRun && report.DirsRemoved > 0 {
+		if rem, err := os.ReadDir(repoRoot); err == nil && len(rem) == 0 {
+			_ = os.Remove(repoRoot)
+		}
 	}
 	return report, nil
 }

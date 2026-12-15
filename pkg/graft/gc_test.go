@@ -84,16 +84,37 @@ func TestPruneAllCoordinationRepos_IdleResetAndDryRun(t *testing.T) {
 	if err := os.Chtimes(staleTmp, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
+	for _, p := range []string{
+		repoDir,
+		filepath.Join(repoDir, ".graft"),
+		filepath.Join(repoDir, ".graft", "refs"),
+		filepath.Join(repoDir, ".graft", "refs", "coord"),
+	} {
+		_ = os.Chtimes(p, oldTime, oldTime)
+	}
+
+	// Fresh idle repo (<30s old) must be reset in place rather than removed.
+	freshRepoDir := filepath.Join(coordBase, "repo-fresh-idle")
+	fr, err := repo.Init(freshRepoDir)
+	if err != nil {
+		t.Fatalf("repo.Init fresh: %v", err)
+	}
+	if _, err := fr.Store.Write(object.TypeBlob, payload); err != nil {
+		t.Fatal(err)
+	}
 
 	dryReport, err := PruneAllCoordinationRepos("", true)
 	if err != nil {
 		t.Fatalf("PruneAllCoordinationRepos(dryRun): %v", err)
 	}
-	if dryReport.ReposScanned != 1 || dryReport.ReposReset != 1 || dryReport.DeadFeedRefsRemoved == 0 || dryReport.TempDirsRemoved != 1 || dryReport.BytesReclaimed <= 0 {
+	if dryReport.ReposScanned != 2 || dryReport.ReposRemoved != 1 || dryReport.ReposReset != 1 || dryReport.DeadFeedRefsRemoved == 0 || dryReport.TempDirsRemoved != 1 || dryReport.BytesReclaimed <= 0 {
 		t.Fatalf("unexpected dryRun report: %+v", dryReport)
 	}
 	if _, err := os.Stat(staleTmp); err != nil {
 		t.Fatalf("dryRun deleted stale temp dir: %v", err)
+	}
+	if _, err := os.Stat(repoDir); err != nil {
+		t.Fatalf("dryRun removed idle repo dir: %v", err)
 	}
 	if !r.Store.Has(orphanHash) {
 		t.Fatalf("dryRun removed orphan object")
@@ -103,7 +124,7 @@ func TestPruneAllCoordinationRepos_IdleResetAndDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneAllCoordinationRepos(real): %v", err)
 	}
-	if realReport.ReposScanned != 1 || realReport.ReposReset != 1 || realReport.TempDirsRemoved != 1 || realReport.BytesReclaimed <= 0 {
+	if realReport.ReposScanned != 2 || realReport.ReposRemoved != 1 || realReport.ReposReset != 1 || realReport.TempDirsRemoved != 1 || realReport.BytesReclaimed <= 0 {
 		t.Fatalf("unexpected real report: %+v", realReport)
 	}
 	if _, err := os.Stat(staleTmp); !os.IsNotExist(err) {
@@ -112,11 +133,14 @@ func TestPruneAllCoordinationRepos_IdleResetAndDryRun(t *testing.T) {
 	if _, err := os.Stat(freshTmp); err != nil {
 		t.Fatalf("expected fresh temp dir kept, got err=%v", err)
 	}
-	if r.Store.Has(orphanHash) {
-		t.Fatalf("expected unreachable loose object pruned after idle reset")
+	if _, err := os.Stat(repoDir); !os.IsNotExist(err) {
+		t.Fatalf("expected aged idle coord repo removed, got err=%v", err)
 	}
-	if feeds := listCoordFeedRefsSafe(r); len(feeds) != 0 {
-		t.Fatalf("expected all dead feed refs removed, got %v", feeds)
+	if _, err := os.Stat(freshRepoDir); err != nil {
+		t.Fatalf("expected fresh idle coord repo kept and reset, got err=%v", err)
+	}
+	if fr.Store.Has(orphanHash) {
+		t.Fatalf("expected unreachable loose object pruned after idle reset")
 	}
 }
 
