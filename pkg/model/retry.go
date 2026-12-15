@@ -12,6 +12,12 @@ import (
 	"time"
 )
 
+// maxHonoredRetryAfter bounds how long a provider-supplied Retry-After
+// (or X-RateLimit-Reset fallback) can make a caller sleep between
+// retries. Longer provider hints are honored only up to this cap; the
+// caller's context may still cut the sleep short sooner.
+const maxHonoredRetryAfter = 2 * time.Minute
+
 // RetryConfig configures the retry budgets and backoff for provider HTTP requests.
 type RetryConfig struct {
 	MaxRetries          int
@@ -111,8 +117,10 @@ func (c RetryConfig) retryDelay(attempt int, lastErr error) time.Duration {
 	hasAPIError := errors.As(lastErr, &apiErr)
 	if hasAPIError && apiErr.RetryAfter > 0 {
 		// Retry-After is the provider's earliest acceptable retry time, not a
-		// backoff suggestion. The caller's context remains the upper bound.
-		return apiErr.RetryAfter
+		// backoff suggestion. The caller's context remains the upper bound,
+		// and the honored delay is capped so a huge/absurd provider hint
+		// cannot park a request indefinitely.
+		return min(apiErr.RetryAfter, maxHonoredRetryAfter)
 	}
 
 	initial := c.InitialInterval

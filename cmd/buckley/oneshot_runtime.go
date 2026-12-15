@@ -110,6 +110,32 @@ func strictNoToolsChild(limits acpLoopLimits, opts oneShotOptions, outputSchema 
 	return true
 }
 
+// childUsageFromResult builds the WorkerUsage transported to the parent
+// for a child one-shot run. A nil result, or a result whose provider
+// reported no tokens at all, is Missing telemetry: it is written with
+// CostKnown=false (source "unknown") and no provider cost, so empty
+// telemetry can never roll up as a known $0.
+func childUsageFromResult(result *agentloop.Result, mgr *model.Manager, modelID string, streamRetries int) *agentcoord.WorkerUsage {
+	usage := &agentcoord.WorkerUsage{StreamRetries: streamRetries, Missing: true, CostSource: "unknown"}
+	if result == nil {
+		return usage
+	}
+	usage.InputTokens = result.Usage.PromptTokens
+	usage.OutputTokens = result.Usage.CompletionTokens
+	usage.ModelRequests = result.ModelRequests
+	usage.ToolCalls = result.ToolCalls
+	usage.Estimated = result.Usage.Estimated
+	usage.Missing = result.Usage.PromptTokens == 0 && result.Usage.CompletionTokens == 0
+	builtin.PopulateWorkerUsageCost(usage, mgr, modelID, result)
+	if usage.Missing {
+		usage.CostKnown = false
+		usage.CostSource = "unknown"
+		usage.ProviderCostUSD = nil
+		usage.CostUSD = 0
+	}
+	return usage
+}
+
 func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store *storage.Store, projectContext *projectcontext.ProjectContext, opts oneShotOptions) int {
 	limits := applyOneShotCaps(opts.Limits, cfg, opts.Caps)
 	runCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -611,16 +637,7 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 			}
 		}
 		if childUsagePath != "" {
-			usage := &agentcoord.WorkerUsage{StreamRetries: childStreamRetries, Missing: true}
-			if result != nil {
-				usage.InputTokens = result.Usage.PromptTokens
-				usage.OutputTokens = result.Usage.CompletionTokens
-				usage.ModelRequests = result.ModelRequests
-				usage.ToolCalls = result.ToolCalls
-				usage.Estimated = result.Usage.Estimated
-				usage.Missing = result.Usage.PromptTokens == 0 && result.Usage.CompletionTokens == 0
-				builtin.PopulateWorkerUsageCost(usage, mgr, resolvedModel, result)
-			}
+			usage := childUsageFromResult(result, mgr, resolvedModel, childStreamRetries)
 			_ = writeChildUsage(childUsagePath, usage)
 		}
 		if previousOnResult != nil {

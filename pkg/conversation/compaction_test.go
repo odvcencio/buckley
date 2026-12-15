@@ -101,6 +101,28 @@ func TestCompactionManager_ShouldCompact_EdgeCases(t *testing.T) {
 	}
 }
 
+func TestCompactionManager_ShouldCompact_NilAndInvalidInputs(t *testing.T) {
+	conv := &Conversation{TokenCount: 10000}
+	var nilManager *CompactionManager
+	if nilManager.ShouldCompact(conv, 10000) {
+		t.Fatal("nil manager ShouldCompact = true, want false")
+	}
+	if nilManager.ShouldCompact(nil, 0) {
+		t.Fatal("nil manager and nil conv ShouldCompact = true, want false")
+	}
+
+	cm := &CompactionManager{}
+	if cm.ShouldCompact(nil, 10000) {
+		t.Fatal("nil conv ShouldCompact = true, want false")
+	}
+	if cm.ShouldCompact(conv, 0) {
+		t.Fatal("maxTokens=0 ShouldCompact = true, want false")
+	}
+	if cm.ShouldCompact(conv, -1) {
+		t.Fatal("maxTokens<0 ShouldCompact = true, want false")
+	}
+}
+
 // TestCompactionManager_Compact_MessageCounts tests compaction with various message counts
 func TestCompactionManager_Compact_MessageCounts(t *testing.T) {
 	tests := []struct {

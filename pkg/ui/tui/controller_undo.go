@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/ui/shadowgit"
@@ -13,6 +14,17 @@ import (
 // maxUndoDepth caps how many turns /undo can walk back, bounding both
 // memory (retained message slices) and the live handle's retained trees.
 const maxUndoDepth = 20
+
+// undoShadowGitTimeout bounds every shadow-git snapshot/restore call made
+// from the undo paths so a hung git subprocess cannot wedge a turn or a
+// user-invoked /undo or /redo indefinitely.
+const undoShadowGitTimeout = 30 * time.Second
+
+// undoTimeoutContext returns a bounded context for a shadow-git call.
+// Callers must invoke the returned cancel func.
+func undoTimeoutContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), undoShadowGitTimeout)
+}
 
 // turnBoundary is the state beginTurnUndo captures at the start of a turn,
 // consumed by finishTurnUndo once the turn (streaming, tool loop) settles.
@@ -30,6 +42,11 @@ type turnBoundary struct {
 // returns nil, without retrying, once workDir is confirmed not to be a git
 // repository, so /undo stays a fast no-op there instead of shelling out to
 // git on every turn.
+// sessionUndoStore lazily resolves and caches sess's shadow-git store. It
+// returns nil without retrying once workDir is confirmed not to be a git
+// repository, so /undo stays a fast no-op there instead of shelling out to
+// git on every turn. Transient shadow-git errors do not mark the session
+// checked, so a later turn retries instead of losing undo permanently.
 func (c *Controller) sessionUndoStore(sess *SessionState) *shadowgit.Store {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -39,11 +56,14 @@ func (c *Controller) sessionUndoStore(sess *SessionState) *shadowgit.Store {
 	if sess.undoStoreChecked {
 		return sess.undoStore
 	}
-	sess.undoStoreChecked = true
 	store, err := shadowgit.New(c.workDir, sess.ID, shadowgit.WithCaptureLimit(c.cfg.Resources.UndoCaptureBytes))
 	if err != nil {
+		if errors.Is(err, shadowgit.ErrNotAGitRepo) {
+			sess.undoStoreChecked = true
+		}
 		return nil
 	}
+	sess.undoStoreChecked = true
 	sess.undoStore = store
 	return store
 }
@@ -69,7 +89,9 @@ func (c *Controller) beginTurnUndo(sess *SessionState) turnBoundary {
 	if store == nil {
 		return boundary
 	}
-	tree, err := store.WriteTree(context.Background())
+	treeCtx, cancel := undoTimeoutContext()
+	defer cancel()
+	tree, err := store.WriteTree(treeCtx)
 	if err != nil {
 		boundary.captureErr = err
 		return boundary
@@ -92,7 +114,8 @@ func (c *Controller) finishTurnUndo(sess *SessionState, boundary turnBoundary) {
 	if boundary.beforeTree == "" {
 		return
 	}
-	ctx := context.Background()
+	ctx, cancel := undoTimeoutContext()
+	defer cancel()
 	c.mu.Lock()
 	_ = c.boundSessionWorkingSetLocked(sess)
 	start, valid := undoTurnStart(sess, boundary)
@@ -169,7 +192,8 @@ func (c *Controller) finishTurnUndo(sess *SessionState, boundary turnBoundary) {
 }
 
 func (c *Controller) releaseFailedUndoCapture(sess *SessionState, store *shadowgit.Store, captureErr error) {
-	ctx := context.Background()
+	ctx, cancel := undoTimeoutContext()
+	defer cancel()
 	c.mu.Lock()
 	_ = c.boundSessionWorkingSetLocked(sess)
 	err := store.RetainTrees(ctx, undoTrees(sess.undoStack, sess.redoStack))
@@ -207,7 +231,7 @@ func undoTurnStart(sess *SessionState, boundary turnBoundary) (int, bool) {
 }
 
 func undoMessageRange(conv *conversation.Conversation, messages []conversation.Message) (int, int, bool) {
-	if len(messages) == 0 {
+	if conv == nil || len(messages) == 0 {
 		return 0, 0, false
 	}
 	start := conv.MessageIndex(messages[0].Cursor())
@@ -221,6 +245,22 @@ func undoMessageRange(conv *conversation.Conversation, messages []conversation.M
 		}
 	}
 	return start, end, true
+}
+
+// sameTurnUndoRecord reports whether two records describe the same turn:
+// identical bracketing trees and the same appended message cursors. Undo
+// and redo use it to confirm, after releasing c.mu for the file restore,
+// that the record they captured is still the one on top of its stack.
+func sameTurnUndoRecord(a, b turnUndoRecord) bool {
+	if a.beforeTree != b.beforeTree || a.afterTree != b.afterTree || len(a.messages) != len(b.messages) {
+		return false
+	}
+	for i := range a.messages {
+		if a.messages[i].Cursor() != b.messages[i].Cursor() {
+			return false
+		}
+	}
+	return true
 }
 
 // Keep a contiguous suffix of turns whose messages still exist in the working
@@ -287,12 +327,17 @@ func (c *Controller) closeUndoStores() {
 // since applying the file-side revert would silently discard them.
 func (c *Controller) undoLastTurn() {
 	c.mu.Lock()
-	if len(c.sessions) == 0 {
+	if len(c.sessions) == 0 || c.currentSession < 0 || c.currentSession >= len(c.sessions) {
 		c.mu.Unlock()
 		c.app.AddMessage("No active session.", "system")
 		return
 	}
 	sess := c.sessions[c.currentSession]
+	if sess == nil || sess.Conversation == nil {
+		c.mu.Unlock()
+		c.app.AddMessage("No active session.", "system")
+		return
+	}
 	if sess.Streaming {
 		c.mu.Unlock()
 		c.app.AddMessage("A response is still running. Use /cancel before undoing.", "system")
@@ -312,7 +357,9 @@ func (c *Controller) undoLastTurn() {
 		trees := undoTrees(sess.undoStack, sess.redoStack)
 		c.mu.Unlock()
 		if store != nil {
-			_ = store.RetainTrees(context.Background(), trees)
+			ctx, cancel := undoTimeoutContext()
+			_ = store.RetainTrees(ctx, trees)
+			cancel()
 		}
 		c.app.AddMessage("Undo history is outside the current working context.", "system")
 		return
@@ -324,17 +371,35 @@ func (c *Controller) undoLastTurn() {
 		return
 	}
 
-	ctx := context.Background()
-	if err := store.Apply(ctx, record.afterTree, record.beforeTree); err != nil {
-		if errors.Is(err, shadowgit.ErrWorktreeChanged) {
+	ctx, cancel := undoTimeoutContext()
+	applyErr := store.Apply(ctx, record.afterTree, record.beforeTree)
+	cancel()
+	if applyErr != nil {
+		if errors.Is(applyErr, shadowgit.ErrWorktreeChanged) {
 			c.app.AddMessage("Worktree has changes this turn did not make; refusing to undo. Commit or stash them first.", "system")
 		} else {
-			c.app.AddMessage("Undo failed while restoring files: "+err.Error(), "system")
+			c.app.AddMessage("Undo failed while restoring files: "+applyErr.Error(), "system")
 		}
 		return
 	}
 
+	// The restore ran without c.mu, so the session may have changed under
+	// us. Re-validate the captured turn and every slice bound before
+	// mutating the stacks or truncating the conversation.
 	c.mu.Lock()
+	if sess.Streaming || len(sess.undoStack) == 0 ||
+		!sameTurnUndoRecord(sess.undoStack[len(sess.undoStack)-1], record) {
+		c.mu.Unlock()
+		c.app.AddMessage("Undo aborted: the session changed while restoring files; conversation was not changed.", "system")
+		return
+	}
+	start, end, valid = undoMessageRange(sess.Conversation, record.messages)
+	if !valid || end != len(sess.Conversation.Messages) ||
+		start < 0 || start > len(sess.Conversation.Messages) {
+		c.mu.Unlock()
+		c.app.AddMessage("Undo aborted: the session changed while restoring files; conversation was not changed.", "system")
+		return
+	}
 	sess.undoStack[len(sess.undoStack)-1] = turnUndoRecord{}
 	sess.undoStack = sess.undoStack[:len(sess.undoStack)-1]
 	sess.redoStack = append(sess.redoStack, record)
@@ -358,12 +423,17 @@ func (c *Controller) undoLastTurn() {
 // redoLastTurn re-applies the most recently undone turn.
 func (c *Controller) redoLastTurn() {
 	c.mu.Lock()
-	if len(c.sessions) == 0 {
+	if len(c.sessions) == 0 || c.currentSession < 0 || c.currentSession >= len(c.sessions) {
 		c.mu.Unlock()
 		c.app.AddMessage("No active session.", "system")
 		return
 	}
 	sess := c.sessions[c.currentSession]
+	if sess == nil || sess.Conversation == nil {
+		c.mu.Unlock()
+		c.app.AddMessage("No active session.", "system")
+		return
+	}
 	if sess.Streaming {
 		c.mu.Unlock()
 		c.app.AddMessage("A response is still running. Use /cancel before redoing.", "system")
@@ -383,17 +453,28 @@ func (c *Controller) redoLastTurn() {
 		return
 	}
 
-	ctx := context.Background()
-	if err := store.Apply(ctx, record.beforeTree, record.afterTree); err != nil {
-		if errors.Is(err, shadowgit.ErrWorktreeChanged) {
+	ctx, cancel := undoTimeoutContext()
+	applyErr := store.Apply(ctx, record.beforeTree, record.afterTree)
+	cancel()
+	if applyErr != nil {
+		if errors.Is(applyErr, shadowgit.ErrWorktreeChanged) {
 			c.app.AddMessage("Worktree has changes since the undo; refusing to redo. Commit or stash them first.", "system")
 		} else {
-			c.app.AddMessage("Redo failed while restoring files: "+err.Error(), "system")
+			c.app.AddMessage("Redo failed while restoring files: "+applyErr.Error(), "system")
 		}
 		return
 	}
 
+	// The restore ran without c.mu, so the session may have changed under
+	// us. Re-validate the captured turn and stack bounds before popping
+	// the redo stack or appending its messages.
 	c.mu.Lock()
+	if sess.Streaming || len(sess.redoStack) == 0 ||
+		!sameTurnUndoRecord(sess.redoStack[len(sess.redoStack)-1], record) {
+		c.mu.Unlock()
+		c.app.AddMessage("Redo aborted: the session changed while restoring files; conversation was not changed.", "system")
+		return
+	}
 	sess.redoStack[len(sess.redoStack)-1] = turnUndoRecord{}
 	sess.redoStack = sess.redoStack[:len(sess.redoStack)-1]
 	sess.undoStack = append(sess.undoStack, record)
@@ -417,7 +498,9 @@ func (c *Controller) redoLastTurn() {
 	c.mu.Unlock()
 
 	if trees != nil {
+		ctx, cancel := undoTimeoutContext()
 		_ = store.RetainTrees(ctx, trees)
+		cancel()
 	}
 
 	c.rerenderTranscript(sess, messages)

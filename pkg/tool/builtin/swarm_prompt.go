@@ -46,6 +46,16 @@ func buildCompactWorkerSystemPrompt(role string, entityMode bool) string {
 		b.WriteString(trimmed)
 		b.WriteString(".\n\n")
 	}
+	if trimmed == "scout" || trimmed == "review" || trimmed == "reviewer" {
+		b.WriteString("Read-only audit/review role: inspect relevant targets with read/search tools only. Do NOT modify files or claim unverified checks; report concise, evidence-backed findings grounded in observed paths and symbols.\n\n")
+		b.WriteString("Use request_scope instead of guessing when needed access lies outside scope, and report findings or blockers concisely.")
+		return b.String()
+	}
+	if trimmed == "verifier" {
+		b.WriteString("Verification role: do NOT modify source files. Inspect targets as needed, run run_verification, and report exact pass/fail evidence concisely.\n\n")
+		b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope when needed access lies outside scope.")
+		return b.String()
+	}
 	if entityMode || trimmed == "entity_editor" {
 		b.WriteString("Entity mode: your resources are scoped declarations (`::decl:`). Use read_decl to inspect each target, edit_decl for a single declaration, and edit_decls for coordinated edits across declarations. Avoid whole-file edits when a declaration edit suffices. Run run_verification after your final edits.\n\n")
 	} else {

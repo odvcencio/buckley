@@ -105,18 +105,32 @@ func (h *Hub) Broadcast(event Event) {
 		}
 	}
 
+	// Snapshot subscribers under the read lock, then fan out without
+	// holding it: evicting a slow consumer needs the write lock, and
+	// spawning a goroutine per failed enqueue would pile up unboundedly
+	// under a broadcast flood (each one blocked on that write lock).
 	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	// Forward to WebSocket clients
+	clients := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	forwarders := append([]EventForwarder(nil), h.forwarders...)
+	h.mu.RUnlock()
+
+	// Forward to WebSocket clients, evicting slow/full consumers
+	// synchronously before returning.
+	var slow []*client
+	for _, c := range clients {
 		if !c.enqueue(event) {
-			go h.removeClient(c)
+			slow = append(slow, c)
 		}
+	}
+	for _, c := range slow {
+		h.removeClient(c)
 	}
 
 	// Forward to gRPC/other subscribers
-	for _, f := range h.forwarders {
+	for _, f := range forwarders {
 		f.BroadcastEvent(event)
 	}
 }
@@ -140,7 +154,12 @@ func (h *Hub) removeClient(c *client) {
 	h.mu.Lock()
 	if _, ok := h.clients[c]; ok {
 		delete(h.clients, c)
+		// Close send under sendMu so a concurrent enqueue cannot send
+		// on the closed channel: enqueue holds the read side while it
+		// sends, and checks closed under that same lock.
+		c.sendMu.Lock()
 		close(c.send)
+		c.sendMu.Unlock()
 	}
 	h.mu.Unlock()
 }
@@ -152,14 +171,19 @@ type wsConn interface {
 }
 
 type client struct {
-	conn    wsConn
-	send    chan Event
-	filter  func(Event) bool
+	conn   wsConn
+	send   chan Event
+	filter func(Event) bool
+	// sendMu guards send against closure: enqueue holds RLock while
+	// sending, removeClient holds Lock while closing the channel.
+	sendMu  sync.RWMutex
 	dropped atomic.Int64
 	closed  atomic.Bool
 }
 
 func (c *client) enqueue(event Event) bool {
+	c.sendMu.RLock()
+	defer c.sendMu.RUnlock()
 	if c.closed.Load() {
 		return false
 	}

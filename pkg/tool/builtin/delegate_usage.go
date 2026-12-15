@@ -18,6 +18,12 @@ const maxChildUsageBytes = 64 * 1024
 // PopulateWorkerUsageCost fills cache/thinking tokens and cost fields on
 // usage from a completed result, resolving billing attribution and a
 // catalog estimate through mgr when available.
+//
+// Provider-reported cost is accepted as known only when
+// res.Usage.TotalCostUSD reports it known: a BYOK call carrying only
+// OpenRouter's fee (often $0) with no upstream cost falls through to the
+// catalog estimate instead of masquerading as a known $0. Missing usage
+// never receives CostKnown=true, whatever the result carries.
 func PopulateWorkerUsageCost(usage *agentcoord.WorkerUsage, mgr *model.Manager, modelID string, res *agentloop.Result) {
 	if usage == nil || res == nil {
 		return
@@ -47,21 +53,20 @@ func PopulateWorkerUsageCost(usage *agentcoord.WorkerUsage, mgr *model.Manager, 
 			usage.EstimatedCostUSD = est
 		}
 	}
+	providerCost, providerKnown := res.Usage.TotalCostUSD()
+	providerKnown = providerKnown && !math.IsNaN(providerCost) && !math.IsInf(providerCost, 0) && providerCost >= 0 && !usage.Missing
 	switch {
-	case res.Usage.Cost != nil && !math.IsNaN(*res.Usage.Cost) && !math.IsInf(*res.Usage.Cost, 0) && *res.Usage.Cost >= 0:
-		prov := *res.Usage.Cost
-		if res.Usage.IsBYOK && res.Usage.CostDetails != nil && !math.IsNaN(res.Usage.CostDetails.UpstreamInferenceCost) && !math.IsInf(res.Usage.CostDetails.UpstreamInferenceCost, 0) && res.Usage.CostDetails.UpstreamInferenceCost >= 0 {
-			prov += res.Usage.CostDetails.UpstreamInferenceCost
-		}
+	case providerKnown:
+		prov := providerCost
 		usage.ProviderCostUSD = &prov
 		usage.CostUSD = prov
 		usage.CostKnown = true
 		usage.CostSource = "provider"
-	case !math.IsNaN(res.CostUSD) && !math.IsInf(res.CostUSD, 0) && res.CostUSD > 0:
+	case !usage.Missing && !math.IsNaN(res.CostUSD) && !math.IsInf(res.CostUSD, 0) && res.CostUSD > 0:
 		usage.CostUSD = res.CostUSD
 		usage.CostKnown = true
 		usage.CostSource = "catalog"
-	case estKnown:
+	case !usage.Missing && estKnown:
 		usage.CostUSD = est
 		usage.CostKnown = true
 		usage.CostSource = "catalog"

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +111,11 @@ func runDBRestore(args []string) error {
 	} else if info.IsDir() {
 		return fmt.Errorf("input must be a file: %s", inPath)
 	}
+	// Validate before touching the destination in any way: a corrupt
+	// restore source must leave an existing DB (and its backup slot) alone.
+	if err := validateSQLiteRestoreSource(inPath); err != nil {
+		return err
+	}
 
 	dbPath := strings.TrimSpace(*dbPathFlag)
 	if dbPath == "" {
@@ -131,28 +138,57 @@ func runDBRestore(args []string) error {
 		return fmt.Errorf("create db directory: %w", err)
 	}
 
-	if _, err := os.Stat(dbPath); err == nil {
-		if !*force {
-			return fmt.Errorf("destination exists: %s (re-run with --force after stopping Buckley)", dbPath)
+	_, destStatErr := os.Stat(dbPath)
+	destExists := destStatErr == nil
+	if destStatErr != nil && !os.IsNotExist(destStatErr) {
+		return fmt.Errorf("stat destination: %w", destStatErr)
+	}
+	if destExists && !*force {
+		return fmt.Errorf("destination exists: %s (re-run with --force after stopping Buckley)", dbPath)
+	}
+
+	// Stage the copy in the target directory (same filesystem, so the
+	// promotion rename below is atomic) before moving any existing DB.
+	// If staging fails, the existing DB is still untouched. The deferred
+	// remove is a no-op after a successful promotion rename.
+	tmpFile, err := os.CreateTemp(filepath.Dir(dbPath), ".buckley-restore-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create restore temp file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	defer func() { _ = os.Remove(tmpPath) }()
+	if err := copyFile(inPath, tmpPath, 0o600); err != nil {
+		return err
+	}
+
+	backupPath := ""
+	if destExists {
+		stamp := time.Now().UTC().Format("20060102T150405Z")
+		backupPath = fmt.Sprintf("%s.bak.%s", dbPath, stamp)
+		for suffix := 1; ; suffix++ {
+			if _, err := os.Stat(backupPath); os.IsNotExist(err) {
+				break
+			} else if err != nil {
+				return fmt.Errorf("stat backup destination: %w", err)
+			}
+			backupPath = fmt.Sprintf("%s.bak.%s.%d", dbPath, stamp, suffix)
 		}
-		backupPath := fmt.Sprintf("%s.bak.%s", dbPath, time.Now().UTC().Format("20060102T150405Z"))
 		if err := os.Rename(dbPath, backupPath); err != nil {
 			return fmt.Errorf("backup existing db: %w", err)
 		}
 		fmt.Printf("Moved existing DB to %s\n", backupPath)
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("stat destination: %w", err)
 	}
 
-	tmpPath := dbPath + ".restore.tmp"
-	_ = os.Remove(tmpPath)
-	if err := copyFile(inPath, tmpPath, 0o600); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
 	if err := os.Rename(tmpPath, dbPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("finalize restore: %w", err)
+		promotionErr := err
+		if backupPath != "" {
+			if restoreErr := os.Rename(backupPath, dbPath); restoreErr != nil {
+				return fmt.Errorf("finalize restore: %w (failed to restore backup %s: %v)", promotionErr, backupPath, restoreErr)
+			}
+			return fmt.Errorf("finalize restore: %w (restored backup %s)", promotionErr, backupPath)
+		}
+		return fmt.Errorf("finalize restore: %w", promotionErr)
 	}
 
 	// Clean up WAL files from any previous instance (safe when Buckley is stopped).
@@ -161,6 +197,58 @@ func runDBRestore(args []string) error {
 
 	fmt.Printf("✅ Restored %s -> %s\n", inPath, dbPath)
 	fmt.Println("Next: run `buckley migrate` before starting the server if you upgraded versions.")
+	return nil
+}
+
+// validateSQLiteRestoreSource rejects inputs that are not healthy SQLite
+// databases before restore staging or any destination handling begins.
+func validateSQLiteRestoreSource(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open restore source: %w", err)
+	}
+	header := make([]byte, 16)
+	if _, err := io.ReadFull(file, header); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("restore source is not a SQLite database: %w", err)
+	}
+	_ = file.Close()
+	if !bytes.Equal(header, []byte("SQLite format 3\x00")) {
+		return fmt.Errorf("restore source is not a SQLite database: missing SQLite header")
+	}
+
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("restore source path: %w", err)
+	}
+	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: absolute, RawQuery: "mode=ro"}).String())
+	if err != nil {
+		return fmt.Errorf("open restore source: %w", err)
+	}
+	defer db.Close()
+
+	rows, err := db.Query("PRAGMA quick_check")
+	if err != nil {
+		return fmt.Errorf("restore source failed SQLite quick_check: %w", err)
+	}
+	defer rows.Close()
+	seen := false
+	for rows.Next() {
+		seen = true
+		var result string
+		if err := rows.Scan(&result); err != nil {
+			return fmt.Errorf("restore source failed SQLite quick_check: %w", err)
+		}
+		if result != "ok" {
+			return fmt.Errorf("restore source failed SQLite quick_check: %s", result)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("restore source failed SQLite quick_check: %w", err)
+	}
+	if !seen {
+		return fmt.Errorf("restore source failed SQLite quick_check: no result")
+	}
 	return nil
 }
 

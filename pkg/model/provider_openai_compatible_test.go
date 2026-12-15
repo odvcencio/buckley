@@ -19,6 +19,151 @@ func newTestOpenAICompatibleProvider(baseURL string) *OpenAICompatibleProvider {
 	return NewOpenAICompatibleProvider(config.OpenAICompatibleConfig{BaseURL: baseURL, APIKey: "test-key"}, false)
 }
 
+func fastProviderTransportRetryConfig() RetryConfig {
+	return RetryConfig{MaxRetries: 3, MaxRateLimitRetries: 3, InitialInterval: time.Millisecond, MaxInterval: 2 * time.Millisecond, Multiplier: 2}
+}
+
+func TestProviderTransport_RequestRetrySingleAttemptMakesOneAttempt(t *testing.T) {
+	for _, mode := range []RequestRetryMode{RequestRetrySingleAttempt, RequestRetryAccounted} {
+		var requests atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			requests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{\"error\":{\"message\":\"rate limited\",\"type\":\"rate_limit_error\"}}`)
+		}))
+		transport := NewProviderTransport(ProviderTransportOptions{RetryConfig: func() *RetryConfig { c := fastProviderTransportRetryConfig(); return &c }()})
+		ctx := withRequestRetryMode(context.Background(), mode)
+		_, err := transport.Do(ctx, server.Client(), http.MethodPost, server.URL, map[string]any{"model": "test"}, nil)
+		server.Close()
+		if err == nil {
+			t.Fatalf("mode %q: Do() error = nil, want rate-limit error", mode)
+		}
+		if got := requests.Load(); got != 1 {
+			t.Fatalf("mode %q: requests = %d, want 1", mode, got)
+		}
+		if requestRetryMode(ctx) != mode {
+			t.Fatalf("requestRetryMode() = %q, want %q", requestRetryMode(ctx), mode)
+		}
+		if canRetryProviderRequest(ctx, fastProviderTransportRetryConfig(), 0, &APIError{StatusCode: http.StatusTooManyRequests, Retryable: true}) {
+			t.Fatalf("mode %q: canRetryProviderRequest() = true, want false", mode)
+		}
+	}
+	// Provider threading: ChatRequest.RetryMode must reach the transport.
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{\"error\":{\"message\":\"rate limited\"}}`)
+	}))
+	defer server.Close()
+	provider := newTestOpenAICompatibleProvider(server.URL)
+	provider.httpClient = server.Client()
+	provider.transport.SetRetryConfig(fastProviderTransportRetryConfig())
+	_, err := provider.ChatCompletion(context.Background(), ChatRequest{Model: "openai_compatible/test-model", Messages: []Message{{Role: "user", Content: "hi"}}, RetryMode: RequestRetrySingleAttempt})
+	if err == nil {
+		t.Fatal("provider ChatCompletion() error = nil, want rate-limit error")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("provider requests = %d, want 1", got)
+	}
+}
+
+type providerTransportRetryRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f providerTransportRetryRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type providerTransportRetryFailingBody struct{}
+
+func (providerTransportRetryFailingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (providerTransportRetryFailingBody) Close() error             { return nil }
+
+func TestProviderTransport_DoRetriesTransientBodyRead(t *testing.T) {
+	var calls atomic.Int32
+	transportFunc := providerTransportRetryRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		if calls.Add(1) == 1 {
+			return &http.Response{Status: "200 OK", StatusCode: http.StatusOK, Header: make(http.Header), Body: providerTransportRetryFailingBody{}}, nil
+		}
+		return &http.Response{Status: "200 OK", StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"ok":true}`))}, nil
+	})
+	client := &http.Client{Transport: transportFunc}
+	transport := NewProviderTransport(ProviderTransportOptions{RetryConfig: func() *RetryConfig { c := fastProviderTransportRetryConfig(); return &c }()})
+	data, err := transport.Do(context.Background(), client, http.MethodPost, "http://provider.test/v1/chat", map[string]any{"model": "test"}, nil)
+	if err != nil {
+		t.Fatalf("Do() error = %v, want transient body read retried", err)
+	}
+	if string(data) != `{"ok":true}` {
+		t.Fatalf("Do() data = %q, want ok payload", data)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want 2", got)
+	}
+	calls.Store(0)
+	transportFunc2 := providerTransportRetryRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return &http.Response{Status: "200 OK", StatusCode: http.StatusOK, Header: make(http.Header), Body: providerTransportRetryFailingBody{}}, nil
+	})
+	client2 := &http.Client{Transport: transportFunc2}
+	transport2 := NewProviderTransport(ProviderTransportOptions{RetryConfig: func() *RetryConfig { c := fastProviderTransportRetryConfig(); return &c }()})
+	ctx := withRequestRetryMode(context.Background(), RequestRetrySingleAttempt)
+	if _, err := transport2.Do(ctx, client2, http.MethodPost, "http://provider.test/v1/chat", map[string]any{"model": "test"}, nil); err == nil {
+		t.Fatal("Do() with single attempt error = nil, want transient body error")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("single-attempt calls = %d, want 1", got)
+	}
+}
+func TestOpenAIReasoning_NoneAndOffOmitted(t *testing.T) {
+	disabled := false
+	for _, effort := range []string{"", "none", "off", " None ", "OFF"} {
+		payload := openAIChatPayload(ChatRequest{Model: "openai/gpt-5", Reasoning: &ReasoningConfig{Effort: effort}})
+		if payload.ReasoningEffort != "" {
+			t.Fatalf("effort %q: ReasoningEffort = %q, want omitted", effort, payload.ReasoningEffort)
+		}
+		if got := openAIResponseReasoning(ChatRequest{Reasoning: &ReasoningConfig{Effort: effort}}); got != nil {
+			t.Fatalf("effort %q: openAIResponseReasoning() = %#v, want nil", effort, got)
+		}
+	}
+	payload := openAIChatPayload(ChatRequest{Model: "openai/gpt-5", Reasoning: &ReasoningConfig{Effort: "low", Enabled: &disabled}})
+	if payload.ReasoningEffort != "" {
+		t.Fatalf("disabled: ReasoningEffort = %q, want omitted", payload.ReasoningEffort)
+	}
+	if got := openAIResponseReasoning(ChatRequest{Reasoning: &ReasoningConfig{Effort: "low", Enabled: &disabled}}); got != nil {
+		t.Fatalf("disabled: openAIResponseReasoning() = %#v, want nil", got)
+	}
+	if got := openAIResponseReasoning(ChatRequest{Reasoning: &ReasoningConfig{Effort: "low"}}); got["effort"] != "low" {
+		t.Fatalf("low: openAIResponseReasoning() = %#v, want effort low", got)
+	}
+}
+
+func TestAnthropicStream_ErrorClassification(t *testing.T) {
+	cases := []struct {
+		typ        string
+		wantStatus int
+	}{
+		{"rate_limit_error", http.StatusTooManyRequests},
+		{"overloaded_error", 529},
+	}
+	for _, tc := range cases {
+		stream := &anthropicMessageStream{}
+		var ev anthropicStreamEvent
+		ev.Type = "error"
+		ev.Error.Type = tc.typ
+		ev.Error.Message = "provider" + tc.typ
+		err := stream.handle(ev)
+		var apiErr *APIError
+		if !errors.As(err, &apiErr) || apiErr == nil {
+			t.Fatalf("%s: handle() error = %v, want *APIError", tc.typ, err)
+		}
+		if apiErr.StatusCode != tc.wantStatus || !apiErr.Retryable {
+			t.Fatalf("%s: APIError = %+v, want status %d retryable", tc.typ, apiErr, tc.wantStatus)
+		}
+	}
+}
+
 func TestOpenAICompatibleProvider_ConfiguredSupportedParametersApplyToStaticCatalog(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "catalog unavailable", http.StatusUnauthorized)

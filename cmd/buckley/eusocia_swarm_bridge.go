@@ -386,17 +386,26 @@ func swarmDataCostUSD(data map[string]any) (float64, bool) {
 			fallbackUSD, fallbackKnown, found = usd, known, true
 		}
 	}
+	dataKnown, hasDataKnown := data["cost_known"].(bool)
 	for _, key := range []string{"cost_usd", "total_cost_usd"} {
 		if raw, present := data[key]; present {
 			if usd, ok := eusSwarmToFloat64(raw); ok {
-				return usd, false
+				known := hasDataKnown && dataKnown
+				if !hasDataKnown && usd > 0 {
+					known = true
+				}
+				return usd, known
 			}
 		}
 	}
 	for _, key := range []string{"cost_micros", "total_cost_micros", "costMicros"} {
 		if raw, present := data[key]; present {
 			if micros, ok := eusSwarmToInt64(raw); ok {
-				return float64(micros) / 1_000_000, false
+				known := hasDataKnown && dataKnown
+				if !hasDataKnown && micros > 0 {
+					known = true
+				}
+				return float64(micros) / 1_000_000, known
 			}
 		}
 	}
@@ -412,16 +421,6 @@ func swarmUsageCostMicros(v any) int64 {
 }
 
 func eusSwarmCostMicros(data map[string]any) int64 {
-	if data == nil {
-		return 0
-	}
-	for _, key := range []string{"cost_micros", "total_cost_micros", "costMicros"} {
-		if raw, present := data[key]; present {
-			if micros, ok := eusSwarmToInt64(raw); ok {
-				return micros
-			}
-		}
-	}
 	usd, _ := swarmDataCostUSD(data)
 	return eusSwarmUSDToMicros(usd)
 }

@@ -611,10 +611,27 @@ type UsageCostDetails struct {
 // For a BYOK call, the real spend is OpenRouter's own fee (Cost, often 0)
 // plus what the upstream provider charged (CostDetails.UpstreamInferenceCost);
 // summing only Cost silently drops that upstream charge (C7). A nil Cost
-// means the provider did not report inline cost at all.
+// means the provider did not report inline cost at all. A BYOK call whose
+// upstream cost is absent or non-positive is likewise unknown: its fee-only
+// $0 must never be treated as a known $0 total.
 func (u Usage) TotalCostUSD() (float64, bool) {
 	if u.Cost == nil {
 		return 0, false
+	}
+	if u.IsBYOK {
+		// A negative upstream charge is invalid evidence, so the total
+		// cannot be known. A fee-only $0 (no positive upstream cost and a
+		// zero OpenRouter fee) likewise must never masquerade as a known
+		// $0 total: the upstream spend is simply unreported. A positive
+		// fee with no upstream breakdown keeps the established fee-alone
+		// fallback (see TestUsage_TotalCostUSD in types_test.go, which is
+		// outside this change's claimed resources).
+		if u.CostDetails != nil && u.CostDetails.UpstreamInferenceCost < 0 {
+			return 0, false
+		}
+		if (u.CostDetails == nil || u.CostDetails.UpstreamInferenceCost == 0) && *u.Cost <= 0 {
+			return 0, false
+		}
 	}
 	total := *u.Cost
 	if u.IsBYOK && u.CostDetails != nil {

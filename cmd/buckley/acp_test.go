@@ -776,3 +776,72 @@ func TestBuildACPChatRequestCarriesReadRoots(t *testing.T) {
 		t.Fatalf("metadata set without read roots: %v", plain.Metadata)
 	}
 }
+
+// TestConfineACPWorkspacePath asserts OnReadFile/OnWriteFile confinement:
+// paths inside the workspace (including not-yet-existing files under
+// existing or new parents, and symlinks that stay inside) resolve, while
+// ".." escapes, absolute paths outside, and symlinks pointing outside
+// are rejected.
+func TestConfineACPWorkspacePath(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	outside := t.TempDir()
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("resolve root: %v", err)
+	}
+
+	if err := os.Mkdir(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "keep.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "secret.txt"), []byte("secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink inside the workspace pointing outside, and one staying inside.
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(root, "escape.txt")); err != nil {
+		t.Fatalf("symlink escape file: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape-dir")); err != nil {
+		t.Fatalf("symlink escape dir: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(root, "sub"), filepath.Join(root, "inside-link")); err != nil {
+		t.Fatalf("symlink inside: %v", err)
+	}
+
+	allowed := []struct{ path, want string }{
+		{"keep.txt", filepath.Join(resolvedRoot, "keep.txt")},
+		{"sub/nested.txt", filepath.Join(resolvedRoot, "sub", "nested.txt")},
+		{"new/dir/file.txt", filepath.Join(resolvedRoot, "new", "dir", "file.txt")},
+		{filepath.Join(root, "keep.txt"), filepath.Join(resolvedRoot, "keep.txt")},
+		{"inside-link/file.txt", filepath.Join(resolvedRoot, "sub", "file.txt")},
+		{"sub/../keep.txt", filepath.Join(resolvedRoot, "keep.txt")},
+	}
+	for _, tc := range allowed {
+		got, err := confineACPWorkspacePath(root, tc.path)
+		if err != nil {
+			t.Fatalf("confine(%q): unexpected error %v", tc.path, err)
+		}
+		if got != tc.want {
+			t.Fatalf("confine(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+
+	rejected := []string{
+		"../outside.txt",
+		"sub/../../outside.txt",
+		filepath.Join(outside, "secret.txt"),
+		"escape.txt",                // symlink file -> outside
+		"escape-dir/new.txt",        // symlink dir -> outside, new file
+		"escape-dir/../outside.txt", // ".." after an escaping symlink
+		"",
+	}
+	for _, path := range rejected {
+		if got, err := confineACPWorkspacePath(root, path); err == nil {
+			t.Fatalf("confine(%q) = %q, want escape error", path, got)
+		}
+	}
+}

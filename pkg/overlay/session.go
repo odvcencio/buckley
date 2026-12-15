@@ -973,7 +973,15 @@ func PrepareCombinedSession(workDir string, changes []FileChange) (*Session, err
 			_ = s.Close()
 			return nil, fmt.Errorf("overlay: invalid combined path %q: %w", ch.RelPath, err)
 		}
-		p := s.writablePathFor(rel)
+		p, werr := s.writablePathFor(rel)
+		if werr != nil {
+			_ = s.Close()
+			return nil, fmt.Errorf("overlay: combined writable path %q: %w", rel, werr)
+		}
+		if err := ensureConfinedHostTarget(s.writableRootForPath(p), p); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 		if ch.Deleted {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				_ = s.Close()
@@ -1001,11 +1009,35 @@ func PrepareCombinedSession(workDir string, changes []FileChange) (*Session, err
 	return s, nil
 }
 
-func (s *Session) writablePathFor(rel string) string {
+func (s *Session) writableRootForPath(p string) string {
+	switch s.backend {
+	case BackendFuseBwrap:
+		return s.fuseMerged
+	case BackendBwrapDirs:
+		for _, sd := range s.shadowDirs {
+			if p == sd.shadowDir || strings.HasPrefix(p, sd.shadowDir+string(filepath.Separator)) {
+				return sd.shadowDir
+			}
+		}
+		return s.scratchDir
+	case BackendCells:
+		if s.cellInst != nil {
+			return s.cellInst.UpperDir()
+		}
+		return ""
+	default:
+		return s.snapshotTree
+	}
+}
+
+func (s *Session) writablePathFor(rel string) (string, error) {
 	rel = stripDeclSuffix(rel)
 	switch s.backend {
 	case BackendFuseBwrap:
-		return joinRel(s.fuseMerged, rel)
+		if strings.TrimSpace(s.fuseMerged) == "" {
+			return "", fmt.Errorf("overlay: empty fuse merged root")
+		}
+		return joinRel(s.fuseMerged, rel), nil
 	case BackendBwrapDirs:
 		bestIdx := -1
 		bestLen := -1
@@ -1019,9 +1051,12 @@ func (s *Session) writablePathFor(rel string) string {
 		}
 		if bestIdx < 0 {
 			if len(s.shadowDirs) > 0 {
-				return filepath.Join(s.shadowDirs[0].shadowDir, filepath.FromSlash(rel))
+				return filepath.Join(s.shadowDirs[0].shadowDir, filepath.FromSlash(rel)), nil
 			}
-			return joinRel(s.scratchDir, rel)
+			if strings.TrimSpace(s.scratchDir) == "" {
+				return "", fmt.Errorf("overlay: no writable shadow or scratch directory")
+			}
+			return joinRel(s.scratchDir, rel), nil
 		}
 		sd := s.shadowDirs[bestIdx]
 		var sub string
@@ -1034,15 +1069,57 @@ func (s *Session) writablePathFor(rel string) string {
 			sub = strings.TrimPrefix(rel, sd.relDir+"/")
 		}
 		if sub == "." || sub == "" {
-			return sd.shadowDir
+			return sd.shadowDir, nil
 		}
-		return filepath.Join(sd.shadowDir, filepath.FromSlash(sub))
+		return filepath.Join(sd.shadowDir, filepath.FromSlash(sub)), nil
 	default:
 		if s.snapshotTree != "" {
-			return joinRel(s.snapshotTree, rel)
+			return joinRel(s.snapshotTree, rel), nil
 		}
-		return joinRel(s.absRoot, rel)
+		return "", fmt.Errorf("overlay: no writable overlay root for %q", rel)
 	}
+}
+
+func ensureConfinedHostTarget(rootAbs, target string) error {
+	if strings.TrimSpace(rootAbs) == "" {
+		return fmt.Errorf("overlay: empty containment root")
+	}
+	cleanRoot := filepath.Clean(rootAbs)
+	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		evalRoot = cleanRoot
+	}
+	cleanTarget := filepath.Clean(target)
+	if info, lerr := os.Lstat(cleanTarget); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, serr := filepath.EvalSymlinks(cleanTarget)
+		if serr == nil {
+			if rel, rerr := filepath.Rel(evalRoot, resolved); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("overlay: symlink target %q escapes root %q", target, rootAbs)
+			}
+		}
+	}
+	cur := filepath.Dir(cleanTarget)
+	for cur != "" && cur != string(filepath.Separator) && cur != "." {
+		if _, err := os.Lstat(cur); err == nil {
+			evalDir, serr := filepath.EvalSymlinks(cur)
+			if serr != nil {
+				return fmt.Errorf("overlay: resolve parent symlinks for %q: %w", target, serr)
+			}
+			rel, rerr := filepath.Rel(evalRoot, evalDir)
+			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("overlay: parent symlink %q escapes root %q", cur, rootAbs)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("overlay: stat parent %q: %w", cur, err)
+		}
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil
 }
 
 // Backend returns the session backend kind.
@@ -1123,9 +1200,17 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 	}
 	switch s.backend {
 	case BackendSnapshotDir:
-		return joinRel(s.snapshotTree, rel), true, nil
+		p := joinRel(s.snapshotTree, rel)
+		if err := ensureConfinedHostTarget(s.snapshotTree, p); err != nil {
+			return "", false, err
+		}
+		return p, true, nil
 	case BackendFuseBwrap:
-		return joinRel(s.fuseMerged, rel), true, nil
+		p := joinRel(s.fuseMerged, rel)
+		if err := ensureConfinedHostTarget(s.fuseMerged, p); err != nil {
+			return "", false, err
+		}
+		return p, true, nil
 	case BackendCells:
 		return s.resolveCellHostPath(rel)
 	case BackendBwrapDirs:
@@ -1143,12 +1228,26 @@ func (s *Session) ResolveHostPath(rel string) (string, bool, error) {
 		for _, sd := range s.shadowDirs {
 			if sd.relDir == "." {
 				if len(s.claimedSet) == 0 || sessionClaimCovers(s.claimedSet, rel) {
-					return s.writablePathFor(rel), true, nil
+					p, err := s.writablePathFor(rel)
+					if err != nil {
+						return "", false, err
+					}
+					if cerr := ensureConfinedHostTarget(s.writableRootForPath(p), p); cerr != nil {
+						return "", false, cerr
+					}
+					return p, true, nil
 				}
 				continue
 			}
 			if rel == sd.relDir || strings.HasPrefix(rel, sd.relDir+"/") {
-				return s.writablePathFor(rel), true, nil
+				p, err := s.writablePathFor(rel)
+				if err != nil {
+					return "", false, err
+				}
+				if cerr := ensureConfinedHostTarget(s.writableRootForPath(p), p); cerr != nil {
+					return "", false, cerr
+				}
+				return p, true, nil
 			}
 		}
 		return liveHost, false, nil

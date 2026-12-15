@@ -575,6 +575,14 @@ func validateSwarmDAG(workers []swarmWorker) (depIndices [][]int, hasDAG bool, e
 	return depIndices, true, nil
 }
 
+func workerTimeoutBudgetSeconds(w swarmWorker) int {
+	retries := 0
+	if w.maxRetries != nil && *w.maxRetries > 0 {
+		retries = *w.maxRetries
+	}
+	return w.timeoutSeconds * (1 + retries)
+}
+
 func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, economy bool, overlayEnabled bool, depIndices [][]int) int {
 	maxWorker := 0
 	sumWorkers := 0
@@ -585,10 +593,11 @@ func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, ec
 	}
 	pkgTimeouts := make(map[string]*pkgTimeout)
 	for _, w := range workers {
-		if w.timeoutSeconds > maxWorker {
-			maxWorker = w.timeoutSeconds
+		budget := workerTimeoutBudgetSeconds(w)
+		if budget > maxWorker {
+			maxWorker = budget
 		}
-		sumWorkers += w.timeoutSeconds
+		sumWorkers += budget
 		if !overlayEnabled {
 			pkgs, verifies := workerGoPackageConflicts(w, economy)
 			for _, pkg := range pkgs {
@@ -597,7 +606,7 @@ func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, ec
 					entry = &pkgTimeout{}
 					pkgTimeouts[pkg] = entry
 				}
-				entry.sum += w.timeoutSeconds
+				entry.sum += budget
 				entry.count++
 				if verifies {
 					entry.anyVerifies = true
@@ -643,7 +652,7 @@ func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, ec
 					best = v
 				}
 			}
-			memo[i] = workers[i].timeoutSeconds + best
+			memo[i] = workerTimeoutBudgetSeconds(workers[i]) + best
 			state[i] = 2
 			return memo[i]
 		}
@@ -1600,7 +1609,18 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	groupTimeout := explicitGroupTimeout
 	if groupTimeout <= 0 {
-		groupTimeout = deriveSwarmTimeoutSecondsWithDAG(workers, concurrency, economy, overlayEnabled, depIndices)
+		timeoutWorkers := workers
+		if defaultMaxRetries > 0 {
+			timeoutWorkers = make([]swarmWorker, len(workers))
+			copy(timeoutWorkers, workers)
+			for i := range timeoutWorkers {
+				if timeoutWorkers[i].maxRetries == nil {
+					r := defaultMaxRetries
+					timeoutWorkers[i].maxRetries = &r
+				}
+			}
+		}
+		groupTimeout = deriveSwarmTimeoutSecondsWithDAG(timeoutWorkers, concurrency, economy, overlayEnabled, depIndices)
 	}
 	if dryRun {
 		runnerCmd := ""
@@ -1743,7 +1763,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		ctrl.mu.Unlock()
 		emitSwarmReceipt(receipt, rec)
 	}
-	completions := make(chan swarmCompletion, 64)
+	completions := make(chan swarmCompletion, max(64, len(workers)*4))
 
 	var waitErr error
 	launchOne := func(i int) bool {
@@ -1840,7 +1860,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 			}
 		}
-		if overlayEnabled && w.role == "review" && len(seedChanges) > 0 && w.isolation == "" {
+		if overlayEnabled && (w.role == "review" || w.role == "reviewer") && len(seedChanges) > 0 && w.isolation == "" {
 			launchParams["isolation"] = overlay.ModeOverlay
 		}
 
@@ -1876,7 +1896,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				promptBlocks = append(promptBlocks, handoffText)
 			}
 		}
-		if w.role == "review" {
+		if w.role == "review" || w.role == "reviewer" {
 			promptBlocks = append(promptBlocks, buildReviewContextBlock(seedChanges))
 		}
 		if len(partialChanges) > 0 {
@@ -2004,7 +2024,15 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 
 		go func(idx int, rid string, tok uint64) {
 			run, werr := coordinator.Wait(waitCtx, rid)
-			completions <- swarmCompletion{index: idx, token: tok, run: run, err: werr}
+			comp := swarmCompletion{index: idx, token: tok, run: run, err: werr}
+			select {
+			case completions <- comp:
+			default:
+				select {
+				case completions <- comp:
+				case <-waitCtx.Done():
+				}
+			}
 		}(i, runID, token)
 		return true
 	}
@@ -2497,6 +2525,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		gatesEvaluatedInVerify bool
 		bisectRes              *overlay.BisectResult
 	)
+	commitCtx := waitCtx
+	var cancelCommit context.CancelFunc
+	if ctx.Err() == nil {
+		needFreshCommitCtx := waitCtx.Err() != nil
+		if dl, ok := waitCtx.Deadline(); ok && time.Until(dl) < 30*time.Second {
+			needFreshCommitCtx = true
+		}
+		if needFreshCommitCtx {
+			commitCtx, cancelCommit = context.WithTimeout(ctx, 2*time.Minute)
+			defer cancelCommit()
+		}
+	}
+
 	if batch != nil && batch.reconciler != nil {
 		stagedCount := batch.reconciler.StagedWorkerCount()
 		if stagedCount > 0 && groupErr == "" {
@@ -2508,7 +2549,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				commitErr  error
 			)
 			if bisectOnVerifyFailure {
-				br, berr := batch.reconciler.CommitWithBisect(waitCtx, verifyFn)
+				br, berr := batch.reconciler.CommitWithBisect(commitCtx, verifyFn)
 				bisectRes = &br
 				receiptVal = br.Receipt
 				commitErr = berr
@@ -2530,12 +2571,12 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 					ctrl.emitEvent("overlay.bisected", "", -1, "", fmt.Sprintf("excluded culprits: %s", strings.Join(br.CulpritWorkers, ", ")), map[string]any{"culprit_workers": br.CulpritWorkers, "committed_workers": br.CommittedWorkers})
 				}
 			} else {
-				receiptVal, commitErr = batch.reconciler.CommitBatch(waitCtx, verifyFn)
+				receiptVal, commitErr = batch.reconciler.CommitBatch(commitCtx, verifyFn)
 				if commitErr != nil && autoRepair && maxRepairAttempts > 0 {
 					var repairErr error
 					var repairRunID string
 					receiptVal, repairRunID, repairRec, repairErr = runCombinedOverlayAutoRepair(
-						waitCtx, t, coordinator, batch, ctrl, workDir, repairModel,
+						commitCtx, t, coordinator, batch, ctrl, workDir, repairModel,
 						defaults.verificationCommand, verificationWrapper, maxRepairAttempts,
 						receiptVal, commitErr,
 					)
@@ -2560,7 +2601,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				baseVerifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, len(allowed))
 				baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 				verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
-				receiptVal, selErr := batch.reconciler.CommitSelected(waitCtx, allowed, verifyFn)
+				receiptVal, selErr := batch.reconciler.CommitSelected(commitCtx, allowed, verifyFn)
 				if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
 					batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 				}
@@ -2571,7 +2612,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	if len(qualityGates) > 0 && !gatesEvaluatedInVerify && groupErr == "" {
-		resGates, gateErr := overlay.EvaluateQualityGates(waitCtx, workDir, qualityGates)
+		resGates, gateErr := overlay.EvaluateQualityGates(commitCtx, workDir, qualityGates)
 		qualityGateResults = resGates
 		if gateErr != nil {
 			groupErr = gateErr.Error()
@@ -2589,7 +2630,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			if !wantCommit {
 				continue
 			}
-			changedPaths := changedWorkerGitPaths(waitCtx, workDir, item.paths)
+			changedPaths := changedWorkerGitPaths(commitCtx, workDir, item.paths)
 			if len(changedPaths) == 0 {
 				continue
 			}

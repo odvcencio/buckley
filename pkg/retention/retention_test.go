@@ -486,3 +486,48 @@ func TestClean_DryRunReportsEvidenceReleasedByPrunedRuns(t *testing.T) {
 		t.Fatalf("preview reports no bytes freed: %+v", preview)
 	}
 }
+
+// A dry run on a budget-full database must recover the WAL first (as the
+// real pass does) so its preview transaction can run, and a real cleanup
+// must leave the database immediately writable without a reopen.
+func TestClean_DryRunRecoversFullBudgetAndRealCleanRestoresWrites(t *testing.T) {
+	store, ledger, ev, cleaner := newRetentionStores(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, status := range []string{"active", "paused", "completed"} {
+		addHistory(t, store, ledger, ev, status, status, now.Add(-40*24*time.Hour))
+	}
+	const limit = 16 << 20
+	if err := storage.ConfigureStorageBudget(ctx, store.DB(), limit); err != nil {
+		t.Fatal(err)
+	}
+	var full error
+	for range 128 {
+		full = store.SaveMessage(&storage.Message{SessionID: "completed", Role: "assistant", Content: strings.Repeat("retired transcript ", 8192), Timestamp: now})
+		if full != nil {
+			break
+		}
+	}
+	if !storage.IsStorageBudgetError(full) {
+		t.Fatalf("storage did not stop at its budget: %v", full)
+	}
+	cleanNow := now.Add(40 * 24 * time.Hour)
+	preview, err := cleaner.Clean(ctx, testPolicy(), cleanNow, true)
+	if err != nil || !preview.DryRun || preview.Sessions != 1 || preview.Runs != 1 {
+		t.Fatalf("full-budget dry run: preview=%+v err=%v", preview, err)
+	}
+	if session, err := store.GetSession("completed"); err != nil || session == nil {
+		t.Fatalf("dry run removed history despite full budget: session=%v err=%v", session != nil, err)
+	}
+	report, err := cleaner.Clean(ctx, testPolicy(), cleanNow, false)
+	if err != nil || report.Sessions != 1 || report.Runs != 1 {
+		t.Fatalf("full-budget cleanup: report=%+v err=%v", report, err)
+	}
+	if session, err := store.GetSession("completed"); err != nil || session != nil {
+		t.Fatalf("real cleanup left expired history behind: session=%v err=%v", session != nil, err)
+	}
+	// No reopen: writes must succeed immediately after the committed cleanup.
+	if err := store.SaveMessage(&storage.Message{SessionID: "active", Role: "user", Content: "continue", Timestamp: now}); err != nil {
+		t.Fatalf("cleanup did not restore writes immediately: %v", err)
+	}
+}

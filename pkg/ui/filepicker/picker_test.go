@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -171,6 +172,102 @@ func TestGitIgnore(t *testing.T) {
 			t.Error("non-negated should match")
 		}
 	})
+}
+
+func TestFilePickerConcurrentRefreshAndQuery(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	files := []string{"main.go", "handler.go", "model.go"}
+	for i := 0; i < 20; i++ {
+		files = append(files, filepath.Join("pkg", "api", strings.Repeat("f", 1)+string(rune('a'+i%26))+".go"))
+	}
+	for _, f := range files {
+		path := filepath.Join(tmpDir, f)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("test"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	fp := NewFilePicker(tmpDir)
+
+	waitReady := func() {
+		deadline := time.Now().Add(10 * time.Second)
+		for time.Now().Before(deadline) {
+			if fp.IsIndexReady() {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatal("index did not become ready")
+	}
+	waitReady()
+
+	queries := []string{"", "main", "api", "handler", "pkg", "nomatchxyz"}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	// Refreshers repeatedly trigger re-indexing.
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 20 {
+				fp.RefreshIndex()
+			}
+		}()
+	}
+	// Query writers/readers run filtering against the in-flight index.
+	for id := range 3 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			for i := range 100 {
+				fp.SetQuery(queries[(id+i)%len(queries)])
+				fp.AppendQuery('a')
+				fp.Backspace()
+				fp.MoveDown()
+				fp.MoveUp()
+				_ = fp.GetMatches()
+				_ = fp.GetSelected()
+				_ = fp.Query()
+				_ = fp.SelectedIndex()
+				_ = fp.FileCount()
+				_ = fp.IsIndexReady()
+			}
+		}(id)
+	}
+	// Activate/deactivate churn exercises the active/query state.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 50 {
+			fp.Activate(0)
+			fp.SetDimensions(60, 12)
+			fp.Deactivate()
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+
+	// A final refresh must publish a complete, usable index.
+	fp.RefreshIndex()
+	waitReady()
+	if got := fp.FileCount(); got != len(files) {
+		t.Fatalf("FileCount() after concurrent refresh = %d, want %d", got, len(files))
+	}
+	fp.Activate(0)
+	fp.SetQuery("main")
+	matches := fp.GetMatches()
+	if len(matches) == 0 || matches[0].Path != "main.go" {
+		t.Fatalf("matches after concurrent refresh = %v, want main.go first", matches)
+	}
 }
 
 func TestFilePicker(t *testing.T) {
@@ -346,7 +443,6 @@ func BenchmarkFilePickerFilter(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		fp.query = "compf"
-		fp.updateMatches()
+		fp.SetQuery("compf")
 	}
 }

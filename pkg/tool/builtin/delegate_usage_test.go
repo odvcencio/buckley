@@ -223,3 +223,102 @@ func TestPopulateWorkerUsageCost_ProviderBYOKFreeAndUnknown(t *testing.T) {
 		t.Fatalf("nil result mutated usage: %+v", usage)
 	}
 }
+
+func TestPopulateWorkerUsageCost_BYOKFeeOnlyFallsThroughToCatalog(t *testing.T) {
+	ptr := func(f float64) *float64 { return &f }
+	// OpenRouter BYOK reports only its own fee (here $0) inline; without an
+	// upstream cost that fee must not be accepted as a known $0 total.
+	feeOnly := &agentloop.Result{
+		Usage:   model.Usage{PromptTokens: 10, CompletionTokens: 5, IsBYOK: true, Cost: ptr(0)},
+		CostUSD: 0.33,
+	}
+	usage := &agentcoord.WorkerUsage{InputTokens: 10, OutputTokens: 5}
+	PopulateWorkerUsageCost(usage, nil, "openrouter/openai/gpt-test", feeOnly)
+	if !usage.CostKnown || usage.CostSource != "catalog" || usage.CostUSD != 0.33 {
+		t.Fatalf("byok fee-only with catalog = %+v, want known catalog $0.33", usage)
+	}
+	if usage.ProviderCostUSD != nil {
+		t.Fatalf("byok fee-only provider cost = %v, want nil", *usage.ProviderCostUSD)
+	}
+
+	feeOnly.CostUSD = 0
+	usage = &agentcoord.WorkerUsage{InputTokens: 10, OutputTokens: 5}
+	PopulateWorkerUsageCost(usage, nil, "openrouter/openai/gpt-test", feeOnly)
+	if usage.CostKnown || usage.CostSource != "unknown" || usage.ProviderCostUSD != nil {
+		t.Fatalf("byok fee-only without catalog = %+v, want unknown cost", usage)
+	}
+
+	withUpstream := &agentloop.Result{
+		Usage: model.Usage{
+			PromptTokens: 10, CompletionTokens: 5, IsBYOK: true, Cost: ptr(0),
+			CostDetails: &model.UsageCostDetails{UpstreamInferenceCost: 0.25},
+		},
+	}
+	usage = &agentcoord.WorkerUsage{InputTokens: 10, OutputTokens: 5}
+	PopulateWorkerUsageCost(usage, nil, "openrouter/openai/gpt-test", withUpstream)
+	if !usage.CostKnown || usage.CostSource != "provider" || usage.CostUSD != 0.25 {
+		t.Fatalf("byok with upstream = %+v, want known provider $0.25", usage)
+	}
+	if usage.ProviderCostUSD == nil || *usage.ProviderCostUSD != 0.25 {
+		t.Fatalf("byok with upstream provider cost = %v, want 0.25", usage.ProviderCostUSD)
+	}
+}
+
+func TestPopulateWorkerUsageCost_MissingNeverKnown(t *testing.T) {
+	ptr := func(f float64) *float64 { return &f }
+	cases := []struct {
+		name string
+		res  *agentloop.Result
+	}{
+		{
+			name: "provider cost on missing usage",
+			res: &agentloop.Result{
+				Usage:   model.Usage{PromptTokens: 10, CompletionTokens: 5, Cost: ptr(0.12)},
+				CostUSD: 0.33,
+			},
+		},
+		{
+			name: "byok upstream cost on missing usage",
+			res: &agentloop.Result{
+				Usage: model.Usage{
+					PromptTokens: 10, CompletionTokens: 5, IsBYOK: true, Cost: ptr(0),
+					CostDetails: &model.UsageCostDetails{UpstreamInferenceCost: 0.25},
+				},
+				CostUSD: 0.33,
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			usage := &agentcoord.WorkerUsage{InputTokens: 10, OutputTokens: 5, Missing: true}
+			PopulateWorkerUsageCost(usage, nil, "openrouter/openai/gpt-test", tc.res)
+			if usage.CostKnown || usage.CostSource != "unknown" {
+				t.Fatalf("missing usage cost = %+v, want CostKnown=false source=unknown", usage)
+			}
+			if usage.ProviderCostUSD != nil {
+				t.Fatalf("missing usage provider cost = %v, want nil", *usage.ProviderCostUSD)
+			}
+		})
+	}
+}
+
+func TestSumWorkerUsage_MissingCostNeverKnown(t *testing.T) {
+	provider := 0.5
+	known := &agentcoord.WorkerUsage{InputTokens: 10, OutputTokens: 5, CostUSD: 0.5, ProviderCostUSD: &provider, CostKnown: true, CostSource: "provider"}
+	missingKnown := &agentcoord.WorkerUsage{Missing: true, CostKnown: true, CostUSD: 0, CostSource: "provider"}
+
+	sum := agentcoord.SumWorkerUsage([]*agentcoord.WorkerUsage{missingKnown})
+	if !sum.Missing || sum.CostKnown || sum.CostSource != "unknown" {
+		t.Fatalf("missing-only sum = %+v, want Missing with unknown cost", sum)
+	}
+
+	sum = agentcoord.SumWorkerUsage([]*agentcoord.WorkerUsage{known, missingKnown})
+	if !sum.Missing || sum.CostKnown || sum.CostSource != "partial" {
+		t.Fatalf("known+missing sum = %+v, want Missing, CostKnown=false, source=partial", sum)
+	}
+
+	sum = agentcoord.SumWorkerUsage([]*agentcoord.WorkerUsage{known, {InputTokens: 1, CostUSD: 0.25, CostKnown: true, CostSource: "provider"}})
+	if sum.Missing || !sum.CostKnown || sum.CostSource != "provider" || sum.CostUSD != 0.75 {
+		t.Fatalf("all-known sum = %+v, want known provider $0.75", sum)
+	}
+}

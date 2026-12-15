@@ -1235,6 +1235,10 @@ func (c *swarmController) deliverMessageToTargets(ctx context.Context, targets [
 			continue
 		}
 		if c.launched[idx] && c.records[idx].RunID != "" {
+			if c.coordinator == nil {
+				c.mu.Unlock()
+				return fmt.Errorf("cannot steer live worker %s without coordinator", c.records[idx].RunID)
+			}
 			live = append(live, liveDelivery{idx: idx, id: c.workers[idx].id, runID: c.records[idx].RunID})
 		} else {
 			c.queuedUpdates[idx] = append(c.queuedUpdates[idx], formatted)
@@ -1601,6 +1605,15 @@ func (c *swarmController) Redirect(ctx context.Context, req SwarmRedirectRequest
 	}
 
 	c.mu.Lock()
+	if !req.Restart {
+		for _, idx := range targets {
+			if c.done[idx] {
+				id := c.workerIDOrIndex(idx)
+				c.mu.Unlock()
+				return SwarmControlActionResult{}, fmt.Errorf("worker %q is already finished (pass restart=true to relaunch)", id)
+			}
+		}
+	}
 	for _, idx := range targets {
 		w := &c.workers[idx]
 		isRunning := c.launched[idx] && !c.done[idx]

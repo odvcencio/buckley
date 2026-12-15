@@ -170,7 +170,11 @@ func runACPCommand(args []string) error {
 		OnPrompt: promptHandler,
 		OnReadFile: func(ctx context.Context, path string, startLine, endLine int) (string, error) {
 			logf("read file: %s (lines %d-%d)", path, startLine, endLine)
-			data, err := os.ReadFile(path)
+			confined, err := confineACPWorkspacePath(cwd, path)
+			if err != nil {
+				return "", err
+			}
+			data, err := os.ReadFile(confined)
 			if err != nil {
 				return "", err
 			}
@@ -194,7 +198,11 @@ func runACPCommand(args []string) error {
 		},
 		OnWriteFile: func(ctx context.Context, path string, content string) error {
 			logf("write file: %s (%d bytes)", path, len(content))
-			return os.WriteFile(path, []byte(content), 0644)
+			confined, err := confineACPWorkspacePath(cwd, path)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(confined, []byte(content), 0644)
 		},
 		// OnRequestPermission is Buckley's local, risk-based fallback --
 		// it never talks to the client. The live client flow is
@@ -215,6 +223,67 @@ func runACPCommand(args []string) error {
 
 	// Serve on stdin/stdout
 	return agent.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// confineACPWorkspacePath resolves path (relative paths against root)
+// and rejects it unless the resolved location stays inside root.
+// Existing components are resolved with filepath.EvalSymlinks one
+// component at a time -- so a symlink inside the workspace pointing
+// outside, a ".." that climbs out, or an absolute path elsewhere are
+// all rejected -- while not-yet-existing trailing components (the
+// common write-to-a-new-file case) are appended lexically under the
+// resolved existing parent.
+func confineACPWorkspacePath(root, path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("acp file path is empty")
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root: %w", err)
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root: %w", err)
+	}
+
+	// Walk components from the filesystem root (absolute path) or the
+	// resolved workspace root (relative path), resolving each existing
+	// component as we go. Handling ".." against the already-resolved
+	// prefix gives correct OS semantics through symlinks, unlike a
+	// lexical Clean of the whole path first.
+	cur := resolvedRoot
+	candidate := path
+	if filepath.IsAbs(candidate) {
+		cur = string(filepath.Separator)
+	}
+	for _, comp := range strings.Split(candidate, string(filepath.Separator)) {
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, comp)
+		if _, err := os.Lstat(next); err == nil {
+			resolved, err := filepath.EvalSymlinks(next)
+			if err != nil {
+				return "", fmt.Errorf("resolve path %q: %w", path, err)
+			}
+			cur = resolved
+		} else {
+			cur = next
+		}
+	}
+
+	rel, err := filepath.Rel(resolvedRoot, cur)
+	if err != nil {
+		return "", fmt.Errorf("path %q escapes workspace root %q", path, root)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root %q", path, root)
+	}
+	return cur, nil
 }
 
 func makePromptHandler(

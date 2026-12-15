@@ -2,6 +2,8 @@ package builtin
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,6 +62,9 @@ func VerificationCommandHelp() string {
 
 // isWorkspaceRelativeArg reports whether arg names only paths inside the
 // workspace: no absolute or home-relative path and no parent traversal.
+// Syntactically relative args are additionally checked against the cwd
+// workspace fence after resolving symlinks in existing ancestors, so a
+// symlink inside the workspace cannot smuggle a path outside it.
 func isWorkspaceRelativeArg(arg string) bool {
 	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") {
 		return false
@@ -70,7 +75,56 @@ func isWorkspaceRelativeArg(arg string) bool {
 			return false
 		}
 	}
-	return true
+	return resolvesWithinWorkspace(arg)
+}
+
+// resolvesWithinWorkspace reports whether arg, resolved relative to the
+// current working directory, stays inside that directory once symlinks in
+// the existing ancestors of arg are evaluated. Missing trailing components
+// are appended lexically to the resolved existing ancestor, mirroring
+// resolveMissingTarget. If the working directory cannot be determined, the
+// syntactic check already done by the caller is preserved.
+func resolvesWithinWorkspace(arg string) bool {
+	wd, err := os.Getwd()
+	if err != nil || wd == "" {
+		return true
+	}
+	resolvedWD, err := filepath.EvalSymlinks(wd)
+	if err != nil {
+		resolvedWD = filepath.Clean(wd)
+	}
+	candidate := filepath.Join(wd, filepath.FromSlash(arg))
+	suffix := []string{}
+	for {
+		if _, err := os.Lstat(candidate); err == nil {
+			resolved, err := filepath.EvalSymlinks(candidate)
+			if err != nil {
+				return false
+			}
+			parts := append([]string{resolved}, suffix...)
+			return isWithinDir(resolvedWD, filepath.Join(parts...))
+		}
+		parent := filepath.Dir(candidate)
+		if parent == candidate {
+			return true
+		}
+		suffix = append([]string{filepath.Base(candidate)}, suffix...)
+		candidate = parent
+	}
+}
+
+// hasPrivilegedFlag reports whether fields contain a --privileged flag in
+// any form: bare (--privileged), with an equals value (--privileged=true),
+// single-dash spellings, or different casing.
+func hasPrivilegedFlag(fields []string) bool {
+	for _, field := range fields {
+		lower := strings.ToLower(field)
+		if lower == "--privileged" || lower == "-privileged" ||
+			strings.HasPrefix(lower, "--privileged=") || strings.HasPrefix(lower, "-privileged=") {
+			return true
+		}
+	}
+	return false
 }
 
 // isVerificationCommandByte reports whether b may appear in a verification
@@ -536,7 +590,7 @@ func CoordinatorVerificationCommandRejection(command string) string {
 	if (stripped[0] == "sh" || stripped[0] == "bash") && len(stripped) >= 2 && isCoordinatorRelativeScript(stripped[1]) && !slices.Contains(stripped, "-c") && !slices.Contains(stripped, "-lc") {
 		return ""
 	}
-	if stripped[0] == "docker" && len(stripped) >= 2 && (stripped[1] == "build" || stripped[1] == "compose") && !slices.Contains(stripped, "--privileged") {
+	if stripped[0] == "docker" && len(stripped) >= 2 && (stripped[1] == "build" || stripped[1] == "compose") && !hasPrivilegedFlag(stripped) {
 		return ""
 	}
 	return VerificationCommandRejection(command)

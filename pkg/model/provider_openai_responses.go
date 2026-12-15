@@ -109,6 +109,7 @@ func (p *OpenAIProvider) SupportsContinuation(modelID string) bool {
 // returns the full canonical item window as opaque provider continuation state.
 func (p *OpenAIProvider) ChatCompletionWithContinuation(ctx context.Context, continuationReq ContinuationRequest) (*ContinuationResponse, error) {
 	req := continuationReq.Request
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	canonicalModel := openAIContinuationModelID(req.Model)
 	if !p.SupportsContinuation(canonicalModel) {
 		return nil, fmt.Errorf("openai continuation is not supported for model %s", req.Model)
@@ -237,9 +238,19 @@ func responseMaxOutputTokens(req ChatRequest) int {
 }
 
 func openAIResponseReasoning(req ChatRequest) map[string]any {
+	if req.Reasoning != nil && req.Reasoning.Enabled != nil && !*req.Reasoning.Enabled {
+		return nil
+	}
+	effort := ""
+	if req.Reasoning != nil {
+		effort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+	}
+	if effort == "none" || effort == "off" {
+		return nil
+	}
 	reasoning := make(map[string]any)
-	if req.Reasoning != nil && strings.TrimSpace(req.Reasoning.Effort) != "" {
-		reasoning["effort"] = strings.TrimSpace(req.Reasoning.Effort)
+	if effort != "" {
+		reasoning["effort"] = effort
 	}
 	if req.IncludeReasoning != nil && *req.IncludeReasoning {
 		reasoning["summary"] = "auto"
@@ -555,6 +566,7 @@ func openAIUsesResponses(req ChatRequest) bool {
 // returns it as a chat completion. Reasoning models reject temperature on
 // the Responses API, so it is not sent to them.
 func (p *OpenAIProvider) chatCompletionViaResponses(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	apiReq, err := openAIResponsesTurn(req)
 	if err != nil {
 		return nil, err
@@ -602,6 +614,7 @@ func openAIResponsesTurn(req ChatRequest) (openAIResponsesRequest, error) {
 // they arrive, then tool calls, encrypted reasoning and usage from the
 // completed response.
 func (p *OpenAIProvider) streamResponses(ctx context.Context, req ChatRequest, out chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	apiReq, err := openAIResponsesTurn(req)
 	if err != nil {
 		return err

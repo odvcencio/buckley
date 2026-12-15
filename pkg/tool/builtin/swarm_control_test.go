@@ -611,3 +611,53 @@ func TestSwarmController_MaybeSnapshotLockedAndReuseEventsFile(t *testing.T) {
 		t.Fatalf("unexpected events order: %+v", events)
 	}
 }
+
+func TestSwarmControlHardening_RedirectGrantScopeDeliverPeers(t *testing.T) {
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", t.TempDir())
+	ctrl := &swarmController{
+		swarmID:            "ctl_hardening",
+		controlDir:         t.TempDir(),
+		workers:            []swarmWorker{{id: "w1", task: "task 1"}},
+		records:            []swarmRecord{{Index: 0, ID: "w1", State: "completed"}},
+		launched:           make([]bool, 1),
+		done:               make([]bool, 1),
+		activeAttemptToken: make([]uint64, 1),
+		queuedUpdates:      make([][]string, 1),
+	}
+	defer ctrl.close()
+
+	ctrl.mu.Lock()
+	ctrl.done[0] = true
+	ctrl.mu.Unlock()
+
+	if _, err := ctrl.Redirect(context.Background(), SwarmRedirectRequest{Target: "w1", Task: "new"}); err == nil {
+		t.Fatal("expected Redirect without restart on finished worker to fail")
+	}
+	if _, err := ctrl.GrantScope(context.Background(), SwarmGrantScopeRequest{Target: "w1", Resources: []string{"a.go"}}); err == nil {
+		t.Fatal("expected GrantScope on finished worker to fail")
+	}
+
+	ctrl.mu.Lock()
+	ctrl.done[0] = false
+	ctrl.launched[0] = true
+	ctrl.records[0].RunID = "run-live"
+	ctrl.mu.Unlock()
+
+	if _, err := ctrl.GrantScope(context.Background(), SwarmGrantScopeRequest{Target: "w1", Resources: []string{"../escape.go"}}); err == nil {
+		t.Fatal("expected GrantScope with traversal path to fail")
+	}
+
+	ctrl.coordinator = nil
+	if _, err := ctrl.GrantScope(context.Background(), SwarmGrantScopeRequest{Target: "w1", Resources: []string{"pkg/a.go"}}); err == nil {
+		t.Fatal("expected GrantScope with nil coordinator for live target to fail cleanly")
+	}
+
+	res := dispatchPeerWorkers(context.Background(), map[string]any{"workers": "bad"}, []swarmWorker{{id: "w1"}}, 0, []string{"p1"}, nil, false)
+	if res == nil || res.Success {
+		t.Fatalf("expected error on non-array workers param, got %+v", res)
+	}
+	emptyRes := dispatchPeerWorkers(context.Background(), map[string]any{"workers": []any{map[string]any{"id": "w1"}}}, []swarmWorker{{id: "w1"}}, 0, nil, nil, false)
+	if emptyRes == nil || emptyRes.Success {
+		t.Fatalf("expected error on empty peers slice, got %+v", emptyRes)
+	}
+}

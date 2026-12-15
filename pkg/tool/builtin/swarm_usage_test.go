@@ -238,3 +238,15 @@ func TestSwarmUsage_CompactBriefAnyWorkersIncludesCost(t *testing.T) {
 		t.Fatalf("any brief cost_usd[1] = %v ok=%v", workers[1]["cost_usd"], ok)
 	}
 }
+
+func TestSwarmUsage_SpeculativeRaceMergesLoserCost(t *testing.T) {
+	winner := &agentcoord.WorkerUsage{InputTokens: 100, OutputTokens: 20, CostUSD: 0.0020, CostKnown: true, CostSource: "provider"}
+	loser := &agentcoord.WorkerUsage{InputTokens: 50, OutputTokens: 10, CostUSD: 0.0010, CostKnown: true, CostSource: "provider"}
+	merged := mergeSpeculativeRaceUsage(winner, []*agentcoord.WorkerUsage{winner, loser})
+	if merged == nil || merged.InputTokens != 150 || merged.OutputTokens != 30 {
+		t.Fatalf("merged tokens = %+v, want 150/30", merged)
+	}
+	if math.Abs(merged.CostUSD-0.0030) > 1e-9 || !merged.CostKnown {
+		t.Fatalf("merged cost = %+v, want 0.0030 known=true", merged)
+	}
+}

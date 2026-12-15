@@ -38,6 +38,29 @@ type ProviderTransport struct {
 	retryConfig    RetryConfig
 }
 
+type requestRetryModeContextKey struct{}
+
+func withRequestRetryMode(ctx context.Context, mode RequestRetryMode) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, requestRetryModeContextKey{}, mode)
+}
+
+func requestRetryMode(ctx context.Context) RequestRetryMode {
+	if ctx == nil {
+		return RequestRetryDefault
+	}
+	if mode, ok := ctx.Value(requestRetryModeContextKey{}).(RequestRetryMode); ok {
+		return mode
+	}
+	return RequestRetryDefault
+}
+
+func canRetryProviderRequest(ctx context.Context, cfg RetryConfig, attempt int, err error) bool {
+	return requestRetryMode(ctx) == RequestRetryDefault && cfg.canRetry(attempt, err)
+}
+
 // ProviderTransportOptions configures a new ProviderTransport. Zero values
 // fall back to the same defaults Client uses.
 type ProviderTransportOptions struct {
@@ -195,7 +218,7 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 			resp, err := httpClient.Do(httpReq)
 			if err != nil {
 				lastErr = err
-				if t.retryConfigOrDefault().canRetry(attempt, lastErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
 					continue
 				}
 				return retryExhaustedError(attempt, lastErr)
@@ -205,7 +228,7 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
 				lastErr = apiErr
-				if t.retryConfigOrDefault().canRetry(attempt, apiErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
 				}
 				if isRetryableError(apiErr) {
@@ -217,6 +240,13 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 			data, err := readProviderResponse(resp)
 			resp.Body.Close()
 			if err != nil {
+				if isTransientBodyReadError(err) {
+					lastErr = fmt.Errorf("reading response body: %w", err)
+					if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
+						continue
+					}
+					return retryExhaustedError(attempt, lastErr)
+				}
 				return fmt.Errorf("reading response body: %w", err)
 			}
 			result = data
@@ -261,7 +291,7 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 			resp, err := httpClient.Do(httpReq)
 			if err != nil {
 				lastErr = err
-				if t.retryConfigOrDefault().canRetry(attempt, lastErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
 					continue
 				}
 				return retryExhaustedError(attempt, lastErr)
@@ -271,7 +301,7 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
 				lastErr = apiErr
-				if t.retryConfigOrDefault().canRetry(attempt, apiErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
 				}
 				if isRetryableError(apiErr) {
@@ -327,7 +357,7 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 			resp, err := httpClient.Do(httpReq)
 			if err != nil {
 				lastErr = err
-				if t.retryConfigOrDefault().canRetry(attempt, lastErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
 					continue
 				}
 				return retryExhaustedError(attempt, lastErr)
@@ -336,7 +366,7 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
 				lastErr = apiErr
-				if t.retryConfigOrDefault().canRetry(attempt, apiErr) {
+				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
 				}
 				if isRetryableError(apiErr) {
@@ -352,7 +382,7 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 				return nil
 			}
 			lastErr = fmt.Errorf("parsing SSE stream: %w", streamErr)
-			if events == 0 && t.retryConfigOrDefault().canRetry(attempt, lastErr) {
+			if events == 0 && canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
 				continue
 			}
 			if events == 0 && isRetryableError(lastErr) {
@@ -365,11 +395,58 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 	return t.runWithBreaker(call)
 }
 
+// parseRateLimitReset parses OpenRouter's X-RateLimit-Reset header,
+// which carries an absolute epoch timestamp rather than a relative
+// delay like Retry-After. Values above 1e12 are epoch milliseconds,
+// values above 1e9 are epoch seconds; anything else (empty, garbage,
+// non-positive, or too small to be a plausible current epoch) yields
+// 0, as does a timestamp already in the past.
+func parseRateLimitReset(header string) time.Duration {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return 0
+	}
+	var epoch float64
+	if v, err := strconv.ParseInt(header, 10, 64); err == nil {
+		if v <= 0 {
+			return 0
+		}
+		epoch = float64(v)
+	} else if f, ferr := strconv.ParseFloat(header, 64); ferr == nil {
+		if f <= 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0
+		}
+		epoch = f
+	} else {
+		return 0
+	}
+	var reset time.Time
+	switch {
+	case epoch > 1e12:
+		reset = time.UnixMilli(int64(epoch))
+	case epoch > 1e9:
+		reset = time.Unix(int64(epoch), 0)
+	default:
+		return 0
+	}
+	delay := time.Until(reset)
+	if delay <= 0 {
+		return 0
+	}
+	return delay
+}
+
 // parseProviderError shares bounded HTTP failure diagnostics across providers.
 func parseProviderError(resp *http.Response) *APIError {
 	provider := strings.TrimSpace(resp.Header.Get("X-Provider-Name"))
 	requestID := firstNonEmptyHeader(resp.Header, "X-Request-ID", "X-Generation-ID", "Request-Id")
 	retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+	if retryAfter <= 0 {
+		// OpenRouter may communicate the same bound via
+		// X-RateLimit-Reset (an absolute epoch, ms or s) with no
+		// Retry-After header; honor it as a fallback delay.
+		retryAfter = parseRateLimitReset(resp.Header.Get("X-RateLimit-Reset"))
+	}
 	retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderErrorBodyBytes+1))

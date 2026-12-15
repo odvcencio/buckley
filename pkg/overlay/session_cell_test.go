@@ -125,3 +125,49 @@ func TestCellSessionIsolationExecAndPromote(t *testing.T) {
 		t.Fatalf("promoted host a.go = %q, want updated", string(gotPromoted))
 	}
 }
+
+func TestOverlayHardening_SymlinkContainmentWritableErrorAndRollback(t *testing.T) {
+	ws := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "keep.txt"), []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(ws, "escape_dir")); err != nil {
+		t.Skipf("symlink creation skipped: %v", err)
+	}
+
+	s := &Session{absRoot: ws, backend: BackendSnapshotDir}
+	if _, err := s.writablePathFor("keep.txt"); err == nil {
+		t.Fatal("expected error when snapshotTree is empty instead of host fallback")
+	}
+
+	cellSess := &Session{absRoot: ws, backend: BackendCells}
+	if _, _, err := cellSess.resolveCellHostPath("keep.txt"); err == nil {
+		t.Fatal("expected error when cell instance is closed")
+	}
+
+	snapDir := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(snapDir, "escape_dir")); err != nil {
+		t.Fatal(err)
+	}
+	snapSess := &Session{absRoot: ws, snapshotTree: snapDir, backend: BackendSnapshotDir}
+	if _, _, err := snapSess.ResolveHostPath("escape_dir/pwn.txt"); err == nil {
+		t.Fatal("expected symlink escape error in ResolveHostPath")
+	}
+
+	rec, err := NewReconciler(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := []FileChange{
+		{RelPath: "keep.txt", Base: []byte("v1"), BaseExists: true, BaseMode: 0o644, After: []byte("v2"), AfterMode: 0o644},
+		{RelPath: "escape_dir/bad.txt", After: []byte("pwn"), AfterMode: 0o644},
+	}
+	if _, perr := rec.promoteCombinedChangesLocked(changes, OverlayReceipt{}); perr == nil {
+		t.Fatal("expected promote error on symlink escape target")
+	}
+	gotKeep, err := os.ReadFile(filepath.Join(ws, "keep.txt"))
+	if err != nil || string(gotKeep) != "v1" {
+		t.Fatalf("keep.txt = (%q, %v), want rolled-back v1", string(gotKeep), err)
+	}
+}

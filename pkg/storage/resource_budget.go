@@ -144,10 +144,14 @@ func ConfigureStorageBudget(ctx context.Context, db *sql.DB, limit int64) (resul
 				} else if op == "DELETE" {
 					delta = "-(" + oldCost + ")"
 				}
-				stmt := `CREATE TRIGGER ` + name + ` AFTER ` + op + ` ON ` + quoteSQLiteIdentifier(table) + ` BEGIN
-					SELECT CASE WHEN EXISTS (SELECT 1 FROM storage_budget WHERE id = 1 AND limit_bytes > 0
+				walCheck := ""
+				if op != "DELETE" {
+					walCheck = `SELECT CASE WHEN EXISTS (SELECT 1 FROM storage_budget WHERE id = 1 AND limit_bytes > 0
 						AND buckley_wal_bytes((SELECT file FROM pragma_database_list WHERE name = 'main')) > MIN(16777216, limit_bytes / 8))
-					THEN RAISE(ABORT, '` + storageWALBudgetError + `') END;
+					THEN RAISE(ABORT, '` + storageWALBudgetError + `') END;`
+				}
+				stmt := `CREATE TRIGGER ` + name + ` AFTER ` + op + ` ON ` + quoteSQLiteIdentifier(table) + ` BEGIN
+					` + walCheck + `
 					SELECT CASE WHEN (` + delta + `) > 0 AND EXISTS (
 						SELECT 1 FROM storage_budget WHERE id = 1 AND limit_bytes > 0
 						AND used_bytes > limit_bytes - (` + delta + `))
@@ -241,6 +245,7 @@ func storageBudgetNeedsRefresh(ctx context.Context, db budgetReader) (bool, erro
 		AND NOT EXISTS (SELECT 1 FROM sqlite_master AS triggers WHERE triggers.type = 'trigger'
 			AND triggers.name = 'storage_budget_' || tables.name || '_' || operations.op
 			AND instr(triggers.sql, '`+storageCostVersion+`') > 0
+			AND (operations.op <> 'delete' OR instr(triggers.sql, '`+storageWALBudgetError+`') = 0)
 			AND NOT EXISTS (SELECT 1 FROM pragma_table_info(tables.name) AS columns
 				WHERE instr(triggers.sql, '"' || replace(columns.name, '"', '""') || '"') = 0)))`).Scan(&missing)
 	return missing, err

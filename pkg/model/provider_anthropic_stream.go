@@ -13,6 +13,7 @@ import (
 // streamMessages uses the native Messages event stream. The HTTP request lives
 // for as long as the caller's context; a provider ping never ends a turn.
 func (p *AnthropicProvider) streamMessages(ctx context.Context, req ChatRequest, out chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	wire, err := p.toAnthropicRequest(req, true)
 	if err != nil {
 		return err
@@ -165,7 +166,16 @@ func (s *anthropicMessageStream) handle(e anthropicStreamEvent) error {
 	}
 	switch e.Type {
 	case "error":
-		return &APIError{Type: e.Error.Type, Code: e.Error.Type, Message: e.Error.Message, Provider: "anthropic"}
+		err := &APIError{Type: e.Error.Type, Code: e.Error.Type, Message: e.Error.Message, Provider: "anthropic"}
+		switch e.Error.Type {
+		case "rate_limit_error":
+			err.StatusCode = http.StatusTooManyRequests
+			err.Retryable = true
+		case "overloaded_error":
+			err.StatusCode = 529
+			err.Retryable = true
+		}
+		return err
 	case "message_start":
 		if s.message.ID != "" {
 			return fmt.Errorf("duplicate Anthropic message_start")

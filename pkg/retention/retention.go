@@ -65,10 +65,11 @@ func (c *Cleaner) Clean(ctx context.Context, policy Policy, now time.Time, dryRu
 	if err != nil {
 		return report, err
 	}
-	if !dryRun {
-		if err := storage.RecoverStorageBudgetWAL(ctx, c.db); err != nil {
-			return report, err
-		}
+	// Checkpoint (non-blocking) before both real and preview passes: a WAL
+	// left over the budget ceiling would otherwise abort the write
+	// transaction below (e.g. completion-time normalization in a preview).
+	if err := storage.RecoverStorageBudgetWAL(ctx, c.db); err != nil {
+		return report, err
 	}
 	err = storage.WithSQLiteWriteTransaction(ctx, c.db, func(conn *sql.Conn) error {
 		if c.hasSessions {
@@ -263,6 +264,12 @@ func (c *Cleaner) Clean(ctx context.Context, policy Policy, now time.Time, dryRu
 	}
 	if err != nil {
 		return Report{DryRun: dryRun}, fmt.Errorf("retention: prune history: %w", err)
+	}
+	// The prune transaction is committed; its WAL frames may have pushed
+	// the WAL over the budget ceiling. Recover (non-blocking checkpoint)
+	// now so the evidence sweep and subsequent writes succeed immediately.
+	if err := storage.RecoverStorageBudgetWAL(ctx, c.db); err != nil {
+		return report, err
 	}
 	report.Evidence, err = c.evidence.SweepCount(ctx, policy.Evidence, now)
 	if err != nil {

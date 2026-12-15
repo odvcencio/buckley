@@ -140,6 +140,7 @@ func (p *OpenAICompatibleProvider) GetModelInfo(modelID string) (*ModelInfo, err
 
 // ChatCompletion executes a non-streaming request.
 func (p *OpenAICompatibleProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	req.Model = strings.TrimPrefix(req.Model, p.modelPrefix)
 	req.Stream = false
 	return p.invoke(ctx, req)
@@ -147,6 +148,7 @@ func (p *OpenAICompatibleProvider) ChatCompletion(ctx context.Context, req ChatR
 
 // ChatCompletionStream streams responses from the compatible API.
 func (p *OpenAICompatibleProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	req.Model = strings.TrimPrefix(req.Model, p.modelPrefix)
 	req.Stream = true
 	chunkChan := make(chan StreamChunk, 10)
@@ -480,6 +482,7 @@ func (p *OpenAICompatibleProvider) setAuthHeaders(req *http.Request) {
 }
 
 func (p *OpenAICompatibleProvider) invoke(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	data, err := p.transport.Do(ctx, p.httpClient, "POST", p.baseURL+"/chat/completions", p.compatiblePayload(req), p.setAuthHeaders)
 	if err != nil {
 		return nil, err
@@ -501,6 +504,7 @@ func (p *OpenAICompatibleProvider) invoke(ctx context.Context, req ChatRequest) 
 }
 
 func (p *OpenAICompatibleProvider) invokeStream(ctx context.Context, req ChatRequest, chunkChan chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	payload := p.compatiblePayload(req)
 	observeReasoningContent := !p.supportsParameter(req.Model, "reasoning_content")
 	if p.streamIdle <= 0 && p.streamFirstContent <= 0 && p.streamFirstContentMaxReasoningChunks <= 0 && !observeReasoningContent {

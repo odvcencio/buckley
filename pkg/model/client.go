@@ -9,7 +9,10 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,7 +38,111 @@ const (
 	// bounding runaway request loops. Upstream 429s remain governed by retries.
 	defaultRateLimit = rate.Limit(10)
 	defaultBurstSize = 20
+
+	// OpenRouter :free models share a tight account-level quota (commonly
+	// ~20 RPM / low daily caps) that a 429 storm makes worse. The pacer
+	// below therefore paces :free traffic far more conservatively than
+	// paid traffic, honours proactive X-RateLimit-* signals, and backs
+	// off multiplicatively (AIMD) on 429s.
+	defaultFreeQPS          = 0.32
+	defaultFreeBurst        = 2
+	defaultFreeConcurrency  = 3
+	minFreeQPS              = 0.15
+	maxFreeQPSRecovery      = 0.35
+	maxFreeCooldown         = 90 * time.Second
+	freeRateLimitFloorDelay = 2 * time.Second
 )
+
+// openRouterFreePacer is the shared, mutex-guarded pacing state for all
+// :free models on a Client. A single instance per Client means a
+// cooldown or AIMDthrottle learned from one goroutine's 429 applies to
+// every other concurrent :free caller on that Client.
+type openRouterFreePacer struct {
+	mu sync.Mutex
+
+	limiter *rate.Limiter
+	// sem bounds in-flight :free requests (request issued -> response
+	// head/body read). Nil means unbounded (manually built pacers in
+	// tests); pacers built by newOpenRouterFreePacer always set it.
+	sem           chan struct{}
+	maxInFlight   int
+	qps           float64
+	maxQPS        float64
+	cooldownUntil time.Time
+	// consecutive200s counts successful :free responses since the last
+	// 429; every third one earns a small AIMD recovery step.
+	consecutive200s int
+}
+
+func newOpenRouterFreePacer() *openRouterFreePacer {
+	qps := envFloat64("BUCKLEY_OPENROUTER_FREE_QPS", defaultFreeQPS)
+	concurrency := envInt("BUCKLEY_OPENROUTER_FREE_CONCURRENCY", defaultFreeConcurrency)
+	return &openRouterFreePacer{
+		limiter:     rate.NewLimiter(rate.Limit(qps), defaultFreeBurst),
+		sem:         make(chan struct{}, concurrency),
+		maxInFlight: concurrency,
+		qps:         qps,
+		// Recovery may climb slightly above the default (0.32 -> 0.35)
+		// but an explicit env override above that stays the ceiling.
+		maxQPS: max(maxFreeQPSRecovery, qps),
+	}
+}
+
+func envFloat64(name string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return fallback
+	}
+	return v
+}
+
+func envInt(name string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
+// isFreeModelID reports whether modelID names an OpenRouter :free variant.
+func isFreeModelID(modelID string) bool {
+	return strings.HasSuffix(strings.ToLower(strings.TrimSpace(modelID)), ":free")
+}
+
+// isLoopbackURL reports whether rawURL points at a loopback host (the
+// httptest servers used throughout the test-suite). Such traffic bypasses
+// the :free pacer by default so unit tests stay fast and deterministic;
+// Client.forceFreePacer opts back in.
+func isLoopbackURL(rawURL string) bool {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func freePacerJitter() time.Duration {
+	// 100-350ms of spread so goroutines released by the same cooldown
+	// do not thunder back into the upstream in lockstep.
+	return 100*time.Millisecond + time.Duration(rand.Float64()*250*float64(time.Millisecond))
+}
 
 // DefaultTransport returns an optimized http.Transport with tuned connection pool settings.
 func DefaultTransport() *http.Transport {
@@ -67,6 +174,15 @@ type Client struct {
 	rateLimiter    *rate.Limiter
 	circuitBreaker *CircuitBreaker
 	retryConfig    RetryConfig
+	// freePacer paces :free model traffic; see openRouterFreePacer.
+	// Guarded by freePacerMu for safe lazy initialization when a Client
+	// was not built through NewClientWithOptions.
+	freePacer   *openRouterFreePacer
+	freePacerMu sync.Mutex
+	// forceFreePacer disables the loopback bypass for the :free pacer.
+	// Unit tests set it to exercise pacing against httptest servers;
+	// production code never does.
+	forceFreePacer bool
 }
 
 type ClientOptions struct {
@@ -131,6 +247,7 @@ func NewClientWithOptions(apiKey string, baseURL string, opts ClientOptions) *Cl
 			Transport: transport,
 		},
 		retryConfig: retryConfig,
+		freePacer:   newOpenRouterFreePacer(),
 	}
 }
 
@@ -187,6 +304,216 @@ func defaultBurstForQPS(qps float64) int {
 // SetRetryConfig updates the retry configuration.
 func (c *Client) SetRetryConfig(config RetryConfig) {
 	c.retryConfig = config
+}
+
+// freePacerOrInit returns the Client's :free pacer, lazily creating it
+// (from the environment) when the Client was not built via
+// NewClientWithOptions.
+func (c *Client) freePacerOrInit() *openRouterFreePacer {
+	if c == nil {
+		return nil
+	}
+	c.freePacerMu.Lock()
+	defer c.freePacerMu.Unlock()
+	if c.freePacer == nil {
+		c.freePacer = newOpenRouterFreePacer()
+	}
+	return c.freePacer
+}
+
+// shouldUseFreePacer reports whether pacing applies to modelID on this
+// Client: only :free models, and never loopback base URLs unless a test
+// forced the pacer on.
+func (c *Client) shouldUseFreePacer(modelID string) bool {
+	if c == nil || !isFreeModelID(modelID) {
+		return false
+	}
+	if c.forceFreePacer {
+		return true
+	}
+	return !isLoopbackURL(c.baseURL)
+}
+
+// acquireFreeSlot waits for the shared :free pacing gates -- cooldown,
+// the dedicated rate limiter, and the bounded in-flight semaphore, in
+// that order -- and returns the release func for the semaphore slot.
+// Cooldown is re-checked after every wakeup (with 100-350ms jitter) so
+// a 429 observed by another goroutine while this one waited on the
+// limiter still delays the request. Non-:free models (and loopback
+// servers, unless forced) get a no-op release immediately.
+func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), error) {
+	noop := func() {}
+	if !c.shouldUseFreePacer(modelID) {
+		return noop, nil
+	}
+	p := c.freePacerOrInit()
+	if p == nil {
+		return noop, nil
+	}
+	for {
+		p.mu.Lock()
+		cooldownUntil := p.cooldownUntil
+		p.mu.Unlock()
+		if wait := time.Until(cooldownUntil); wait > 0 {
+			timer := time.NewTimer(wait + freePacerJitter())
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+
+		if p.sem != nil {
+			select {
+			case p.sem <- struct{}{}:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		var once sync.Once
+		release := func() {
+			once.Do(func() {
+				if p.sem != nil {
+					<-p.sem
+				}
+			})
+		}
+
+		if p.limiter != nil {
+			if err := p.limiter.Wait(ctx); err != nil {
+				release()
+				return nil, err
+			}
+		}
+
+		// A concurrent goroutine may have observed a 429 (or a
+		// proactive Remaining: 0) while we waited above.
+		p.mu.Lock()
+		cooldownUntil = p.cooldownUntil
+		p.mu.Unlock()
+		if time.Now().Before(cooldownUntil) {
+			release()
+			continue
+		}
+		return release, nil
+	}
+}
+
+// observeFreeResponse folds a :free response's rate-limit signals into
+// the shared pacer state. It parses X-RateLimit-Remaining /
+// X-RateLimit-Reset on both 200 and 429 responses:
+//
+//   - 200 with Remaining == "0": advance cooldownUntil to the reset
+//     instant (capped at 90s, plus jitter) so the next caller waits
+//     proactively instead of earning a 429.
+//   - 429: advance cooldownUntil (Retry-After, else X-RateLimit-Reset,
+//     else a 2s floor; capped at 90s), AIMD-decrease qps
+//     (max(0.15, qps*0.7)), and reset consecutive200s.
+//   - 200: every 3 consecutive 200s, AIMD-increase qps slowly
+//     (min(0.35, qps+0.03) for a default pacer).
+//
+// Transient rate-limit errors reported inside an HTTP 200 body are
+// observed by callers as a synthesized 429.
+func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.Header) {
+	if !c.shouldUseFreePacer(modelID) {
+		return
+	}
+	p := c.freePacerOrInit()
+	if p == nil {
+		return
+	}
+	header := func(name string) string {
+		if hdr == nil {
+			return ""
+		}
+		return hdr.Get(name)
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	advanceCooldown := func(delay time.Duration) {
+		if delay <= 0 {
+			return
+		}
+		if delay > maxFreeCooldown {
+			delay = maxFreeCooldown
+		}
+		until := now.Add(delay + freePacerJitter())
+		if until.After(p.cooldownUntil) {
+			p.cooldownUntil = until
+		}
+	}
+
+	switch statusCode {
+	case http.StatusTooManyRequests:
+		delay := parseRetryAfter(header("Retry-After"))
+		if delay <= 0 {
+			delay = parseRateLimitReset(header("X-RateLimit-Reset"))
+		}
+		if delay < freeRateLimitFloorDelay {
+			delay = freeRateLimitFloorDelay
+		}
+		advanceCooldown(delay)
+		p.qps = max(minFreeQPS, p.qps*0.7)
+		if p.limiter != nil {
+			p.limiter.SetLimit(rate.Limit(p.qps))
+		}
+		p.consecutive200s = 0
+	case http.StatusOK:
+		if strings.TrimSpace(header("X-RateLimit-Remaining")) == "0" {
+			advanceCooldown(parseRateLimitReset(header("X-RateLimit-Reset")))
+		}
+		p.consecutive200s++
+		if p.consecutive200s%3 == 0 {
+			ceiling := p.maxQPS
+			if ceiling <= 0 {
+				ceiling = maxFreeQPSRecovery
+			}
+			p.qps = min(ceiling, p.qps+0.03)
+			if p.limiter != nil {
+				p.limiter.SetLimit(rate.Limit(p.qps))
+			}
+		}
+	}
+}
+
+// callWithCircuitBreaker runs fn through the circuit breaker, with one
+// isolation rule: a rate-limit failure from a :free model must not trip
+// the breaker that paid models share. Free-tier quota exhaustion is an
+// expected, per-tier condition -- not a signal that the upstream is
+// unhealthy for paid traffic -- so such failures are reported to the
+// breaker as a neutral outcome. CircuitBreaker.finishCall already
+// treats caller cancellation (context.Canceled) as neutral: it neither
+// increments nor resets the failure count. The real error is captured
+// and returned to the caller unchanged. Every other outcome (success,
+// non-:free models, non-rate-limit :free failures, admission
+// rejections) keeps the breaker's normal accounting untouched.
+func (c *Client) callWithCircuitBreaker(modelID string, fn func() error) error {
+	if c == nil || c.circuitBreaker == nil {
+		return fn()
+	}
+	if !isFreeModelID(modelID) {
+		return c.circuitBreaker.Call(fn)
+	}
+	isRateLimit := func(err error) bool {
+		var apiErr *APIError
+		return err != nil && errors.As(err, &apiErr) && apiErr != nil && apiErr.IsRateLimitError()
+	}
+	var innerErr error
+	callErr := c.circuitBreaker.Call(func() error {
+		innerErr = fn()
+		if isRateLimit(innerErr) {
+			return context.Canceled
+		}
+		return innerErr
+	})
+	if isRateLimit(innerErr) {
+		return innerErr
+	}
+	return callErr
 }
 
 func (c *Client) CatalogSourceURL() string {
@@ -404,13 +731,18 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 
 	var result *ChatResponse
 
-	// Wrap the actual API call with circuit breaker
-	err := c.circuitBreaker.Call(func() error {
+	// Wrap the actual API call with circuit breaker. :free rate-limit
+	// failures are isolated from the breaker (see
+	// callWithCircuitBreaker) so free-tier exhaustion cannot block
+	// subsequent paid-model calls.
+	err := c.callWithCircuitBreaker(req.Model, func() error {
 		body, err := MarshalChatRequest(req)
 		if err != nil {
 			return fmt.Errorf("marshaling request: %w", err)
 		}
 		var lastErr error
+		releaseFree := func() {}
+		defer func() { releaseFree() }()
 		for attempt := 0; ; attempt++ {
 			if attempt > 0 {
 				// Log retry attempt
@@ -430,24 +762,35 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 			c.setHeaders(httpReq)
 			httpReq.Header.Set("Content-Type", "application/json")
 
+			// Pace :free models before the shared limiter.
+			releaseAttempt, acquireErr := c.acquireFreeSlot(ctx, req.Model)
+			if acquireErr != nil {
+				return fmt.Errorf("waiting for free-model pacing: %w", acquireErr)
+			}
+			releaseFree = releaseAttempt
+
 			// Wait for rate limiter
 			if c.rateLimiter != nil {
 				if err := c.rateLimiter.Wait(ctx); err != nil {
+					releaseFree()
 					return fmt.Errorf("rate limit wait: %w", err)
 				}
 			}
 
 			resp, err := c.httpClient.Do(httpReq)
 			if err != nil {
+				releaseFree()
 				lastErr = err
 				if c.canRetryModelRequest(attempt, lastErr, req.RetryMode) {
 					continue
 				}
 				return retryExhaustedError(attempt, lastErr)
 			}
+			c.observeFreeResponse(req.Model, resp.StatusCode, resp.Header)
 			if resp.StatusCode != http.StatusOK {
 				apiErr := c.parseError(resp)
 				resp.Body.Close()
+				releaseFree()
 				lastErr = apiErr
 
 				if c.canRetryModelRequest(attempt, apiErr, req.RetryMode) {
@@ -464,6 +807,7 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 			// data (permanent).
 			data, readErr := readProviderResponse(resp)
 			_ = resp.Body.Close()
+			releaseFree()
 			decodeErr := readErr
 			if decodeErr == nil {
 				decodeErr = json.Unmarshal(data, &chatResp)
@@ -498,6 +842,7 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 					// same exponential backoff and extended retry budget.
 					apiErr.StatusCode = http.StatusTooManyRequests
 					apiErr.Retryable = true
+					c.observeFreeResponse(req.Model, http.StatusTooManyRequests, resp.Header)
 				}
 				lastErr = apiErr
 				if c.canRetryModelRequest(attempt, lastErr, req.RetryMode) {
@@ -540,8 +885,9 @@ func (c *Client) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-c
 			return
 		}
 
-		// Check if circuit breaker allows the request
-		circuitErr := c.circuitBreaker.Call(func() error {
+		// Check if circuit breaker allows the request (with :free
+		// rate-limit isolation; see callWithCircuitBreaker).
+		circuitErr := c.callWithCircuitBreaker(req.Model, func() error {
 			return c.executeStreamRequest(ctx, req, chunkChan)
 		})
 
@@ -571,6 +917,8 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 
 	// Retry loop for establishing connection
 	var lastErr error
+	releaseFree := func() {}
+	defer func() { releaseFree() }()
 	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			delay := c.retryConfig.retryDelay(attempt, lastErr)
@@ -590,15 +938,24 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 
+		// Pace :free models before the shared limiter.
+		releaseAttempt, acquireErr := c.acquireFreeSlot(ctx, req.Model)
+		if acquireErr != nil {
+			return fmt.Errorf("waiting for free-model pacing: %w", acquireErr)
+		}
+		releaseFree = releaseAttempt
+
 		// Wait for rate limiter
 		if c.rateLimiter != nil {
 			if err := c.rateLimiter.Wait(ctx); err != nil {
+				releaseFree()
 				return fmt.Errorf("rate limit wait: %w", err)
 			}
 		}
 
 		resp, err := c.httpClient.Do(httpReq)
 		if err != nil {
+			releaseFree()
 			lastErr = err
 			if c.canRetryModelRequest(attempt, lastErr, req.RetryMode) {
 				continue
@@ -606,9 +963,11 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 			return retryExhaustedError(attempt, lastErr)
 		}
 
+		c.observeFreeResponse(req.Model, resp.StatusCode, resp.Header)
 		if resp.StatusCode != http.StatusOK {
 			apiErr := c.parseError(resp)
 			resp.Body.Close()
+			releaseFree()
 			lastErr = apiErr
 
 			// Only retry if error is retryable
@@ -621,12 +980,20 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 			return apiErr
 		}
 
+		// The :free slot covers connection establishment only; free
+		// it before consuming the SSE stream.
+		releaseFree()
+
 		// Retrying a stream after it has emitted an event can repeat generated
 		// text or, worse, a tool call. An interrupted connection before the
 		// first event is safe to retry because the caller has observed nothing.
 		events, streamErr := c.parseSSEStreamWithEventCount(ctx, resp.Body, chunkChan)
 		_ = resp.Body.Close()
 		if streamErr != nil {
+			var apiErr *APIError
+			if errors.As(streamErr, &apiErr) && apiErr != nil && apiErr.IsRateLimitError() {
+				c.observeFreeResponse(req.Model, http.StatusTooManyRequests, resp.Header)
+			}
 			lastErr = fmt.Errorf("parsing SSE stream: %w", streamErr)
 			if events == 0 && c.canRetryModelRequest(attempt, lastErr, req.RetryMode) {
 				continue

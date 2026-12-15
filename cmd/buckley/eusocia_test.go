@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	eusocia "github.com/odvcencio/eusocia"
 	"github.com/odvcencio/eusocia/history"
+	"github.com/odvcencio/eusocia/target/local"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -702,5 +707,71 @@ swarm "costed" {
 	}
 	if !strings.Contains(out.String(), "Cost: $0.004200") || !strings.Contains(out.String(), "cost=$0.004200") {
 		t.Fatalf("expected swarm status cost lines, got:\n%s", out.String())
+	}
+}
+
+func TestEusociaRenderReceiptCostAndLiveRPCNonFallback(t *testing.T) {
+	var out bytes.Buffer
+	receipt := eusocia.Receipt{
+		RunID:         "run_1",
+		TargetID:      local.TargetID,
+		Succeeded:     true,
+		CostMicrosUSD: 4250,
+	}
+	if err := renderBuckleyEusociaReceipt(receipt, nil, "text", &out); err != nil {
+		t.Fatalf("renderBuckleyEusociaReceipt: %v", err)
+	}
+	if !strings.Contains(out.String(), "Cost: $0.004250") {
+		t.Fatalf("receipt missing formatted USD cost:\n%s", out.String())
+	}
+
+	workDir := t.TempDir()
+	swarmRoot := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", swarmRoot)
+	swarmDir := filepath.Join(swarmRoot, "live_rpc_err")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sockDir, err := os.MkdirTemp("", "bkl-rpc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "c.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":"live conflict: still busy"}`))
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	state := fmt.Sprintf(`{"swarm_id":"live_rpc_err","work_dir":%q,"state":"running","pid":%d,"socket_path":%q}`,
+		filepath.ToSlash(workDir), os.Getpid(), sockPath)
+	if err := os.WriteFile(filepath.Join(swarmDir, "state.json"), []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	calledColdFallback := false
+	prevRunner := eusociaSwarmRunner
+	eusociaSwarmRunner = func(ctx context.Context, wd string, params map[string]any) (*builtin.Result, error) {
+		calledColdFallback = true
+		return &builtin.Result{Success: true}, nil
+	}
+	t.Cleanup(func() { eusociaSwarmRunner = prevRunner })
+
+	var resOut, resErr bytes.Buffer
+	rerr := runEusociaExecOrResume([]string{"--dir", workDir, "--runs-dir", t.TempDir(), "live_rpc_err"}, true, &resOut, &resErr)
+	if rerr == nil || !strings.Contains(rerr.Error(), "live conflict") {
+		t.Fatalf("expected live RPC error, got %v", rerr)
+	}
+	if calledColdFallback {
+		t.Fatal("must not fall back to cold-launching swarm on live RPC error")
 	}
 }

@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -140,13 +141,19 @@ func resolvePath(workDir, raw string) (string, error) {
 		return "", fmt.Errorf("path cannot be empty")
 	}
 
-	// Default behavior for local (non-hosted) usage.
-	if strings.TrimSpace(workDir) == "" {
-		abs, err := filepath.Abs(raw)
+	// An empty workDir fences relative resolution to the current working
+	// directory instead of letting "../" escape it. Explicit absolute paths
+	// outside that directory keep the legacy local (non-hosted) behavior
+	// existing callers rely on (e.g. absolute temp files with no workDir
+	// configured); absolute paths inside the cwd are still symlink-checked
+	// below because they fall through the ordinary containment path.
+	emptyWorkDir := strings.TrimSpace(workDir) == ""
+	if emptyWorkDir {
+		cwd, err := os.Getwd()
 		if err != nil {
-			return "", fmt.Errorf("invalid path: %w", err)
+			return "", fmt.Errorf("invalid workdir: %w", err)
 		}
-		return abs, nil
+		workDir = cwd
 	}
 
 	base, err := filepath.Abs(workDir)
@@ -162,6 +169,9 @@ func resolvePath(workDir, raw string) (string, error) {
 		candidate = filepath.Clean(filepath.Join(base, raw))
 	}
 
+	if emptyWorkDir && filepath.IsAbs(raw) && !isWithinDir(base, candidate) {
+		return candidate, nil
+	}
 	if !isWithinDir(base, candidate) {
 		return "", fmt.Errorf("path %q escapes workdir", raw)
 	}

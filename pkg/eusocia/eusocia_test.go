@@ -875,3 +875,109 @@ pipeline "p" {
 		}
 	}
 }
+
+func TestCheckClaimsCycleDetectionAndCaseInsensitiveRoles(t *testing.T) {
+	cyclic := []any{
+		map[string]any{"id": "a", "depends_on": []string{"b"}, "resources": []string{"a.go"}},
+		map[string]any{"id": "b", "depends_on": []string{"a"}, "resources": []string{"b.go"}},
+	}
+	diags := CheckClaims(cyclic)
+	found := false
+	for _, d := range diags {
+		if d.Code == "BUC1003" && d.Severity == eusocia.SeverityError {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected BUC1003 cycle error diagnostic, got %+v", diags)
+	}
+
+	roUpper := []any{
+		map[string]any{"id": "s1", "role": " SCOUT ", "resources": []string{"shared.go"}},
+		map[string]any{"id": "r1", "role": "Reviewer", "resources": []string{"other.go"}},
+	}
+	for _, d := range CheckClaims(roUpper) {
+		if d.Code == "BUC1105" {
+			t.Fatalf("did not expect writable BUC1105 warning for read-only roles, got %+v", d)
+		}
+	}
+}
+
+func TestCompileEUSLoopAndExprHardening(t *testing.T) {
+	regMissingPort := eusocia.Expr{Kind: eusocia.ExprPort, Ident: "prep", Port: ""}
+	if _, err := exprToGoValue(regMissingPort, "initial_task", nil, nil); err == nil {
+		t.Fatalf("expected error for incomplete ExprPort with empty port")
+	}
+
+	badAdd := eusocia.Expr{
+		Kind:  eusocia.ExprBinary,
+		Op:    "+",
+		Left:  &eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueString, String: "n="}},
+		Right: &eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueInt, Int: 2}},
+	}
+	if _, err := exprToGoValue(badAdd, "initial_task", nil, nil); err == nil {
+		t.Fatalf("expected type mismatch error for string + int")
+	}
+
+	goodAdd := eusocia.Expr{
+		Kind:  eusocia.ExprBinary,
+		Op:    "+",
+		Left:  &eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueInt, Int: 2}},
+		Right: &eusocia.Expr{Kind: eusocia.ExprLiteral, Literal: &eusocia.Value{Kind: eusocia.ValueInt, Int: 3}},
+	}
+	sum, err := exprToGoValue(goodAdd, "max_retries", nil, nil)
+	if err != nil || sum != int64(5) {
+		t.Fatalf("exprToGoValue(2+3) = (%#v, %v), want int64(5)", sum, err)
+	}
+
+	unbounded := &eusocia.Region{Kind: eusocia.RegionLoop, Label: "l"}
+	lowerer := &swarmLowerer{swarmObj: map[string]any{}, byNodeID: map[string][]*collectedWorker{}, nodeKinds: map[string]string{}}
+	if err := lowerer.handleLoopRegion(unbounded, ""); err == nil {
+		t.Fatalf("expected unbounded loop error when MaxBound <= 0")
+	}
+
+	conflicting := &eusocia.Region{Kind: eusocia.RegionLoop, Label: "l2", MaxBound: 3}
+	lowerer.swarmObj["max_repair_attempts"] = int64(2)
+	if err := lowerer.handleLoopRegion(conflicting, ""); err == nil {
+		t.Fatalf("expected conflicting loop bound error")
+	}
+}
+
+func TestCompileEUSPreservesExplicitPauseBeforeFalse(t *testing.T) {
+	src := `
+swarm "s" {
+  worker "a" {
+    initial_task = "first"
+    resources = ["a.go"]
+  }
+  approve "hold" {
+    after a
+  }
+  worker "b" {
+    after hold
+    initial_task = "second"
+    resources = ["b.go"]
+    pause_before = false
+  }
+}
+`
+	res, err := CompileSwarm("gate_false.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm: %v", err)
+	}
+	workers := res.Params["workers"].([]any)
+	var b map[string]any
+	for _, raw := range workers {
+		wm := raw.(map[string]any)
+		if wm["id"] == "b" {
+			b = wm
+		}
+	}
+	if b == nil {
+		t.Fatalf("worker b missing")
+	}
+	if b["pause_before"] != false {
+		t.Fatalf("b.pause_before = %#v, want explicit false preserved", b["pause_before"])
+	}
+}

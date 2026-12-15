@@ -307,6 +307,7 @@ func (p *OllamaProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
 
 // ChatCompletion executes a non-streaming chat request.
 func (p *OllamaProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	ollamaReq, err := p.buildRequest(req, false)
 	if err != nil {
 		return nil, err
@@ -341,6 +342,7 @@ func (p *OllamaProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 
 // ChatCompletionStream streams responses from Ollama.
 func (p *OllamaProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	chunkChan := make(chan StreamChunk, 10)
 	errChan := make(chan error, 1)
 
@@ -356,6 +358,7 @@ func (p *OllamaProvider) ChatCompletionStream(ctx context.Context, req ChatReque
 }
 
 func (p *OllamaProvider) invokeStream(ctx context.Context, req ChatRequest, chunkChan chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	ollamaReq, err := p.buildRequest(req, true)
 	if err != nil {
 		return err

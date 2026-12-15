@@ -69,6 +69,9 @@ func (cm *CompactionManager) SetEvaluator(eval types.RuleEvaluator) {
 
 // ShouldCompact checks if a conversation should be compacted
 func (cm *CompactionManager) ShouldCompact(conv *Conversation, maxTokens int) bool {
+	if cm == nil || conv == nil || maxTokens <= 0 {
+		return false
+	}
 	// Arbiter-based compaction evaluation
 	if cm.engine != nil && maxTokens > 0 {
 		ratio := float64(conv.TokenCount) / float64(maxTokens)

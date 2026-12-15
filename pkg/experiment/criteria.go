@@ -7,8 +7,86 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
+
+const (
+	// maxCommandOutputBytes bounds stdout/stderr captured from experiment
+	// child processes so a runaway command cannot exhaust memory.
+	maxCommandOutputBytes = 2 << 20 // 2 MiB
+	// defaultCriterionCommandTimeout bounds a criterion command when the
+	// caller supplied no deadline.
+	defaultCriterionCommandTimeout = 2 * time.Minute
+	// defaultGitDiffTimeout bounds `git diff --numstat` when collecting
+	// worktree diff stats.
+	defaultGitDiffTimeout = 30 * time.Second
+)
+
+// cappedWriter is an io.Writer that retains at most limit bytes and silently
+// discards the remainder (reporting all input consumed) so a child process
+// neither blocks on a full pipe nor grows memory without bound.
+type cappedWriter struct {
+	mu        sync.Mutex
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func newCappedWriter(limit int) *cappedWriter {
+	if limit < 0 {
+		limit = 0
+	}
+	return &cappedWriter{limit: limit}
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if remaining := w.limit - len(w.buf); remaining > 0 {
+		n := len(p)
+		if n > remaining {
+			n = remaining
+		}
+		w.buf = append(w.buf, p[:n]...)
+		if n < len(p) {
+			w.truncated = true
+		}
+	} else if len(p) > 0 {
+		w.truncated = true
+	}
+	return len(p), nil
+}
+
+func (w *cappedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return string(w.buf)
+}
+
+func (w *cappedWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return append([]byte(nil), w.buf...)
+}
+
+func (w *cappedWriter) Truncated() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.truncated
+}
+
+// withDefaultTimeout applies timeout only when ctx carries no deadline, so
+// an explicit caller deadline (shorter or longer) is always preserved.
+func withDefaultTimeout(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
 
 // EvaluateCriteria evaluates success criteria for a run and returns evaluations.
 // Trusted commands receive the model output verbatim on stdin; it is never interpolated into commands, arguments, environment, or paths.
@@ -90,6 +168,9 @@ func runCriterionCommand(ctx context.Context, workDir string, command string, mo
 		return false, "empty command"
 	}
 
+	ctx, cancel := withDefaultTimeout(ctx, defaultCriterionCommandTimeout)
+	defer cancel()
+
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
 	cmd.Dir = workDir
 	cmd.Stdin = strings.NewReader(modelOutput)
@@ -97,8 +178,14 @@ func runCriterionCommand(ctx context.Context, workDir string, command string, mo
 	// open after the verifier exits or its context expires, WaitDelay stops the
 	// wait from blocking indefinitely. This does not terminate every descendant.
 	cmd.WaitDelay = 250 * time.Millisecond
-	output, err := cmd.CombinedOutput()
-	details := strings.TrimSpace(string(output))
+	captured := newCappedWriter(maxCommandOutputBytes)
+	cmd.Stdout = captured
+	cmd.Stderr = captured
+	err := cmd.Run()
+	details := strings.TrimSpace(captured.String())
+	if captured.Truncated() {
+		details += "\n[output truncated]"
+	}
 	if err != nil {
 		if details == "" {
 			details = err.Error()

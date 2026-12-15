@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"strings"
 	"testing"
 	"time"
 )
@@ -269,6 +271,52 @@ func TestTransport_InterleavedNotificationsDoNotDisruptPendingRequests(t *testin
 
 func errFmtSessionMismatch(want, got string) error {
 	return &sessionMismatchError{want: want, got: got}
+}
+
+// TestTransport_ReadMessage_SkipsBlankLinesIteratively floods the
+// transport with far more blank lines than a recursive skip could
+// survive and asserts the following message is still delivered intact.
+func TestTransport_ReadMessage_SkipsBlankLinesIteratively(t *testing.T) {
+	t.Parallel()
+
+	want := `{"jsonrpc":"2.0","id":1,"method":"initialize"}`
+	input := strings.Repeat("\n", 100_000) + want + "\r\n"
+	tr := NewTransport(bytes.NewReader([]byte(input)), io.Discard)
+
+	msg, err := tr.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage: %v", err)
+	}
+	if string(msg) != want {
+		t.Fatalf("ReadMessage = %q, want %q", msg, want)
+	}
+}
+
+// TestTransport_ReadMessage_RejectsOversizeLine asserts a line past the
+// 16 MiB cap is an error rather than an unbounded allocation, and that a
+// long-but-legal line spanning several buffer fills is reassembled.
+func TestTransport_ReadMessage_RejectsOversizeLine(t *testing.T) {
+	t.Parallel()
+
+	oversize := strings.Repeat("a", maxTransportMessageSize+1) + "\n"
+	tr := NewTransport(bytes.NewReader([]byte(oversize)), io.Discard)
+	msg, err := tr.ReadMessage()
+	if err == nil {
+		t.Fatalf("ReadMessage accepted oversize line (%d bytes), want error", len(msg))
+	}
+	if msg != nil {
+		t.Fatalf("ReadMessage returned %d bytes alongside error %v, want nil", len(msg), err)
+	}
+
+	legal := strings.Repeat("b", 100_000) + "\n"
+	tr = NewTransport(bytes.NewReader([]byte(legal)), io.Discard)
+	msg, err = tr.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage(legal long line): %v", err)
+	}
+	if len(msg) != 100_000 {
+		t.Fatalf("ReadMessage(legal long line) = %d bytes, want 100000", len(msg))
+	}
 }
 
 type sessionMismatchError struct{ want, got string }

@@ -3,6 +3,7 @@ package agentloop
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -246,5 +247,70 @@ func TestGovernorChangedArgumentsAfterValidationErrorAreNotExactRepeat(t *testin
 		if d := g.Observe("edit_file", args, msg, false); d.Kind == "exact_repeat" {
 			t.Fatalf("call %d stopped: %+v", i, d)
 		}
+	}
+}
+
+func TestTokenBudgetNilReceiverDoesNotPanic(t *testing.T) {
+	var budget *TokenBudget
+	if got := budget.SplitOutput(2); got != nil {
+		t.Fatalf("nil SplitOutput = %v, want nil", got)
+	}
+	if got := budget.ReserveShare(1, 1); got == nil {
+		t.Fatal("nil ReserveShare = nil, want non-nil zero-capacity budget")
+	}
+	if budget.ShouldSynthesize(1024) {
+		t.Fatal("nil ShouldSynthesize = true, want false")
+	}
+
+	// Zero-value (shared == nil) budgets must not panic either.
+	empty := &TokenBudget{}
+	if got := empty.SplitOutput(2); got != nil {
+		t.Fatalf("zero SplitOutput = %v, want nil", got)
+	}
+	if got := empty.ReserveShare(1, 1); got == nil {
+		t.Fatal("zero ReserveShare = nil, want non-nil zero-capacity budget")
+	}
+	if !empty.ShouldSynthesize(1024) {
+		t.Fatal("zero ShouldSynthesize = false, want true for exhausted output")
+	}
+}
+
+func TestGovernorConcurrentUse(t *testing.T) {
+	governor := New(DefaultConfig())
+	const workers = 8
+	const iterations = 100
+
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				_ = governor.BeginRound()
+				_ = governor.Observe("tool", fmt.Sprintf(`{"worker":%d,"i":%d}`, worker, i), fmt.Sprintf("result-%d-%d", worker, i), true)
+				_ = governor.ObserveEffect("readonly", true)
+				_ = governor.ObserveProgress("modifying", true, true, true)
+				_ = governor.ObserveVerification("check", fmt.Sprintf(`{"worker":%d,"i":%d}`, worker, i), ToolOutcome{
+					VerificationObserved: true,
+					Success:              true,
+					VerificationPassed:   true,
+					StateObserved:        true,
+				})
+				_ = governor.Rounds()
+				_ = governor.ToolCalls()
+				_ = governor.RemainingToolCalls()
+				_ = governor.RepetitionPressure()
+				_, _ = governor.EvidenceNovelty()
+				_ = governor.ActionRequired()
+			}
+		}(worker)
+	}
+	wg.Wait()
+
+	if got, want := governor.Rounds(), workers*iterations; got != want {
+		t.Fatalf("Rounds() = %d, want %d", got, want)
+	}
+	if got, want := governor.ToolCalls(), workers*iterations; got != want {
+		t.Fatalf("ToolCalls() = %d, want %d", got, want)
 	}
 }

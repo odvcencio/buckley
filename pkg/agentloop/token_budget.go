@@ -55,7 +55,7 @@ func NewTokenBudget(input, output int) *TokenBudget {
 // the available output. The removed output is no longer available to the
 // parent. All children share the parent's single input balance and mutex.
 func (b *TokenBudget) SplitOutput(count int) []*TokenBudget {
-	if b == nil || count <= 0 {
+	if b == nil || b.shared == nil || count <= 0 {
 		return nil
 	}
 	b.shared.mu.Lock()
@@ -126,6 +126,9 @@ func (b *TokenBudget) ShouldSynthesize(maxRequestedOutput int) bool {
 		return false
 	}
 	reserve, minInspection := synthesisReserve(maxRequestedOutput)
+	if b.shared == nil {
+		return b.output < reserve+minInspection
+	}
 	b.shared.mu.Lock()
 	defer b.shared.mu.Unlock()
 	return b.output < reserve+minInspection
@@ -237,7 +240,7 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 }
 
 func (b *TokenBudget) release(reserved requestTokens) {
-	if b == nil {
+	if b == nil || b.shared == nil {
 		return
 	}
 	b.shared.mu.Lock()

@@ -127,6 +127,7 @@ func (p *GoogleProvider) setAuthHeaders(req *http.Request) {
 
 // ChatCompletion runs a completion request.
 func (p *GoogleProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	payload, err := p.toGenerateContentRequest(req)
 	if err != nil {
 		return nil, err
@@ -152,6 +153,7 @@ func (p *GoogleProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 // ChatCompletionStream streams incremental SSE responses from Gemini's
 // streamGenerateContent?alt=sse endpoint.
 func (p *GoogleProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	chunkChan := make(chan StreamChunk, 10)
 	errChan := make(chan error, 1)
 
@@ -168,6 +170,7 @@ func (p *GoogleProvider) ChatCompletionStream(ctx context.Context, req ChatReque
 }
 
 func (p *GoogleProvider) streamGenerateContent(ctx context.Context, req ChatRequest, chunkChan chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	payload, err := p.toGenerateContentRequest(req)
 	if err != nil {
 		return err

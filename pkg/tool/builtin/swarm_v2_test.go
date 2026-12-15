@@ -630,3 +630,39 @@ echo ok
 	_ = time.Second
 	_ = agentcoord.RunCompleted
 }
+
+func TestSubagentTool_SwarmV2_ReviewerRoleGetsVerdictContractAndRetryTimeout(t *testing.T) {
+	installDelegationGuardForTest(t)
+	t.Setenv(DelegationDepthEnvVar, "0")
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", t.TempDir())
+
+	fake := newSwarmQueueFake(1)
+	res, err := (&SubagentTool{}).swarm(context.Background(), fake, map[string]any{
+		"max_concurrency": 1,
+		"workers": []any{
+			map[string]any{
+				"id":            "rev",
+				"role":          "reviewer",
+				"gate":          false,
+				"initial_task":  "check diff",
+				"model":         "m-review",
+				"allowed_tools": []any{"read_file"},
+			},
+		},
+	}, false)
+	if err != nil || res == nil || !res.Success {
+		t.Fatalf("swarm failed: res=%+v err=%v", res, err)
+	}
+	snapshot := fake.snapshot()
+	if len(snapshot) != 1 || !strings.Contains(snapshot[0].Task, "VERDICT: APPROVE") {
+		t.Fatalf("reviewer role prompt missing VERDICT contract:\n%#v", snapshot)
+	}
+
+	r := 2
+	if got := deriveSwarmTimeoutSecondsWithDAG([]swarmWorker{{timeoutSeconds: 100, maxRetries: &r}}, 1, false, true, nil); got != 300 {
+		t.Fatalf("deriveSwarmTimeoutSecondsWithDAG with 2 retries = %d, want 300", got)
+	}
+	if got := deriveSwarmTimeoutSecondsWithDAG([]swarmWorker{{timeoutSeconds: 100}}, 1, false, true, nil); got != 100 {
+		t.Fatalf("deriveSwarmTimeoutSecondsWithDAG with 0 retries = %d, want 100", got)
+	}
+}

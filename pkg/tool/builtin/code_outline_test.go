@@ -66,6 +66,7 @@ func TestCodeOutlineTool_ProtocolFailures(t *testing.T) {
 		{"invalid_row", "#!/bin/sh\nprintf '{\"format_version\":1,\"symbols\":[3]}'\n", "invalid symbol row"},
 		{"missing_rows", "#!/bin/sh\nprintf '{\"format_version\":1}'\n", "missing symbol rows"},
 		{"unsupported_cli", "#!/bin/sh\nprintf 'unknown command outline' >&2\nexit 1\n", "update the Canopy CLI"},
+		{"unsupported_cli_unknown_json_flag", "#!/bin/sh\nprintf 'Error: unknown flag: --json' >&2\nexit 1\n", "update the Canopy CLI"},
 		{"oversized", "#!/bin/sh\nhead -c 20000 /dev/zero | tr '\\000' x\n", "exceeded the capture budget"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

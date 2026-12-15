@@ -464,11 +464,17 @@ func launchSpeculativeRace(
 			}(cand)
 		}
 		var (
-			winner   *swarmRaceCandidate
-			lastFail swarmRaceCandidate
+			winner         *swarmRaceCandidate
+			lastFail       swarmRaceCandidate
+			seenCandidates = make(map[string]bool, len(cands))
+			observedUsages []*agentcoord.WorkerUsage
 		)
 		for completed := 0; completed < len(cands); completed++ {
 			res := <-ch
+			seenCandidates[res.runID] = true
+			if res.run.Result.Usage != nil {
+				observedUsages = append(observedUsages, res.run.Result.Usage)
+			}
 			ok := res.run.State == agentcoord.RunCompleted && res.err == nil && strings.TrimSpace(res.run.Result.Error) == ""
 			if ok {
 				if adaptivePool != nil {
@@ -499,8 +505,30 @@ func launchSpeculativeRace(
 			}
 			lastFail = res
 		}
+		if winner != nil && len(seenCandidates) < len(cands) {
+			drainTimer := time.NewTimer(2 * time.Second)
+			defer drainTimer.Stop()
+			remaining := len(cands) - len(seenCandidates)
+			for remaining > 0 {
+				select {
+				case loser := <-ch:
+					if !seenCandidates[loser.runID] {
+						seenCandidates[loser.runID] = true
+						remaining--
+						if loser.run.Result.Usage != nil {
+							observedUsages = append(observedUsages, loser.run.Result.Usage)
+						}
+					}
+				case <-drainTimer.C:
+					remaining = 0
+				}
+			}
+		}
 		if winner != nil {
-			completions <- swarmCompletion{
+			if merged := mergeSpeculativeRaceUsage(winner.run.Result.Usage, observedUsages); merged != nil {
+				winner.run.Result.Usage = merged
+			}
+			sendSwarmCompletionPrioritized(waitCtx, completions, swarmCompletion{
 				index:       idx,
 				token:       tok,
 				run:         winner.run,
@@ -508,10 +536,13 @@ func launchSpeculativeRace(
 				winnerModel: winner.model,
 				winnerTask:  winner.taskID,
 				raced:       true,
-			}
+			})
 			return
 		}
-		completions <- swarmCompletion{
+		if merged := mergeSpeculativeRaceUsage(lastFail.run.Result.Usage, observedUsages); merged != nil {
+			lastFail.run.Result.Usage = merged
+		}
+		sendSwarmCompletionPrioritized(waitCtx, completions, swarmCompletion{
 			index:       idx,
 			token:       tok,
 			run:         lastFail.run,
@@ -519,7 +550,29 @@ func launchSpeculativeRace(
 			winnerModel: lastFail.model,
 			winnerTask:  lastFail.taskID,
 			raced:       true,
-		}
+		})
 	}(i, token, spawned)
 	return true
+}
+
+func mergeSpeculativeRaceUsage(primary *agentcoord.WorkerUsage, all []*agentcoord.WorkerUsage) *agentcoord.WorkerUsage {
+	if len(all) == 0 {
+		return primary
+	}
+	summed := agentcoord.SumWorkerUsage(all)
+	if summed.Missing && primary != nil && !primary.Missing {
+		summed.Missing = false
+	}
+	return &summed
+}
+
+func sendSwarmCompletionPrioritized(ctx context.Context, completions chan<- swarmCompletion, comp swarmCompletion) {
+	select {
+	case completions <- comp:
+	default:
+		select {
+		case completions <- comp:
+		case <-ctx.Done():
+		}
+	}
 }

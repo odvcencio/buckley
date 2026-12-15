@@ -3,12 +3,22 @@ package scratch_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/scratch"
 )
+
+// TestMain makes the suite deterministic regardless of ambient env: tests
+// that exercise the disabled-by-env paths set the variables explicitly via
+// t.Setenv, while other tests assume scratch is enabled.
+func TestMain(m *testing.M) {
+	os.Unsetenv("BUCKLEY_SCRATCH_DISABLED")
+	os.Unsetenv("BUCKLEY_SCRATCH")
+	os.Exit(m.Run())
+}
 
 func openTest(t *testing.T) scratch.Store {
 	t.Helper()
@@ -333,5 +343,88 @@ func TestParseEmbedderSpec(t *testing.T) {
 				t.Fatalf("ParseEmbedderSpec(%q, %d) = %q, %d; want %q, %d", tt.spec, tt.explicitDim, name, dim, tt.wantName, tt.wantDim)
 			}
 		})
+	}
+}
+
+func TestCorkscrewStoreDoubleCloseAndPostCloseOps(t *testing.T) {
+	// openTest registers a cleanup Close; Close must stay safe to repeat.
+	s := openTest(t)
+	ctx := context.Background()
+	if _, err := s.Put(ctx, scratch.Entry{SwarmID: "s1", Text: "before close token"}); err != nil {
+		t.Fatalf("Put before Close: %v", err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Close(); err != nil {
+				t.Errorf("concurrent Close: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := s.Close(); err != nil {
+		t.Fatalf("repeated Close: %v", err)
+	}
+	if _, err := s.Put(ctx, scratch.Entry{Text: "after close"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Put after Close err = %v, want closed error", err)
+	}
+	if _, err := s.Query(ctx, scratch.QueryOptions{Query: "before close"}); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Query after Close err = %v, want closed error", err)
+	}
+	if _, err := s.History(ctx, "any"); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("History after Close err = %v, want closed error", err)
+	}
+	if err := s.Delete(ctx, "any"); err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("Delete after Close err = %v, want closed error", err)
+	}
+	if srv, err := scratch.StartGRPCServer(s); err == nil || srv != nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("StartGRPCServer on closed store = (%v, %v), want nil server and closed error", srv, err)
+	}
+}
+
+func TestStartGRPCServerRejectsRemoteStore(t *testing.T) {
+	t.Setenv("BUCKLEY_SCRATCH_DISABLED", "")
+	t.Setenv("BUCKLEY_SCRATCH", "")
+	serverStore, err := scratch.Open(t.TempDir(), scratch.Options{})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = serverStore.Close() }()
+	srv, err := scratch.StartGRPCServer(serverStore)
+	if err != nil {
+		t.Fatalf("StartGRPCServer: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	remote, err := scratch.OpenRemote(srv.Addr(), scratch.Options{})
+	if err != nil {
+		t.Fatalf("OpenRemote: %v", err)
+	}
+	defer func() { _ = remote.Close() }()
+	if got := remote.Backend(); got != "corkscrewdb-grpc" {
+		t.Fatalf("Backend() = %q, want corkscrewdb-grpc", got)
+	}
+	rejected, err := scratch.StartGRPCServer(remote)
+	if err == nil {
+		if rejected != nil {
+			_ = rejected.Close()
+		}
+		t.Fatal("StartGRPCServer on remote store: want error, got nil")
+	}
+	if rejected != nil {
+		t.Fatalf("StartGRPCServer on remote store server = %v, want nil", rejected)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "remote") {
+		t.Fatalf("StartGRPCServer on remote store err = %q, want remote mentioned", err)
+	}
+	if srv2, err := scratch.StartGRPCServer(scratch.NewDisabledStore()); err == nil || srv2 != nil {
+		t.Fatalf("StartGRPCServer on disabled store = (%v, %v), want nil server and error", srv2, err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("GRPCServer Close: %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("repeated GRPCServer Close: %v", err)
 	}
 }

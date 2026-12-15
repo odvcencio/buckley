@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -294,5 +296,47 @@ func TestSwarmCtlStatusAndDashboardDisplayCost(t *testing.T) {
 		if !strings.Contains(dashOut, want) {
 			t.Fatalf("dashboard output missing %q:\n%s", want, dashOut)
 		}
+	}
+}
+
+func TestSwarmCtlListMarksDeadPIDAsStale(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix PID liveness check skipped on windows")
+	}
+	workDir := t.TempDir()
+	swarmRoot := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", swarmRoot)
+
+	swarmDir := filepath.Join(swarmRoot, "dead_pid_1")
+	if err := os.MkdirAll(swarmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapJSON := fmt.Sprintf(`{"swarm_id":"dead_pid_1","work_dir":%q,"state":"running","pid":2147483000,"workers":[]}`, filepath.ToSlash(workDir))
+	if err := os.WriteFile(filepath.Join(swarmDir, "state.json"), []byte(snapJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	runErr := runSwarmCtlList(workDir, []string{"--json"})
+	_ = w.Close()
+	os.Stdout = orig
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	_ = r.Close()
+	if runErr != nil {
+		t.Fatalf("runSwarmCtlList: %v", runErr)
+	}
+
+	var items []builtin.SwarmSummary
+	if err := json.Unmarshal(buf.Bytes(), &items); err != nil {
+		t.Fatalf("unmarshal list JSON: %v\n%s", err, buf.String())
+	}
+	if len(items) != 1 || items[0].State != "stale" {
+		t.Fatalf("expected state=stale for dead PID, got %+v", items)
 	}
 }

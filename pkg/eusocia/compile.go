@@ -199,7 +199,7 @@ func compileEUSInternal(filename string, src []byte, opts CompileOptions) (Compi
 	}
 
 	paramEnv := buildParamEnv(ir, opts.Params)
-	swarmObj, workers, foundSwarm, err := extractSwarmAndWorkers(ir, paramEnv)
+	swarmObj, workers, foundSwarm, err := extractSwarmAndWorkers(ir, paramEnv, opts)
 	if err != nil {
 		return res, nil, fmt.Errorf("compile eus: %w", err)
 	}
@@ -273,12 +273,12 @@ func buildParamEnv(ir *eusocia.IR, overrides map[string]eusocia.Value) map[strin
 	return env
 }
 
-func extractSwarmAndWorkers(ir *eusocia.IR, paramEnv map[string]eusocia.Value) (map[string]any, []any, bool, error) {
+func extractSwarmAndWorkers(ir *eusocia.IR, paramEnv map[string]eusocia.Value, opts CompileOptions) (map[string]any, []any, bool, error) {
 	if ir == nil {
 		return make(map[string]any), []any{}, false, nil
 	}
 	swarmConfig, swarmControls, foundSwarm := findFirstSwarmEnvelope(ir)
-	swarmObj, workers, err := lowerSwarmScope(swarmConfig, swarmControls, ir.Root.Nodes, ir.Root.Children, swarmCollectAllEdges(ir), paramEnv, nil, CompileOptions{})
+	swarmObj, workers, err := lowerSwarmScope(swarmConfig, swarmControls, ir.Root.Nodes, ir.Root.Children, swarmCollectAllEdges(ir), paramEnv, nil, opts)
 	if err != nil {
 		return nil, nil, foundSwarm, err
 	}
@@ -745,13 +745,24 @@ func (l *swarmLowerer) findVerifyCommand(reg *eusocia.Region) string {
 }
 
 func (l *swarmLowerer) handleLoopRegion(reg *eusocia.Region, defaultVerify string) error {
-	if reg.MaxBound > 0 {
-		if _, ok := l.swarmObj["auto_repair"]; !ok {
-			l.swarmObj["auto_repair"] = true
-		}
-		if _, ok := l.swarmObj["max_repair_attempts"]; !ok {
-			l.swarmObj["max_repair_attempts"] = int64(reg.MaxBound)
-		}
+	label := strings.TrimSpace(reg.Label)
+	if label == "" {
+		label = swarmLastIDSegment(reg.ID)
+	}
+	if reg.MaxBound <= 0 {
+		return fmt.Errorf("EUS1405: loop %q requires a positive max bound", label)
+	}
+	if reg.Collection != nil {
+		return fmt.Errorf("EUS1405: loop %q cannot combine max bound with collection", label)
+	}
+	if prev, ok := l.swarmObj["max_repair_attempts"].(int64); ok && prev != int64(reg.MaxBound) {
+		return fmt.Errorf("EUS1405: loop %q max bound %d conflicts with existing max_repair_attempts %d", label, reg.MaxBound, prev)
+	}
+	if _, ok := l.swarmObj["auto_repair"]; !ok {
+		l.swarmObj["auto_repair"] = true
+	}
+	if _, ok := l.swarmObj["max_repair_attempts"]; !ok {
+		l.swarmObj["max_repair_attempts"] = int64(reg.MaxBound)
 	}
 	effectiveVerify := defaultVerify
 	if cmd := l.findVerifyCommand(reg); strings.TrimSpace(cmd) != "" {
@@ -983,7 +994,9 @@ func (l *swarmLowerer) processEdges() {
 		}
 		if swarmIsGateKind(l.nodeKinds[e.From.Node]) {
 			for _, tw := range toWorkers {
-				tw.fields["pause_before"] = true
+				if _, explicit := tw.fields["pause_before"]; !explicit {
+					tw.fields["pause_before"] = true
+				}
 				for _, depID := range l.transitiveWorkerDeps(e.From.Node, preds) {
 					if depID != "" && depID != tw.id {
 						appendDep(tw.fields, depID)
@@ -1192,14 +1205,11 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 		}
 		return out, nil
 	case eusocia.ExprPort:
+		if strings.TrimSpace(e.Ident) == "" || strings.TrimSpace(e.Port) == "" {
+			return nil, fmt.Errorf("unresolved port reference %q.%q in Buckley swarm config", e.Ident, e.Port)
+		}
 		if v, ok := swarmLookupPort(e.Ident, e.Port, upstreamOutputs); ok {
 			return valueToGoValue(v, attrName)
-		}
-		if e.Ident == "" {
-			return e.Port, nil
-		}
-		if e.Port == "" {
-			return e.Ident, nil
 		}
 		return e.Ident + "." + e.Port, nil
 	case eusocia.ExprBinary:
@@ -1212,7 +1222,7 @@ func exprToGoValue(e eusocia.Expr, attrName string, paramEnv map[string]eusocia.
 			if err != nil {
 				return nil, err
 			}
-			return swarmSprintValue(left) + swarmSprintValue(right), nil
+			return addBinaryGoValues(left, right)
 		}
 		if e.Op == "-" && e.Left != nil && e.Right == nil {
 			inner, err := exprToGoValue(*e.Left, attrName, paramEnv, upstreamOutputs)
@@ -1257,14 +1267,35 @@ func swarmLookupPort(ident, port string, upstreamOutputs map[string]map[string]e
 	return eusocia.Value{}, false
 }
 
-func swarmSprintValue(v any) string {
-	if v == nil {
-		return ""
+func addBinaryGoValues(left, right any) (any, error) {
+	switch l := left.(type) {
+	case string:
+		r, ok := right.(string)
+		if !ok {
+			return nil, fmt.Errorf("cannot add string and %T in Buckley swarm config", right)
+		}
+		return l + r, nil
+	case int64:
+		switch r := right.(type) {
+		case int64:
+			return l + r, nil
+		case float64:
+			return float64(l) + r, nil
+		default:
+			return nil, fmt.Errorf("cannot add int64 and %T in Buckley swarm config", right)
+		}
+	case float64:
+		switch r := right.(type) {
+		case int64:
+			return l + float64(r), nil
+		case float64:
+			return l + r, nil
+		default:
+			return nil, fmt.Errorf("cannot add float64 and %T in Buckley swarm config", right)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported '+' operand types %T and %T in Buckley swarm config", left, right)
 	}
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return fmt.Sprint(v)
 }
 
 func valueToGoValue(v eusocia.Value, attrName string) (any, error) {

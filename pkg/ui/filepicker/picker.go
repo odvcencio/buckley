@@ -8,6 +8,10 @@ import (
 	"sync"
 )
 
+// maxIndexedFiles caps the file index so walking a huge tree cannot
+// exhaust memory. Reaching the cap aborts the walk via filepath.SkipAll.
+const maxIndexedFiles = 50000
+
 // FilePicker provides fuzzy file search with @ trigger.
 type FilePicker struct {
 	mu sync.RWMutex
@@ -22,6 +26,7 @@ type FilePicker struct {
 	files       []string   // All indexed files (relative paths)
 	gitignore   *GitIgnore // Pattern matcher
 	indexReady  bool
+	indexGen    uint64 // Generation of the latest index run; stale runs are discarded
 
 	// Results
 	matches    []FileMatch
@@ -62,7 +67,7 @@ func (fp *FilePicker) Activate(cursorPos int) {
 	fp.query = ""
 	fp.cursorPos = cursorPos
 	fp.selected = 0
-	fp.updateMatches()
+	fp.updateMatchesLocked()
 }
 
 // Deactivate hides the picker.
@@ -88,7 +93,7 @@ func (fp *FilePicker) SetQuery(query string) {
 
 	fp.query = query
 	fp.selected = 0
-	fp.updateMatches()
+	fp.updateMatchesLocked()
 }
 
 // AppendQuery adds a character to the query.
@@ -97,7 +102,7 @@ func (fp *FilePicker) AppendQuery(char rune) {
 	defer fp.mu.Unlock()
 
 	fp.query += string(char)
-	fp.updateMatches()
+	fp.updateMatchesLocked()
 }
 
 // Backspace removes the last character.
@@ -112,7 +117,7 @@ func (fp *FilePicker) Backspace() bool {
 	}
 
 	fp.query = dropLastRune(fp.query)
-	fp.updateMatches()
+	fp.updateMatchesLocked()
 	return true
 }
 
@@ -153,7 +158,10 @@ func (fp *FilePicker) GetMatches() []FileMatch {
 	defer fp.mu.RUnlock()
 
 	result := make([]FileMatch, len(fp.matches))
-	copy(result, fp.matches)
+	for i, m := range fp.matches {
+		result[i] = m
+		result[i].Highlights = append([]int(nil), m.Highlights...)
+	}
 	return result
 }
 
@@ -226,8 +234,8 @@ func (fp *FilePicker) IsIndexReady() bool {
 	return fp.indexReady
 }
 
-// updateMatches recalculates matches based on current query.
-func (fp *FilePicker) updateMatches() {
+// updateMatchesLocked recalculates matches; caller must hold fp.mu (write lock).
+func (fp *FilePicker) updateMatchesLocked() {
 	if len(fp.files) == 0 {
 		fp.matches = nil
 		return
@@ -294,22 +302,42 @@ func (fp *FilePicker) updateMatches() {
 	}
 }
 
+// beginIndexGeneration starts a new indexing generation under mu and
+// clears the previous index so a stale run cannot republish over it.
+func (fp *FilePicker) beginIndexGeneration() uint64 {
+	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	fp.indexGen++
+	fp.files = nil
+	fp.matches = nil
+	fp.indexReady = false
+	return fp.indexGen
+}
+
 // indexFiles walks the project directory and builds file index.
 func (fp *FilePicker) indexFiles() {
-	fp.mu.Lock()
-	fp.files = nil
-	fp.indexReady = false
-	fp.mu.Unlock()
+	fp.runIndex(fp.beginIndexGeneration())
+}
+
+// runIndex performs one indexing generation. Shared state (projectRoot,
+// gitignore) is snapshotted under mu before the walk, the walk itself uses
+// only locals, and the result is published under mu only if this run is
+// still the latest generation.
+func (fp *FilePicker) runIndex(gen uint64) {
+	fp.mu.RLock()
+	projectRoot := fp.projectRoot
+	gitignore := fp.gitignore
+	fp.mu.RUnlock()
 
 	var files []string
 
-	_ = filepath.Walk(fp.projectRoot, func(path string, info os.FileInfo, err error) error {
+	_ = filepath.Walk(projectRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil // Skip errors
 		}
 
 		// Get relative path
-		relPath, err := filepath.Rel(fp.projectRoot, path)
+		relPath, err := filepath.Rel(projectRoot, path)
 		if err != nil {
 			return nil
 		}
@@ -333,7 +361,7 @@ func (fp *FilePicker) indexFiles() {
 		}
 
 		// Check gitignore
-		if fp.gitignore != nil && fp.gitignore.Match(relPath) {
+		if gitignore != nil && gitignore.Match(relPath) {
 			return nil
 		}
 
@@ -350,20 +378,27 @@ func (fp *FilePicker) indexFiles() {
 			return nil
 		}
 
+		if len(files) >= maxIndexedFiles {
+			return filepath.SkipAll
+		}
 		files = append(files, relPath)
 		return nil
 	})
 
 	fp.mu.Lock()
+	defer fp.mu.Unlock()
+	if gen != fp.indexGen {
+		return // Superseded by a newer RefreshIndex/indexFiles run.
+	}
 	fp.files = files
 	fp.indexReady = true
-	fp.updateMatches()
-	fp.mu.Unlock()
+	fp.updateMatchesLocked()
 }
 
 // RefreshIndex triggers a re-scan of the file system.
 func (fp *FilePicker) RefreshIndex() {
-	go fp.indexFiles()
+	gen := fp.beginIndexGeneration()
+	go fp.runIndex(gen)
 }
 
 // ProjectRoot returns the project root path.

@@ -24,6 +24,77 @@ func TestCommandCriterionDeadlineBoundsInheritedPipes(t *testing.T) {
 	}
 }
 
+func TestCappedWriterBoundsCapturedOutput(t *testing.T) {
+	w := newCappedWriter(8)
+	n, err := w.Write([]byte("hello world, this keeps going"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != len("hello world, this keeps going") {
+		t.Fatalf("Write reported %d bytes consumed, want full input drained", n)
+	}
+	if got := w.String(); got != "hello wo" || len(w.Bytes()) != 8 {
+		t.Fatalf("captured %q (%d bytes), want first 8 bytes only", got, len(w.Bytes()))
+	}
+	if !w.Truncated() {
+		t.Fatal("expected Truncated after exceeding limit")
+	}
+	// Further writes are drained but never grow the buffer.
+	if _, err := w.Write([]byte("more")); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Bytes()) != 8 {
+		t.Fatalf("buffer grew past limit to %d bytes", len(w.Bytes()))
+	}
+
+	under := newCappedWriter(16)
+	if _, err := under.Write([]byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	if under.Truncated() || under.String() != "short" {
+		t.Fatalf("under-limit writer: truncated=%v content=%q", under.Truncated(), under.String())
+	}
+}
+
+func TestWithDefaultTimeoutBoundsOnlyDeadlineLessContexts(t *testing.T) {
+	ctx, cancel := withDefaultTimeout(context.Background(), 50*time.Millisecond)
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > 50*time.Millisecond {
+		t.Fatalf("deadline-less context not bounded: ok=%v deadline=%v", ok, deadline)
+	}
+	cancel()
+
+	callerCtx, callerCancel := context.WithTimeout(context.Background(), time.Hour)
+	defer callerCancel()
+	want, _ := callerCtx.Deadline()
+	gotCtx, cancel := withDefaultTimeout(callerCtx, 50*time.Millisecond)
+	defer cancel()
+	got, _ := gotCtx.Deadline()
+	if !got.Equal(want) {
+		t.Fatalf("caller deadline overridden: got %v, want %v", got, want)
+	}
+
+	nilCtx, cancel := withDefaultTimeout(nil, time.Second)
+	defer cancel()
+	if _, ok := nilCtx.Deadline(); !ok {
+		t.Fatal("nil context did not gain a default deadline")
+	}
+}
+
+func TestCommandCriterionBoundsCapturedOutput(t *testing.T) {
+	start := time.Now()
+	got := EvaluateCriteria(context.Background(), t.TempDir(), "", "", []SuccessCriterion{{ID: 1, Type: CriterionCommand, Target: "head -c 3000000 /dev/zero | tr '\\000' 'x'"}})
+	if len(got) != 1 || !got[0].Passed {
+		t.Fatalf("runaway-output command should still complete: %+v", got)
+	}
+	if len(got[0].Details) > 803 {
+		t.Fatalf("details not bounded: %d bytes", len(got[0].Details))
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("runaway-output command took too long: %s", elapsed)
+	}
+}
+
 func TestCommandCriteriaReceiveExactOutputAsData(t *testing.T) {
 	root := t.TempDir()
 	payload := "  literal \\n\n$(touch SHOULD_NOT_EXIST); `touch SHOULD_NOT_EXIST`\n\x00end  "

@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
+	"m31labs.dev/buckley/pkg/agentloop"
+	"m31labs.dev/buckley/pkg/model"
 )
 
 func TestChildUsageTransport_WriteToPrecreatedFileAndUnset(t *testing.T) {
@@ -111,5 +113,51 @@ func TestWriteChildUsage_RejectsSymlinkAndModes(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(target); string(b) != "keep" {
 		t.Fatalf("symlink target was truncated: %q", b)
+	}
+}
+
+func TestChildUsageFromResult_MissingUsageNeverKnown(t *testing.T) {
+	ptr := func(f float64) *float64 { return &f }
+
+	usage := childUsageFromResult(nil, nil, "provider/model", 3)
+	if !usage.Missing || usage.CostKnown || usage.CostSource != "unknown" || usage.StreamRetries != 3 || usage.ProviderCostUSD != nil {
+		t.Fatalf("nil result usage = %+v, want missing unknown cost with 3 retries", usage)
+	}
+
+	// A result with no reported tokens is missing telemetry even when the
+	// result carries provider/catalog cost figures.
+	usage = childUsageFromResult(&agentloop.Result{
+		Usage:   model.Usage{Cost: ptr(0.12)},
+		CostUSD: 0.33,
+	}, nil, "provider/model", 1)
+	if !usage.Missing || usage.CostKnown || usage.CostSource != "unknown" || usage.CostUSD != 0 || usage.ProviderCostUSD != nil {
+		t.Fatalf("zero-token usage = %+v, want missing unknown $0 cost", usage)
+	}
+
+	// BYOK fee-only ($0, no upstream cost) with tokens present falls through
+	// to the catalog cost instead of masquerading as a known $0.
+	usage = childUsageFromResult(&agentloop.Result{
+		Usage:   model.Usage{PromptTokens: 10, CompletionTokens: 5, IsBYOK: true, Cost: ptr(0)},
+		CostUSD: 0.33,
+	}, nil, "openrouter/openai/gpt-test", 0)
+	if usage.Missing || !usage.CostKnown || usage.CostSource != "catalog" || usage.CostUSD != 0.33 || usage.ProviderCostUSD != nil {
+		t.Fatalf("byok fee-only usage = %+v, want known catalog $0.33", usage)
+	}
+
+	usage = childUsageFromResult(&agentloop.Result{
+		Usage: model.Usage{
+			PromptTokens: 10, CompletionTokens: 5, IsBYOK: true, Cost: ptr(0),
+			CostDetails: &model.UsageCostDetails{UpstreamInferenceCost: 0.25},
+		},
+	}, nil, "openrouter/openai/gpt-test", 0)
+	if usage.Missing || !usage.CostKnown || usage.CostSource != "provider" || usage.CostUSD != 0.25 || usage.ProviderCostUSD == nil || *usage.ProviderCostUSD != 0.25 {
+		t.Fatalf("byok upstream usage = %+v, want known provider $0.25", usage)
+	}
+
+	usage = childUsageFromResult(&agentloop.Result{
+		Usage: model.Usage{PromptTokens: 10, CompletionTokens: 5, Cost: ptr(0)},
+	}, nil, "openrouter/test/model:free", 0)
+	if usage.Missing || !usage.CostKnown || usage.CostSource != "provider" || usage.CostUSD != 0 || usage.ProviderCostUSD == nil || *usage.ProviderCostUSD != 0 {
+		t.Fatalf("free usage = %+v, want known provider $0", usage)
 	}
 }

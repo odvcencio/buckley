@@ -36,28 +36,51 @@ func NewTransport(reader io.Reader, writer io.Writer) *Transport {
 	}
 }
 
+// maxTransportMessageSize bounds a single newline-delimited JSON-RPC
+// message. A peer that never sends a newline must not be able to make
+// ReadMessage allocate without limit.
+const maxTransportMessageSize = 16 << 20 // 16 MiB
+
 // ReadMessage reads a single JSON-RPC message from the transport.
-// Messages are newline-delimited JSON.
+// Messages are newline-delimited JSON. Blank lines are skipped
+// iteratively (not recursively, so a flood of blank lines cannot exhaust
+// the stack) and a message larger than maxTransportMessageSize is
+// rejected.
 func (t *Transport) ReadMessage() (json.RawMessage, error) {
-	line, err := t.reader.ReadBytes('\n')
-	if err != nil {
-		return nil, err
-	}
+	for {
+		var line []byte
+		for {
+			frag, err := t.reader.ReadSlice('\n')
+			if len(line)+len(frag) > maxTransportMessageSize {
+				return nil, fmt.Errorf("acp transport: message exceeds %d byte limit", maxTransportMessageSize)
+			}
+			// ReadSlice's fragment is only valid until the next read;
+			// append copies it into line's own storage.
+			line = append(line, frag...)
+			if err == bufio.ErrBufferFull {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
 
-	// Trim trailing newline
-	if len(line) > 0 && line[len(line)-1] == '\n' {
-		line = line[:len(line)-1]
-	}
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
+		// Trim trailing newline
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			line = line[:len(line)-1]
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
 
-	if len(line) == 0 {
-		// Skip empty lines
-		return t.ReadMessage()
-	}
+		if len(line) == 0 {
+			// Skip empty lines.
+			continue
+		}
 
-	return json.RawMessage(line), nil
+		return json.RawMessage(line), nil
+	}
 }
 
 // WriteMessage writes a JSON-RPC message to the transport.

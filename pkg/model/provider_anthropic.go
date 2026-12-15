@@ -182,6 +182,7 @@ func (p *AnthropicProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
 
 // ChatCompletion executes a non-streaming request.
 func (p *AnthropicProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	anthReq, err := p.toAnthropicRequest(req, false)
 	if err != nil {
 		return nil, err
@@ -301,6 +302,7 @@ func (p *AnthropicProvider) setAuthHeaders(req *http.Request) {
 // ChatCompletionStream delivers native Messages events. A forced tool may
 // require a corrective turn, so its provisional answer stays buffered.
 func (p *AnthropicProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	chunkChan := make(chan StreamChunk, 1)
 	errChan := make(chan error, 1)
 

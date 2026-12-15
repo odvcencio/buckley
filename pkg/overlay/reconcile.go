@@ -458,10 +458,9 @@ func (r *Reconciler) CommitBatch(ctx context.Context, verifyFn func(ctx context.
 		return OverlayReceipt{}, fmt.Errorf("overlay: nil reconciler")
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	staged := append([]stagedWorker(nil), r.staged...)
-	return r.commitStagedLocked(ctx, staged, verifyFn)
+	r.mu.Unlock()
+	return r.commitStagedUnlocked(ctx, staged, verifyFn)
 }
 
 // BisectResult describes the outcome of CommitWithBisect, separating the
@@ -479,15 +478,14 @@ func (r *Reconciler) CommitSelected(ctx context.Context, allowedWorkerIDs map[st
 		return OverlayReceipt{}, fmt.Errorf("overlay: nil reconciler")
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	var staged []stagedWorker
 	for _, sw := range r.staged {
 		if allowedWorkerIDs[sw.workerID] {
 			staged = append(staged, sw)
 		}
 	}
-	return r.commitStagedLocked(ctx, staged, verifyFn)
+	r.mu.Unlock()
+	return r.commitStagedUnlocked(ctx, staged, verifyFn)
 }
 
 // CommitWithBisect attempts CommitBatch first; if combined verification or
@@ -550,8 +548,10 @@ func (r *Reconciler) CommitWithBisect(ctx context.Context, verifyFn func(ctx con
 			if cerr != nil {
 				return fmt.Errorf("overlay: prepare combined session: %w", cerr)
 			}
-			verr := verifyFn(ctx, combined, delta)
-			_ = combined.Close()
+			verr := func() error {
+				defer func() { _ = combined.Close() }()
+				return verifyFn(ctx, combined, delta)
+			}()
 			if verr != nil {
 				return verr
 			}
@@ -985,8 +985,10 @@ func (r *Reconciler) prepareStagedLocked(ctx context.Context, staged []stagedWor
 			receipt.Patch = buildPatch(combinedChanges)
 			return combinedChanges, receipt, delta, fmt.Errorf("overlay: prepare combined session: %w", err)
 		}
-		err = verifyFn(ctx, combined, delta)
-		_ = combined.Close()
+		err = func() error {
+			defer func() { _ = combined.Close() }()
+			return verifyFn(ctx, combined, delta)
+		}()
 		if err != nil {
 			receipt.Patch = buildPatch(combinedChanges)
 			return combinedChanges, receipt, delta, fmt.Errorf("combined overlay verification failed: %w", err)
@@ -995,24 +997,88 @@ func (r *Reconciler) prepareStagedLocked(ctx context.Context, staged []stagedWor
 	return combinedChanges, receipt, delta, nil
 }
 
-func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
-	combinedChanges, receipt, _, err := r.prepareStagedLocked(ctx, staged, verifyFn)
+func (r *Reconciler) commitStagedUnlocked(ctx context.Context, staged []stagedWorker, verifyFn func(ctx context.Context, combined *Session, delta StructuralDelta) error) (OverlayReceipt, error) {
+	r.mu.Lock()
+	combinedChanges, receipt, delta, err := r.prepareStagedLocked(ctx, staged, nil)
+	r.mu.Unlock()
 	if err != nil {
 		return receipt, err
+	}
+	if verifyFn != nil && len(combinedChanges) > 0 {
+		combined, err := PrepareCombinedSession(r.absRoot, combinedChanges)
+		if err != nil {
+			receipt.Patch = buildPatch(combinedChanges)
+			return receipt, fmt.Errorf("overlay: prepare combined session: %w", err)
+		}
+		err = func() error {
+			defer func() { _ = combined.Close() }()
+			return verifyFn(ctx, combined, delta)
+		}()
+		if err != nil {
+			receipt.Patch = buildPatch(combinedChanges)
+			return receipt, fmt.Errorf("combined overlay verification failed: %w", err)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.promoteCombinedChangesLocked(combinedChanges, receipt)
+}
+
+func (r *Reconciler) promoteCombinedChangesLocked(combinedChanges []FileChange, receipt OverlayReceipt) (OverlayReceipt, error) {
+	type promoteBackup struct {
+		target  string
+		existed bool
+		data    []byte
+		mode    os.FileMode
+	}
+	backups := make([]promoteBackup, 0, len(combinedChanges))
+	rollback := func() {
+		for i := len(backups) - 1; i >= 0; i-- {
+			b := backups[i]
+			if !b.existed {
+				_ = os.Remove(b.target)
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(b.target), 0o755)
+			_ = os.WriteFile(b.target, b.data, b.mode)
+		}
 	}
 
 	for _, ch := range combinedChanges {
 		rel := stripDeclSuffix(ch.RelPath)
 		target := joinRel(r.absRoot, rel)
+		if err := ensureConfinedHostTarget(r.absRoot, target); err != nil {
+			rollback()
+			receipt.PromotedFiles = nil
+			return receipt, err
+		}
+		var b promoteBackup
+		b.target = target
+		if info, serr := os.Lstat(target); serr == nil {
+			if data, rerr := os.ReadFile(target); rerr == nil {
+				b.existed = true
+				b.data = data
+				b.mode = info.Mode().Perm()
+				if b.mode == 0 {
+					b.mode = 0o644
+				}
+			}
+		}
+
 		if ch.Deleted {
 			if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+				rollback()
+				receipt.PromotedFiles = nil
 				return receipt, fmt.Errorf("overlay: promote delete %q: %w", rel, err)
 			}
+			backups = append(backups, b)
 			receipt.PromotedFiles = append(receipt.PromotedFiles, rel)
 			continue
 		}
 		dir := filepath.Dir(target)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote mkdir %q: %w", rel, err)
 		}
 		mode := ch.AfterMode.Perm()
@@ -1021,26 +1087,37 @@ func (r *Reconciler) commitStagedLocked(ctx context.Context, staged []stagedWork
 		}
 		tmpFile, err := os.CreateTemp(dir, ".buckley-promote-*")
 		if err != nil {
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote create temp %q: %w", rel, err)
 		}
 		tmpPath := tmpFile.Name()
 		if _, err := tmpFile.Write(ch.After); err != nil {
 			_ = tmpFile.Close()
 			_ = os.Remove(tmpPath)
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote write %q: %w", rel, err)
 		}
 		if err := tmpFile.Close(); err != nil {
 			_ = os.Remove(tmpPath)
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote close %q: %w", rel, err)
 		}
 		if err := os.Chmod(tmpPath, mode); err != nil {
 			_ = os.Remove(tmpPath)
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote chmod %q: %w", rel, err)
 		}
 		if err := os.Rename(tmpPath, target); err != nil {
 			_ = os.Remove(tmpPath)
+			rollback()
+			receipt.PromotedFiles = nil
 			return receipt, fmt.Errorf("overlay: promote rename %q: %w", rel, err)
 		}
+		backups = append(backups, b)
 		receipt.PromotedFiles = append(receipt.PromotedFiles, rel)
 	}
 	sort.Strings(receipt.PromotedFiles)

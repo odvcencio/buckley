@@ -336,19 +336,32 @@ func (c *swarmController) GrantScope(ctx context.Context, req SwarmGrantScopeReq
 	if len(req.Resources) == 0 {
 		return SwarmControlActionResult{}, fmt.Errorf("resources are required")
 	}
+	validated := make([]string, 0, len(req.Resources))
+	for _, raw := range req.Resources {
+		res, err := validateGrantScopeResource(raw)
+		if err != nil {
+			return SwarmControlActionResult{}, err
+		}
+		if !slices.Contains(validated, res) {
+			validated = append(validated, res)
+		}
+	}
 	c.mu.Lock()
 	targets, err := c.resolveTargetsLocked(req.Target)
 	if err != nil {
 		c.mu.Unlock()
 		return SwarmControlActionResult{}, err
 	}
+	for _, idx := range targets {
+		if c.done[idx] {
+			id := c.workerIDOrIndex(idx)
+			c.mu.Unlock()
+			return SwarmControlActionResult{}, fmt.Errorf("worker %q is already finished", id)
+		}
+	}
 	var addedAll []string
 	for _, idx := range targets {
-		for _, r := range req.Resources {
-			r = strings.TrimSpace(r)
-			if r == "" {
-				continue
-			}
+		for _, r := range validated {
 			if !slices.Contains(c.workers[idx].resources, r) {
 				c.workers[idx].resources = append(c.workers[idx].resources, r)
 			}
@@ -368,7 +381,9 @@ func (c *swarmController) GrantScope(ctx context.Context, req SwarmGrantScopeReq
 	} else {
 		note = note + " (granted scope: " + strings.Join(addedAll, ", ") + ")"
 	}
-	_ = c.deliverMessageToTargets(ctx, targets, "[SCOPE GRANTED]", note, "worker.scope_granted")
+	if err := c.deliverMessageToTargets(ctx, targets, "[SCOPE GRANTED]", note, "worker.scope_granted"); err != nil {
+		return SwarmControlActionResult{}, err
+	}
 	c.mu.Lock()
 	snap := c.snapshotLocked()
 	c.mu.Unlock()
@@ -381,6 +396,30 @@ func (c *swarmController) GrantScope(ctx context.Context, req SwarmGrantScopeReq
 		Message:  note,
 		Snapshot: snap,
 	}, nil
+}
+
+func validateGrantScopeResource(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("resource path cannot be empty")
+	}
+	pathPart := trimmed
+	declPart := ""
+	if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
+		pathPart = strings.TrimSpace(trimmed[:idx])
+		declPart = strings.TrimSpace(trimmed[idx:])
+	}
+	if pathPart == "" || filepath.IsAbs(pathPart) {
+		return "", fmt.Errorf("invalid resource path %q: must be relative to workspace", raw)
+	}
+	clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(pathPart)))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", fmt.Errorf("invalid resource path %q: escapes workspace", raw)
+	}
+	if declPart != "" {
+		return clean + declPart, nil
+	}
+	return clean, nil
 }
 
 func (c *swarmController) WaitUntil(ctx context.Context, events []string) (SwarmWaitUntilResult, error) {

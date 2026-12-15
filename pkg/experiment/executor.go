@@ -656,11 +656,19 @@ type diffStats struct {
 }
 
 func diffStatsFromWorktree(path string) ([]string, diffStats, error) {
-	cmd := exec.Command("git", "--no-pager", "-C", path, "diff", "--numstat")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
+	ctx, cancel := withDefaultTimeout(context.Background(), defaultGitDiffTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "--no-pager", "-C", path, "diff", "--numstat")
+	// Bound pipe draining if a descendant keeps stdout/stderr open after
+	// git exits or the timeout fires, mirroring runCriterionCommand.
+	cmd.WaitDelay = 250 * time.Millisecond
+	captured := newCappedWriter(maxCommandOutputBytes)
+	cmd.Stdout = captured
+	cmd.Stderr = captured
+	if err := cmd.Run(); err != nil {
 		return nil, diffStats{}, fmt.Errorf("git diff --numstat: %w", err)
 	}
+	output := captured.Bytes()
 
 	var stats diffStats
 	files := make([]string, 0)

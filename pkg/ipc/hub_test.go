@@ -2,6 +2,7 @@ package ipc
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -92,6 +93,75 @@ func TestHubBroadcastAssignsIDBeforeRecording(t *testing.T) {
 	}
 	if recorded.Timestamp.IsZero() {
 		t.Fatal("recorded timestamp is zero")
+	}
+}
+
+// TestHubBroadcastEvictsSlowConsumerSynchronously asserts a client whose
+// buffer is full is removed before Broadcast returns -- no goroutine and
+// no settling delay -- and that later broadcasts neither panic nor
+// resurrect it.
+func TestHubBroadcastEvictsSlowConsumerSynchronously(t *testing.T) {
+	hub := NewHub()
+	slow := &client{
+		conn:   &fakeConn{writeCount: &atomic.Int32{}, closeCount: &atomic.Int32{}},
+		send:   make(chan Event, 1),
+		filter: nil,
+	}
+	hub.mu.Lock()
+	hub.clients[slow] = struct{}{}
+	hub.mu.Unlock()
+
+	hub.Broadcast(Event{Type: "first", Timestamp: time.Now()})  // fills the buffer
+	hub.Broadcast(Event{Type: "second", Timestamp: time.Now()}) // overflows: must evict now
+
+	hub.mu.RLock()
+	_, stillPresent := hub.clients[slow]
+	hub.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("slow client still registered immediately after the overflowing Broadcast returned")
+	}
+	if !slow.closed.Load() {
+		t.Fatal("evicted client was not marked closed")
+	}
+
+	// Further broadcasts skip the evicted client and must not panic
+	// (e.g. by sending on its closed channel).
+	hub.Broadcast(Event{Type: "third", Timestamp: time.Now()})
+}
+
+// TestHubBroadcastConcurrentSlowConsumerEviction hammers Broadcast from
+// many goroutines against one full slow consumer: exactly the eviction
+// path races with concurrent enqueues, and -race plus the closed-channel
+// guard must keep it panic-free.
+func TestHubBroadcastConcurrentSlowConsumerEviction(t *testing.T) {
+	hub := NewHub()
+	slow := &client{
+		conn:   &fakeConn{writeCount: &atomic.Int32{}, closeCount: &atomic.Int32{}},
+		send:   make(chan Event, 1),
+		filter: nil,
+	}
+	hub.mu.Lock()
+	hub.clients[slow] = struct{}{}
+	hub.mu.Unlock()
+
+	const goroutines = 32
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				hub.Broadcast(Event{Type: "flood", Timestamp: time.Now()})
+			}
+		}()
+	}
+	wg.Wait()
+
+	hub.mu.RLock()
+	_, stillPresent := hub.clients[slow]
+	hub.mu.RUnlock()
+	if stillPresent {
+		t.Fatal("slow client was not evicted under concurrent broadcasts")
 	}
 }
 

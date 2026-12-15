@@ -300,3 +300,53 @@ func TestRefreshStorageBudget_CoversSchemaChanges(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigureStorageBudget_DeleteSucceedsWhenWALExceedsCeiling(t *testing.T) {
+	db, _ := newBudgetDB(t)
+	ctx := context.Background()
+	if err := ConfigureStorageBudget(ctx, db, 16<<20); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO entries VALUES(1, ?)`, strings.Repeat("a", 64<<10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := truncateSQLiteWAL(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Rollback()
+	var original string
+	if err := reader.QueryRow(`SELECT content FROM entries WHERE id=1`).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	var failure error
+	for i := range 1000 {
+		_, failure = db.Exec(`UPDATE entries SET content = ? WHERE id = 1`, fmt.Sprintf("%04d", i)+strings.Repeat("b", 64<<10-4))
+		if failure != nil {
+			break
+		}
+	}
+	if !IsStorageBudgetError(failure) {
+		t.Fatalf("WAL ceiling error = %v", failure)
+	}
+	// DELETE must succeed even while WAL exceeds the ceiling so pruning never deadlocks.
+	if _, err := db.Exec(`DELETE FROM entries WHERE id = 1`); err != nil {
+		t.Fatalf("DELETE blocked by WAL ceiling: %v", err)
+	}
+	// INSERT still fails closed until the retained reader releases and WAL recovers.
+	if _, err := db.Exec(`INSERT INTO entries VALUES(2, 'blocked')`); !IsStorageBudgetError(err) {
+		t.Fatalf("INSERT while WAL over ceiling = %v, want storage budget error", err)
+	}
+	if err := reader.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecoverStorageBudgetWAL(ctx, db); err != nil {
+		t.Fatalf("released-reader recovery = %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO entries VALUES(2, 'resumed')`); err != nil {
+		t.Fatalf("INSERT after WAL recovery: %v", err)
+	}
+}

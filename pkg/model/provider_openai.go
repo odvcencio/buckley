@@ -153,6 +153,7 @@ func (p *OpenAIProvider) GetModelInfo(modelID string) (*ModelInfo, error) {
 
 // ChatCompletion executes a completion request via OpenAI.
 func (p *OpenAIProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	req.Stream = false
 	// stream_options is a streaming-only OpenAI field. Cost-bounded request
 	// normalization includes it in the conservative admission envelope, but
@@ -166,6 +167,7 @@ func (p *OpenAIProvider) ChatCompletion(ctx context.Context, req ChatRequest) (*
 
 // ChatCompletionStream streams responses from OpenAI.
 func (p *OpenAIProvider) ChatCompletionStream(ctx context.Context, req ChatRequest) (<-chan StreamChunk, <-chan error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	req.Stream = true
 	chunkChan := make(chan StreamChunk, 10)
 	errChan := make(chan error, 1)
@@ -246,7 +248,10 @@ func openAIChatPayload(req ChatRequest) openAIChatRequest {
 	req.Messages = withoutReasoning(req.Messages)
 	payload := openAIChatRequest{}
 	if req.Reasoning != nil && openAIReasoningModel(req.Model) && (req.Reasoning.Enabled == nil || *req.Reasoning.Enabled) {
-		payload.ReasoningEffort = strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+		effort := strings.ToLower(strings.TrimSpace(req.Reasoning.Effort))
+		if effort != "" && effort != "none" && effort != "off" {
+			payload.ReasoningEffort = effort
+		}
 	}
 
 	req.Reasoning = nil
@@ -255,6 +260,7 @@ func openAIChatPayload(req ChatRequest) openAIChatRequest {
 }
 
 func (p *OpenAIProvider) invoke(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	data, err := p.transport.Do(ctx, p.httpClient, "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders)
 	if err != nil {
 		return nil, err
@@ -271,6 +277,7 @@ func (p *OpenAIProvider) invoke(ctx context.Context, req ChatRequest) (*ChatResp
 }
 
 func (p *OpenAIProvider) invokeStream(ctx context.Context, req ChatRequest, chunkChan chan<- StreamChunk) error {
+	ctx = withRequestRetryMode(ctx, req.RetryMode)
 	// Without include_usage the stream reports no tokens, so cost and cache
 	// accounting would be blind.
 	req.StreamOptions = &StreamOptions{IncludeUsage: true}

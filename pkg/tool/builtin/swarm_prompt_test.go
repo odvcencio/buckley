@@ -134,7 +134,18 @@ func TestSwarmPrompt_BuildCompactWorkerSystemPrompt_DeterministicAndBounded(t *t
 					t.Fatalf("role %q entityMode %v: prompt not deterministic on call %d", role, entityMode, i)
 				}
 			}
-			if entityMode {
+			isReadOnly := role == "scout" || role == "reviewer" || role == "verifier"
+			if isReadOnly {
+				if strings.Contains(first, "Make the smallest correct change") || strings.Contains(first, "edit_decl") {
+					t.Fatalf("read-only role %q (entityMode=%v) should not get edit instructions:\n%s", role, entityMode, first)
+				}
+				if (role == "scout" || role == "reviewer") && !strings.Contains(first, "Do NOT modify files") {
+					t.Fatalf("read-only role %q missing no-edit wording:\n%s", role, first)
+				}
+				if role == "verifier" && !strings.Contains(first, "run_verification") {
+					t.Fatalf("verifier role missing run_verification wording:\n%s", first)
+				}
+			} else if entityMode {
 				for _, tool := range []string{"read_decl", "edit_decl", "edit_decls", "run_verification"} {
 					if !strings.Contains(first, tool) {
 						t.Fatalf("entity prompt (role %q) missing %q:\n%s", role, tool, first)

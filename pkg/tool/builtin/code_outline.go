@@ -72,7 +72,7 @@ func (t *CodeOutlineTool) ExecuteWithContext(ctx context.Context, params map[str
 	args = append(args, "--", relative)
 	output, truncated, err := t.runIn(ctx, runDir, args...)
 	if err != nil {
-		if strings.Contains(err.Error(), "unknown command") {
+		if msg := err.Error(); strings.Contains(msg, "unknown command") || strings.Contains(msg, "unknown flag: --json") {
 			err = fmt.Errorf("code_outline requires Canopy with search outline support; update the Canopy CLI: %w", err)
 		}
 		return &Result{Error: err.Error()}, nil

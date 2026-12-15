@@ -33,6 +33,12 @@ type peerRecord struct {
 }
 
 func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []swarmWorker, concurrency int, peers []string, send func(context.Context, string, []byte) ([]byte, error), allowWrites bool) *Result {
+	if len(peers) == 0 {
+		return swarmResult(nil, "at least one peer is required")
+	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
 	if len(peers) > concurrency {
 		return swarmResult(nil, fmt.Sprintf("peers (%d) must not exceed concurrency (%d)", len(peers), concurrency))
 	}
@@ -46,7 +52,13 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 	if err := validatePeerWorkers(workers, allowWrites); err != nil {
 		return swarmResult(nil, err.Error())
 	}
-	rawWorkers := params["workers"].([]any)
+	rawWorkers, ok := params["workers"].([]any)
+	if !ok {
+		return swarmResult(nil, "workers parameter must be an array")
+	}
+	if len(rawWorkers) != len(workers) {
+		return swarmResult(nil, fmt.Sprintf("workers parameter length (%d) does not match parsed workers (%d)", len(rawWorkers), len(workers)))
+	}
 	shards := make([][]int, len(peers))
 	assignment := make([]int, len(workers))
 	if swarmBalancingEnabled(ctx) && len(workers) > 0 {

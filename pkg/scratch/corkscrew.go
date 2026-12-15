@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,13 +14,27 @@ import (
 	"m31labs.dev/corkscrewdb"
 )
 
+// errClosed is returned by operations on a closed CorkscrewDB store.
+var errClosed = errors.New("scratch: store is closed")
+
 // corkscrewStore wraps m31labs.dev/corkscrewdb.
 type corkscrewStore struct {
-	db       *corkscrewdb.DB
-	coll     *corkscrewdb.Collection
-	provider corkscrewdb.EmbeddingProvider
-	remote   bool
-	mu       sync.RWMutex
+	db        *corkscrewdb.DB
+	coll      *corkscrewdb.Collection
+	provider  corkscrewdb.EmbeddingProvider
+	remote    bool
+	mu        sync.RWMutex
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// isClosed reports whether Close has been initiated. Callers must not hold
+// s.mu (read or write) when calling it.
+func (s *corkscrewStore) isClosed() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closed
 }
 
 func ParseEmbedderSpec(spec string, explicitDim int) (name string, dim int, err error) {
@@ -179,6 +194,9 @@ func (s *corkscrewStore) Put(_ context.Context, entry Entry) (Entry, error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return Entry{}, errClosed
+	}
 	if err := s.coll.Put(entry.ID, corkscrewdb.Entry{Text: entry.Text, Metadata: md}); err != nil {
 		return Entry{}, fmt.Errorf("scratch: put %s: %w", entry.ID, err)
 	}
@@ -218,6 +236,9 @@ func (s *corkscrewStore) Query(_ context.Context, q QueryOptions) ([]Hit, error)
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, errClosed
+	}
 	var results []corkscrewdb.SearchResult
 	var err error
 	if q.LexicalOnly {
@@ -242,6 +263,9 @@ func (s *corkscrewStore) Query(_ context.Context, q QueryOptions) ([]Hit, error)
 func (s *corkscrewStore) History(_ context.Context, id string) ([]Entry, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, errClosed
+	}
 	hist, err := s.coll.History(id)
 	if err != nil {
 		return nil, fmt.Errorf("scratch: history %s: %w", id, err)
@@ -260,6 +284,9 @@ func (s *corkscrewStore) History(_ context.Context, id string) ([]Entry, error) 
 func (s *corkscrewStore) Delete(_ context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return errClosed
+	}
 	if err := s.coll.Delete(id); err != nil {
 		return fmt.Errorf("scratch: delete %s: %w", id, err)
 	}
@@ -267,16 +294,32 @@ func (s *corkscrewStore) Delete(_ context.Context, id string) error {
 }
 
 func (s *corkscrewStore) Close() error {
-	var err error
-	if s.db != nil {
-		err = s.db.Close()
+	if s == nil {
+		return nil
 	}
-	if s.provider != nil {
-		if cerr := s.provider.Close(); err == nil {
-			err = cerr
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		db := s.db
+		provider := s.provider
+		s.mu.Unlock()
+
+		var err error
+		if db != nil {
+			err = db.Close()
 		}
-	}
-	return err
+		if provider != nil {
+			if cerr := provider.Close(); err == nil {
+				err = cerr
+			}
+		}
+		s.mu.Lock()
+		s.closeErr = err
+		s.mu.Unlock()
+	})
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.closeErr
 }
 
 func (s *corkscrewStore) Backend() string {

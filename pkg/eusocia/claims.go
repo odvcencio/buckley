@@ -109,6 +109,16 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 		}
 	}
 
+	for i := 0; i < n; i++ {
+		if reach[i][i] {
+			diags = append(diags, eusocia.Diagnostic{
+				Code:     "BUC1003",
+				Severity: eusocia.SeverityError,
+				Message:  fmt.Sprintf("worker %q is part of a dependency cycle", workerDisplayName(workers[i])),
+			})
+		}
+	}
+
 	parsed := make([][]parsedResource, n)
 	writable := make([]bool, n)
 	for i, cw := range workers {
@@ -197,7 +207,7 @@ func isWritableWorker(cw claimWorker) bool {
 	readOnlyRole := role == "scout" || role == "review" || role == "reviewer" || role == "verifier"
 	if cw.hasTools {
 		for _, t := range cw.allowedTools {
-			switch strings.TrimSpace(t) {
+			switch strings.ToLower(strings.TrimSpace(t)) {
 			case "write_file", "edit_file", "patch_file", "edit_entity", "delete_file":
 				return true
 			}

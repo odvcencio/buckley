@@ -117,7 +117,9 @@ func (u *WorkerUsage) Clone() *WorkerUsage {
 }
 
 // SumWorkerUsage sums usage across items, treating nil or Missing items
-// as missing and propagating estimated/cost-known semantics.
+// as missing and propagating estimated/cost-known semantics. A Missing item
+// counts as missing cost even if it carries CostKnown=true, so missing
+// telemetry can never aggregate as a known total.
 func SumWorkerUsage(items []*WorkerUsage) WorkerUsage {
 	var sum WorkerUsage
 	var providerSum float64
@@ -152,7 +154,9 @@ func SumWorkerUsage(items []*WorkerUsage) WorkerUsage {
 		if item.Estimated {
 			sum.Estimated = true
 		}
-		if item.CostKnown {
+		// Missing telemetry is missing cost, regardless of any stale
+		// CostKnown flag on the item.
+		if item.CostKnown && !item.Missing {
 			anyCostKnown = true
 		} else {
 			allCostKnown = false

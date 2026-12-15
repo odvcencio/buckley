@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1620,6 +1622,8 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 							}
 							fmt.Fprintf(stdout, "SwarmID: %s\nResumed: %t\n", liveRes.SwarmID, liveRes.Success)
 							return nil
+						} else if !isSwarmSocketUnavailable(rerr) {
+							return rerr
 						}
 					}
 					resumeParams, perr := builtin.PrepareResumeParams(workDir, runID, nil)
@@ -1849,8 +1853,35 @@ func renderBuckleyEusociaReceipt(receipt eusocia.Receipt, execErr error, format 
 		fmt.Fprintf(stdout, "Pipeline: %s\nStatus: %s\nDuration: %dms\n",
 			receipt.Diagnostic.PipelineID, receipt.Diagnostic.Status, receipt.Diagnostic.TotalDurationMS)
 	}
+	if costMicros := receiptCostMicros(receipt); costMicros > 0 {
+		fmt.Fprintf(stdout, "Cost: $%.6f\n", float64(costMicros)/1_000_000)
+	}
 	if !receipt.Succeeded {
 		return fmt.Errorf("run %s failed", receipt.RunID)
 	}
 	return nil
+}
+
+func receiptCostMicros(receipt eusocia.Receipt) int64 {
+	if receipt.CostMicrosUSD > 0 {
+		return receipt.CostMicrosUSD
+	}
+	if receipt.CostMicros > 0 {
+		return receipt.CostMicros
+	}
+	if receipt.Diagnostic != nil && receipt.Diagnostic.TotalCostMicrosUSD > 0 {
+		return receipt.Diagnostic.TotalCostMicrosUSD
+	}
+	return 0
+}
+
+func isSwarmSocketUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
 }

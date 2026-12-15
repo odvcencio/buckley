@@ -122,6 +122,11 @@ func runSwarmCtlList(workDir string, args []string) error {
 	if err != nil {
 		return err
 	}
+	for i := range items {
+		if strings.EqualFold(strings.TrimSpace(items[i].State), "running") && items[i].PID > 0 && !swarmPIDAlive(items[i].PID) {
+			items[i].State = "stale"
+		}
+	}
 	if *jsonFlag || len(items) == 0 {
 		if items == nil {
 			items = []builtin.SwarmSummary{}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 )
 
 // DefaultEvidenceWindow bounds in-memory repeat evidence per detector. Larger
@@ -57,7 +58,10 @@ type Decision struct {
 }
 
 // Governor tracks tool-loop progress independently of any model provider.
+// Safe for concurrent use: all mutable fields are guarded by mu.
 type Governor struct {
+	mu sync.Mutex
+
 	config Config
 
 	rounds         int
@@ -91,6 +95,8 @@ func (g *Governor) ObserveProgress(effectClass string, success, stateObserved, s
 	if g == nil {
 		return Decision{}
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if success && stateObserved && stateChanged {
 		g.exactCounts.reset()
 		g.outcomeCounts.reset()
@@ -162,6 +168,8 @@ func (g *Governor) BeginRound() Decision {
 	if g == nil {
 		return Decision{}
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.rounds++
 	if g.config.MaxRounds <= 0 || g.rounds <= g.config.MaxRounds {
 		return Decision{}
@@ -177,6 +185,8 @@ func (g *Governor) Observe(name, arguments, result string, success bool) Decisio
 	if g == nil {
 		return Decision{}
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	name = strings.TrimSpace(name)
 	if name == "" {
 		name = "tool"
@@ -256,6 +266,8 @@ func (g *Governor) ObserveVerification(name, arguments string, outcome ToolOutco
 		return Decision{}
 	}
 	key := digest(strings.TrimSpace(name) + "\x00" + canonicalToolValue(arguments, "{}"))
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if !outcome.Success || !outcome.VerificationPassed {
 		g.verificationCounts.forget(key)
 		return Decision{}
@@ -285,6 +297,8 @@ func (g *Governor) Rounds() int {
 	if g == nil {
 		return 0
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	return g.rounds
 }
 
@@ -293,6 +307,8 @@ func (g *Governor) ToolCalls() int {
 	if g == nil {
 		return 0
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	return g.toolCalls
 }
 
@@ -303,6 +319,8 @@ func (g *Governor) RemainingToolCalls() int {
 	if g == nil {
 		return 0
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	if g.config.MaxToolCalls <= 0 {
 		return math.MaxInt
 	}
@@ -318,6 +336,8 @@ func (g *Governor) RepetitionPressure() float64 {
 	if g == nil {
 		return 0
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	pressure := 0.0
 	if g.config.ExactRepeatLimit > 0 {
 		if p := float64(g.maxExactCount) / float64(g.config.ExactRepeatLimit); p > pressure {
@@ -348,7 +368,12 @@ const evidenceNoveltyMinSamples = 4
 // reports whether enough outcomes exist for the signal to mean anything.
 // Outcome identity uses the repeat detectors' canonicalized evidence hashes.
 func (g *Governor) EvidenceNovelty() (float64, bool) {
-	if g == nil || len(g.outcomeCounts.history) == 0 {
+	if g == nil {
+		return 0, false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.outcomeCounts.history) == 0 {
 		return 0, false
 	}
 	calls := len(g.outcomeCounts.history)
@@ -360,7 +385,12 @@ func (g *Governor) EvidenceNovelty() (float64, bool) {
 // Dispatchers can use this signal to narrow capabilities without interpreting
 // model prose. A successful observed state change resets the boundary.
 func (g *Governor) ActionRequired() bool {
-	return g != nil && g.config.ReadOnlyActionAt > 0 && g.readOnlyCalls >= g.config.ReadOnlyActionAt
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.config.ReadOnlyActionAt > 0 && g.readOnlyCalls >= g.config.ReadOnlyActionAt
 }
 
 func normalizedConfig(config Config) Config {
@@ -406,6 +436,7 @@ func stopDecision(kind, reason string, count int) Decision {
 	}
 }
 
+// repeatDecision must be called with g.mu held.
 func (g *Governor) repeatDecision(kind, reason string, count int, success bool) Decision {
 	if success && g.config.WarnOnSuccessfulRepeats {
 		return Decision{Kind: kind + "_warning", Reason: reason, Count: count,
@@ -414,6 +445,7 @@ func (g *Governor) repeatDecision(kind, reason string, count int, success bool) 
 	return stopDecision(kind, reason, count)
 }
 
+// appendAction must be called with g.mu held.
 func (g *Governor) appendAction(action string) {
 	g.actionHistory = append(g.actionHistory, action)
 	maxHistory := g.config.CycleMaxLength * g.config.CycleRepeats * 2
