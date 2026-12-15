@@ -22,6 +22,7 @@ var templateDescriptions = map[string]string{
 	"provider-adapter": "Implement a provider adapter with tournament selection, adversarial test/impl verification, and fw.exec gate",
 	"package-sweep":    "Structural Canopy package fan-out via for_each canopy.plan with context folding and fault escalation",
 	"adversarial-fix":  "Blind Red/Blue adversarial bugfix pairing with turn-window context folding and scope escalation",
+	"plan-wave":        "Multi-worker recon pass into scratch followed by a *.eus-scoped planner worker and static check gate",
 }
 
 // ListTemplates returns metadata and source for all built-in .eus templates,

@@ -20,6 +20,7 @@ import (
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/encoding/toon"
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/graft"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/overlay"
@@ -320,6 +321,44 @@ func adversarialRoleFilter(role string) func(rel string) error {
 			return nil
 		}
 	default:
+		return nil
+	}
+}
+
+func profileWriteFilter(workerEnv map[string]string) func(rel string) error {
+	target := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_PROFILE"])
+	if target == "" {
+		target = strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ROLE"])
+	}
+	prof, ok := pkgeusocia.ResolveWorkerProfile(target)
+	if !ok || prof.WriteScope == "" || prof.WriteScope == pkgeusocia.ProfileWriteCode {
+		return nil
+	}
+	scope := prof.WriteScope
+	return func(rel string) error {
+		return pkgeusocia.CheckProfileWritePath(scope, rel)
+	}
+}
+
+func combinePathFilters(filters ...func(rel string) error) func(rel string) error {
+	var active []func(rel string) error
+	for _, fn := range filters {
+		if fn != nil {
+			active = append(active, fn)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	if len(active) == 1 {
+		return active[0]
+	}
+	return func(rel string) error {
+		for _, fn := range active {
+			if err := fn(rel); err != nil {
+				return err
+			}
+		}
 		return nil
 	}
 }
@@ -901,7 +940,10 @@ func (r *buckleySubagentRunner) runInProcess(
 	if guard == nil {
 		guard = newInProcScopeGuard(workDir, request.WorkspaceClaims, sess)
 	}
-	roleFilter := adversarialRoleFilter(workerEnv["BUCKLEY_ADVERSARIAL_ROLE"])
+	combinedFilter := combinePathFilters(
+		profileWriteFilter(workerEnv),
+		adversarialRoleFilter(workerEnv["BUCKLEY_ADVERSARIAL_ROLE"]),
+	)
 	var faultOnce sync.Once
 	var scopeFaultHandler func(rel, msg string)
 	if strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_ON_SCOPE_FAULT"]), "escalate") && batch != nil && batch.signalFn != nil {
@@ -921,10 +963,10 @@ func (r *buckleySubagentRunner) runInProcess(
 		}
 	}
 	if og, ok := guard.(*inProcOverlayGuard); ok {
-		og.pathFilter = roleFilter
+		og.pathFilter = combinedFilter
 		og.onScopeFault = scopeFaultHandler
 	} else if sg, ok := guard.(*inProcScopeGuard); ok {
-		sg.pathFilter = roleFilter
+		sg.pathFilter = combinedFilter
 		sg.onScopeFault = scopeFaultHandler
 	}
 	tools, toolDefs, cleanupTools, err := buildInProcTools(workDir, sess, guard, request, batch, workerEnv)
@@ -933,7 +975,10 @@ func (r *buckleySubagentRunner) runInProcess(
 	}
 	defer cleanupTools()
 
-	roleLabel := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ROLE"])
+	roleLabel := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_PROFILE"])
+	if roleLabel == "" {
+		roleLabel = strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ROLE"])
+	}
 	entityMode := allResourcesAreDecls(request.WorkspaceClaims)
 	if roleLabel == "" && entityMode {
 		roleLabel = "entity_editor"
@@ -968,7 +1013,11 @@ func (r *buckleySubagentRunner) runInProcess(
 	governor := agentloop.New(govCfg)
 
 	var completionContract *agentloop.CompletionContract
-	if tools["run_verification"] != nil {
+	isReadOnlyProfile := false
+	if prof, ok := pkgeusocia.ResolveWorkerProfile(roleLabel); ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
+		isReadOnlyProfile = true
+	}
+	if tools["run_verification"] != nil && !isReadOnlyProfile {
 		cc := &agentloop.CompletionContract{
 			RequirePostChangeVerification: true,
 			AllowGraceVerification:        true,

@@ -1,6 +1,10 @@
 package builtin
 
-import "strings"
+import (
+	"strings"
+
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
+)
 
 // allResourcesAreDecls reports whether every declared resource targets a
 // scoped declaration (e.g. "pkg.go::decl:Foo"). Empty entries are skipped,
@@ -34,30 +38,47 @@ func entityEditorAllowedTools(resources []string) []string {
 }
 
 // buildCompactWorkerSystemPrompt returns a static, deterministic system
-// prompt for a worker role/mode. It carries no per-worker IDs or dynamic
-// data, so workers sharing a role and mode produce byte-identical prompts
+// prompt for a worker profile or role. It carries no per-worker IDs or dynamic
+// data, so workers sharing a profile and mode produce byte-identical prompts
 // and provider prompt caches can hit on the shared prefix.
-func buildCompactWorkerSystemPrompt(role string, entityMode bool) string {
+func buildCompactWorkerSystemPrompt(roleOrProfile string, entityMode bool) string {
 	var b strings.Builder
 	b.WriteString("You are a focused Swarm worker. Complete only your assigned task within your declared resources and tools. Prefer minimal, scoped changes; do not refactor unrelated code or expand scope. Read relevant context before editing and preserve existing behavior outside your target.\n\n")
-	trimmed := strings.TrimSpace(role)
-	if trimmed != "" && len(trimmed) <= 64 {
+	trimmed := strings.TrimSpace(roleOrProfile)
+	prof, ok := pkgeusocia.ResolveWorkerProfile(trimmed)
+	label := trimmed
+	if label == "" && ok {
+		label = prof.Name
+	}
+	if label != "" && len(label) <= 64 {
 		b.WriteString("Role: ")
-		b.WriteString(trimmed)
+		b.WriteString(label)
 		b.WriteString(".\n\n")
 	}
-	if trimmed == "scout" || trimmed == "review" || trimmed == "reviewer" {
-		b.WriteString("Read-only audit/review role: inspect relevant targets with read/search tools only. Do NOT modify files or claim unverified checks; report concise, evidence-backed findings grounded in observed paths and symbols.\n\n")
-		b.WriteString("Use request_scope instead of guessing when needed access lies outside scope, and report findings or blockers concisely.")
+	if ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
+		b.WriteString(prof.PromptGuidance)
+		b.WriteString("\n\n")
+		if prof.Name == "verifier" {
+			b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope when needed access lies outside scope.")
+		} else {
+			b.WriteString("Use request_scope instead of guessing when needed access lies outside scope, and report findings or blockers concisely.")
+		}
 		return b.String()
 	}
-	if trimmed == "verifier" {
-		b.WriteString("Verification role: do NOT modify source files. Inspect targets as needed, run run_verification, and report exact pass/fail evidence concisely.\n\n")
-		b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope when needed access lies outside scope.")
-		return b.String()
-	}
-	if entityMode || trimmed == "entity_editor" {
-		b.WriteString("Entity mode: your resources are scoped declarations (`::decl:`). Use read_decl to inspect each target, edit_decl for a single declaration, and edit_decls for coordinated edits across declarations. Avoid whole-file edits when a declaration edit suffices. Run run_verification after your final edits.\n\n")
+	if entityMode || (ok && prof.Name == "entity_editor") {
+		if entityProf, hasEntity := pkgeusocia.ResolveWorkerProfile("entity_editor"); hasEntity {
+			b.WriteString(entityProf.PromptGuidance)
+		} else {
+			b.WriteString("Entity mode: your resources are scoped declarations (`::decl:`). Use read_decl to inspect each target, edit_decl for a single declaration, and edit_decls for coordinated edits across declarations. Avoid whole-file edits when a declaration edit suffices. Run run_verification after your final edits.")
+		}
+		if ok && prof.Name != "entity_editor" && prof.Name != "implementer" && prof.PromptGuidance != "" {
+			b.WriteString("\n\n")
+			b.WriteString(prof.PromptGuidance)
+		}
+		b.WriteString("\n\n")
+	} else if ok && prof.PromptGuidance != "" {
+		b.WriteString(prof.PromptGuidance)
+		b.WriteString("\n\n")
 	} else {
 		b.WriteString("Inspect relevant files before editing: use pre-hydrated line anchors or code_outline before read_file, read only needed line ranges, batch edits cleanly, and do not edit outside your declared resources without requesting scope. Run run_verification after your final edits when verification is available.\n\n")
 	}

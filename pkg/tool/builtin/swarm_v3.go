@@ -7,10 +7,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/subagent"
@@ -76,39 +78,41 @@ func parseSwarmModelPool(params map[string]any) ([]string, error) {
 }
 
 func applySwarmRolePreset(w *swarmWorker) {
-	if w == nil || w.allowedTools != nil {
+	if w == nil {
 		return
 	}
-	if (w.role == "" || w.role == "implementer") && allResourcesAreDecls(w.resources) {
-		w.allowedTools = entityEditorAllowedTools(w.resources)
+	target := strings.TrimSpace(w.profile)
+	if target == "" {
+		target = strings.TrimSpace(w.role)
+	}
+	prof, ok := pkgeusocia.ResolveWorkerProfile(target)
+	if ok && w.profile == "" && w.role != "" {
+		w.profile = prof.Name
+	}
+
+	if w.allowedTools == nil {
+		if (w.role == "" || w.role == "implementer") && (w.profile == "" || w.profile == "implementer") && allResourcesAreDecls(w.resources) {
+			w.allowedTools = entityEditorAllowedTools(w.resources)
+		} else if ok && prof.Name == "entity_editor" {
+			w.allowedTools = entityEditorAllowedTools(w.resources)
+		} else if ok && len(prof.AllowedTools) > 0 {
+			w.allowedTools = slices.Clone(prof.AllowedTools)
+		}
+	}
+
+	if !ok {
 		return
 	}
-	switch w.role {
-	case "entity_editor":
-		w.allowedTools = entityEditorAllowedTools(w.resources)
-	case "scout":
-		w.allowedTools = []string{
-			"read_file", "read_decl", "search_text", "find_files", "list_directory",
-			"code_outline", "find_symbol", "code_refs", "code_impact", "get_function_signature",
-			"scratch_put", "scratch_query", "repo_recall", "request_scope",
-		}
-	case "reviewer":
-		w.allowedTools = []string{
-			"read_file", "read_decl", "search_text", "find_files", "list_directory",
-			"code_outline", "find_symbol", "code_refs", "scratch_query", "repo_recall",
-		}
-	case "verifier":
-		w.allowedTools = []string{
-			"read_file", "read_decl", "search_text", "run_verification", "scratch_put", "scratch_query",
-		}
-	case "implementer", "repairer":
-		w.allowedTools = []string{
-			"read_file", "read_decl", "edit_file", "edit_decl", "edit_decls", "write_file", "apply_patch",
-			"search_text", "find_files", "list_directory", "code_outline", "find_symbol",
-			"run_verification", "scratch_put", "scratch_query", "repo_recall", "request_scope",
-		}
-	case "review":
-		w.allowedTools = []string{"read_file", "search_text", "find_files", "list_directory", "code_outline", "find_symbol"}
+	if prof.DefaultGate && w.gate == nil {
+		tr := true
+		w.gate = &tr
+	}
+	if w.profile != "" && w.contextFoldToolCalls == nil && prof.DefaultContextFoldToolCalls > 0 {
+		cf := prof.DefaultContextFoldToolCalls
+		w.contextFoldToolCalls = &cf
+	}
+	if w.profile != "" && w.onScopeFault == "" && prof.DefaultOnScopeFault != "" {
+		w.onScopeFault = prof.DefaultOnScopeFault
 	}
 }
 
@@ -182,11 +186,17 @@ func buildSwarmDryRunPreview(
 		if shouldRunInProcess(executionMode, reqPreview, customCommand) {
 			workerExecMode = executionModeInProc
 		}
+		writeScope := string(pkgeusocia.ProfileWriteCode)
+		if prof, ok := resolvedWorkerProfile(w); ok {
+			writeScope = string(prof.WriteScope)
+		}
 		workerPreviews = append(workerPreviews, map[string]any{
 			"index":                w.index,
 			"id":                   label,
 			"model":                w.model,
+			"profile":              w.profile,
 			"role":                 w.role,
+			"write_scope":          writeScope,
 			"execution_mode":       workerExecMode,
 			"allowed_tools":        w.allowedTools,
 			"initiative":           w.initiative,
@@ -252,6 +262,9 @@ func buildWorkerEnvExtras(
 	}
 	if scratchDisabled {
 		env["BUCKLEY_SCRATCH_DISABLED"] = "1"
+	}
+	if w.profile != "" {
+		env["BUCKLEY_WORKER_PROFILE"] = w.profile
 	}
 	if w.role != "" {
 		env["BUCKLEY_WORKER_ROLE"] = w.role

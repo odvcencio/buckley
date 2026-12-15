@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 )
 
 func TestSwarmPrompt_AllResourcesAreDecls(t *testing.T) {
@@ -119,7 +121,7 @@ func TestSwarmPrompt_ApplySwarmRolePreset_NarrowsDeclWorkers(t *testing.T) {
 }
 
 func TestSwarmPrompt_BuildCompactWorkerSystemPrompt_DeterministicAndBounded(t *testing.T) {
-	roles := []string{"", "implementer", "entity_editor", "scout", "reviewer", "verifier"}
+	roles := []string{"", "recon", "scout", "planner", "architect", "implementer", "entity_editor", "tester", "red", "repairer", "refactorer", "review", "reviewer", "auditor", "debugger", "verifier", "docs"}
 	for _, role := range roles {
 		for _, entityMode := range []bool{false, true} {
 			first := buildCompactWorkerSystemPrompt(role, entityMode)
@@ -134,15 +136,16 @@ func TestSwarmPrompt_BuildCompactWorkerSystemPrompt_DeterministicAndBounded(t *t
 					t.Fatalf("role %q entityMode %v: prompt not deterministic on call %d", role, entityMode, i)
 				}
 			}
-			isReadOnly := role == "scout" || role == "reviewer" || role == "verifier"
+			prof, hasProf := pkgeusocia.ResolveWorkerProfile(role)
+			isReadOnly := hasProf && prof.WriteScope == pkgeusocia.ProfileWriteNone
 			if isReadOnly {
 				if strings.Contains(first, "Make the smallest correct change") || strings.Contains(first, "edit_decl") {
 					t.Fatalf("read-only role %q (entityMode=%v) should not get edit instructions:\n%s", role, entityMode, first)
 				}
-				if (role == "scout" || role == "reviewer") && !strings.Contains(first, "Do NOT modify files") {
+				if !strings.Contains(strings.ToLower(first), "do not modify") {
 					t.Fatalf("read-only role %q missing no-edit wording:\n%s", role, first)
 				}
-				if role == "verifier" && !strings.Contains(first, "run_verification") {
+				if (prof.Name == "verifier" || prof.Name == "debugger") && !strings.Contains(first, "run_verification") {
 					t.Fatalf("verifier role missing run_verification wording:\n%s", first)
 				}
 			} else if entityMode {
@@ -186,5 +189,55 @@ func TestSwarmPrompt_BuildCacheAlignedWorkerPrompt_Ordering(t *testing.T) {
 	got := buildCacheAlignedWorkerPrompt("SHARED", "WORKER", "TASK")
 	if strings.Index(got, "SHARED") > strings.Index(got, "WORKER") || strings.Index(got, "WORKER") > strings.Index(got, "TASK") {
 		t.Fatalf("prompt ordering wrong: %q", got)
+	}
+}
+
+func TestParseSwarmWorker_ProfileResolutionAndPresets(t *testing.T) {
+	installDelegationGuardForTest(t)
+	t.Setenv(DelegationDepthEnvVar, "0")
+
+	if _, err := parseSwarmWorker(map[string]any{
+		"model":        "m1",
+		"initial_task": "x",
+		"profile":      "recon",
+		"role":         "tester",
+	}, 0, 60, swarmDefaults{}); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflicting profile/role error, got %v", err)
+	}
+
+	w, err := parseSwarmWorker(map[string]any{
+		"model":        "m1",
+		"initial_task": "audit pkg",
+		"profile":      "architect",
+	}, 0, 60, swarmDefaults{})
+	if err != nil {
+		t.Fatalf("parseSwarmWorker(architect): %v", err)
+	}
+	if w.profile != "planner" || w.role != "planner" {
+		t.Fatalf("w = (profile=%q, role=%q), want (planner, planner)", w.profile, w.role)
+	}
+	if w.contextFoldToolCalls == nil || *w.contextFoldToolCalls != 10 || w.onScopeFault != "escalate" {
+		t.Fatalf("planner defaults not applied: fold=%v fault=%q", w.contextFoldToolCalls, w.onScopeFault)
+	}
+
+	fake := newSwarmQueueFake(2)
+	res, err := (&SubagentTool{}).swarm(t.Context(), fake, map[string]any{
+		"dry_run": true,
+		"profile": "auditor",
+		"model":   "m1",
+		"workers": []any{
+			map[string]any{"id": "a1", "initial_task": "audit a"},
+			map[string]any{"id": "t1", "profile": "tester", "initial_task": "test t"},
+		},
+	}, false)
+	if err != nil || !res.Success {
+		t.Fatalf("dry_run profile swarm: res=%+v err=%v", res, err)
+	}
+	previews := res.Data["workers"].([]map[string]any)
+	if previews[0]["profile"] != "auditor" || previews[0]["write_scope"] != "none" {
+		t.Fatalf("worker 0 preview = %+v", previews[0])
+	}
+	if previews[1]["profile"] != "tester" || previews[1]["write_scope"] != "tests" {
+		t.Fatalf("worker 1 preview = %+v", previews[1])
 	}
 }

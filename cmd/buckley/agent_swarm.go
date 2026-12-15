@@ -92,7 +92,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
+		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "profile", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
 			"swarm_id", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
@@ -170,6 +170,20 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request effort: effort must be a nonempty string")
 		}
 		params["effort"] = effort
+	}
+	if v, present := envelope["profile"]; present {
+		pStr, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request profile: profile must be a string")
+		}
+		trimmed := strings.TrimSpace(pStr)
+		if trimmed != "" {
+			prof, ok := pkgeusocia.ResolveWorkerProfile(trimmed)
+			if !ok {
+				return nil, fmt.Errorf("parse swarm request profile: unknown profile %q (valid: %s)", pStr, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+			}
+			params["profile"] = prof.Name
+		}
 	}
 	if v, present := envelope["verification_command"]; present {
 		s, ok := v.(string)
@@ -504,6 +518,8 @@ func runAgentSwarm(args []string) error {
 	commitPushSet := false
 	dryRunSet := false
 	noScratchSet := false
+	profile := ""
+	profileSet := false
 	maxConcurrency := 0
 	maxConcurrencySet := false
 	maxVerifyConcurrency := 0
@@ -781,6 +797,25 @@ func runAgentSwarm(args []string) error {
 			dryRunSet = true
 		case args[i] == "--no-scratch":
 			noScratchSet = true
+		case args[i] == "--profile":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return fmt.Errorf("usage: buckley agent swarm --profile NAME")
+			}
+			i++
+			prof, ok := pkgeusocia.ResolveWorkerProfile(args[i])
+			if !ok {
+				return fmt.Errorf("unknown --profile %q (valid: %s)", args[i], strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+			}
+			profile = prof.Name
+			profileSet = true
+		case strings.HasPrefix(args[i], "--profile="):
+			raw := strings.TrimPrefix(args[i], "--profile=")
+			prof, ok := pkgeusocia.ResolveWorkerProfile(raw)
+			if !ok {
+				return fmt.Errorf("unknown --profile %q (valid: %s)", raw, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+			}
+			profile = prof.Name
+			profileSet = true
 		case args[i] == "--max-concurrency":
 			if i+1 >= len(args) {
 				return fmt.Errorf("usage: buckley agent swarm --max-concurrency N")
@@ -860,8 +895,8 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")
 			fmt.Println("--hydrate and --no-hydrate cannot be combined with --recover-swarm or --entities, and --hydrate cannot be combined with --no-hydrate.")
-			fmt.Println("Live steering & control subcommands: list, status, watch, wait, steer, enrich, redirect, recall, pause, resume, add, abort, plan, diff, scratch, grant-scope.")
-			fmt.Println("Control/resilience flags: --swarm-id ID, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-concurrency N, --max-verify-concurrency N, --promote-by-initiative.")
+			fmt.Println("Live steering & control subcommands: profiles, list, status, watch, wait, steer, enrich, redirect, recall, pause, resume, add, abort, plan, diff, scratch, grant-scope.")
+			fmt.Println("Control/resilience flags: --swarm-id ID, --profile NAME, --detach, --resume ID, --progress, --auto-repair, --repair-model MODEL, --commit-policy all|completed, --max-retries N, --fallback-model MODEL, --no-handoff, --auto-commit, --no-auto-commit, --commit-push, --dry-run, --no-scratch, --max-concurrency N, --max-verify-concurrency N, --promote-by-initiative.")
 			return nil
 		default:
 			if (!strings.HasPrefix(args[i], "-") || args[i] == "-") && !fileSet {
@@ -896,12 +931,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
+	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
+			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -1019,6 +1054,9 @@ func runAgentSwarm(args []string) error {
 		if maxConcurrencySet {
 			overrides["max_concurrency"] = float64(maxConcurrency)
 		}
+		if profileSet {
+			overrides["profile"] = profile
+		}
 		params, err = builtin.PrepareResumeParams(workDir, resumeID, overrides)
 		if err != nil {
 			return err
@@ -1109,6 +1147,9 @@ func runAgentSwarm(args []string) error {
 		}
 		if dryRunSet {
 			params["dry_run"] = true
+		}
+		if profileSet {
+			params["profile"] = profile
 		}
 		if maxConcurrencySet {
 			params["max_concurrency"] = float64(maxConcurrency)

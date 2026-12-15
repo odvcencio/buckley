@@ -51,6 +51,7 @@ type swarmWorker struct {
 	id                   string
 	dependsOn            []string
 	hydrate              *bool
+	profile              string
 	role                 string
 	gate                 *bool
 	handoff              *bool
@@ -80,6 +81,7 @@ type swarmRecord struct {
 	Initiative    string                  `json:"initiative,omitempty"`
 	Promoted      bool                    `json:"promoted,omitempty"`
 	DependsOn     []string                `json:"depends_on,omitempty"`
+	Profile       string                  `json:"profile,omitempty"`
 	Role          string                  `json:"role,omitempty"`
 	ExecutionMode string                  `json:"execution_mode,omitempty"`
 	State         string                  `json:"state,omitempty"`
@@ -140,7 +142,7 @@ var swarmWorkerFields = map[string]bool{
 	"max_tool_calls": true, "max_cost_usd": true,
 	"timeout_seconds": true, "resources": true, "verification_command": true,
 	"isolation": true, "id": true, "depends_on": true, "hydrate": true,
-	"role": true, "gate": true, "handoff": true,
+	"profile": true, "role": true, "gate": true, "handoff": true,
 	"max_retries": true, "fallback_model": true, "pause_before": true,
 	"auto_commit": true, "initiative": true, "auto_context": true,
 	"race_models": true, "strategy": true, "tournament_n": true,
@@ -202,6 +204,7 @@ func swarmStringSlice(value any, name string) ([]string, error) {
 type swarmDefaults struct {
 	model                string
 	effort               string
+	profile              string
 	verificationCommand  string
 	strategy             string
 	tournamentN          int
@@ -286,17 +289,51 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		ptr := b
 		w.hydrate = &ptr
 	}
+	var profileExplicit string
+	if v, present := m["profile"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmWorker{}, fmt.Errorf("workers[%d].profile must be a string", index)
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" {
+			prof, ok := pkgeusocia.ResolveWorkerProfile(trimmed)
+			if !ok {
+				return swarmWorker{}, fmt.Errorf("workers[%d].profile %q is unknown (valid: %s)", index, s, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+			}
+			profileExplicit = prof.Name
+		}
+	}
+	var roleExplicit string
+	var roleProfName string
 	if v, present := m["role"]; present {
 		s, ok := v.(string)
 		if !ok {
 			return swarmWorker{}, fmt.Errorf("workers[%d].role must be a string", index)
 		}
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "", "worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "entity_editor", "verifier":
-			w.role = strings.ToLower(strings.TrimSpace(s))
-		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].role must be worker, scout, review, reviewer, repair, repairer, implementer, entity_editor, or verifier", index)
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" {
+			prof, ok := pkgeusocia.ResolveWorkerProfile(trimmed)
+			if !ok {
+				return swarmWorker{}, fmt.Errorf("workers[%d].role %q is unknown (valid: %s)", index, s, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+			}
+			roleExplicit = trimmed
+			roleProfName = prof.Name
 		}
+	}
+	if profileExplicit != "" && roleProfName != "" && profileExplicit != roleProfName {
+		return swarmWorker{}, fmt.Errorf("workers[%d]: conflicting profile %q and role %q", index, profileExplicit, roleExplicit)
+	}
+	switch {
+	case profileExplicit != "" && roleExplicit == "":
+		w.profile = profileExplicit
+		w.role = profileExplicit
+	case roleExplicit != "":
+		w.role = roleExplicit
+		w.profile = roleProfName
+	case defaults.profile != "":
+		w.profile = defaults.profile
+		w.role = defaults.profile
 	}
 	if v, present := m["gate"]; present {
 		b, ok := v.(bool)
@@ -452,11 +489,6 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 		}
 	}
 	w.verificationCommand = verificationCommand
-	applySwarmRolePreset(&w)
-	if (w.role == "review" || w.role == "reviewer") && w.gate == nil {
-		tr := true
-		w.gate = &tr
-	}
 	if v, present := m["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
@@ -555,6 +587,7 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 			return swarmWorker{}, fmt.Errorf("workers[%d].on_scope_fault must be fail or escalate", index)
 		}
 	}
+	applySwarmRolePreset(&w)
 	return w, nil
 }
 
@@ -585,11 +618,47 @@ func (w swarmWorker) params() map[string]any {
 	return p
 }
 
+func resolvedWorkerProfile(w swarmWorker) (pkgeusocia.WorkerProfile, bool) {
+	if w.profile != "" {
+		if prof, ok := pkgeusocia.ResolveWorkerProfile(w.profile); ok {
+			return prof, true
+		}
+	}
+	if w.role != "" {
+		if prof, ok := pkgeusocia.ResolveWorkerProfile(w.role); ok {
+			return prof, true
+		}
+	}
+	return pkgeusocia.WorkerProfile{}, false
+}
+
+func workerReceivesReviewDiff(w swarmWorker) bool {
+	if prof, ok := resolvedWorkerProfile(w); ok {
+		return prof.ReceiveReviewDiff
+	}
+	return w.role == "review" || w.role == "reviewer"
+}
+
 func workerIsWritable(w swarmWorker, economy bool) bool {
-	if economy || w.role == "review" || w.role == "reviewer" || w.role == "scout" || w.role == "verifier" {
+	if economy {
 		return false
 	}
-	return w.allowedTools == nil || slices.Contains(w.allowedTools, "edit_file") || slices.Contains(w.allowedTools, "edit_decl") || slices.Contains(w.allowedTools, "edit_decls") || slices.Contains(w.allowedTools, "write_file") || slices.Contains(w.allowedTools, "apply_patch")
+	if prof, ok := resolvedWorkerProfile(w); ok {
+		if prof.WriteScope == pkgeusocia.ProfileWriteNone {
+			return false
+		}
+	} else if w.role == "review" || w.role == "reviewer" || w.role == "scout" || w.role == "verifier" || w.role == "recon" || w.role == "auditor" || w.role == "debugger" {
+		return false
+	}
+	return w.allowedTools == nil ||
+		slices.Contains(w.allowedTools, "edit_file") ||
+		slices.Contains(w.allowedTools, "edit_decl") ||
+		slices.Contains(w.allowedTools, "edit_decls") ||
+		slices.Contains(w.allowedTools, "write_file") ||
+		slices.Contains(w.allowedTools, "apply_patch") ||
+		slices.Contains(w.allowedTools, "insert_text") ||
+		slices.Contains(w.allowedTools, "delete_lines") ||
+		slices.Contains(w.allowedTools, "search_replace")
 }
 
 func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
@@ -1285,6 +1354,20 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		defaults.effort = parsed
 	}
+	if v, present := params["profile"]; present {
+		s, ok := v.(string)
+		if !ok {
+			return swarmResult(nil, "profile must be a string"), nil
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		if trimmed != "" {
+			prof, ok := pkgeusocia.ResolveWorkerProfile(trimmed)
+			if !ok {
+				return swarmResult(nil, fmt.Sprintf("profile %q is unknown (valid: %s)", s, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))), nil
+			}
+			defaults.profile = prof.Name
+		}
+	}
 	if v, present := params["strategy"]; present {
 		s, ok := v.(string)
 		if !ok {
@@ -1713,6 +1796,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			cw := map[string]any{
 				"id":         id,
+				"profile":    w.profile,
 				"role":       w.role,
 				"depends_on": w.dependsOn,
 				"resources":  w.resources,
@@ -2064,7 +2148,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 			}
 		}
-		if overlayEnabled && (w.role == "review" || w.role == "reviewer") && len(seedChanges) > 0 && w.isolation == "" {
+		if overlayEnabled && workerReceivesReviewDiff(w) && len(seedChanges) > 0 && w.isolation == "" {
 			launchParams["isolation"] = overlay.ModeOverlay
 		}
 
@@ -2106,7 +2190,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				promptBlocks = append(promptBlocks, handoffText)
 			}
 		}
-		if w.role == "review" || w.role == "reviewer" {
+		if workerReceivesReviewDiff(w) {
 			promptBlocks = append(promptBlocks, buildReviewContextBlock(seedChanges))
 		}
 		if len(partialChanges) > 0 {
@@ -2503,15 +2587,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			partialLabel := ctrl.workerIDOrIndex(c.index)
 			partialControlDir := ctrl.controlDir
-			if (runOK && w.role == "review") || (runOK && w.role == "reviewer") {
-				if w.gate == nil || *w.gate {
-					passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
-					ctrl.records[c.index].GatePassed = &passed
-					if !passed {
-						runOK = false
-						ctrl.records[c.index].State = "failed"
-						ctrl.records[c.index].Error = "review gate rejected: " + gateReason
-					}
+			gateEnabled := w.gate != nil && *w.gate
+			if !gateEnabled && w.gate == nil {
+				if prof, ok := resolvedWorkerProfile(w); ok && prof.DefaultGate {
+					gateEnabled = true
+				}
+			}
+			if runOK && gateEnabled {
+				passed, gateReason := parseReviewGateVerdict(ctrl.records[c.index].Answer)
+				ctrl.records[c.index].GatePassed = &passed
+				if !passed {
+					runOK = false
+					ctrl.records[c.index].State = "failed"
+					ctrl.records[c.index].Error = "review gate rejected: " + gateReason
 				}
 			}
 

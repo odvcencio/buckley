@@ -42,6 +42,7 @@ var eusKeywords = map[string]bool{
 
 var swarmAttrPreferredOrder = []string{
 	"swarm_id",
+	"profile",
 	"model",
 	"fallback_model",
 	"effort",
@@ -66,6 +67,7 @@ var swarmAttrPreferredOrder = []string{
 var workerAttrPreferredOrder = []string{
 	"id",
 	"depends_on",
+	"profile",
 	"role",
 	"model",
 	"fallback_model",
@@ -113,6 +115,11 @@ func RenderPlanEUS(plan overlay.SwarmPlan) ([]byte, error) {
 	}
 	if eff := strings.TrimSpace(plan.Effort); eff != "" {
 		if err := writeEUSAttr(&b, 1, "effort", eff); err != nil {
+			return nil, err
+		}
+	}
+	if prof := strings.TrimSpace(plan.Profile); prof != "" {
+		if err := writeEUSAttr(&b, 1, "profile", prof); err != nil {
 			return nil, err
 		}
 	}

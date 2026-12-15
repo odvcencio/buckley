@@ -52,6 +52,7 @@ func BuckleyDialect() eusocia.Dialect {
 	strategySpec := enumSpec(strType, "default", "tournament")
 	verifyModeSpec := enumSpec(strType, "standard", "adversarial")
 	onScopeFaultSpec := enumSpec(strType, "fail", "escalate")
+	profileSpec := enumSpec(strType, ValidWorkerProfileNames()...)
 
 	// Combinator attributes shared by swarms and workers.
 	combinatorAttrs := func(attrs map[string]eusocia.AttrSpec) {
@@ -85,6 +86,7 @@ func BuckleyDialect() eusocia.Dialect {
 		"fallback_model":           spec(strType),
 		"auto_repair":              spec(boolType),
 		"repair_model":             spec(strType),
+		"profile":                  profileSpec,
 		"max_repair_attempts":      spec(intType),
 		"commit_policy":            commitPolicySpec,
 		"pause_after":              spec(stringListType),
@@ -129,7 +131,8 @@ func BuckleyDialect() eusocia.Dialect {
 		"id":                   spec(strType),
 		"depends_on":           spec(stringListType),
 		"hydrate":              spec(anyType),
-		"role":                 spec(strType),
+		"profile":              profileSpec,
+		"role":                 profileSpec,
 		"gate":                 spec(boolType),
 		"handoff":              spec(boolType),
 		"max_retries":          spec(intType),

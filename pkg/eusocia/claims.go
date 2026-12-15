@@ -13,6 +13,7 @@ type claimWorker struct {
 	id           string
 	dependsOn    []string
 	resources    []string
+	profile      string
 	role         string
 	allowedTools []string
 	hasTools     bool
@@ -45,6 +46,7 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 		if s, ok := w["id"].(string); ok {
 			cw.id = strings.TrimSpace(s)
 		}
+		cw.profile, _ = w["profile"].(string)
 		cw.role, _ = w["role"].(string)
 		if tools, ok := asStringSlice(w["allowed_tools"]); ok {
 			cw.allowedTools = tools
@@ -152,13 +154,13 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 			for _, ri := range parsed[i] {
 				for _, rj := range parsed[j] {
 					switch {
-					case !ri.isDecl && !rj.isDecl && ri.path == rj.path:
+					case !ri.isDecl && !rj.isDecl && ri.path == rj.path && (writable[i] || writable[j]):
 						addDiag("BUC1101", eusocia.SeverityError,
 							fmt.Sprintf("concurrent whole-file resource claim overlap on %q between workers %q and %q", ri.path, nameI, nameJ))
-					case ri.isDecl && rj.isDecl && ri.path == rj.path && ri.decl == rj.decl:
+					case ri.isDecl && rj.isDecl && ri.path == rj.path && ri.decl == rj.decl && (writable[i] || writable[j]):
 						addDiag("BUC1102", eusocia.SeverityError,
 							fmt.Sprintf("concurrent declaration claim overlap on %q between workers %q and %q", ri.raw, nameI, nameJ))
-					case ri.isDecl != rj.isDecl && ri.path == rj.path:
+					case ri.isDecl != rj.isDecl && ri.path == rj.path && (writable[i] || writable[j]):
 						addDiag("BUC1103", eusocia.SeverityError,
 							fmt.Sprintf("concurrent whole-file vs declaration claim overlap (%q vs %q) between workers %q and %q", ri.raw, rj.raw, nameI, nameJ))
 					case writable[i] && writable[j] && ri.isGo && rj.isGo && ri.pkgDir == rj.pkgDir && ri.path != rj.path:
@@ -203,12 +205,21 @@ func asStringSlice(v any) ([]string, bool) {
 }
 
 func isWritableWorker(cw claimWorker) bool {
-	role := strings.ToLower(strings.TrimSpace(cw.role))
-	readOnlyRole := role == "scout" || role == "review" || role == "reviewer" || role == "verifier"
+	target := strings.TrimSpace(cw.profile)
+	if target == "" {
+		target = strings.TrimSpace(cw.role)
+	}
+	readOnlyRole := false
+	if prof, ok := ResolveWorkerProfile(target); ok {
+		readOnlyRole = prof.WriteScope == ProfileWriteNone
+	} else {
+		role := strings.ToLower(target)
+		readOnlyRole = role == "scout" || role == "review" || role == "reviewer" || role == "verifier" || role == "recon" || role == "auditor" || role == "debugger"
+	}
 	if cw.hasTools {
 		for _, t := range cw.allowedTools {
 			switch strings.ToLower(strings.TrimSpace(t)) {
-			case "write_file", "edit_file", "patch_file", "edit_entity", "delete_file":
+			case "write_file", "edit_file", "edit_decl", "edit_decls", "apply_patch", "patch_file", "edit_entity", "insert_text", "delete_lines", "search_replace", "delete_file":
 				return true
 			}
 		}

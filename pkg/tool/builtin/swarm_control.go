@@ -611,6 +611,7 @@ func newSwarmController(
 			ID:         w.id,
 			Initiative: w.initiative,
 			DependsOn:  w.dependsOn,
+			Profile:    w.profile,
 			Role:       w.role,
 		}
 		pkgs, ver := workerGoPackageConflicts(w, economy)
@@ -2087,6 +2088,7 @@ func (c *swarmController) Add(req SwarmAddRequest) (SwarmControlActionResult, er
 			Model:     w.model,
 			ID:        w.id,
 			DependsOn: w.dependsOn,
+			Profile:   w.profile,
 			Role:      w.role,
 		})
 		pkgs, ver := workerGoPackageConflicts(w, c.economy)

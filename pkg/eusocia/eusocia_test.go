@@ -1138,8 +1138,8 @@ func TestCompileEUSDynamicForEachCanopyPlanAndTemplates(t *testing.T) {
 	}
 
 	templates := ListTemplates()
-	if len(templates) != 3 {
-		t.Fatalf("ListTemplates count = %d, want 3", len(templates))
+	if len(templates) != 4 {
+		t.Fatalf("ListTemplates count = %d, want 4", len(templates))
 	}
 	for _, tpl := range templates {
 		name, body, ok, rerr := ResolveTemplate("@" + tpl.Name)
@@ -1147,11 +1147,99 @@ func TestCompileEUSDynamicForEachCanopyPlanAndTemplates(t *testing.T) {
 			t.Fatalf("ResolveTemplate(%q) = (%q, len=%d, %v, %v)", tpl.Name, name, len(body), ok, rerr)
 		}
 		var params map[string]eusocia.Value
-		if tpl.Name == "package-sweep" {
+		if tpl.Name == "package-sweep" || tpl.Name == "plan-wave" {
 			params = map[string]eusocia.Value{"target_dir": {Kind: eusocia.ValueString, String: "pkg"}}
 		}
 		if _, err := CompileEUS(name, body, CompileOptions{WorkDir: ws, CheckClaims: true, Params: params}); err != nil {
 			t.Fatalf("CompileEUS(template %q): %v", tpl.Name, err)
 		}
+	}
+}
+
+func TestWorkerProfilesRegistryAndWriteGuards(t *testing.T) {
+	profiles := ListWorkerProfiles()
+	if len(profiles) != 12 {
+		t.Fatalf("ListWorkerProfiles len = %d, want 12", len(profiles))
+	}
+	// Mutating the returned copy must not affect canonical registry entries.
+	profiles[0].AllowedTools[0] = "tampered"
+	recon, ok := ResolveWorkerProfile(" SCOUT ")
+	if !ok || recon.Name != "recon" || recon.WriteScope != ProfileWriteNone {
+		t.Fatalf("ResolveWorkerProfile(scout) = (%+v, %v)", recon, ok)
+	}
+	if len(recon.AllowedTools) == 0 || recon.AllowedTools[0] == "tampered" {
+		t.Fatalf("ListWorkerProfiles returned shallow slice")
+	}
+	for alias, wantName := range map[string]string{
+		"architect":  "planner",
+		"red":        "tester",
+		"cleanup":    "refactorer",
+		"security":   "auditor",
+		"triage":     "debugger",
+		"documenter": "docs",
+	} {
+		got, ok := ResolveWorkerProfile(alias)
+		if !ok || got.Name != wantName {
+			t.Fatalf("ResolveWorkerProfile(%q) = (%q, %v), want %q", alias, got.Name, ok, wantName)
+		}
+	}
+
+	writeCases := []struct {
+		scope   ProfileWriteScope
+		path    string
+		wantErr bool
+	}{
+		{ProfileWriteNone, "pkg/foo.go", true},
+		{ProfileWriteCode, "pkg/foo.go", false},
+		{ProfileWriteTests, "pkg/foo_test.go", false},
+		{ProfileWriteTests, "testdata/input.json", false},
+		{ProfileWriteTests, "tests/e2e.py", false},
+		{ProfileWriteTests, "pkg/foo.go", true},
+		{ProfileWriteDocs, "README.md", false},
+		{ProfileWriteDocs, "docs/guide/arch.txt", false},
+		{ProfileWriteDocs, "pkg/foo.go", true},
+		{ProfileWriteEUS, "waves/plan.eus", false},
+		{ProfileWriteEUS, "pkg/foo.go", true},
+	}
+	for _, tc := range writeCases {
+		err := CheckProfileWritePath(tc.scope, tc.path)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("CheckProfileWritePath(%q, %q) err=%v, wantErr=%v", tc.scope, tc.path, err, tc.wantErr)
+		}
+	}
+
+	// Dialect rejects unknown profile attribute with EUS1202.
+	bad := `swarm "bad_prof" {
+  profile = "necromancer"
+  worker "w1" { initial_task = "noop" }
+}`
+	if _, err := CompileEUS("bad_prof.eus", []byte(bad), CompileOptions{}); err == nil || !strings.Contains(err.Error(), "EUS1202") {
+		t.Fatalf("expected EUS1202 on unknown profile, got %v", err)
+	}
+
+	// Concurrent read-only workers may inspect the same claimed file without BUC1101.
+	roSameFile := []any{
+		map[string]any{"id": "rec", "profile": "recon", "resources": []string{"pkg/shared.go"}},
+		map[string]any{"id": "aud", "profile": "auditor", "resources": []string{"pkg/shared.go"}},
+	}
+	if diags := CheckClaims(roSameFile); len(diags) != 0 {
+		t.Fatalf("read-only concurrent overlap should produce 0 diagnostics, got %+v", diags)
+	}
+
+	// Writable + read-only overlap on the same file still triggers BUC1101.
+	mixedWriteRead := []any{
+		map[string]any{"id": "rec", "profile": "recon", "resources": []string{"pkg/shared.go"}},
+		map[string]any{"id": "imp", "profile": "implementer", "resources": []string{"pkg/shared.go"}},
+	}
+	diags := CheckClaims(mixedWriteRead)
+	foundBUC1101 := false
+	for _, d := range diags {
+		if d.Code == "BUC1101" && d.Severity == eusocia.SeverityError {
+			foundBUC1101 = true
+			break
+		}
+	}
+	if !foundBUC1101 {
+		t.Fatalf("writable vs read-only overlap expected BUC1101, got %+v", diags)
 	}
 }

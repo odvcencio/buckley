@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -191,5 +193,60 @@ func TestValidateSwarmEnvelopeAndBridgeHygieneWave4(t *testing.T) {
 	})
 	if !reflect.DeepEqual(refs, []string{"ev-1", "ev-2"}) {
 		t.Fatalf("eusSwarmEvidenceRefs = %v, want [ev-1 ev-2]", refs)
+	}
+}
+
+func TestSwarmWorkerProfilesCLIAndEnvelope(t *testing.T) {
+	params, err := validateSwarmEnvelope(map[string]any{
+		"workers": []any{},
+		"profile": "Scout",
+	})
+	if err != nil {
+		t.Fatalf("validateSwarmEnvelope(profile=Scout): %v", err)
+	}
+	if params["profile"] != "recon" {
+		t.Fatalf("normalized profile = %#v, want recon", params["profile"])
+	}
+	if _, err := validateSwarmEnvelope(map[string]any{"workers": []any{}, "profile": "bogus"}); err == nil {
+		t.Fatal("expected error for unknown envelope profile")
+	}
+
+	var buf bytes.Buffer
+	if err := runSwarmCtlProfilesTo(nil, &buf); err != nil {
+		t.Fatalf("runSwarmCtlProfilesTo(all): %v", err)
+	}
+	for _, want := range []string{"recon", "planner", "implementer", "tester", "auditor", "debugger", "docs"} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("profiles table missing %q:\n%s", want, buf.String())
+		}
+	}
+
+	buf.Reset()
+	if err := runSwarmCtlProfilesTo([]string{"--json", "architect"}, &buf); err != nil {
+		t.Fatalf("runSwarmCtlProfilesTo(--json architect): %v", err)
+	}
+	var prof pkgeusocia.WorkerProfile
+	if err := json.Unmarshal(buf.Bytes(), &prof); err != nil || prof.Name != "planner" || prof.WriteScope != pkgeusocia.ProfileWriteEUS {
+		t.Fatalf("single profile JSON = (%+v, %v)", prof, err)
+	}
+
+	// runSwarmCtlPlan --profile recon emits profile = "recon" and overlay = false.
+	planWS := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(planWS, "pkg", "demo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(planWS, "pkg", "demo", "x.go"), []byte("package demo\nfunc X() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outEUS := filepath.Join(planWS, "recon.eus")
+	if err := runSwarmCtlPlan(planWS, []string{"--dir", planWS, "--profile", "recon", "--targets", "pkg/demo", "--output", outEUS}); err != nil {
+		t.Fatalf("runSwarmCtlPlan(--profile recon): %v", err)
+	}
+	eusBytes, err := os.ReadFile(outEUS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(eusBytes), `profile = "recon"`) || !strings.Contains(string(eusBytes), `overlay = false`) {
+		t.Fatalf("unexpected recon plan output:\n%s", string(eusBytes))
 	}
 }

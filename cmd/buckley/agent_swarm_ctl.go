@@ -24,7 +24,7 @@ import (
 
 func isSwarmControlSubcommand(arg string) bool {
 	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "list", "status", "dashboard", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan", "diff", "scratch", "grant-scope":
+	case "profiles", "list", "status", "dashboard", "watch", "wait", "steer", "enrich", "redirect", "recall", "pause", "resume", "add", "abort", "plan", "diff", "scratch", "grant-scope":
 		return true
 	default:
 		return false
@@ -32,6 +32,9 @@ func isSwarmControlSubcommand(arg string) bool {
 }
 
 func runAgentSwarmControlSubcommand(subcmd string, args []string) error {
+	if strings.EqualFold(strings.TrimSpace(subcmd), "profiles") {
+		return runSwarmCtlProfilesTo(args, os.Stdout)
+	}
 	workDir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("get working directory: %w", err)
@@ -75,6 +78,65 @@ func runAgentSwarmControlSubcommand(subcmd string, args []string) error {
 	default:
 		return fmt.Errorf("unknown swarm subcommand %q", subcmd)
 	}
+}
+
+func runSwarmCtlProfilesTo(args []string, stdout io.Writer) error {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	fs := flag.NewFlagSet("agent swarm profiles", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	jsonOut := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("agent swarm profiles: %w", err)
+	}
+	if fs.NArg() > 1 {
+		return fmt.Errorf("usage: buckley agent swarm profiles [--json] [PROFILE]")
+	}
+	if fs.NArg() == 1 {
+		name := fs.Arg(0)
+		prof, ok := pkgeusocia.ResolveWorkerProfile(name)
+		if !ok {
+			return fmt.Errorf("unknown profile %q (valid: %s)", name, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+		}
+		if *jsonOut {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(prof)
+		}
+		fmt.Fprintf(stdout, "Profile: %s\n", prof.Name)
+		if len(prof.Aliases) > 0 {
+			fmt.Fprintf(stdout, "Aliases: %s\n", strings.Join(prof.Aliases, ", "))
+		}
+		fmt.Fprintf(stdout, "Category: %s\nWriteScope: %s\nDescription: %s\nAllowedTools (%d): %s\n",
+			prof.Category, prof.WriteScope, prof.Description, len(prof.AllowedTools), strings.Join(prof.AllowedTools, ", "))
+		if prof.DefaultGate {
+			fmt.Fprintln(stdout, "DefaultGate: true")
+		}
+		if prof.DefaultContextFoldToolCalls > 0 {
+			fmt.Fprintf(stdout, "DefaultContextFoldToolCalls: %d\n", prof.DefaultContextFoldToolCalls)
+		}
+		if prof.DefaultOnScopeFault != "" {
+			fmt.Fprintf(stdout, "DefaultOnScopeFault: %s\n", prof.DefaultOnScopeFault)
+		}
+		fmt.Fprintf(stdout, "Guidance: %s\n", prof.PromptGuidance)
+		return nil
+	}
+	profiles := pkgeusocia.ListWorkerProfiles()
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(profiles)
+	}
+	fmt.Fprintf(stdout, "%-14s %-24s %-8s %-6s %s\n", "NAME", "ALIASES", "SCOPE", "TOOLS", "DESCRIPTION")
+	for _, p := range profiles {
+		aliases := "-"
+		if len(p.Aliases) > 0 {
+			aliases = strings.Join(p.Aliases, ",")
+		}
+		fmt.Fprintf(stdout, "%-14s %-24s %-8s %-6d %s\n", p.Name, aliases, p.WriteScope, len(p.AllowedTools), p.Description)
+	}
+	return nil
 }
 
 func extractOptionalSwarmID(args []string) (swarmID string, remaining []string) {
@@ -884,6 +946,7 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	goal := fs.String("goal", "", "goal description")
 	model := fs.String("model", "", "worker model")
 	effort := fs.String("effort", "", "reasoning effort level (for example off, minimal, low, medium, high)")
+	profileFlag := fs.String("profile", "", "worker profile (for example recon, planner, implementer, tester, auditor)")
 	isolation := fs.String("isolation", "", "worker workspace isolation mode (none, shared, overlay, cell)")
 	maxConc := fs.Int("max-concurrency", 0, "max concurrency (1..8)")
 	maxFiles := fs.Int("max-files-per-worker", 0, "max files per worker (default 3)")
@@ -908,14 +971,27 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	if len(targets) == 0 {
 		return fmt.Errorf("agent swarm plan requires --targets or positional paths")
 	}
+	autoVerify := !*noAutoVerify
+	resolvedProfile := ""
+	if strings.TrimSpace(*profileFlag) != "" {
+		prof, ok := pkgeusocia.ResolveWorkerProfile(*profileFlag)
+		if !ok {
+			return fmt.Errorf("agent swarm plan: unknown --profile %q (valid: %s)", *profileFlag, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", "))
+		}
+		resolvedProfile = prof.Name
+		if prof.WriteScope == pkgeusocia.ProfileWriteNone && prof.Name != "verifier" && prof.Name != "debugger" {
+			autoVerify = false
+		}
+	}
 	opts := overlay.PlanOptions{
 		Model:                *model,
 		Effort:               *effort,
+		Profile:              resolvedProfile,
 		Isolation:            *isolation,
 		MaxConcurrency:       *maxConc,
 		MaxFilesPerWorker:    *maxFiles,
 		MaxEntitiesPerWorker: *maxEntities,
-		AutoVerify:           !*noAutoVerify,
+		AutoVerify:           autoVerify,
 	}
 	var (
 		plan overlay.SwarmPlan
@@ -928,6 +1004,11 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	}
 	if err != nil {
 		return err
+	}
+	if resolvedProfile != "" {
+		if prof, ok := pkgeusocia.ResolveWorkerProfile(resolvedProfile); ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
+			plan.Overlay = false
+		}
 	}
 	eusBytes, err := pkgeusocia.RenderPlanEUS(plan)
 	if err != nil {

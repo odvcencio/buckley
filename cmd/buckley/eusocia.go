@@ -86,7 +86,7 @@ func printEusociaUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: buckley eusocia <subcommand> [options]
 
 Subcommands:
-  check [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
+  check [--dir DIR] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
   fmt [--check|-w] <file.eus|@template>
   emit [--target eusocia-ir-json|github-actions|slurm] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus|@template>
   explain [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
@@ -362,6 +362,7 @@ func openEusHistoryStore(dir, backend string) (*history.Store, error) {
 
 func runEusociaCheck(args []string, stdout, stderr io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
 		{name: "allow-sunset", aliases: []string{"allow_sunset"}},
 		{name: "param", hasValue: true},
 		{name: "format", hasValue: true},
@@ -374,7 +375,7 @@ func runEusociaCheck(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	if len(pf.positionals) != 1 {
-		return fmt.Errorf("usage: buckley eusocia check [--allow-sunset] [--param K=V]... [--format text|json] <file.eus>")
+		return fmt.Errorf("usage: buckley eusocia check [--dir DIR] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>")
 	}
 	format := pf.get("format")
 	if format == "" {
@@ -396,6 +397,7 @@ func runEusociaCheck(args []string, stdout, stderr io.Writer) error {
 	res, compileErr := pkgeusocia.CompileEUS(srcName, src, pkgeusocia.CompileOptions{
 		AllowSunset: pf.bools["allow-sunset"],
 		CheckClaims: true,
+		WorkDir:     pf.get("dir"),
 		Params:      params,
 	})
 	diags := res.Diagnostics

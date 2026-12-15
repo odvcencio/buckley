@@ -705,3 +705,34 @@ func TestAdversarialRoleScopeFilter(t *testing.T) {
 		t.Fatal("blue must reject *_test.go")
 	}
 }
+
+func TestProfileWriteFilterEnforcement(t *testing.T) {
+	testerFilter := combinePathFilters(profileWriteFilter(map[string]string{"BUCKLEY_WORKER_PROFILE": "tester"}))
+	if err := testerFilter("pkg/foo/bar_test.go"); err != nil {
+		t.Fatalf("tester should allow *_test.go: %v", err)
+	}
+	if err := testerFilter("pkg/foo/bar.go"); err == nil {
+		t.Fatal("tester must reject production .go file")
+	}
+
+	docsFilter := combinePathFilters(profileWriteFilter(map[string]string{"BUCKLEY_WORKER_PROFILE": "docs"}))
+	if err := docsFilter("docs/arch.md"); err != nil {
+		t.Fatalf("docs should allow docs/*.md: %v", err)
+	}
+	if err := docsFilter("pkg/foo/bar.go"); err == nil {
+		t.Fatal("docs must reject .go file")
+	}
+
+	plannerFilter := combinePathFilters(profileWriteFilter(map[string]string{"BUCKLEY_WORKER_PROFILE": "planner"}))
+	if err := plannerFilter("waves/next.eus"); err != nil {
+		t.Fatalf("planner should allow *.eus: %v", err)
+	}
+	if err := plannerFilter("pkg/foo/bar.go"); err == nil {
+		t.Fatal("planner must reject .go file")
+	}
+
+	reconFilter := combinePathFilters(profileWriteFilter(map[string]string{"BUCKLEY_WORKER_PROFILE": "recon"}))
+	if err := reconFilter("pkg/foo/bar.go"); err == nil {
+		t.Fatal("recon must reject all file writes")
+	}
+}

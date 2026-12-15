@@ -782,7 +782,7 @@ func TestEusociaCLITemplatesAndExplainAdvisories(t *testing.T) {
 	if err := runEusociaCLI([]string{"templates"}, &out, &errBuf); err != nil {
 		t.Fatalf("templates text: %v (stderr: %s)", err, errBuf.String())
 	}
-	for _, ref := range []string{"@package-sweep", "@adversarial-fix", "@provider-adapter"} {
+	for _, ref := range []string{"@package-sweep", "@adversarial-fix", "@provider-adapter", "@plan-wave"} {
 		if !strings.Contains(out.String(), ref) {
 			t.Fatalf("templates text missing %s:\n%s", ref, out.String())
 		}
@@ -797,11 +797,11 @@ func TestEusociaCLITemplatesAndExplainAdvisories(t *testing.T) {
 		Name string `json:"name"`
 		Ref  string `json:"ref"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &tplList); err != nil || len(tplList) < 3 {
+	if err := json.Unmarshal(out.Bytes(), &tplList); err != nil || len(tplList) < 4 {
 		t.Fatalf("templates json decode = (%+v, %v)", tplList, err)
 	}
 
-	// Verify check & explain against @template refs (using local temp workspace for @package-sweep).
+	// Verify check & explain against @template refs (using local temp workspace for @package-sweep and @plan-wave).
 	pkgWS := t.TempDir()
 	for _, rel := range []string{"pkg/one/a.go", "pkg/two/b.go"} {
 		full := filepath.Join(pkgWS, rel)
@@ -824,10 +824,17 @@ func TestEusociaCLITemplatesAndExplainAdvisories(t *testing.T) {
 			t.Fatalf("explain %s failed: %v (stderr: %s)", tpl, err, errBuf.String())
 		}
 	}
-	out.Reset()
-	errBuf.Reset()
-	if err := runEusociaCLI([]string{"explain", "@package-sweep", "--dir", pkgWS, "--param", "target_dir=pkg"}, &out, &errBuf); err != nil {
-		t.Fatalf("explain @package-sweep failed: %v (stderr: %s)", err, errBuf.String())
+	for _, tpl := range []string{"@package-sweep", "@plan-wave"} {
+		out.Reset()
+		errBuf.Reset()
+		if err := runEusociaCLI([]string{"check", tpl, "--dir", pkgWS, "--param", "target_dir=pkg"}, &out, &errBuf); err != nil {
+			t.Fatalf("check %s failed: %v (stderr: %s)", tpl, err, errBuf.String())
+		}
+		out.Reset()
+		errBuf.Reset()
+		if err := runEusociaCLI([]string{"explain", tpl, "--dir", pkgWS, "--param", "target_dir=pkg"}, &out, &errBuf); err != nil {
+			t.Fatalf("explain %s failed: %v (stderr: %s)", tpl, err, errBuf.String())
+		}
 	}
 
 	// Corkscrew sizing advisor: pure explain (never creates .eusocia) + empirical bucket warning.

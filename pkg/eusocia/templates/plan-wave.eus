@@ -1,0 +1,54 @@
+param target_dir: string = "pkg/eusocia"
+param output_eus: path = "planned_wave.eus"
+param goal: string = "Design a parallel, minimal-claim Eusocia wave for the requested target"
+param model: string = "openrouter/meta/muse-ember-1.1:free"
+
+pipeline "plan_wave" {
+  swarm "recon_pass" {
+    profile = "recon"
+    model = model
+    fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    execution_mode = "inproc"
+    isolation = "none"
+    max_concurrency = 4
+    timeout = 10m
+
+    for_each target in canopy.plan(path = target_dir, mode = "package") {
+      worker "${target.id}" {
+        resources = [target.resource]
+        initial_task = """
+          Recon goal: ${goal}
+          Inspect ${target.package} (${target.path}): map key types, public APIs, callers, and clean disjoint edit boundaries.
+          Store concise structured notes via scratch_put under keys prefixed with recon/${target.package}/.
+        """
+      }
+    }
+  }
+
+  swarm "design_eus" {
+    after recon_pass
+    profile = "planner"
+    model = model
+    fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    execution_mode = "inproc"
+    isolation = "overlay"
+    commit_policy = "completed"
+    max_concurrency = 1
+    timeout = 10m
+
+    worker "author_eus" {
+      resources = [output_eus]
+      verification_command = "buckley eusocia check ${output_eus}"
+      initial_task = """
+        Planning goal: ${goal}
+        Query recon findings via scratch_query (prefix "recon/"), then write a clean, minimal-claim Eusocia configuration to ${output_eus}.
+        Use appropriate worker profiles (recon, implementer, tester, docs, reviewer, verifier), explicit disjoint resources, and run_verification ("buckley eusocia check ${output_eus}") before finishing.
+      """
+    }
+  }
+
+  buckley.fw.exec "validate_eus" {
+    after design_eus
+    argv = ["buckley", "eusocia", "check", output_eus]
+  }
+}
