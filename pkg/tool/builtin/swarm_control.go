@@ -200,15 +200,24 @@ func ReadSwarmStateFile(path string) (SwarmStateSnapshot, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return SwarmStateSnapshot{}, err
 	}
+	restoreSwarmStateFromDisk(&snap)
 	return snap, nil
 }
 
 func ReadSwarmResumeFile(controlDir string) (swarmResumeSnapshot, error) {
+	var snap swarmResumeSnapshot
+	if raw, err := os.ReadFile(filepath.Join(controlDir, "resume.json.zst")); err == nil {
+		if err := decodeJSONZstd(raw, &snap); err != nil {
+			return swarmResumeSnapshot{}, err
+		}
+		return snap, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return swarmResumeSnapshot{}, err
+	}
 	data, err := os.ReadFile(filepath.Join(controlDir, "resume.json"))
 	if err != nil {
 		return swarmResumeSnapshot{}, err
 	}
-	var snap swarmResumeSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return swarmResumeSnapshot{}, err
 	}
@@ -742,6 +751,20 @@ func (c *swarmController) close() {
 	}
 	c.persistMu.Unlock()
 	c.closeScratchStore()
+
+	c.mu.Lock()
+	cleanComplete := !c.aborted && c.finishedAt != nil && c.groupErr == ""
+	ctlDir := c.controlDir
+	c.mu.Unlock()
+	if ctlDir != "" {
+		if cleanComplete {
+			_ = os.RemoveAll(filepath.Join(ctlDir, "partials"))
+			_ = os.RemoveAll(filepath.Join(ctlDir, "scratch.csdb"))
+			_ = os.Remove(filepath.Join(ctlDir, "resume.json"))
+			_ = os.Remove(filepath.Join(ctlDir, "resume.json.zst"))
+		}
+		_, _ = PruneSwarmControlDirs(filepath.Dir(ctlDir), DefaultSwarmHistoryKeep, DefaultSwarmHistoryMaxAge, false)
+	}
 }
 
 func (c *swarmController) poke() {
@@ -909,7 +932,7 @@ func (c *swarmController) writeSnapshotLocked(snap SwarmStateSnapshot) {
 	if strings.TrimSpace(c.controlDir) == "" {
 		return
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := json.Marshal(compactSwarmStateForDisk(snap))
 	if err != nil {
 		return
 	}
@@ -952,6 +975,7 @@ func (c *swarmController) writeResumeSnapshot(groupErr string) {
 	c.mu.Unlock()
 
 	if len(remaining) == 0 && groupErr == "" {
+		_ = os.Remove(filepath.Join(c.controlDir, "resume.json.zst"))
 		_ = os.Remove(filepath.Join(c.controlDir, "resume.json"))
 		return
 	}
@@ -960,17 +984,21 @@ func (c *swarmController) writeResumeSnapshot(groupErr string) {
 			snap.StagedChanges = changes
 		}
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := encodeJSONZstd(snap)
 	if err != nil {
 		return
 	}
 	c.persistMu.Lock()
 	defer c.persistMu.Unlock()
-	tmp := filepath.Join(c.controlDir, fmt.Sprintf("resume.json.tmp-%d", time.Now().UnixNano()))
+	tmp := filepath.Join(c.controlDir, fmt.Sprintf("resume.json.zst.tmp-%d", time.Now().UnixNano()))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return
 	}
-	_ = os.Rename(tmp, filepath.Join(c.controlDir, "resume.json"))
+	if err := os.Rename(tmp, filepath.Join(c.controlDir, "resume.json.zst")); err == nil {
+		_ = os.Remove(filepath.Join(c.controlDir, "resume.json"))
+	} else {
+		_ = os.Remove(tmp)
+	}
 }
 
 func mapsCloneAny(src map[string]any) map[string]any {
@@ -1430,6 +1458,7 @@ func (c *swarmController) hydrateWorkerIdx(idx int) (string, error) {
 		return "", nil
 	}
 	res := append([]string(nil), c.workers[idx].resources...)
+	taskHint := c.workers[idx].task
 	var depRunIDs []string
 	for _, depIdx := range c.depIndices[idx] {
 		if c.waivedDeps[idx][depIdx] {
@@ -1447,7 +1476,7 @@ func (c *swarmController) hydrateWorkerIdx(idx int) (string, error) {
 	if batch != nil && batch.reconciler != nil && len(depRunIDs) > 0 {
 		seedChanges, _ = batch.reconciler.SeedChangesForWorkers(depRunIDs)
 	}
-	return overlay.HydrateContext(workDir, res, seedChanges, overlay.HydrateOptions{})
+	return overlay.HydrateContext(workDir, res, seedChanges, overlay.HydrateOptions{TaskHint: taskHint})
 }
 
 func readValidatedEnrichFiles(workDir string, specs []string, maxTotal int) (string, error) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -58,23 +59,11 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 		return ""
 	}
 	if filepath.Ext(absPath) != ".go" {
-		info, err := os.Stat(absPath)
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1<<20 {
-			return ""
-		}
-		data, err := os.ReadFile(absPath)
-		if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
-			return ""
-		}
-		diag := overlay.SyntaxDiagnostics(filepath.Base(absPath), data)
-		if diag == "" {
-			return ""
-		}
-		return boundDiagnostics(diag, int64(len(diag)))
+		return syntaxDiagnosticsForFile(absPath)
 	}
 	packageDir := filepath.Dir(absPath)
 	if findGoModDir(packageDir) == "" {
-		return ""
+		return syntaxDiagnosticsForFile(absPath)
 	}
 	if _, err := exec.LookPath("go"); err != nil {
 		return ""
@@ -123,8 +112,112 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 	if text == "" {
 		text = err.Error()
 		total = max(total, int64(len(text)))
+	} else {
+		enriched := appendDiagnosticSourceContext(text, absPath)
+		if enriched != text {
+			text = enriched
+			total = max(total, int64(len(text)))
+		}
 	}
 	return boundDiagnostics(text, total)
+}
+
+func syntaxDiagnosticsForFile(absPath string) string {
+	info, err := os.Stat(absPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1<<20 {
+		return ""
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
+		return ""
+	}
+	diag := overlay.SyntaxDiagnostics(filepath.Base(absPath), data)
+	if diag == "" {
+		return ""
+	}
+	diag = appendDiagnosticSourceContext(diag, absPath)
+	return boundDiagnostics(diag, int64(len(diag)))
+}
+
+func appendDiagnosticSourceContext(diagText, absPath string) string {
+	if diagText == "" || len(diagText) >= postEditDiagnosticsMaxBytes-180 {
+		return diagText
+	}
+	targetPath, lineNum := parseFirstDiagnosticLocation(diagText, absPath)
+	if targetPath == "" || lineNum <= 0 {
+		return diagText
+	}
+	info, err := os.Stat(targetPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 1<<20 {
+		return diagText
+	}
+	data, err := os.ReadFile(targetPath)
+	if err != nil || len(data) == 0 || bytes.IndexByte(data, 0) >= 0 {
+		return diagText
+	}
+	lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+	if lineNum > len(lines) {
+		return diagText
+	}
+	start := max(1, lineNum-3)
+	end := min(len(lines), lineNum+3)
+	var b strings.Builder
+	b.Grow(len(diagText) + 256)
+	b.WriteString(diagText)
+	fmt.Fprintf(&b, "\n\nContext around %s:%d:\n", filepath.Base(targetPath), lineNum)
+	for ln := start; ln <= end; ln++ {
+		marker := "    "
+		if ln == lineNum {
+			marker = ">>> "
+		}
+		line := lines[ln-1]
+		if len(line) > 140 {
+			cut := 140
+			for cut > 0 && !utf8.ValidString(line[:cut]) {
+				cut--
+			}
+			line = line[:cut] + "..."
+		}
+		fmt.Fprintf(&b, "%s%4d: %s\n", marker, ln, line)
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
+
+func parseFirstDiagnosticLocation(diagText, absPath string) (string, int) {
+	baseDir := filepath.Dir(absPath)
+	editedBase := filepath.Base(absPath)
+	for _, rawLine := range strings.Split(diagText, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		firstToken := line
+		if sp := strings.IndexAny(firstToken, " \t"); sp >= 0 {
+			firstToken = firstToken[:sp]
+		}
+		parts := strings.Split(firstToken, ":")
+		for idx := 0; idx+1 < len(parts); idx++ {
+			ln, err := strconv.Atoi(parts[idx+1])
+			if err != nil || ln <= 0 {
+				continue
+			}
+			rawFile := strings.TrimSpace(strings.Join(parts[:idx+1], ":"))
+			if rawFile == "" {
+				continue
+			}
+			base := filepath.Base(rawFile)
+			if base == editedBase {
+				return absPath, ln
+			}
+			if !strings.Contains(rawFile, "..") {
+				candidate := filepath.Join(baseDir, base)
+				if info, serr := os.Stat(candidate); serr == nil && info.Mode().IsRegular() {
+					return candidate, ln
+				}
+			}
+		}
+	}
+	return "", 0
 }
 
 // findGoModDir walks up from dir looking for the nearest go.mod, returning

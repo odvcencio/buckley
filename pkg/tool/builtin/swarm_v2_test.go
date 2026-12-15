@@ -413,8 +413,11 @@ esac
 		t.Fatalf("failed worker b.go should not promote: %s", bBytes)
 	}
 	ctlDir, _ := SwarmControlDir(dir, "partial_case")
-	if _, serr := os.Stat(filepath.Join(ctlDir, "resume.json")); serr != nil {
-		t.Fatalf("expected resume.json in %s: %v", ctlDir, serr)
+	if _, serr := os.Stat(filepath.Join(ctlDir, "resume.json.zst")); serr != nil {
+		t.Fatalf("expected resume.json.zst in %s: %v", ctlDir, serr)
+	}
+	if resumeSnap, rerr := ReadSwarmResumeFile(ctlDir); rerr != nil || resumeSnap.SwarmID != "partial_case" {
+		t.Fatalf("ReadSwarmResumeFile(%s): snap=%+v err=%v", ctlDir, resumeSnap, rerr)
 	}
 }
 

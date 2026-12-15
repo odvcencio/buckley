@@ -350,3 +350,29 @@ func TestConfigureStorageBudget_DeleteSucceedsWhenWALExceedsCeiling(t *testing.T
 		t.Fatalf("INSERT after WAL recovery: %v", err)
 	}
 }
+
+func TestCheckStorageHeadroom_SubtractsRequestedBytes(t *testing.T) {
+	db, _ := newBudgetDB(t)
+	ctx := context.Background()
+	const limit = 16 << 20 // headroom floor = 1 MiB (16 MiB / 16)
+	if err := ConfigureStorageBudget(ctx, db, limit); err != nil {
+		t.Fatal(err)
+	}
+	var freeBytes int64
+	if err := db.QueryRowContext(ctx, `SELECT (max_page_count - page_count + freelist_count) * page_size
+		FROM pragma_max_page_count, pragma_page_count, pragma_freelist_count, pragma_page_size`).Scan(&freeBytes); err != nil {
+		t.Fatal(err)
+	}
+	floor := int64(limit / 16)
+	if freeBytes <= floor {
+		t.Fatalf("expected initial freeBytes (%d) > floor (%d)", freeBytes, floor)
+	}
+	if err := CheckStorageHeadroom(ctx, db, 4096); err != nil {
+		t.Fatalf("CheckStorageHeadroom(4096) unexpected err: %v", err)
+	}
+	// Requesting enough bytes so freeBytes - requested < floor must fail even though freeBytes >= floor.
+	overFloor := freeBytes - floor + 4096
+	if err := CheckStorageHeadroom(ctx, db, overFloor); !IsStorageBudgetError(err) {
+		t.Fatalf("CheckStorageHeadroom(%d) = %v, want storage budget error", overFloor, err)
+	}
+}

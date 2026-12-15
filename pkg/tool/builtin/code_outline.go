@@ -1,13 +1,18 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 // CodeOutlineTool reads a live Canopy outline without indexing the repository.
@@ -62,17 +67,30 @@ func (t *CodeOutlineTool) ExecuteWithContext(ctx context.Context, params map[str
 		limit = 40
 	}
 	limit = min(limit, 100)
-	args := []string{"search", "outline", "--json", "--limit", strconv.Itoa(limit)}
-	if cursor, ok := params["cursor"].(string); ok && cursor != "" {
-		if len(cursor) > 128 {
-			return &Result{Error: "invalid outline cursor"}, nil
+	cursor, _ := params["cursor"].(string)
+	if len(cursor) > 128 {
+		return &Result{Error: "invalid outline cursor"}, nil
+	}
+
+	explicitCanopy := t.hasExplicitCanopyBin()
+	if t.overlaySession != nil && !explicitCanopy {
+		if hostPath, _, hErr := t.overlaySession.ResolveHostPath(relative); hErr == nil && hostPath != "" {
+			return t.runInProcessOutline(hostPath, relative, limit, cursor), nil
 		}
+	}
+
+	args := []string{"search", "outline", "--json", "--limit", strconv.Itoa(limit)}
+	if cursor != "" {
 		args = append(args, "--cursor", cursor)
 	}
 	args = append(args, "--", relative)
 	output, truncated, err := t.runIn(ctx, runDir, args...)
 	if err != nil {
-		if msg := err.Error(); strings.Contains(msg, "unknown command") || strings.Contains(msg, "unknown flag: --json") {
+		msg := err.Error()
+		if !explicitCanopy && shouldFallbackToInProcessOutline(err, msg, abs) {
+			return t.runInProcessOutline(abs, relative, limit, cursor), nil
+		}
+		if strings.Contains(msg, "unknown command") || strings.Contains(msg, "unknown flag: --json") {
 			err = fmt.Errorf("code_outline requires Canopy with search outline support; update the Canopy CLI: %w", err)
 		}
 		return &Result{Error: err.Error()}, nil
@@ -114,4 +132,53 @@ func (t *CodeOutlineTool) ExecuteWithContext(ctx context.Context, params map[str
 		}
 	}
 	return &Result{Success: true, Data: data}, nil
+}
+
+const maxInProcessOutlineBytes = 4 << 20
+
+func (r *canopyRunner) hasExplicitCanopyBin() bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.env["CANOPY_BIN"]) != "" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv("CANOPY_BIN")) != ""
+}
+
+func shouldFallbackToInProcessOutline(err error, msg, absPath string) bool {
+	if errors.Is(err, exec.ErrNotFound) || strings.Contains(strings.ToLower(msg), "not found") {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "unknown command") || strings.Contains(lower, "unknown flag: --json") {
+		info, statErr := os.Stat(absPath)
+		return statErr == nil && info.Mode().IsRegular()
+	}
+	return false
+}
+
+func (t *CodeOutlineTool) runInProcessOutline(absPath, relative string, limit int, cursor string) *Result {
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return &Result{Error: err.Error()}
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return &Result{Error: fmt.Sprintf("path %q is not a regular file", relative)}
+	}
+	if info.Size() > maxInProcessOutlineBytes {
+		return &Result{Error: fmt.Sprintf("file %q exceeds %d byte outline limit", relative, maxInProcessOutlineBytes)}
+	}
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return &Result{Error: err.Error()}
+	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return &Result{Error: fmt.Sprintf("file %q appears to be binary", relative)}
+	}
+	data, err := overlay.OutlineBytes(relative, raw, limit, cursor)
+	if err != nil {
+		return &Result{Error: err.Error()}
+	}
+	return &Result{Success: true, Data: data}
 }

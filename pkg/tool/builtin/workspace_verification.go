@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"os"
 	"strings"
@@ -133,15 +134,107 @@ func (t *WorkspaceVerificationTool) ExecuteWithContext(ctx context.Context, para
 		return rejectedVerification(reason), nil
 	}
 	rewritten := t.wrappedCommand(command)
+	var (
+		res     *Result
+		execErr error
+	)
 	if rewritten != command && rewritten != strings.TrimSpace(command) {
 		paramsCopy := maps.Clone(params)
 		if paramsCopy == nil {
 			paramsCopy = map[string]any{}
 		}
 		paramsCopy["command"] = rewritten
-		return t.ShellCommandTool.ExecuteWithContext(ctx, paramsCopy)
+		res, execErr = t.ShellCommandTool.ExecuteWithContext(ctx, paramsCopy)
+	} else {
+		res, execErr = t.ShellCommandTool.ExecuteWithContext(ctx, params)
 	}
-	return t.ShellCommandTool.ExecuteWithContext(ctx, params)
+	compactVerificationOutput(res)
+	return res, execErr
+}
+
+func compactVerificationOutput(res *Result) {
+	if res == nil || res.Success || res.Data == nil {
+		return
+	}
+	stdout, _ := res.Data["stdout"].(string)
+	if stdout == "" {
+		return
+	}
+	lines := strings.Split(stdout, "\n")
+	if len(lines) <= 40 {
+		return
+	}
+	passNoiseCount := 0
+	hasFailure := false
+	for _, line := range lines {
+		if isGoTestPassNoiseLine(line) {
+			passNoiseCount++
+		}
+		if strings.Contains(line, "--- FAIL:") || strings.HasPrefix(line, "FAIL\t") || strings.HasPrefix(line, "FAIL ") || strings.Contains(line, ".go:") {
+			hasFailure = true
+		}
+	}
+	if passNoiseCount < 5 || !hasFailure {
+		return
+	}
+
+	out := make([]string, 0, len(lines))
+	var pendingNoise []string
+	flushNoise := func(beforeFailure bool) {
+		if len(pendingNoise) == 0 {
+			return
+		}
+		var trailing []string
+		if beforeFailure {
+			for len(pendingNoise) > 0 {
+				trimmed := strings.TrimSpace(pendingNoise[len(pendingNoise)-1])
+				if strings.HasPrefix(trimmed, "=== RUN ") || strings.HasPrefix(trimmed, "=== CONT ") {
+					trailing = append(trailing, pendingNoise[len(pendingNoise)-1])
+					pendingNoise = pendingNoise[:len(pendingNoise)-1]
+					continue
+				}
+				break
+			}
+		}
+		switch len(pendingNoise) {
+		case 0:
+		case 1:
+			out = append(out, pendingNoise[0])
+		default:
+			out = append(out, fmt.Sprintf("[... %d passing test lines omitted ...]", len(pendingNoise)))
+		}
+		for i := len(trailing) - 1; i >= 0; i-- {
+			out = append(out, trailing[i])
+		}
+		pendingNoise = pendingNoise[:0]
+	}
+	for _, line := range lines {
+		if isGoTestPassNoiseLine(line) {
+			pendingNoise = append(pendingNoise, line)
+			continue
+		}
+		flushNoise(true)
+		out = append(out, line)
+	}
+	flushNoise(false)
+
+	compacted := strings.Join(out, "\n")
+	res.Data["stdout"] = compacted
+	if res.DisplayData != nil {
+		res.DisplayData["stdout"] = compacted
+	}
+}
+
+func isGoTestPassNoiseLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	return strings.HasPrefix(trimmed, "=== RUN ") ||
+		strings.HasPrefix(trimmed, "=== PAUSE ") ||
+		strings.HasPrefix(trimmed, "=== CONT ") ||
+		strings.HasPrefix(trimmed, "--- PASS:") ||
+		strings.HasPrefix(trimmed, "ok  \t") ||
+		strings.HasPrefix(trimmed, "ok\t") ||
+		strings.HasPrefix(trimmed, "?   \t") ||
+		strings.HasPrefix(trimmed, "?\t")
 }
 
 // rejectedVerification reports a call refused before launch. It is marked as

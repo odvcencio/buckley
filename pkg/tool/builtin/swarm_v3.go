@@ -3,7 +3,6 @@ package builtin
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -613,11 +612,20 @@ func persistPartialOverlay(controlDir, workerLabel string, changes []overlay.Fil
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	data, err := json.MarshalIndent(changes, "", "  ")
+	data, err := encodeJSONZstd(changes)
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, safeLabel+".json"), data, 0o600)
+	zstPath := filepath.Join(dir, safeLabel+".json.zst")
+	tmp := filepath.Join(dir, fmt.Sprintf("%s.json.zst.tmp-%d", safeLabel, time.Now().UnixNano()))
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, zstPath); err == nil {
+		_ = os.Remove(filepath.Join(dir, safeLabel+".json"))
+	} else {
+		_ = os.Remove(tmp)
+	}
 }
 
 func buildScratchHydrationBlock(ctx context.Context, store scratch.Store, swarmID, workerID, task string, resources []string, maxBytes int) string {

@@ -1562,10 +1562,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		b, _ := v.(bool)
 		handoffDefault = b
 	}
-	hydrateDefault := !economy && send == nil && strings.TrimSpace(workDir) != ""
-	if hydrateExplicitTrue {
-		hydrateDefault = true
-	} else if hydrateExplicitFalse {
+	hydrateDefault := send == nil && strings.TrimSpace(workDir) != ""
+	hydrateOutlineOnly := economy && !hydrateExplicitTrue && !hydrateExplicitFalse
+	if hydrateExplicitFalse {
 		hydrateDefault = false
 	}
 	if mgr != nil {
@@ -1881,7 +1880,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			if wantAutoCtx {
 				hydrated, _ = overlay.PackAutoContext(workDir, w.resources, seedChanges, 24*1024)
 			} else {
-				hydrated, _ = overlay.HydrateContext(workDir, w.resources, seedChanges, overlay.HydrateOptions{})
+				hydrateOpts := overlay.HydrateOptions{TaskHint: w.task}
+				if hydrateOutlineOnly && w.hydrate == nil {
+					hydrateOpts.OutlineOnly = true
+					hydrateOpts.MaxBytes = 4096
+					hydrateOpts.MaxOutlineSymbols = 30
+				}
+				hydrated, _ = overlay.HydrateContext(workDir, w.resources, seedChanges, hydrateOpts)
 			}
 			if hydrated != "" {
 				promptBlocks = append(promptBlocks, hydrated)
@@ -2339,6 +2344,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			snap, writeSnap := ctrl.maybeSnapshotLocked(triggeredPauseAfter || ctrl.paused || ctrl.aborted)
 			label := ctrl.workerIDOrIndex(c.index)
 			doneNow := ctrl.done[c.index]
+			succeededNow := ctrl.succeeded[c.index]
 			errMsg := ctrl.records[c.index].Error
 			var workerCostUSD float64
 			var hasWorkerCost bool
@@ -2349,6 +2355,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			ctrl.mu.Unlock()
 
 			if doneNow {
+				if succeededNow {
+					removePartialOverlay(partialControlDir, partialLabel)
+				}
 				if overlayEnabled && c.run.ID != "" {
 					releaseCoordinatorClaims(context.Background(), coordinator, c.run.ID, "overlay worker completed")
 				}

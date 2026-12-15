@@ -65,7 +65,7 @@ func TestController_ModelDigestRequiresConsumer(t *testing.T) {
 			case "evidence":
 				_, ev, _ := newDurableControllerStores(t)
 				cfg.Evidence = ev
-				expectedEncodes = 2
+				expectedEncodes = 1
 			case "journal":
 				journal = &digestCapturingJournal{failure: errors.New("stop before dispatch")}
 				cfg.StepJournal = journal

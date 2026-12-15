@@ -399,9 +399,12 @@ func TestSwarmV3_ResumesPartialOverlayOnRetry(t *testing.T) {
 	ctrl.mu.Unlock()
 	persistPartialOverlay(ctrl.controlDir, "w0", partial)
 
-	savedData, err := os.ReadFile(filepath.Join(ctrl.controlDir, "partials", "w0.json"))
-	if err != nil || !strings.Contains(string(savedData), "target.txt") {
-		t.Fatalf("persisted partial overlay read error=%v data=%q", err, string(savedData))
+	if _, err := os.Stat(filepath.Join(ctrl.controlDir, "partials", "w0.json.zst")); err != nil {
+		t.Fatalf("persisted partial overlay zst stat error=%v", err)
+	}
+	loadedPartials := loadPersistedPartialOverlays(ctrl.controlDir, []swarmWorker{{id: "w0"}})
+	if len(loadedPartials[0]) != 1 || loadedPartials[0][0].RelPath != "target.txt" {
+		t.Fatalf("loadPersistedPartialOverlays mismatch: %+v", loadedPartials)
 	}
 
 	var calls atomic.Int32

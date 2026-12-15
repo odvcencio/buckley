@@ -183,5 +183,8 @@ func (w *Worker) Close() error {
 	if err := w.c.DeregisterAgent(id); err != nil {
 		return fmt.Errorf("deregistering graft agent %q: %w", id, err)
 	}
+	if w.c.Repo != nil {
+		maybeAutoGCBackingRepo(w.c.Repo.RootDir)
+	}
 	return nil
 }

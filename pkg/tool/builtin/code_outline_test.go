@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"m31labs.dev/buckley/pkg/encoding/toon"
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 func outlineReply() string {
@@ -125,4 +126,62 @@ func TestCodeOutlineTool_UniformOptionalColumnsPackAsTable(t *testing.T) {
 		t.Fatalf("symbol rows did not pack as a table: %q %v", encoded, err)
 	}
 	t.Logf("mixed_owner_rows=2 tabular_toon=true owner_semantics_preserved=true encoded_bytes=%d", len(encoded))
+}
+
+func TestCodeOutlineTool_InProcessFallbackAndOverlaySession(t *testing.T) {
+	// Hide canopy from PATH and keep CANOPY_BIN unset to verify native AST fallback.
+	t.Setenv("CANOPY_BIN", "")
+	t.Setenv("PATH", t.TempDir())
+
+	root := t.TempDir()
+	src := "package p\n\ntype Engine struct{}\n\nfunc (e *Engine) Run(x int) int {\n\treturn x + 1\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "engine.go"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	op := &CodeOutlineTool{}
+	op.SetWorkDir(root)
+	res, err := op.Execute(map[string]any{"path": "engine.go"})
+	if err != nil || !res.Success {
+		t.Fatalf("fallback outline failed: res=%+v err=%v", res, err)
+	}
+	rows, ok := res.Data["symbols"].([]any)
+	if !ok || len(rows) != 2 {
+		t.Fatalf("unexpected fallback symbols: %+v", res.Data)
+	}
+	if rows[1].(map[string]any)["name"] != "Run" || rows[1].(map[string]any)["owner"] != "Engine" {
+		t.Fatalf("unexpected method row: %+v", rows[1])
+	}
+
+	// Outdated canopy CLI returning unknown flag on an existing file also falls back cleanly.
+	newCanopyStub(t, "#!/bin/sh\nprintf 'Error: unknown flag: --json\\n' >&2\nexit 1\n")
+	resStub, err := op.Execute(map[string]any{"path": "engine.go"})
+	if err != nil || !resStub.Success {
+		t.Fatalf("outdated CLI fallback failed: res=%+v err=%v", resStub, err)
+	}
+	if len(resStub.Data["symbols"].([]any)) != 2 {
+		t.Fatalf("unexpected outdated CLI fallback rows: %+v", resStub.Data)
+	}
+
+	// Overlay session reflects unmerged overlay edits immediately.
+	sess, err := overlay.PrepareSession(root, []string{"engine.go"})
+	if err != nil {
+		t.Fatalf("overlay.PrepareSession: %v", err)
+	}
+	t.Cleanup(func() { _ = sess.Close() })
+	hostPath, _, err := sess.ResolveHostPath("engine.go")
+	if err != nil {
+		t.Fatalf("ResolveHostPath: %v", err)
+	}
+	if err := os.WriteFile(hostPath, []byte(src+"\nfunc AddedInOverlay() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	op.SetOverlaySession(sess)
+	ovRes, err := op.Execute(map[string]any{"path": "engine.go"})
+	if err != nil || !ovRes.Success {
+		t.Fatalf("overlay outline failed: res=%+v err=%v", ovRes, err)
+	}
+	ovRows := ovRes.Data["symbols"].([]any)
+	if len(ovRows) != 3 || ovRows[2].(map[string]any)["name"] != "AddedInOverlay" {
+		t.Fatalf("expected AddedInOverlay in overlay outline, got %+v", ovRows)
+	}
 }

@@ -105,3 +105,31 @@ func TestController_ObserveToolRoundUnboundedStaysQuiet(t *testing.T) {
 		t.Fatalf("unbounded content = %q, want unadorned %q", content, "source evidence")
 	}
 }
+
+func TestFormatBudgetPacingNudge_Scenarios(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		reqs, maxReqs    int
+		changed          int
+		verified, mutate bool
+		wantSubstr       string
+	}{
+		{"small_budget_quiet", 3, 4, 0, false, true, ""},
+		{"early_turn_quiet", 2, 10, 0, false, true, ""},
+		{"readonly_quiet", 8, 10, 0, false, false, ""},
+		{"mid_turn_stall_nudge", 6, 10, 0, false, true, ">60% of request budget used with 0 file edits"},
+		{"unverified_tail_nudge", 8, 10, 2, false, true, "2 requests left with unverified edits"},
+		{"verified_tail_nudge", 9, 10, 2, true, true, "edits verified with 1 requests left"},
+		{"exhausted_quiet", 10, 10, 2, false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := formatBudgetPacingNudge(tc.reqs, tc.maxReqs, tc.changed, tc.verified, tc.mutate)
+			if tc.wantSubstr == "" && got != "" {
+				t.Fatalf("formatBudgetPacingNudge() = %q, want empty", got)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(got, tc.wantSubstr) {
+				t.Fatalf("formatBudgetPacingNudge() = %q, want substring %q", got, tc.wantSubstr)
+			}
+		})
+	}
+}

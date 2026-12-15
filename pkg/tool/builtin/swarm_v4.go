@@ -241,12 +241,18 @@ func loadPersistedPartialOverlays(controlDir string, workers []swarmWorker) map[
 		if label == "" {
 			label = fmt.Sprintf("w%d", idx)
 		}
-		path := filepath.Join(dir, sanitizePartialLabel(label)+".json")
-		raw, err := os.ReadFile(path)
+		safeLabel := sanitizePartialLabel(label)
+		var changes []overlay.FileChange
+		if raw, err := os.ReadFile(filepath.Join(dir, safeLabel+".json.zst")); err == nil {
+			if decodeJSONZstd(raw, &changes) == nil && len(changes) > 0 {
+				out[idx] = changes
+			}
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, safeLabel+".json"))
 		if err != nil {
 			continue
 		}
-		var changes []overlay.FileChange
 		if err := json.Unmarshal(raw, &changes); err != nil || len(changes) == 0 {
 			continue
 		}

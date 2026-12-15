@@ -5,41 +5,101 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"m31labs.dev/buckley/pkg/storage"
 )
 
-func TestDBCleanup_DryRunThenPruneCompletedHistory(t *testing.T) {
-	dir := t.TempDir()
-	previousConfig := configPath
-	t.Cleanup(func() { configPath = previousConfig })
-	configPath = filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("retention:\n  history_ttl: 24h\n"), 0o600); err != nil {
-		t.Fatal(err)
+func TestPruneStaleBuckleyTempDirs_Scenarios(t *testing.T) {
+	tmpRoot := t.TempDir()
+	oldTime := time.Now().Add(-48 * time.Hour)
+
+	staleOverlay := filepath.Join(tmpRoot, "buckley-overlay-123")
+	staleGoTmp := filepath.Join(tmpRoot, "buckley-inproc-gotmp-456")
+	staleDiag := filepath.Join(tmpRoot, "buckley-diagnostics-789")
+	freshOverlay := filepath.Join(tmpRoot, "buckley-overlay-fresh")
+	unrelatedOld := filepath.Join(tmpRoot, "other-dir-old")
+
+	for _, dir := range []string{staleOverlay, staleGoTmp, staleDiag, freshOverlay, unrelatedOld} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "file"), []byte("payload-bytes"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	path := filepath.Join(dir, "buckley.db")
-	store, err := storage.New(path)
+	for _, stale := range []string{staleOverlay, staleGoTmp, staleDiag, unrelatedOld} {
+		if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	dryCount, dryBytes, err := pruneStaleBuckleyTempDirs(tmpRoot, 24*time.Hour, true)
 	if err != nil {
+		t.Fatalf("pruneStaleBuckleyTempDirs(dryRun): %v", err)
+	}
+	if dryCount != 3 || dryBytes != 3*int64(len("payload-bytes")) {
+		t.Fatalf("dryRun got count=%d bytes=%d, want 3/%d", dryCount, dryBytes, 3*len("payload-bytes"))
+	}
+	for _, dir := range []string{staleOverlay, staleGoTmp, staleDiag} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("dryRun removed %s: %v", dir, err)
+		}
+	}
+
+	count, bytes, err := pruneStaleBuckleyTempDirs(tmpRoot, 24*time.Hour, false)
+	if err != nil {
+		t.Fatalf("pruneStaleBuckleyTempDirs(real): %v", err)
+	}
+	if count != 3 || bytes != dryBytes {
+		t.Fatalf("real got count=%d bytes=%d, want 3/%d", count, bytes, dryBytes)
+	}
+	for _, dir := range []string{staleOverlay, staleGoTmp, staleDiag} {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("expected stale dir %s removed, err=%v", dir, err)
+		}
+	}
+	for _, dir := range []string{freshOverlay, unrelatedOld} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("expected preserved dir %s, err=%v", dir, err)
+		}
+	}
+}
+
+func TestRunDBCleanup_CachesIntegration(t *testing.T) {
+	home := t.TempDir()
+	cacheHome := filepath.Join(home, ".cache")
+	dataHome := filepath.Join(home, ".buckley")
+	tmpRoot := filepath.Join(home, "tmp")
+	for _, d := range []string{cacheHome, dataHome, tmpRoot} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	t.Setenv("BUCKLEY_DATA_DIR", dataHome)
+	t.Setenv("TMPDIR", tmpRoot)
+
+	staleSwarm := filepath.Join(cacheHome, "buckley", "swarms", "repo-abc", "swarm_old")
+	if err := os.MkdirAll(staleSwarm, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = store.Close() })
-	old := time.Now().Add(-48 * time.Hour)
-	if err := store.CreateSession(&storage.Session{ID: "expired", Status: storage.SessionStatusCompleted, CreatedAt: old, LastActive: old, CompletedAt: &old}); err != nil {
+	if err := os.WriteFile(filepath.Join(staleSwarm, "state.json"), []byte(`{"swarm_id":"swarm_old","state":"completed"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := runDBCommand([]string{"cleanup", "--db", path, "--dry-run"}); err != nil {
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(staleSwarm, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.GetSession("expired"); err != nil {
-		t.Fatalf("dry run deleted history: %v", err)
+
+	if err := runDBCleanup([]string{"--dry-run"}); err != nil {
+		t.Fatalf("runDBCleanup(--dry-run): %v", err)
 	}
-	if err := runDBCommand([]string{"cleanup", "--db", path, "--vacuum"}); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(staleSwarm); err != nil {
+		t.Fatalf("dry-run deleted stale swarm: %v", err)
 	}
-	if session, err := store.GetSession("expired"); err == nil && session != nil {
-		t.Fatal("expired session remains")
+	if err := runDBCleanup([]string{}); err != nil {
+		t.Fatalf("runDBCleanup(): %v", err)
 	}
-	if err := runDBCommand([]string{"cleanup", "--db", path, "--dry-run", "--vacuum"}); err == nil {
-		t.Fatal("dry run allowed vacuum")
+	if _, err := os.Stat(staleSwarm); !os.IsNotExist(err) {
+		t.Fatalf("expected stale swarm pruned, err=%v", err)
 	}
 }

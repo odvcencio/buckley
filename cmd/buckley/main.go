@@ -936,7 +936,7 @@ func printHelp() {
 	fmt.Println("  migrate                          Apply database migrations")
 	fmt.Println("  db backup --out <path>           Create a consistent SQLite backup (VACUUM INTO)")
 	fmt.Println("  db restore --in <path> --force   Restore SQLite backup (stop Buckley first)")
-	fmt.Println("  db cleanup [--dry-run]          Prune completed history and unreferenced evidence")
+	fmt.Println("  db cleanup [--dry-run] [--caches] Prune history, evidence, and stale caches")
 	fmt.Println("  resume <session-id>              Resume a previous session")
 	fmt.Println("  session export <session-id>      Export a session transcript (--format json|markdown)")
 	fmt.Println("  models refresh [--dry-run]       Merge models.dev capability/pricing metadata into the catalog cache")

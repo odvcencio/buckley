@@ -59,7 +59,7 @@ func buildCompactWorkerSystemPrompt(role string, entityMode bool) string {
 	if entityMode || trimmed == "entity_editor" {
 		b.WriteString("Entity mode: your resources are scoped declarations (`::decl:`). Use read_decl to inspect each target, edit_decl for a single declaration, and edit_decls for coordinated edits across declarations. Avoid whole-file edits when a declaration edit suffices. Run run_verification after your final edits.\n\n")
 	} else {
-		b.WriteString("Inspect relevant files before editing. Make the smallest correct change, follow nearby patterns, and do not edit outside your declared resources without requesting scope. Run run_verification after your final edits when verification is available.\n\n")
+		b.WriteString("Inspect relevant files before editing: use pre-hydrated line anchors or code_outline before read_file, read only needed line ranges, batch edits cleanly, and do not edit outside your declared resources without requesting scope. Run run_verification after your final edits when verification is available.\n\n")
 	}
 	b.WriteString("Use scratch_put for durable findings the parent needs, and request_scope instead of guessing when needed access lies outside scope. Report changed targets, verification outcome, and blockers concisely.")
 	return b.String()

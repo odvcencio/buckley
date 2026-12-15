@@ -352,7 +352,7 @@ func runCombinedOverlayAutoRepair(
 			fmt.Fprintf(&prompt, "Files with conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`): %s\n", strings.Join(conflictFiles, ", "))
 		}
 		prompt.WriteString("Resolve any conflict markers cleanly, fix any cross-worker build/test issues inside your overlay, and run verification before finishing.")
-		if hydrated, _ := overlay.HydrateContext(workDir, resources, repairChanges, overlay.HydrateOptions{}); hydrated != "" {
+		if hydrated, _ := overlay.HydrateContext(workDir, resources, repairChanges, overlay.HydrateOptions{TaskHint: prompt.String()}); hydrated != "" {
 			prompt.WriteString("\n\n")
 			prompt.WriteString(hydrated)
 		}

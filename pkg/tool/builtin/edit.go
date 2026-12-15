@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"m31labs.dev/buckley/internal/textdiff"
 )
@@ -130,10 +131,11 @@ func (t *EditFileTool) applyFileEdits(oldContent string, edits []any) (string, i
 		replaceAll, _ := edit["replace_all"].(bool)
 		count := strings.Count(newContent, oldString)
 		if count == 0 {
+			hintData := findEditMismatchHint(newContent, oldString)
 			if i == 0 {
-				return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in file. Reread the relevant range using read_file with line_numbers:false and copy its decoded content exactly, including whitespace; do not guess indentation or copy line-number prefixes.", i+1)}
+				return "", 0, &Result{Success: false, Data: hintData, Error: fmt.Sprintf("edit %d: old_string not found in file. Reread the relevant range using read_file with line_numbers:false and copy its decoded content exactly, including whitespace; do not guess indentation or copy line-number prefixes.", i+1)}
 			}
-			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d: old_string not found in the staged text after preceding batch edits. The file remains unchanged; reread the original text using read_file with line_numbers:false and account for preceding replacements before retrying.", i+1)}
+			return "", 0, &Result{Success: false, Data: hintData, Error: fmt.Sprintf("edit %d: old_string not found in the staged text after preceding batch edits. The file remains unchanged; reread the original text using read_file with line_numbers:false and account for preceding replacements before retrying.", i+1)}
 		}
 		if !replaceAll && count > 1 {
 			locHint := ""
@@ -679,4 +681,205 @@ func hasTopLevelString(params map[string]any) bool {
 	_, o := params["old_string"].(string)
 	_, n := params["new_string"].(string)
 	return o && n
+}
+
+func findEditMismatchHint(content, oldString string) map[string]any {
+	if oldString == "" || content == "" {
+		return nil
+	}
+	hint := make(map[string]any)
+	if hasLineNumberPrefixes(oldString) {
+		hint["line_number_prefix_detected"] = true
+	}
+
+	contentLines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+	queryLines := strings.Split(strings.TrimSuffix(oldString, "\n"), "\n")
+	if len(contentLines) > 0 && len(contentLines) <= 20000 && len(queryLines) > 0 && len(queryLines) <= len(contentLines) {
+		normQuery := make([]string, len(queryLines))
+		nonEmptyQuery := 0
+		hasDistinctive := false
+		for i, line := range queryLines {
+			norm := normalizeEditLine(line)
+			normQuery[i] = norm
+			if norm != "" {
+				nonEmptyQuery++
+				if len(norm) >= 6 {
+					hasDistinctive = true
+				}
+			}
+		}
+		if nonEmptyQuery > 0 {
+			normContent := make([]string, len(contentLines))
+			for i, line := range contentLines {
+				normContent[i] = normalizeEditLine(line)
+			}
+			// Pass 1: exact normalized whitespace-only sequence match.
+			for start := 0; start+len(normQuery) <= len(normContent); start++ {
+				matchedAll := true
+				for j := range normQuery {
+					if normContent[start+j] != normQuery[j] {
+						matchedAll = false
+						break
+					}
+				}
+				if matchedAll {
+					startLine := start + 1
+					endLine := start + len(normQuery)
+					sStart, sEnd := clampReadRange(startLine, endLine, len(contentLines))
+					hint["whitespace_only_mismatch"] = true
+					hint["closest_match_start_line"] = startLine
+					hint["closest_match_end_line"] = endLine
+					hint["suggested_read_start_line"] = sStart
+					hint["suggested_read_end_line"] = sEnd
+					return hint
+				}
+			}
+			// Pass 2: anchor-indexed near-match sliding window.
+			if len(normQuery) <= 80 && hasDistinctive {
+				querySet := make(map[string]bool, len(normQuery))
+				for _, q := range normQuery {
+					if q != "" {
+						querySet[q] = true
+					}
+				}
+				posByNorm := make(map[string][]int, len(querySet))
+				for idx, line := range normContent {
+					if querySet[line] {
+						posByNorm[line] = append(posByNorm[line], idx)
+					}
+				}
+				bestScore := 0
+				bestStart := -1
+				visited := make(map[int]bool)
+				for j, q := range normQuery {
+					if q == "" {
+						continue
+					}
+					for _, pos := range posByNorm[q] {
+						start := pos - j
+						if start < 0 {
+							start = 0
+						}
+						if start >= len(normContent) {
+							continue
+						}
+						if visited[start] {
+							continue
+						}
+						visited[start] = true
+
+						winStart := start - 1
+						if winStart < 0 {
+							winStart = 0
+						}
+						winEnd := start + len(normQuery) + 1
+						if winEnd > len(normContent) {
+							winEnd = len(normContent)
+						}
+						winLines := make(map[string]bool, winEnd-winStart)
+						for k := winStart; k < winEnd; k++ {
+							if normContent[k] != "" {
+								winLines[normContent[k]] = true
+							}
+						}
+						matched := 0
+						distinctiveMatched := false
+						for _, qLine := range normQuery {
+							if qLine == "" {
+								continue
+							}
+							if winLines[qLine] {
+								matched++
+								if len(qLine) >= 6 {
+									distinctiveMatched = true
+								}
+							}
+						}
+						if distinctiveMatched && matched*2 >= nonEmptyQuery && matched > bestScore {
+							bestScore = matched
+							bestStart = start
+						}
+					}
+				}
+				if bestStart >= 0 {
+					startLine := bestStart + 1
+					endLine := bestStart + len(normQuery)
+					if endLine > len(contentLines) {
+						endLine = len(contentLines)
+					}
+					sStart, sEnd := clampReadRange(startLine, endLine, len(contentLines))
+					hint["closest_match_start_line"] = startLine
+					hint["closest_match_end_line"] = endLine
+					hint["suggested_read_start_line"] = sStart
+					hint["suggested_read_end_line"] = sEnd
+					hint["matched_lines"] = bestScore
+					hint["query_lines"] = nonEmptyQuery
+					return hint
+				}
+			}
+		}
+	}
+
+	if len(hint) == 0 {
+		return nil
+	}
+	return hint
+}
+
+func clampReadRange(startLine, endLine, totalLines int) (int, int) {
+	s := startLine - 2
+	if s < 1 {
+		s = 1
+	}
+	e := endLine + 2
+	if e > totalLines {
+		e = totalLines
+	}
+	return s, e
+}
+
+func normalizeEditLine(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	inSpace := false
+	wrote := false
+	for _, r := range line {
+		if unicode.IsSpace(r) {
+			if wrote {
+				inSpace = true
+			}
+			continue
+		}
+		if inSpace {
+			b.WriteByte(' ')
+			inSpace = false
+		}
+		b.WriteRune(r)
+		wrote = true
+	}
+	return b.String()
+}
+
+func hasLineNumberPrefixes(s string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" {
+			continue
+		}
+		i := 0
+		if trimmed[0] == 'L' || trimmed[0] == 'l' {
+			i++
+		}
+		digits := 0
+		for i < len(trimmed) && trimmed[i] >= '0' && trimmed[i] <= '9' && digits < 6 {
+			i++
+			digits++
+		}
+		if digits > 0 && i < len(trimmed) && trimmed[i] == ':' {
+			if i+1 == len(trimmed) || trimmed[i+1] == ' ' || trimmed[i+1] == '\t' || trimmed[i+1] == '|' {
+				return true
+			}
+		}
+	}
+	return false
 }

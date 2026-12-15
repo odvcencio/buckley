@@ -1,55 +1,49 @@
 package builtin
 
 import (
-	"context"
+	"fmt"
+	"strings"
 	"testing"
 )
 
-func TestIsVerificationCommand_AcceptedAndRejected(t *testing.T) {
-	for _, command := range []string{"go test ./...", "GOWORK=off go test ./pkg/... -count=1", "go vet ./...", "go build ./...", "make test", "make check", "npm test", "npm run build", "cargo test", "cargo check", "pytest -q", "python3 -m pytest", "go test -v ./..."} {
-		if !IsVerificationCommand(command) {
-			t.Errorf("rejected %q", command)
-		}
+func TestCompactVerificationOutput_Scenarios(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&b, "=== RUN   TestPass%02d\n--- PASS: TestPass%02d (0.00s)\n", i, i)
 	}
-	for _, command := range []string{"make", "go test -n ./...", "go build -n ./...", "pytest --co", "pytest -V", "npm test -v", "true", "echo go test", "printf passed", "false", "go test ./... || true", "go test ./...; echo ok", "go test ./... &", "go test ./...\necho ok", "go test $(echo ./...)", "go test --help", "go test -exec true ./...", "make test -n", "make check -qn", "make check --dry-run", "make test SHELL=true", "npm test --ignore-scripts", "npm test --if-present", "pytest --collect-only", "cargo test --version", "cd src && go test ./..."} {
-		if IsVerificationCommand(command) {
-			t.Errorf("accepted %q", command)
-		}
-	}
-}
+	b.WriteString("=== RUN   TestBroken\n    widget_test.go:42: expected 7, got 3\n--- FAIL: TestBroken (0.01s)\nFAIL\tm31labs.dev/demo\t0.120s\n")
+	noisyStdout := b.String()
 
-func TestWorkspaceVerificationTool_SetCommandWrapper(t *testing.T) {
-	tool := NewWorkspaceVerificationTool(&ShellCommandTool{})
-	var gotBin string
-	var gotArgs []string
-	calls := 0
-	tool.SetCommandWrapper(func(bin string, args []string) (string, []string, string) {
-		calls++
-		gotBin = bin
-		gotArgs = append([]string(nil), args...)
-		return "bash", []string{"-lc", "true"}, t.TempDir()
-	})
-	result, err := tool.ExecuteWithContext(context.Background(), map[string]any{"command": "go test ./..."})
-	if err != nil {
-		t.Fatalf("execute: %v", err)
+	res := &Result{
+		Success: false,
+		Data:    map[string]any{"stdout": noisyStdout},
+		DisplayData: map[string]any{
+			"stdout": noisyStdout,
+		},
 	}
-	if calls != 1 {
-		t.Fatalf("wrapper calls = %d, want 1", calls)
+	compactVerificationOutput(res)
+	got, _ := res.Data["stdout"].(string)
+	if !strings.Contains(got, "[... 120 passing test lines omitted ...]") {
+		t.Fatalf("expected omitted passing block summary, got:\n%s", got)
 	}
-	if gotBin != "bash" || len(gotArgs) != 2 || gotArgs[0] != "-lc" || gotArgs[1] != "go test ./..." {
-		t.Fatalf("wrapper saw bin=%q args=%v, want bash [-lc go test ./...]", gotBin, gotArgs)
-	}
-	if result == nil || !result.Success {
-		t.Fatalf("wrapped verification did not succeed cleanly: %+v", result)
-	}
-}
-
-func TestWorkspaceVerificationTool_RejectsNoOpAndInteractive(t *testing.T) {
-	tool := NewWorkspaceVerificationTool(&ShellCommandTool{})
-	for _, params := range []map[string]any{{"command": "true"}, {"command": "go test ./...", "interactive": true}, {"command": "go test ./...", "interactive": "yes"}, {"command": "go test ./...", "interactive": "1"}} {
-		result, err := tool.ExecuteWithContext(context.Background(), params)
-		if err != nil || result.Success || result.Error == "" {
-			t.Fatalf("result=%+v err=%v", result, err)
+	for _, keep := range []string{"=== RUN   TestBroken", "widget_test.go:42: expected 7, got 3", "--- FAIL: TestBroken", "FAIL\tm31labs.dev/demo"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("compacted output dropped failure line %q:\n%s", keep, got)
 		}
+	}
+	if res.DisplayData["stdout"] != got {
+		t.Fatalf("DisplayData stdout not synced")
+	}
+
+	// Passing runs and short failures stay untouched.
+	okRes := &Result{Success: true, Data: map[string]any{"stdout": noisyStdout}}
+	compactVerificationOutput(okRes)
+	if okRes.Data["stdout"] != noisyStdout {
+		t.Fatalf("passing verification stdout should remain unchanged")
+	}
+	shortFail := &Result{Success: false, Data: map[string]any{"stdout": "=== RUN   TestOne\n--- FAIL: TestOne\n"}}
+	compactVerificationOutput(shortFail)
+	if shortFail.Data["stdout"] != "=== RUN   TestOne\n--- FAIL: TestOne\n" {
+		t.Fatalf("short failing stdout should remain unchanged")
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -27,5 +28,43 @@ func TestPostEditDiagnostics_BuildsContainingPackage(t *testing.T) {
 
 	if got := postEditDiagnostics(context.Background(), goFile); got != "" {
 		t.Fatalf("postEditDiagnostics() = %q, want no diagnostics from the valid nested package", got)
+	}
+}
+
+func TestPostEditDiagnostics_SourceContextAndOverlayFallback(t *testing.T) {
+	// 1. Go file inside a module gets compiler error + >>> source context window.
+	moduleDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(moduleDir, "go.mod"), []byte("module example.com/ctx\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	goFile := filepath.Join(moduleDir, "broken.go")
+	src := "package ctx\n\nfunc Ok() int {\n\treturn 1\n}\n\nfunc Bad() int {\n\treturn undefinedSymbol\n}\n"
+	if err := os.WriteFile(goFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := postEditDiagnostics(context.Background(), goFile)
+	if !strings.Contains(got, "undefinedSymbol") || !strings.Contains(got, "Context around broken.go:8:") || !strings.Contains(got, ">>>    8:") {
+		t.Fatalf("expected error line source context, got:\n%s", got)
+	}
+	if len(got) > postEditDiagnosticsMaxBytes {
+		t.Fatalf("diagnostics exceeded cap: %d > %d", len(got), postEditDiagnosticsMaxBytes)
+	}
+
+	// 2. Overlay-style Go file without go.mod falls back to syntax diagnostics cleanly.
+	shadowDir := t.TempDir()
+	badShadow := filepath.Join(shadowDir, "shadow_bad.go")
+	if err := os.WriteFile(badShadow, []byte("package shadow\n\nfunc broken( {\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shadowDiag := postEditDiagnostics(context.Background(), badShadow)
+	if shadowDiag == "" || !strings.Contains(shadowDiag, "Context around shadow_bad.go:") {
+		t.Fatalf("expected syntax diagnostics + context for broken Go file without go.mod, got: %q", shadowDiag)
+	}
+	goodShadow := filepath.Join(shadowDir, "shadow_good.go")
+	if err := os.WriteFile(goodShadow, []byte("package shadow\n\nfunc Clean() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if clean := postEditDiagnostics(context.Background(), goodShadow); clean != "" {
+		t.Fatalf("expected no diagnostics for clean Go file without go.mod, got: %q", clean)
 	}
 }

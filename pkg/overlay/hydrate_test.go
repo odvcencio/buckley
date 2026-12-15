@@ -244,3 +244,45 @@ func TestSuggestVerificationCommand_FocusedAndFallback(t *testing.T) {
 		t.Fatalf("SuggestVerificationCommand non-go = %q, want empty", none)
 	}
 }
+
+func TestHydrateContext_TaskPrioritizedAndOutlineOnly(t *testing.T) {
+	dir := t.TempDir()
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/prio\n\ngo 1.22\n")
+	var big strings.Builder
+	big.WriteString("package sample\n\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&big, "func HelperFn%02d() int {\n\treturn %d\n}\n\n", i, i)
+	}
+	big.WriteString("func HandleEdgeLoopRegion(x int) int {\n\treturn x + 1\n}\n")
+	writeHydrateTestFile(t, dir, "big.go", big.String())
+	writeHydrateTestFile(t, dir, "sibling.go", "package sample\n\nfunc SiblingExported() int {\n\treturn 9\n}\n")
+
+	out, err := HydrateContext(dir, []string{"big.go"}, nil, HydrateOptions{
+		MaxOutlineSymbols: 10,
+		TaskHint:          "Fix HandleEdgeLoopRegion overflow in big.go",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "HandleEdgeLoopRegion") {
+		t.Fatalf("task-mentioned symbol beyond MaxOutlineSymbols missing:\n%s", out)
+	}
+	if !strings.Contains(out, "Same-package sibling symbols:") {
+		t.Fatalf("expected sibling section in normal mode:\n%s", out)
+	}
+
+	outlineOnly, err := HydrateContext(dir, []string{"big.go"}, nil, HydrateOptions{
+		MaxOutlineSymbols: 10,
+		TaskHint:          "Fix HandleEdgeLoopRegion overflow",
+		OutlineOnly:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outlineOnly, "HandleEdgeLoopRegion") {
+		t.Fatalf("outline-only mode missing prioritized symbol:\n%s", outlineOnly)
+	}
+	if strings.Contains(outlineOnly, "Same-package sibling symbols:") || strings.Contains(outlineOnly, "SiblingExported") {
+		t.Fatalf("outline-only mode included sibling symbols:\n%s", outlineOnly)
+	}
+}

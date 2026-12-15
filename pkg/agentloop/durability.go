@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"m31labs.dev/buckley/pkg/durability/modelstep"
 	"m31labs.dev/buckley/pkg/evidence"
@@ -342,4 +344,102 @@ func evidenceIDs(id string) []string {
 		return nil
 	}
 	return []string{id}
+}
+
+const (
+	fullRequestEvidenceEnv       = "BUCKLEY_FULL_REQUEST_EVIDENCE"
+	compactRequestPreviewMaxByte = 1024
+)
+
+type modelRequestEvidenceSummary struct {
+	Format             string   `json:"format"`
+	Model              string   `json:"model"`
+	Round              int      `json:"round"`
+	InputDigest        string   `json:"input_digest"`
+	MessageCount       int      `json:"message_count"`
+	ToolCount          int      `json:"tool_count"`
+	ToolNames          []string `json:"tool_names,omitempty"`
+	MaxTokens          int      `json:"max_tokens,omitempty"`
+	SystemSHA256       string   `json:"system_sha256,omitempty"`
+	LastMessageRole    string   `json:"last_message_role,omitempty"`
+	LastMessageSHA256  string   `json:"last_message_sha256,omitempty"`
+	LastMessagePreview string   `json:"last_message_preview,omitempty"`
+}
+
+func compactModelRequestEvidence(req model.ChatRequest, inputDigest string, round int) any {
+	if strings.TrimSpace(os.Getenv(fullRequestEvidenceEnv)) == "1" {
+		return req
+	}
+	toolNames := make([]string, 0, len(req.Tools))
+	for _, rawTool := range req.Tools {
+		fn, _ := rawTool["function"].(map[string]any)
+		if name, ok := fn["name"].(string); ok && name != "" {
+			toolNames = append(toolNames, name)
+			continue
+		}
+		if name, ok := rawTool["name"].(string); ok && name != "" {
+			toolNames = append(toolNames, name)
+		}
+	}
+	maxTokens := req.MaxTokens
+	if req.MaxCompletionTokens > 0 {
+		maxTokens = req.MaxCompletionTokens
+	}
+	summary := modelRequestEvidenceSummary{
+		Format:       "compact.v1",
+		Model:        req.Model,
+		Round:        round,
+		InputDigest:  inputDigest,
+		MessageCount: len(req.Messages),
+		ToolCount:    len(req.Tools),
+		ToolNames:    toolNames,
+		MaxTokens:    maxTokens,
+	}
+	for _, msg := range req.Messages {
+		if msg.Role == "system" {
+			if txt := evidenceMessageText(msg.Content); txt != "" {
+				sum := sha256.Sum256([]byte(txt))
+				summary.SystemSHA256 = hex.EncodeToString(sum[:])
+			}
+			break
+		}
+	}
+	if n := len(req.Messages); n > 0 {
+		last := req.Messages[n-1]
+		summary.LastMessageRole = last.Role
+		if txt := evidenceMessageText(last.Content); txt != "" {
+			sum := sha256.Sum256([]byte(txt))
+			summary.LastMessageSHA256 = hex.EncodeToString(sum[:])
+			summary.LastMessagePreview = utf8ValidPrefix(txt, compactRequestPreviewMaxByte)
+		}
+	}
+	return summary
+}
+
+func evidenceMessageText(content any) string {
+	switch v := content.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case []byte:
+		return string(v)
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(raw)
+	}
+}
+
+func utf8ValidPrefix(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
 }

@@ -477,10 +477,12 @@ func (s *Store) Accept(ctx context.Context, request sessionexec.AcceptRequest) (
 			return err
 		}
 		checkBudget := CheckStorageBudget
+		reserveBytes := int64(4096 + 2*len(request.Content))
 		if lane == sessionexec.LaneWork {
 			checkBudget = CheckStorageHeadroom
+			reserveBytes = int64(32768 + 2*len(request.Content))
 		}
-		if err := checkBudget(db.ctx, db.conn, int64(4096+2*len(request.Content))); err != nil {
+		if err := checkBudget(db.ctx, db.conn, reserveBytes); err != nil {
 			return err
 		}
 

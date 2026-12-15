@@ -293,13 +293,14 @@ func CheckStorageHeadroom(ctx context.Context, db budgetReader, additionalBytes 
 	if err != nil || budget.LimitBytes == 0 {
 		return err
 	}
-	additionalBytes += min(int64(64<<20), budget.LimitBytes/4)
+	requestedBytes := max(int64(0), additionalBytes)
+	additionalBytes = requestedBytes + min(int64(64<<20), budget.LimitBytes/4)
 	var freeBytes int64
 	if err := db.QueryRowContext(ctx, `SELECT (max_page_count - page_count + freelist_count) * page_size
 		FROM pragma_max_page_count, pragma_page_count, pragma_freelist_count, pragma_page_size`).Scan(&freeBytes); err != nil {
 		return err
 	}
-	if freeBytes < min(int64(16<<20), budget.LimitBytes/16) {
+	if freeBytes-requestedBytes < min(int64(16<<20), budget.LimitBytes/16) {
 		return fmt.Errorf("%w: SQLite allocation has %d bytes of headroom; %s", ErrStorageBudget, freeBytes, storageBudgetAdvice)
 	}
 	return checkStorageBudget(budget, additionalBytes)

@@ -2892,7 +2892,7 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 		c.failStep(ctx, step, err)
 		return nil, err
 	}
-	requestEvidenceID, _, err := c.recordJSONEvidence(ctx, evidence.KindModelRequest, req, stepID, map[string]any{"round": round})
+	requestEvidenceID, _, err := c.recordJSONEvidence(ctx, evidence.KindModelRequest, compactModelRequestEvidence(req, inputDigest, round), stepID, map[string]any{"round": round})
 	if err != nil {
 		if c.cfg.RequestBudget != nil {
 			c.cfg.RequestBudget.release()
@@ -3786,7 +3786,13 @@ func (c *Controller) observeToolRound(ctx context.Context, state *toolRoundState
 		}
 		if c.cfg.StepJournal == nil && state.firstIndex+index == state.batchSize-1 && (c.effectiveMaxModelRequests() > 0 || c.cfg.MaxCostUSD > 0) {
 			snap := progress.Snapshot()
-			content += formatBudgetFooter(c.totals.modelRequests, c.effectiveMaxModelRequests(), c.totals.toolCalls+index+1, c.totals.costUSD, c.cfg.MaxCostUSD, snap.StateChangedCalls, snap.LastVerificationPassed)
+			maxReq := c.effectiveMaxModelRequests()
+			mutationExpected := false
+			if contract, enabled := c.completionContract(); enabled && contract.RequireObservableChange {
+				mutationExpected = true
+			}
+			content += formatBudgetFooter(c.totals.modelRequests, maxReq, c.totals.toolCalls+index+1, c.totals.costUSD, c.cfg.MaxCostUSD, snap.StateChangedCalls, snap.LastVerificationPassed)
+			content += formatBudgetPacingNudge(c.totals.modelRequests, maxReq, snap.StateChangedCalls, snap.LastVerificationPassed, mutationExpected)
 		}
 		if c.cfg.History != nil {
 			c.cfg.History.Append(model.Message{
