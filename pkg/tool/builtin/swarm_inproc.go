@@ -748,6 +748,20 @@ func buildInProcTools(
 				_ = concrete.SetWrapper(batch.verificationWrapper)
 			}
 			verifyEnv = mergeInProcVerifyEnv(workerEnv, batch)
+			if batch != nil && batch.cargoTargetPool != nil && verifyEnv["CARGO_TARGET_DIR"] == "" && strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR")) == "" {
+				cargoDir, releaseCargo, cerr := batch.acquireCargoTargetDir()
+				if cerr != nil {
+					runCleanup()
+					return nil, nil, nil, fmt.Errorf("create inproc CARGO_TARGET_DIR: %w", cerr)
+				}
+				if releaseCargo != nil {
+					cleanupFns = append(cleanupFns, releaseCargo)
+				}
+				if verifyEnv == nil {
+					verifyEnv = make(map[string]string, 1)
+				}
+				verifyEnv["CARGO_TARGET_DIR"] = cargoDir
+			}
 			if sess != nil && sess.Backend() == overlay.BackendCells {
 				concrete.SetCommandExecutor(sess.ExecCommand)
 				if len(verifyEnv) > 0 {

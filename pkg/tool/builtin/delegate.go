@@ -1269,6 +1269,8 @@ type swarmOverlayBatch struct {
 	partialChanges        map[string][]overlay.FileChange
 	verifyTmpPool         chan string
 	verifyTmpDirs         []string
+	cargoTargetPool       chan string
+	cargoTargetDirs       []string
 	verifySem             chan struct{}
 	verifyChildGOMAXPROCS int
 	verifyTrain           *swarmVerifyTrain
@@ -1311,30 +1313,44 @@ func (b *swarmOverlayBatch) resolvedCombinedVerifyCommand(defaultCmd string) str
 }
 
 func (b *swarmOverlayBatch) acquireVerifyTmpDir() (string, func(), error) {
-	if b != nil && b.verifyTmpPool != nil {
+	if b == nil {
+		return acquirePooledTmpDir(nil, nil, nil, "buckley-inproc-gotmp-")
+	}
+	return acquirePooledTmpDir(b.verifyTmpPool, &b.mu, &b.verifyTmpDirs, "buckley-inproc-gotmp-")
+}
+
+func (b *swarmOverlayBatch) acquireCargoTargetDir() (string, func(), error) {
+	if b == nil {
+		return acquirePooledTmpDir(nil, nil, nil, "buckley-cargo-target-")
+	}
+	return acquirePooledTmpDir(b.cargoTargetPool, &b.mu, &b.cargoTargetDirs, "buckley-cargo-target-")
+}
+
+func acquirePooledTmpDir(pool chan string, mu *sync.Mutex, dirs *[]string, prefix string) (string, func(), error) {
+	if pool != nil {
 		select {
-		case dir := <-b.verifyTmpPool:
+		case dir := <-pool:
 			return dir, func() {
 				select {
-				case b.verifyTmpPool <- dir:
+				case pool <- dir:
 				default:
 				}
 			}, nil
 		default:
 		}
 	}
-	dir, err := os.MkdirTemp("", "buckley-inproc-gotmp-")
+	dir, err := os.MkdirTemp("", prefix)
 	if err != nil {
 		return "", nil, err
 	}
-	if b != nil {
-		b.mu.Lock()
-		b.verifyTmpDirs = append(b.verifyTmpDirs, dir)
-		b.mu.Unlock()
+	if mu != nil && dirs != nil {
+		mu.Lock()
+		*dirs = append(*dirs, dir)
+		mu.Unlock()
 		return dir, func() {
-			if b.verifyTmpPool != nil {
+			if pool != nil {
 				select {
-				case b.verifyTmpPool <- dir:
+				case pool <- dir:
 					return
 				default:
 				}
@@ -1349,8 +1365,9 @@ func (b *swarmOverlayBatch) cleanupVerifyTmpDirs() {
 		return
 	}
 	b.mu.Lock()
-	dirs := b.verifyTmpDirs
+	dirs := append(append([]string(nil), b.verifyTmpDirs...), b.cargoTargetDirs...)
 	b.verifyTmpDirs = nil
+	b.cargoTargetDirs = nil
 	b.mu.Unlock()
 	for _, d := range dirs {
 		_ = os.RemoveAll(d)

@@ -618,7 +618,7 @@ func newSwarmController(
 			Profile:    w.profile,
 			Role:       w.role,
 		}
-		pkgs, ver := workerGoPackageConflicts(w, economy)
+		pkgs, ver := workerBuildPackageConflicts(w, economy)
 		workerPkgs[i] = pkgs
 		workerVerifies[i] = ver
 		pending[i] = i
@@ -1739,7 +1739,7 @@ func (c *swarmController) Redirect(ctx context.Context, req SwarmRedirectRequest
 				c.batch.reconciler.DiscardWorker(prevRunID)
 			}
 			applyRedirectWorkerFieldsLocked(w, &c.records[idx], req)
-			pkgs, ver := workerGoPackageConflicts(*w, c.economy)
+			pkgs, ver := workerBuildPackageConflicts(*w, c.economy)
 			c.workerPkgs[idx] = pkgs
 			c.workerVerifies[idx] = ver
 			c.launched[idx] = false
@@ -1765,7 +1765,7 @@ func (c *swarmController) Redirect(ctx context.Context, req SwarmRedirectRequest
 			runningSteer = append(runningSteer, idx)
 		} else if !c.done[idx] {
 			applyRedirectWorkerFieldsLocked(w, &c.records[idx], req)
-			pkgs, ver := workerGoPackageConflicts(*w, c.economy)
+			pkgs, ver := workerBuildPackageConflicts(*w, c.economy)
 			c.workerPkgs[idx] = pkgs
 			c.workerVerifies[idx] = ver
 			c.rehydrateOnLaunch[idx] = true
@@ -2155,7 +2155,7 @@ func (c *swarmController) Add(req SwarmAddRequest) (SwarmControlActionResult, er
 			Profile:   w.profile,
 			Role:      w.role,
 		})
-		pkgs, ver := workerGoPackageConflicts(w, c.economy)
+		pkgs, ver := workerBuildPackageConflicts(w, c.economy)
 		c.workerPkgs = append(c.workerPkgs, pkgs)
 		c.workerVerifies = append(c.workerVerifies, ver)
 		c.launched = append(c.launched, false)

@@ -59,13 +59,20 @@ func attachPostEditDiagnostics(result *Result, absPath string) {
 // `go build`/`go test -c` for Go files, tree-sitter syntax diagnostics
 // for other files — or "" when clean or the probe does not apply.
 func postEditDiagnostics(parent context.Context, absPath string) string {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv(postEditDiagnosticsEnv)), "off") {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv(postEditDiagnosticsEnv)))
+	if mode == "off" {
 		return ""
 	}
 	if filepath.Ext(absPath) != ".go" {
-		return syntaxDiagnosticsForFile(absPath)
+		if diag := syntaxDiagnosticsForFile(absPath); diag != "" {
+			return diag
+		}
+		if mode == "syntax" {
+			return ""
+		}
+		return nonGoTypecheckDiagnostics(parent, absPath)
 	}
-	if strings.EqualFold(strings.TrimSpace(os.Getenv(postEditDiagnosticsEnv)), "syntax") {
+	if mode == "syntax" {
 		return syntaxDiagnosticsForGoFile(absPath)
 	}
 	packageDir := filepath.Dir(absPath)
@@ -135,6 +142,129 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 		}
 		return boundDiagnostics(text, total)
 	})
+}
+
+func nonGoTypecheckDiagnostics(parent context.Context, absPath string) string {
+	ext := strings.ToLower(filepath.Ext(absPath))
+	switch ext {
+	case ".py":
+		bin := findLocalBinaryUpward(filepath.Dir(absPath), filepath.Join(".venv", "bin", "ruff"))
+		if bin == "" {
+			var err error
+			bin, err = exec.LookPath("ruff")
+			if err != nil {
+				return ""
+			}
+		}
+		return postEditDiagFlight.do("py|"+absPath, func() string {
+			return runNonGoDiagnosticsProbe(parent, bin, []string{"check", "--output-format=concise", absPath}, filepath.Dir(absPath), absPath, nil)
+		})
+	case ".ts", ".tsx", ".mts", ".cts":
+		tsconfigDir := findNearestFileDir(filepath.Dir(absPath), "tsconfig.json")
+		if tsconfigDir == "" {
+			return ""
+		}
+		bin := findLocalBinaryUpward(filepath.Dir(absPath), filepath.Join("node_modules", ".bin", "tsc"))
+		if bin == "" {
+			var err error
+			bin, err = exec.LookPath("tsc")
+			if err != nil {
+				return ""
+			}
+		}
+		return postEditDiagFlight.do("ts|"+tsconfigDir, func() string {
+			tsconfigPath := filepath.Join(tsconfigDir, "tsconfig.json")
+			return runNonGoDiagnosticsProbe(parent, bin, []string{"--noEmit", "--pretty", "false", "-p", tsconfigPath}, tsconfigDir, absPath, nil)
+		})
+	case ".rs":
+		crateDir := findNearestFileDir(filepath.Dir(absPath), "Cargo.toml")
+		if crateDir == "" {
+			return ""
+		}
+		bin, err := exec.LookPath("cargo")
+		if err != nil {
+			return ""
+		}
+		args := []string{"check", "--message-format=short"}
+		if strings.Contains(filepath.ToSlash(absPath), "/tests/") {
+			args = append(args, "--tests")
+		}
+		return postEditDiagFlight.do("rs|"+crateDir, func() string {
+			var extraEnv map[string]string
+			if strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR")) == "" {
+				if base, berr := sharedDiagnosticsTmpDir(); berr == nil && base != "" {
+					extraEnv = map[string]string{"CARGO_TARGET_DIR": filepath.Join(base, "cargo-target")}
+				}
+			}
+			return runNonGoDiagnosticsProbe(parent, bin, args, crateDir, absPath, extraEnv)
+		})
+	default:
+		return ""
+	}
+}
+
+func runNonGoDiagnosticsProbe(parent context.Context, bin string, args []string, dir, absPath string, extraEnv map[string]string) string {
+	ctx, cancel := context.WithTimeout(parent, postEditDiagnosticsTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeEnv(nil, extraEnv)
+	}
+	configureCommandCancellation(cmd)
+	defer func() {
+		if cmd.Process != nil {
+			_ = cmd.Cancel()
+		}
+	}()
+	output := newLimitedBuffer(postEditDiagnosticsMaxBytes)
+	cmd.Stdout, cmd.Stderr = output, output
+	err := cmd.Run()
+	if err == nil {
+		return ""
+	}
+	if ctx.Err() != nil {
+		return ""
+	}
+	text := strings.TrimSpace(output.String())
+	total := output.TotalBytes()
+	if text == "" {
+		return ""
+	}
+	if enriched := appendDiagnosticSourceContext(text, absPath); enriched != text {
+		text = enriched
+		total = max(total, int64(len(text)))
+	}
+	return boundDiagnostics(text, total)
+}
+
+func findNearestFileDir(dir, filename string) string {
+	dir = filepath.Clean(dir)
+	for {
+		if info, err := os.Stat(filepath.Join(dir, filename)); err == nil && !info.IsDir() {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func findLocalBinaryUpward(startDir, relBinary string) string {
+	dir := filepath.Clean(startDir)
+	for {
+		cand := filepath.Join(dir, relBinary)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
 }
 
 type diagFlightCall struct {
@@ -283,6 +413,26 @@ func parseFirstDiagnosticLocation(diagText, absPath string) (string, int) {
 		firstToken := line
 		if sp := strings.IndexAny(firstToken, " \t"); sp >= 0 {
 			firstToken = firstToken[:sp]
+		}
+		if open := strings.IndexByte(firstToken, '('); open > 0 {
+			if closeRel := strings.IndexByte(firstToken[open+1:], ')'); closeRel > 0 {
+				rawFile := strings.TrimSpace(firstToken[:open])
+				coords := strings.Split(firstToken[open+1:open+1+closeRel], ",")
+				if len(coords) >= 1 {
+					if ln, err := strconv.Atoi(strings.TrimSpace(coords[0])); err == nil && ln > 0 && rawFile != "" {
+						base := filepath.Base(rawFile)
+						if base == editedBase {
+							return absPath, ln
+						}
+						if !strings.Contains(rawFile, "..") {
+							candidate := filepath.Join(baseDir, base)
+							if info, serr := os.Stat(candidate); serr == nil && info.Mode().IsRegular() {
+								return candidate, ln
+							}
+						}
+					}
+				}
+			}
 		}
 		parts := strings.Split(firstToken, ":")
 		for idx := 0; idx+1 < len(parts); idx++ {

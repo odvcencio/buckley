@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
@@ -733,30 +734,81 @@ func workerIsWritable(w swarmWorker, economy bool) bool {
 		slices.Contains(w.allowedTools, "search_replace")
 }
 
-func workerGoPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
+func rustCrateConflictRoot(target string) string {
+	cleaned := path.Clean(strings.ReplaceAll(target, "\\", "/"))
+	if path.Base(cleaned) == "Cargo.toml" {
+		return path.Clean(path.Dir(cleaned))
+	}
+	for _, marker := range []string{"/src/", "/tests/", "/benches/", "/examples/"} {
+		if idx := strings.Index(cleaned, marker); idx >= 0 {
+			if idx == 0 {
+				return "."
+			}
+			return path.Clean(cleaned[:idx])
+		}
+	}
+	for _, top := range []string{"src/", "tests/", "benches/", "examples/"} {
+		if strings.HasPrefix(cleaned, top) {
+			return "."
+		}
+	}
+	return path.Clean(path.Dir(cleaned))
+}
+
+func workerBuildPackageConflicts(w swarmWorker, economy bool) (pkgs []string, verifies bool) {
 	writable := workerIsWritable(w, economy)
 	if !writable {
 		return nil, false
 	}
 	verifies = w.allowedTools == nil || slices.Contains(w.allowedTools, "run_verification") || w.verificationCommand != ""
 	seen := make(map[string]bool)
+	add := func(key string) {
+		if key != "" && !seen[key] {
+			seen[key] = true
+			pkgs = append(pkgs, key)
+		}
+	}
 	for _, r := range w.resources {
 		target := r
 		if idx := strings.Index(target, "::decl:"); idx >= 0 {
 			target = target[:idx]
 		}
 		target = strings.ReplaceAll(target, "\\", "/")
-		if !strings.HasSuffix(target, ".go") {
+		if strings.HasSuffix(target, ".go") {
+			add(path.Clean(path.Dir(target)))
 			continue
 		}
-		pkg := path.Clean(path.Dir(target))
-		if !seen[pkg] {
-			seen[pkg] = true
-			pkgs = append(pkgs, pkg)
+		if strings.HasSuffix(target, ".rs") || path.Base(path.Clean(target)) == "Cargo.toml" {
+			add("cargo:" + rustCrateConflictRoot(target))
 		}
 	}
 	sort.Strings(pkgs)
 	return pkgs, verifies
+}
+
+func workspaceUsesCargo(workDir string, workers []swarmWorker) bool {
+	if strings.TrimSpace(workDir) != "" {
+		if info, err := os.Stat(filepath.Join(workDir, "Cargo.toml")); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	for _, w := range workers {
+		vc := strings.ToLower(strings.TrimSpace(w.verificationCommand))
+		if strings.HasPrefix(vc, "cargo ") || vc == "cargo" {
+			return true
+		}
+		for _, r := range w.resources {
+			base := r
+			if idx := strings.Index(base, "::decl:"); idx >= 0 {
+				base = base[:idx]
+			}
+			base = strings.ReplaceAll(base, "\\", "/")
+			if strings.HasSuffix(base, ".rs") || path.Base(path.Clean(base)) == "Cargo.toml" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validateSwarmDAG(workers []swarmWorker) (depIndices [][]int, hasDAG bool, err error) {
@@ -843,7 +895,7 @@ func deriveSwarmTimeoutSecondsWithDAG(workers []swarmWorker, concurrency int, ec
 		}
 		sumWorkers += budget
 		if !overlayEnabled {
-			pkgs, verifies := workerGoPackageConflicts(w, economy)
+			pkgs, verifies := workerBuildPackageConflicts(w, economy)
 			for _, pkg := range pkgs {
 				entry, ok := pkgTimeouts[pkg]
 				if !ok {
@@ -2016,9 +2068,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if send != nil {
 		return dispatchPeerWorkers(waitCtx, params, workers, concurrency, peers, send, allowWrites), nil
 	}
+	cargoEnabled := workspaceUsesCargo(workDir, workers)
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
-	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {
+	if runner != nil && (overlayEnabled || cargoEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {
 		poolSize := max(2, min(4, concurrency))
 		if maxVerifyConcurrency > 0 {
 			poolSize = maxVerifyConcurrency
@@ -2031,6 +2084,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			verifyTmpPool:         make(chan string, poolSize),
 			verifySem:             verifySem,
 			verifyChildGOMAXPROCS: computeVerifyChildGOMAXPROCS(maxVerifyConcurrency, runtime.NumCPU()),
+		}
+		if cargoEnabled {
+			batch.cargoTargetPool = make(chan string, poolSize)
 		}
 		batch.verifyTrain = newSwarmVerifyTrain(workDir, verificationWrapper, verifySem, batch.verifyChildGOMAXPROCS)
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {

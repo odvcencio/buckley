@@ -189,3 +189,82 @@ func TestPostEditDiagnostics_CoalescesConcurrentPackageProbes(t *testing.T) {
 		}
 	}
 }
+
+func writeFakeProbeBinary(t *testing.T, binDir, name, script string) {
+	t.Helper()
+	p := filepath.Join(binDir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostEditDiagnostics_PolyglotProbesAndIsolation(t *testing.T) {
+	binDir := t.TempDir()
+	cargoEnvLog := filepath.Join(t.TempDir(), "cargo_target_env.txt")
+
+	writeFakeProbeBinary(t, binDir, "ruff", `echo "$3:2:5: F821 undefined name 'missing_fn'" >&2; exit 1`)
+	writeFakeProbeBinary(t, binDir, "tsc", `echo "src/app.ts(3,10): error TS2304: Cannot find name 'unknownSym'." >&2; exit 1`)
+	writeFakeProbeBinary(t, binDir, "cargo", "printf '%s' \"${CARGO_TARGET_DIR:-}\" > \""+cargoEnvLog+"\"\necho \"src/lib.rs:2:12: error[E0425]: cannot find value bad\" >&2\nexit 1")
+
+	t.Setenv("PATH", binDir+string(filepath.ListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CARGO_TARGET_DIR", "")
+
+	// 1. Python ruff probe + source context
+	pyDir := t.TempDir()
+	pyFile := filepath.Join(pyDir, "mod.py")
+	if err := os.WriteFile(pyFile, []byte("def fn():\n    return missing_fn()\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pyDiag := postEditDiagnostics(context.Background(), pyFile)
+	if !strings.Contains(pyDiag, "F821") || !strings.Contains(pyDiag, ">>>    2:") {
+		t.Fatalf("python ruff diagnostics = %q, want F821 and line 2 context", pyDiag)
+	}
+
+	// 2. BUCKLEY_EDIT_DIAGNOSTICS=syntax skips subprocess probes cleanly
+	t.Setenv(postEditDiagnosticsEnv, "syntax")
+	if synOnly := postEditDiagnostics(context.Background(), pyFile); synOnly != "" {
+		t.Fatalf("syntax mode python diagnostics = %q, want empty on valid syntax", synOnly)
+	}
+	t.Setenv(postEditDiagnosticsEnv, "")
+
+	// 3. TypeScript tsc probe + path(line,col) context
+	tsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(tsDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tsDir, "tsconfig.json"), []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tsFile := filepath.Join(tsDir, "src", "app.ts")
+	if err := os.WriteFile(tsFile, []byte("export function f() {\n  const x = 1;\n  return unknownSym;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tsDiag := postEditDiagnostics(context.Background(), tsFile)
+	if !strings.Contains(tsDiag, "TS2304") || !strings.Contains(tsDiag, ">>>    3:") {
+		t.Fatalf("ts diagnostics = %q, want TS2304 and line 3 context", tsDiag)
+	}
+
+	// 4. Rust cargo check probe receives isolated CARGO_TARGET_DIR when unset
+	rsDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(rsDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rsDir, "Cargo.toml"), []byte("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rsFile := filepath.Join(rsDir, "src", "lib.rs")
+	if err := os.WriteFile(rsFile, []byte("pub fn f() -> i32 {\n    return bad;\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rsDiag := postEditDiagnostics(context.Background(), rsFile)
+	if !strings.Contains(rsDiag, "E0425") || !strings.Contains(rsDiag, ">>>    2:") {
+		t.Fatalf("rust diagnostics = %q, want E0425 and line 2 context", rsDiag)
+	}
+	seenTarget, err := os.ReadFile(cargoEnvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(string(seenTarget)), "cargo-target") {
+		t.Fatalf("rust probe CARGO_TARGET_DIR = %q, want isolated .../cargo-target", string(seenTarget))
+	}
+}

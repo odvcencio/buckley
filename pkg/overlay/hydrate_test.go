@@ -316,3 +316,83 @@ func TestHydrateContext_TaskPrioritizedAndOutlineOnly(t *testing.T) {
 		t.Fatalf("outline-only mode included sibling symbols:\n%s", outlineOnly)
 	}
 }
+
+func writeNestedHydrateTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSuggestVerificationCommand_RustPythonAndTypeScript(t *testing.T) {
+	t.Run("rust_cargo_crate_integration_and_symbol", func(t *testing.T) {
+		dir := t.TempDir()
+		writeNestedHydrateTestFile(t, dir, "Cargo.toml", "[workspace]\nmembers = [\"crates/core\"]\n")
+		writeNestedHydrateTestFile(t, dir, "crates/core/Cargo.toml", "[package]\nname = \"my_core\"\nversion = \"0.1.0\"\n")
+		writeNestedHydrateTestFile(t, dir, "crates/core/src/lib.rs", "pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[test]\nfn test_add() {}\n")
+		writeNestedHydrateTestFile(t, dir, "crates/core/tests/smoke.rs", "#[test]\nfn smoke_ok() {}\n")
+
+		gotCrate := SuggestVerificationCommand(dir, []string{"crates/core/src/lib.rs"}, nil)
+		if gotCrate != "cargo test -p my_core" {
+			t.Fatalf("rust crate cmd = %q, want cargo test -p my_core", gotCrate)
+		}
+
+		gotSym := SuggestVerificationCommand(dir, []string{"crates/core/src/lib.rs::decl:test_add"}, nil)
+		if gotSym != "cargo test -p my_core test_add" {
+			t.Fatalf("rust symbol cmd = %q, want cargo test -p my_core test_add", gotSym)
+		}
+
+		gotInt := SuggestVerificationCommand(dir, []string{"crates/core/tests/smoke.rs"}, nil)
+		if gotInt != "cargo test -p my_core --test smoke" {
+			t.Fatalf("rust integration cmd = %q, want cargo test -p my_core --test smoke", gotInt)
+		}
+	})
+
+	t.Run("python_uv_pytest_and_k_filter", func(t *testing.T) {
+		dir := t.TempDir()
+		writeNestedHydrateTestFile(t, dir, "pyproject.toml", "[project]\nname = \"demo\"\n[tool.uv]\ndev-dependencies = [\"pytest\"]\n")
+		writeNestedHydrateTestFile(t, dir, "src/calc.py", "def add(a, b):\n    return a + b\n")
+		writeNestedHydrateTestFile(t, dir, "tests/test_calc.py", "def test_add():\n    assert True\n")
+
+		gotMirrored := SuggestVerificationCommand(dir, []string{"src/calc.py"}, nil)
+		if gotMirrored != "uv run pytest tests/test_calc.py" {
+			t.Fatalf("python mirrored cmd = %q, want uv run pytest tests/test_calc.py", gotMirrored)
+		}
+
+		gotSym := SuggestVerificationCommand(dir, []string{"tests/test_calc.py::decl:test_add"}, nil)
+		if gotSym != "uv run pytest tests/test_calc.py -k 'test_add'" {
+			t.Fatalf("python symbol cmd = %q, want uv run pytest tests/test_calc.py -k 'test_add'", gotSym)
+		}
+	})
+
+	t.Run("typescript_vitest_and_tsc_fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		writeNestedHydrateTestFile(t, dir, "package.json", `{"name":"web","scripts":{"test":"vitest run"},"devDependencies":{"vitest":"^2.0.0"}}`)
+		writeNestedHydrateTestFile(t, dir, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
+		writeNestedHydrateTestFile(t, dir, "src/math.ts", "export const add = (a: number, b: number) => a + b;\n")
+		writeNestedHydrateTestFile(t, dir, "src/math.test.ts", "import { expect, test } from 'vitest';\n")
+
+		gotVitest := SuggestVerificationCommand(dir, []string{"src/math.ts"}, nil)
+		if gotVitest != "pnpm exec vitest run src/math.test.ts" {
+			t.Fatalf("ts vitest cmd = %q, want pnpm exec vitest run src/math.test.ts", gotVitest)
+		}
+
+		dirTSC := t.TempDir()
+		writeNestedHydrateTestFile(t, dirTSC, "package.json", `{"name":"lib","scripts":{"test":"echo \"Error: no test specified\" && exit 1"},"devDependencies":{"typescript":"^5.5.0"}}`)
+		writeNestedHydrateTestFile(t, dirTSC, "tsconfig.json", `{}`)
+		writeNestedHydrateTestFile(t, dirTSC, "src/index.ts", "export const x: number = 1;\n")
+
+		gotTSC := SuggestVerificationCommand(dirTSC, []string{"src/index.ts"}, nil)
+		if gotTSC != "npx tsc --noEmit" {
+			t.Fatalf("ts tsc fallback cmd = %q, want npx tsc --noEmit", gotTSC)
+		}
+
+		if empty := SuggestVerificationCommand(dirTSC, []string{"README.md"}, nil); empty != "" {
+			t.Fatalf("README.md cmd = %q, want empty", empty)
+		}
+	})
+}

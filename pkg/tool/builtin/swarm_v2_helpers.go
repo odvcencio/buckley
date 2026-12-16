@@ -287,10 +287,23 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 			} else {
 				defer os.RemoveAll(goTmpDir)
 			}
+			var cargoTargetDir string
+			if strings.Contains(cmdToRun, "cargo ") && strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR")) == "" {
+				if cdir, cerr := os.MkdirTemp("", "buckley-combined-cargo-target-"); cerr == nil {
+					cargoTargetDir = cdir
+					defer os.RemoveAll(cargoTargetDir)
+				}
+			}
 			cmd := exec.CommandContext(vCtx, verifyBin, verifyArgs...)
 			cmd.Dir = verifyDir
 			if goTmpDir != "" {
 				cmd.Env = replaceEnvironmentValue(os.Environ(), "GOTMPDIR", goTmpDir)
+			}
+			if cargoTargetDir != "" {
+				if cmd.Env == nil {
+					cmd.Env = os.Environ()
+				}
+				cmd.Env = replaceEnvironmentValue(cmd.Env, "CARGO_TARGET_DIR", cargoTargetDir)
 			}
 			if strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
 				if cmd.Env == nil {

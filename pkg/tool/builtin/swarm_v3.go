@@ -188,7 +188,7 @@ func buildSwarmDryRunPreview(
 				resolvedVC = suggested
 			}
 		}
-		pkgs, verifies := workerGoPackageConflicts(w, false)
+		pkgs, verifies := workerBuildPackageConflicts(w, false)
 		workerExecMode := executionModeProcess
 		reqPreview := subagent.Request{
 			AllowedTools:        w.allowedTools,

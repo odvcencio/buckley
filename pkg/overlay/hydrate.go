@@ -3,6 +3,7 @@ package overlay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path"
@@ -681,6 +682,9 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 		return ""
 	}
 	goFileSet := map[string]bool{}
+	rsFileSet := map[string]bool{}
+	pyFileSet := map[string]bool{}
+	tsFileSet := map[string]bool{}
 	claimedSymbolsByFile := map[string]map[string]bool{}
 	collect := func(raw string) {
 		rel := cleanOverlayRel(stripDeclSuffix(raw))
@@ -695,8 +699,15 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 		if rel == "" || rel == "." || ValidateRelPath(rel) != nil {
 			return
 		}
-		if strings.HasSuffix(rel, ".go") {
+		switch path.Ext(rel) {
+		case ".go":
 			goFileSet[rel] = true
+		case ".rs":
+			rsFileSet[rel] = true
+		case ".py":
+			pyFileSet[rel] = true
+		case ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs":
+			tsFileSet[rel] = true
 		}
 	}
 	for _, r := range resources {
@@ -706,6 +717,15 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 		collect(ch.RelPath)
 	}
 	if len(goFileSet) == 0 {
+		if len(rsFileSet) > 0 {
+			return suggestRustVerificationCommand(absRoot, structuralSortedKeys(rsFileSet), claimedSymbolsByFile)
+		}
+		if len(pyFileSet) > 0 {
+			return suggestPythonVerificationCommand(absRoot, structuralSortedKeys(pyFileSet), seedChanges, claimedSymbolsByFile)
+		}
+		if len(tsFileSet) > 0 {
+			return suggestNodeVerificationCommand(absRoot, structuralSortedKeys(tsFileSet), seedChanges)
+		}
 		return ""
 	}
 
@@ -840,6 +860,387 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 		}
 	}
 	return "go test " + strings.Join(pkgs, " ")
+}
+
+func findNearestManifestUpToRoot(absRoot, startDir, filename string) string {
+	rootClean := filepath.Clean(absRoot)
+	dir := filepath.Clean(startDir)
+	for {
+		candidate := filepath.Join(dir, filename)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return dir
+		}
+		if dir == rootClean {
+			return ""
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir || (parent != rootClean && !strings.HasPrefix(parent, rootClean+string(filepath.Separator))) {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func parseCargoPackageName(cargoToml []byte) string {
+	inPkg := false
+	for _, rawLine := range strings.Split(string(cargoToml), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			inPkg = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "["), "]")) == "package"
+			continue
+		}
+		if !inPkg {
+			continue
+		}
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq <= 0 {
+			continue
+		}
+		if strings.TrimSpace(line[:eq]) != "name" {
+			continue
+		}
+		val := strings.TrimSpace(line[eq+1:])
+		val = strings.Trim(val, `"'`)
+		if val != "" {
+			return val
+		}
+	}
+	return ""
+}
+
+func isSafeVerifyToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isValid := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':'
+		if !isValid {
+			return false
+		}
+	}
+	return true
+}
+
+func suggestRustVerificationCommand(absRoot string, rsFiles []string, claimedSymbolsByFile map[string]map[string]bool) string {
+	crateDirs := map[string]bool{}
+	crateNames := map[string]bool{}
+	integrationTests := map[string]bool{}
+	allIntegrationTests := len(rsFiles) > 0
+
+	for _, rel := range rsFiles {
+		crateDir := findNearestManifestUpToRoot(absRoot, filepath.Dir(joinRel(absRoot, rel)), "Cargo.toml")
+		if crateDir == "" {
+			allIntegrationTests = false
+			continue
+		}
+		crateDirs[crateDir] = true
+		if data, err := os.ReadFile(filepath.Join(crateDir, "Cargo.toml")); err == nil {
+			if name := parseCargoPackageName(data); name != "" && isSafeVerifyToken(name) {
+				crateNames[name] = true
+			}
+		}
+		if strings.HasPrefix(rel, "tests/") || strings.Contains(rel, "/tests/") {
+			stem := strings.TrimSuffix(path.Base(rel), ".rs")
+			if isSafeVerifyToken(stem) {
+				integrationTests[stem] = true
+				continue
+			}
+		}
+		allIntegrationTests = false
+	}
+	if len(crateDirs) == 0 {
+		return ""
+	}
+
+	parts := []string{"cargo", "test"}
+	for _, name := range structuralSortedKeys(crateNames) {
+		parts = append(parts, "-p", name)
+	}
+	if len(crateDirs) == 1 {
+		if allIntegrationTests && len(integrationTests) > 0 && len(integrationTests) <= 4 {
+			for _, stem := range structuralSortedKeys(integrationTests) {
+				parts = append(parts, "--test", stem)
+			}
+		} else {
+			testSyms := map[string]bool{}
+			for _, rel := range rsFiles {
+				for sym := range claimedSymbolsByFile[rel] {
+					if idx := strings.LastIndex(sym, "::"); idx >= 0 {
+						sym = sym[idx+2:]
+					}
+					if strings.HasPrefix(sym, "test_") && isSafeVerifyToken(sym) {
+						testSyms[sym] = true
+					}
+				}
+			}
+			syms := structuralSortedKeys(testSyms)
+			if len(syms) == 1 {
+				parts = append(parts, syms[0])
+			}
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func isPythonTestRel(rel string) bool {
+	base := path.Base(rel)
+	return (strings.HasPrefix(base, "test_") && strings.HasSuffix(base, ".py")) ||
+		strings.HasSuffix(base, "_test.py")
+}
+
+func suggestPythonVerificationCommand(absRoot string, pyFiles []string, seedChanges []FileChange, claimedSymbolsByFile map[string]map[string]bool) string {
+	projRoot := ""
+	hasMarker := false
+	for _, rel := range pyFiles {
+		startDir := filepath.Dir(joinRel(absRoot, rel))
+		for _, name := range []string{"uv.lock", "pyproject.toml", "pytest.ini", "setup.cfg", "setup.py"} {
+			if d := findNearestManifestUpToRoot(absRoot, startDir, name); d != "" {
+				hasMarker = true
+				if projRoot == "" || len(d) > len(projRoot) {
+					projRoot = d
+				}
+			}
+		}
+	}
+	if projRoot == "" {
+		projRoot = absRoot
+	}
+	hasTestsDir := false
+	if info, err := os.Stat(filepath.Join(absRoot, "tests")); err == nil && info.IsDir() {
+		hasTestsDir = true
+	}
+	anyDirectTest := false
+	for _, rel := range pyFiles {
+		if isPythonTestRel(rel) {
+			anyDirectTest = true
+			break
+		}
+	}
+	if !hasMarker && !hasTestsDir && !anyDirectTest {
+		return ""
+	}
+
+	runner := "pytest"
+	useUV := false
+	for _, dir := range []string{projRoot, absRoot} {
+		if info, err := os.Stat(filepath.Join(dir, "uv.lock")); err == nil && !info.IsDir() {
+			useUV = true
+			break
+		}
+		if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil && strings.Contains(string(data), "[tool.uv]") {
+			useUV = true
+			break
+		}
+	}
+	if useUV {
+		runner = "uv run pytest"
+	} else {
+		for _, dir := range []string{projRoot, absRoot} {
+			venvPytest := filepath.Join(dir, ".venv", "bin", "pytest")
+			if info, err := os.Stat(venvPytest); err == nil && !info.IsDir() {
+				if relVenv, err := filepath.Rel(absRoot, venvPytest); err == nil {
+					runner = filepath.ToSlash(relVenv)
+					break
+				}
+			}
+		}
+	}
+
+	seedPyTests := map[string]bool{}
+	for _, ch := range seedChanges {
+		cRel := cleanOverlayRel(stripDeclSuffix(ch.RelPath))
+		if isPythonTestRel(cRel) {
+			seedPyTests[cRel] = true
+		}
+	}
+
+	testFileSet := map[string]bool{}
+	for _, rel := range pyFiles {
+		if isPythonTestRel(rel) {
+			testFileSet[rel] = true
+			continue
+		}
+		stem := strings.TrimSuffix(path.Base(rel), ".py")
+		dirRel := path.Dir(rel)
+		candidates := []string{
+			cleanOverlayRel(path.Join(dirRel, "test_"+stem+".py")),
+			cleanOverlayRel(path.Join(dirRel, stem+"_test.py")),
+			cleanOverlayRel(path.Join("tests", "test_"+stem+".py")),
+			cleanOverlayRel(path.Join("tests", dirRel, "test_"+stem+".py")),
+		}
+		for _, cand := range candidates {
+			if seedPyTests[cand] {
+				testFileSet[cand] = true
+				continue
+			}
+			if info, err := os.Stat(joinRel(absRoot, cand)); err == nil && !info.IsDir() {
+				testFileSet[cand] = true
+			}
+		}
+	}
+
+	testFiles := structuralSortedKeys(testFileSet)
+	if len(testFiles) == 1 {
+		target := testFiles[0]
+		symSet := map[string]bool{}
+		for _, rel := range pyFiles {
+			for sym := range claimedSymbolsByFile[rel] {
+				if strings.HasPrefix(sym, "test_") && isSafeVerifyToken(sym) {
+					symSet[sym] = true
+				}
+			}
+		}
+		if syms := structuralSortedKeys(symSet); len(syms) > 0 && len(syms) <= 8 {
+			return fmt.Sprintf("%s %s -k '%s'", runner, target, strings.Join(syms, " or "))
+		}
+		return runner + " " + target
+	}
+	if len(testFiles) > 1 && len(testFiles) <= 12 {
+		return runner + " " + strings.Join(testFiles, " ")
+	}
+	return runner
+}
+
+func isJSTestRel(rel string) bool {
+	lower := strings.ToLower(rel)
+	for _, marker := range []string{".test.", ".spec."} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodePackageRunnerForDir(dir string) (pm, execPrefix string) {
+	hasFile := func(name string) bool {
+		info, err := os.Stat(filepath.Join(dir, name))
+		return err == nil && !info.IsDir()
+	}
+	switch {
+	case hasFile("bun.lock") || hasFile("bun.lockb"):
+		return "bun", "bunx"
+	case hasFile("pnpm-lock.yaml"):
+		return "pnpm", "pnpm exec"
+	case hasFile("yarn.lock"):
+		return "yarn", "yarn"
+	default:
+		return "npm", "npx"
+	}
+}
+
+func suggestNodeVerificationCommand(absRoot string, tsFiles []string, seedChanges []FileChange) string {
+	pkgDir := ""
+	tsconfigDir := ""
+	for _, rel := range tsFiles {
+		startDir := filepath.Dir(joinRel(absRoot, rel))
+		if d := findNearestManifestUpToRoot(absRoot, startDir, "package.json"); d != "" && (pkgDir == "" || len(d) > len(pkgDir)) {
+			pkgDir = d
+		}
+		if d := findNearestManifestUpToRoot(absRoot, startDir, "tsconfig.json"); d != "" && (tsconfigDir == "" || len(d) > len(tsconfigDir)) {
+			tsconfigDir = d
+		}
+	}
+	if pkgDir == "" && tsconfigDir == "" {
+		return ""
+	}
+
+	var parsedPkg struct {
+		Scripts         map[string]string `json:"scripts"`
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if pkgDir != "" {
+		if data, err := os.ReadFile(filepath.Join(pkgDir, "package.json")); err == nil {
+			_ = json.Unmarshal(data, &parsedPkg)
+		}
+	}
+	runnerDir := pkgDir
+	if runnerDir == "" {
+		runnerDir = tsconfigDir
+	}
+	pm, execPrefix := nodePackageRunnerForDir(runnerDir)
+	hasDep := func(name string) bool {
+		return parsedPkg.Dependencies[name] != "" || parsedPkg.DevDependencies[name] != ""
+	}
+	testScript := strings.TrimSpace(parsedPkg.Scripts["test"])
+
+	seedTests := map[string]bool{}
+	for _, ch := range seedChanges {
+		cRel := cleanOverlayRel(stripDeclSuffix(ch.RelPath))
+		if isJSTestRel(cRel) {
+			seedTests[cRel] = true
+		}
+	}
+
+	testFileSet := map[string]bool{}
+	testExts := []string{".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"}
+	for _, rel := range tsFiles {
+		if isJSTestRel(rel) {
+			testFileSet[rel] = true
+			continue
+		}
+		ext := path.Ext(rel)
+		stem := strings.TrimSuffix(path.Base(rel), ext)
+		dirRel := path.Dir(rel)
+		for _, te := range testExts {
+			candidates := []string{
+				cleanOverlayRel(path.Join(dirRel, stem+".test"+te)),
+				cleanOverlayRel(path.Join(dirRel, stem+".spec"+te)),
+				cleanOverlayRel(path.Join(dirRel, "__tests__", stem+".test"+te)),
+				cleanOverlayRel(path.Join(dirRel, "__tests__", stem+".spec"+te)),
+			}
+			for _, cand := range candidates {
+				if seedTests[cand] {
+					testFileSet[cand] = true
+					continue
+				}
+				if info, err := os.Stat(joinRel(absRoot, cand)); err == nil && !info.IsDir() {
+					testFileSet[cand] = true
+				}
+			}
+		}
+	}
+	testFiles := structuralSortedKeys(testFileSet)
+
+	switch {
+	case hasDep("vitest") || strings.Contains(testScript, "vitest"):
+		if len(testFiles) > 0 && len(testFiles) <= 12 {
+			return execPrefix + " vitest run " + strings.Join(testFiles, " ")
+		}
+		if testScript != "" {
+			return pm + " test"
+		}
+		return execPrefix + " vitest run"
+	case hasDep("jest") || strings.Contains(testScript, "jest"):
+		if len(testFiles) > 0 && len(testFiles) <= 12 {
+			return execPrefix + " jest " + strings.Join(testFiles, " ")
+		}
+		if testScript != "" {
+			return pm + " test"
+		}
+		return execPrefix + " jest"
+	case pm == "bun" && (strings.Contains(testScript, "bun test") || len(testFiles) > 0):
+		if len(testFiles) > 0 && len(testFiles) <= 12 {
+			return "bun test " + strings.Join(testFiles, " ")
+		}
+		return "bun test"
+	case testScript != "" && !strings.Contains(strings.ToLower(testScript), "no test specified"):
+		return pm + " test"
+	case tsconfigDir != "" && (hasDep("typescript") || pkgDir == ""):
+		return execPrefix + " tsc --noEmit"
+	default:
+		if tsconfigDir != "" {
+			return execPrefix + " tsc --noEmit"
+		}
+		return ""
+	}
 }
 
 func modulePathForDir(absRoot string) (modRoot string, modulePath string) {

@@ -1204,3 +1204,74 @@ func TestInProcBatchVerifyMode_OmitsVerificationToolAndResolvesCombined(t *testi
 		t.Fatalf("explicit default = %q, want go test ./...", got)
 	}
 }
+
+func TestWorkerBuildPackageConflicts_GoAndRustCrates(t *testing.T) {
+	goWorker := swarmWorker{resources: []string{"pkg/a/a.go::decl:Foo", "pkg/a/b.go"}}
+	pkgs, ver := workerBuildPackageConflicts(goWorker, false)
+	if !ver || len(pkgs) != 1 || pkgs[0] != "pkg/a" {
+		t.Fatalf("go conflicts = (%v, %v), want ([pkg/a], true)", pkgs, ver)
+	}
+
+	rustA := swarmWorker{resources: []string{"crates/core/src/lib.rs"}}
+	rustB := swarmWorker{resources: []string{"crates/core/tests/smoke.rs"}}
+	rustOther := swarmWorker{resources: []string{"crates/cli/src/main.rs"}}
+	pA, _ := workerBuildPackageConflicts(rustA, false)
+	pB, _ := workerBuildPackageConflicts(rustB, false)
+	pO, _ := workerBuildPackageConflicts(rustOther, false)
+	if len(pA) != 1 || len(pB) != 1 || pA[0] != "cargo:crates/core" || pB[0] != "cargo:crates/core" {
+		t.Fatalf("rust same crate conflicts = %v vs %v, want [cargo:crates/core]", pA, pB)
+	}
+	if len(pO) != 1 || pO[0] != "cargo:crates/cli" {
+		t.Fatalf("rust other crate = %v, want [cargo:crates/cli]", pO)
+	}
+
+	recon := swarmWorker{allowedTools: []string{"read_file"}, resources: []string{"crates/core/src/lib.rs"}}
+	if pR, verR := workerBuildPackageConflicts(recon, false); len(pR) != 0 || verR {
+		t.Fatalf("read-only recon conflicts = (%v, %v), want empty/false", pR, verR)
+	}
+}
+
+func TestSwarmOverlayBatch_CargoTargetPoolReusesSlotsAndCleansUp(t *testing.T) {
+	t.Setenv("CARGO_TARGET_DIR", "")
+	batch := &swarmOverlayBatch{cargoTargetPool: make(chan string, 1)}
+
+	tools1, _, cleanup1, err := buildInProcTools(
+		t.TempDir(),
+		nil,
+		nil,
+		subagent.Request{AllowedTools: []string{"run_verification"}, VerificationCommand: "cargo test"},
+		batch,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("buildInProcTools 1: %v", err)
+	}
+	vt1 := tools1["run_verification"].(*WorkspaceVerificationTool)
+	cargoDir1 := vt1.env["CARGO_TARGET_DIR"]
+	if !strings.Contains(cargoDir1, "buckley-cargo-target-") {
+		t.Fatalf("CARGO_TARGET_DIR = %q, want buckley-cargo-target-*", cargoDir1)
+	}
+	cleanup1()
+
+	tools2, _, cleanup2, err := buildInProcTools(
+		t.TempDir(),
+		nil,
+		nil,
+		subagent.Request{AllowedTools: []string{"run_verification"}, VerificationCommand: "cargo test"},
+		batch,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("buildInProcTools 2: %v", err)
+	}
+	vt2 := tools2["run_verification"].(*WorkspaceVerificationTool)
+	if vt2.env["CARGO_TARGET_DIR"] != cargoDir1 {
+		t.Fatalf("second slot CARGO_TARGET_DIR = %q, want reused %q", vt2.env["CARGO_TARGET_DIR"], cargoDir1)
+	}
+	cleanup2()
+
+	batch.cleanupVerifyTmpDirs()
+	if _, serr := os.Stat(cargoDir1); !os.IsNotExist(serr) {
+		t.Fatalf("expected cleanupVerifyTmpDirs to remove %q, stat err=%v", cargoDir1, serr)
+	}
+}
