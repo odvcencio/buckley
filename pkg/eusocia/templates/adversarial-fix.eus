@@ -1,7 +1,7 @@
 param target_file: string = "pkg/tool/builtin/edit.go"
 param test_file: string = "pkg/tool/builtin/edit_test.go"
 param goal: string = "Reproduce defect with test, implement minimal fix, and pass race checks"
-param model: string = "openrouter/meta/muse-ember-1.1:free"
+param model: string = "openai/gpt-6-luna"
 param verify_cmd: command = "go test -race ./pkg/tool/builtin/..."
 
 swarm "adversarial_fix" {

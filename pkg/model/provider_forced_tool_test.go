@@ -262,3 +262,133 @@ func TestOpenAIProModelsSendReasoningModePro(t *testing.T) {
 		t.Fatalf("terra pro info = %#v, %v; want Terra's prices", info, err)
 	}
 }
+
+func TestOpenAIGPT6FinalizationAndMaxEffortStayOnResponsesAPI(t *testing.T) {
+	t.Run("finalization with tool history stays on /responses", func(t *testing.T) {
+		var paths []string
+		var bodies []map[string]any
+		var mu sync.Mutex
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			data, _ := io.ReadAll(r.Body)
+			var decoded map[string]any
+			_ = json.Unmarshal(data, &decoded)
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			bodies = append(bodies, decoded)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if stream, _ := decoded["stream"].(bool); stream {
+				_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream\",\"model\":\"gpt-6-luna\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}],\"usage\":{\"input_tokens\":20,\"output_tokens\":5,\"total_tokens\":25}}}\n\n")
+				return
+			}
+			_, _ = io.WriteString(w, `{"id":"resp_sync","model":"gpt-6-luna","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":20,"output_tokens":5,"total_tokens":25}}`)
+		}))
+		defer server.Close()
+
+		parallel := true
+		req := ChatRequest{
+			Model: "openai/gpt-6-luna",
+			Messages: []Message{
+				{Role: "user", Content: "review file"},
+				{
+					Role: "assistant",
+					ToolCalls: []ToolCall{{
+						ID:   "call_read_1",
+						Type: "function",
+						Function: FunctionCall{
+							Name:      "read_file",
+							Arguments: `{"path":"a.go"}`,
+						},
+					}},
+				},
+				{Role: "tool", ToolCallID: "call_read_1", Content: "package a"},
+				{Role: "user", Content: "Do not call tools. Summarize findings."},
+			},
+			Tools:             nil,
+			ToolChoice:        "none",
+			ParallelToolCalls: &parallel,
+			Reasoning:         &ReasoningConfig{Effort: "max"},
+			MaxTokens:         1024,
+		}
+
+		provider := NewOpenAIProvider("test", server.URL, false)
+		resp, err := provider.ChatCompletion(context.Background(), req)
+		if err != nil {
+			t.Fatalf("ChatCompletion() error = %v", err)
+		}
+		if len(resp.Choices) == 0 || resp.Choices[0].Message.Content != "done" {
+			t.Fatalf("ChatCompletion() unexpected response: %#v", resp)
+		}
+
+		chunks, errs := provider.ChatCompletionStream(context.Background(), req)
+		for range chunks {
+		}
+		if err := <-errs; err != nil {
+			t.Fatalf("ChatCompletionStream() error = %v", err)
+		}
+
+		if len(paths) != 2 || paths[0] != "/responses" || paths[1] != "/responses" {
+			t.Fatalf("paths = %v, want [/responses /responses]", paths)
+		}
+		for i, body := range bodies {
+			if _, ok := body["tool_choice"]; ok {
+				t.Fatalf("body[%d] unexpectedly carries tool_choice without tools: %v", i, body)
+			}
+			if _, ok := body["parallel_tool_calls"]; ok {
+				t.Fatalf("body[%d] unexpectedly carries parallel_tool_calls without tools: %v", i, body)
+			}
+			reasoning, _ := body["reasoning"].(map[string]any)
+			if reasoning["effort"] != "max" {
+				t.Fatalf("body[%d] reasoning = %#v, want effort=max", i, reasoning)
+			}
+			rawInput, _ := json.Marshal(body["input"])
+			if !strings.Contains(string(rawInput), "function_call") || !strings.Contains(string(rawInput), "function_call_output") {
+				t.Fatalf("body[%d] input missing translated tool history: %s", i, rawInput)
+			}
+		}
+	})
+
+	t.Run("zero-tool max and xhigh effort use /responses", func(t *testing.T) {
+		for _, effort := range []string{"max", "xhigh", "MAX"} {
+			req := ChatRequest{
+				Model:     "openai/gpt-6-luna",
+				Messages:  []Message{{Role: "user", Content: "review"}},
+				Reasoning: &ReasoningConfig{Effort: effort},
+			}
+			if !openAIUsesResponses(req) {
+				t.Fatalf("effort %q on openai/gpt-6-luna should route to /responses", effort)
+			}
+		}
+		off := false
+		if openAIUsesResponses(ChatRequest{
+			Model:     "openai/gpt-6-luna",
+			Messages:  []Message{{Role: "user", Content: "review"}},
+			Reasoning: &ReasoningConfig{Effort: "max", Enabled: &off},
+		}) {
+			t.Fatal("disabled reasoning should not force /responses when tools and tool history are absent")
+		}
+	})
+
+	t.Run("chat completions omits tool_choice and parallel_tool_calls when tools are empty", func(t *testing.T) {
+		parallel := true
+		raw, err := json.Marshal(openAIChatPayload(ChatRequest{
+			Model:             "gpt-6.2-sol",
+			Messages:          []Message{{Role: "user", Content: "hi"}},
+			Tools:             nil,
+			ToolChoice:        "none",
+			ParallelToolCalls: &parallel,
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wire map[string]any
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"tools", "tool_choice", "parallel_tool_calls"} {
+			if _, ok := wire[field]; ok {
+				t.Fatalf("openAIChatPayload unexpectedly carried %q without tools: %s", field, raw)
+			}
+		}
+	})
+}

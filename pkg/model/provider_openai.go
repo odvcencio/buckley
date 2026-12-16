@@ -245,6 +245,10 @@ func openAIChatPayload(req ChatRequest) openAIChatRequest {
 	req.Usage = nil
 	req.IncludeReasoning = nil
 	req.CacheControl = nil
+	if len(req.Tools) == 0 {
+		req.ToolChoice = ""
+		req.ParallelToolCalls = nil
+	}
 	req.Messages = withoutReasoning(req.Messages)
 	payload := openAIChatRequest{}
 	if req.Reasoning != nil && openAIReasoningModel(req.Model) && (req.Reasoning.Enabled == nil || *req.Reasoning.Enabled) {

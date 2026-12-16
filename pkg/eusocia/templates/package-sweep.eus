@@ -1,6 +1,6 @@
 param target_dir: string = "pkg/eusocia"
 param goal: string = "Audit invariants, fix concrete defects, and verify tests"
-param model: string = "openrouter/meta/muse-ember-1.1:free"
+param model: string = "openai/gpt-6-luna"
 
 swarm "package_sweep" {
   model = model

@@ -1,6 +1,6 @@
 param adapter_path: string = "pkg/model/adapter_new.go"
 param test_path: string = "pkg/model/adapter_new_test.go"
-param model: string = "openrouter/meta/muse-ember-1.1:free"
+param model: string = "openai/gpt-6-luna"
 param verify_cmd: command = "go test -race ./pkg/model/..."
 
 pipeline "provider_adapter" {

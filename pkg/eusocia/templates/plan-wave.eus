@@ -1,7 +1,7 @@
 param target_dir: string = "pkg/eusocia"
 param output_eus: path = "planned_wave.eus"
 param goal: string = "Design a parallel, minimal-claim Eusocia wave for the requested target"
-param model: string = "openrouter/meta/muse-ember-1.1:free"
+param model: string = "openai/gpt-6-luna"
 
 pipeline "plan_wave" {
   swarm "recon_pass" {

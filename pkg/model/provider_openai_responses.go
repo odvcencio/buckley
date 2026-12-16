@@ -205,7 +205,6 @@ func openAIResponseRequest(req ChatRequest, input []json.RawMessage) (openAIResp
 		Input:                input,
 		Store:                false,
 		Tools:                tools,
-		ParallelToolCalls:    req.ParallelToolCalls,
 		Reasoning:            openAIResponseReasoning(req),
 		MaxOutputTokens:      responseMaxOutputTokens(req),
 		Temperature:          req.Temperature,
@@ -220,12 +219,15 @@ func openAIResponseRequest(req ChatRequest, input []json.RawMessage) (openAIResp
 		// encrypted items the next request sends back.
 		apiReq.Include = []string{"reasoning.encrypted_content"}
 	}
-	switch choice := strings.TrimSpace(req.ToolChoice); choice {
-	case "":
-	case "auto", "none", "required":
-		apiReq.ToolChoice = choice
-	default:
-		apiReq.ToolChoice = map[string]any{"type": "function", "name": choice}
+	if len(tools) > 0 {
+		apiReq.ParallelToolCalls = req.ParallelToolCalls
+		switch choice := strings.TrimSpace(req.ToolChoice); choice {
+		case "":
+		case "auto", "none", "required":
+			apiReq.ToolChoice = choice
+		default:
+			apiReq.ToolChoice = map[string]any{"type": "function", "name": choice}
+		}
 	}
 	return apiReq, nil
 }
@@ -549,17 +551,39 @@ func translateOpenAIResponse(response *openAIResponsesResponse) (*ChatResponse, 
 }
 
 // openAIUsesResponses reports whether a request must go to the Responses
-// API: a pro-mode model (reasoning.mode is a Responses field), or a GPT-6
-// model with tools, because GPT-6 models refuse function tools on Chat
-// Completions at every reasoning effort ("Function tools with
-// reasoning_effort are not supported for gpt-6.2-sol in
-// /v1/chat/completions. To use function tools, use /v1/responses", and
-// 'none' is not an accepted effort).
+// API: a pro-mode model (reasoning.mode is a Responses field), a GPT-6 model
+// carrying tools or prior tool-call/result history (including tools-disabled
+// finalization after the last read), or a GPT-6 request asking for max/xhigh
+// effort (which Chat Completions rejects).
 func openAIUsesResponses(req ChatRequest) bool {
 	if _, pro := openAIProModel(normalizeModelForProvider(req.Model, "openai")); pro {
 		return true
 	}
-	return len(req.Tools) > 0 && openAIModelMajor(req.Model) >= 6
+	if openAIModelMajor(req.Model) < 6 {
+		return false
+	}
+	return len(req.Tools) > 0 || openAIMessagesHaveToolHistory(req.Messages) || openAIUsesResponsesEffort(req.Reasoning)
+}
+
+func openAIMessagesHaveToolHistory(messages []Message) bool {
+	for _, msg := range messages {
+		if msg.Role == "tool" || len(msg.ToolCalls) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func openAIUsesResponsesEffort(cfg *ReasoningConfig) bool {
+	if cfg == nil || (cfg.Enabled != nil && !*cfg.Enabled) {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Effort)) {
+	case "max", "xhigh":
+		return true
+	default:
+		return false
+	}
 }
 
 // chatCompletionViaResponses sends one stateless Responses API turn and
