@@ -155,6 +155,10 @@ func TestSwarmVerifyTrain_CoalescesConcurrentWorkersIntoOneRun(t *testing.T) {
 	if len(seenPaths) != 3 {
 		t.Errorf("combined paths len = %d, want 3 (%v)", len(seenPaths), seenPaths)
 	}
+	stats := train.Stats()
+	if stats["coalesced_runs"] != 1 || stats["coalesced_workers"] != 3 || stats["fallback_runs"] != 0 {
+		t.Errorf("train.Stats() = %+v, want coalesced_runs=1 coalesced_workers=3 fallback_runs=0", stats)
+	}
 }
 
 func TestSwarmVerifyTrain_FailedCombinedFallsBackToSolo(t *testing.T) {
@@ -180,6 +184,10 @@ func TestSwarmVerifyTrain_FailedCombinedFallsBackToSolo(t *testing.T) {
 	wg.Wait()
 	if calls.Load() != 1 {
 		t.Fatalf("execCombined calls = %d, want 1", calls.Load())
+	}
+	stats := train.Stats()
+	if stats["fallback_runs"] != 1 || stats["coalesced_runs"] != 0 {
+		t.Fatalf("train.Stats() = %+v, want fallback_runs=1 coalesced_runs=0", stats)
 	}
 }
 
@@ -352,4 +360,25 @@ func TestSwarmVerifyTrain_RealOverlayCoalescesEndToEnd(t *testing.T) {
 		}(item.cmd, item.path, item.body)
 	}
 	wg.Wait()
+}
+
+func TestInjectCombinedGoTestParallelism(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		p    int
+		want string
+	}{
+		{"adds_p", "go test ./pkg/a ./pkg/b", 2, "go test -p 2 ./pkg/a ./pkg/b"},
+		{"keeps_existing_space_p", "go test -p 4 ./pkg/a", 2, "go test -p 4 ./pkg/a"},
+		{"keeps_existing_eq_p", "go test -p=1 ./pkg/a", 2, "go test -p=1 ./pkg/a"},
+		{"ignores_non_go_test", "cargo test", 2, "cargo test"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := injectCombinedGoTestParallelism(tc.cmd, tc.p); got != tc.want {
+				t.Errorf("injectCombinedGoTestParallelism(%q, %d) = %q, want %q", tc.cmd, tc.p, got, tc.want)
+			}
+		})
+	}
 }

@@ -107,3 +107,34 @@ func TestPlanSwarmDAG_ShardsLargeDirAndHandlesCycles(t *testing.T) {
 		t.Fatalf("cycle plan = %+v, want 1 collapsed SCC wave with 2 workers", cyclePlan)
 	}
 }
+
+func TestPlanSwarmDAG_SweetSpotDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writePlannerFile(t, dir, "go.mod", "module example.com/sweet\n\ngo 1.22\n")
+	for _, pkg := range []string{"a", "b", "c", "d"} {
+		writePlannerFile(t, dir, "pkg/"+pkg+"/"+pkg+".go", "package "+pkg+"\n\nfunc Fn() int { return 1 }\n")
+	}
+
+	writePlan, err := PlanSwarmDAG(dir, "update pkgs", []string{"pkg"}, PlanOptions{})
+	if err != nil {
+		t.Fatalf("PlanSwarmDAG overlay: %v", err)
+	}
+	if writePlan.ExecutionMode != "inproc" || writePlan.VerifyMode != "standard" ||
+		writePlan.MaxConcurrency != 8 || writePlan.MinConcurrency != 4 ||
+		writePlan.MaxVerifyConcurrency != 3 || !writePlan.Elastic || writePlan.MinFreeMemMB != 1536 {
+		t.Fatalf("unexpected overlay sweet-spot defaults: %+v", writePlan)
+	}
+
+	reconPlan, err := PlanSwarmDAG(dir, "audit pkgs", []string{"pkg"}, PlanOptions{
+		Profile:   "recon",
+		Isolation: "none",
+	})
+	if err != nil {
+		t.Fatalf("PlanSwarmDAG recon: %v", err)
+	}
+	if reconPlan.ExecutionMode != "inproc" || reconPlan.VerifyMode != "" ||
+		reconPlan.MaxConcurrency != 32 || reconPlan.MinConcurrency != 8 ||
+		reconPlan.MaxVerifyConcurrency != 0 || !reconPlan.Elastic || reconPlan.MinFreeMemMB != 1536 {
+		t.Fatalf("unexpected recon sweet-spot defaults: %+v", reconPlan)
+	}
+}

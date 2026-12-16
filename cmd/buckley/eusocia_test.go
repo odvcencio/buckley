@@ -863,6 +863,83 @@ func TestEusociaCLITemplatesAndExplainAdvisories(t *testing.T) {
 	if !strings.Contains(out.String(), "Sizing Advisories:") || !strings.Contains(out.String(), ">1800") {
 		t.Fatalf("expected >1800 LOC sizing advisory in output:\n%s", out.String())
 	}
+
+	// Sweet-spot advisories: sub-optimal recon / overlay / batch / low max_tool_calls triggers warnings; sweet-spot stays silent.
+	suboptimalPath := filepath.Join(ws, "suboptimal_recon.eus")
+	var subRecon strings.Builder
+	subRecon.WriteString("swarm \"recon\" {\n  model = \"openai/gpt-6-luna\"\n  profile = \"recon\"\n  isolation = \"none\"\n  max_concurrency = 2\n")
+	for i := 0; i < 8; i++ {
+		fmt.Fprintf(&subRecon, "  worker \"r%d\" { initial_task = \"scan\" }\n", i)
+	}
+	subRecon.WriteString("}\n")
+	if err := os.WriteFile(suboptimalPath, []byte(subRecon.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, suboptimalPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain suboptimal_recon failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "max_concurrency to 32..64") {
+		t.Fatalf("expected recon sweet-spot advisory in:\n%s", out.String())
+	}
+
+	subOverlayPath := filepath.Join(ws, "suboptimal_overlay.eus")
+	subOverlay := `swarm "ov" {
+  model = "openai/gpt-6-luna"
+  isolation = "overlay"
+  verify_mode = "batch"
+  max_concurrency = 8
+  max_verify_concurrency = 6
+  verification_command = "auto"
+  worker "w0" { max_tool_calls = 10 initial_task = "a" }
+  worker "w1" { initial_task = "b" }
+  worker "w2" { initial_task = "c" }
+  worker "w3" { initial_task = "d" }
+}`
+	if err := os.WriteFile(subOverlayPath, []byte(subOverlay), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, subOverlayPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain suboptimal_overlay failed: %v", err)
+	}
+	for _, want := range []string{`execution_mode = "inproc"`, `commit_policy = "completed"`} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("expected overlay sweet-spot advisory containing %q in:\n%s", want, out.String())
+		}
+	}
+
+	sweetPath := filepath.Join(ws, "sweet.eus")
+	sweet := `swarm "sweet" {
+  model = "openai/gpt-6-luna"
+  execution_mode = "inproc"
+  isolation = "overlay"
+  verify_mode = "standard"
+  verification_command = "auto"
+  commit_policy = "completed"
+  max_concurrency = 8
+  min_concurrency = 4
+  max_verify_concurrency = 3
+  elastic = true
+  min_free_mem_mb = 1536
+  worker "w0" { max_tool_calls = 20 initial_task = "a" }
+  worker "w1" { max_tool_calls = 20 initial_task = "b" }
+  worker "w2" { max_tool_calls = 20 initial_task = "c" }
+  worker "w3" { max_tool_calls = 20 initial_task = "d" }
+}`
+	if err := os.WriteFile(sweetPath, []byte(sweet), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"explain", "--dir", ws, sweetPath}, &out, &errBuf); err != nil {
+		t.Fatalf("explain sweet failed: %v", err)
+	}
+	if strings.Contains(out.String(), "sweet-spot advisory") {
+		t.Fatalf("expected zero sweet-spot advisories for calibrated config, got:\n%s", out.String())
+	}
 	if _, err := os.Stat(filepath.Join(ws, ".eusocia")); !os.IsNotExist(err) {
 		t.Fatalf("explain must remain pure and not create .eusocia (stat err: %v)", err)
 	}

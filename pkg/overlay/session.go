@@ -547,8 +547,12 @@ func (s *Session) buildBwrapDirs() error {
 			shadowChild := filepath.Join(shadowDir, name)
 
 			if sd == "." && (name == ".git" || name == ".graft" || name == ".buckley") {
-				if err := os.MkdirAll(shadowChild, 0o755); err != nil {
-					return fmt.Errorf("overlay: create stub dir %q: %w", name, err)
+				if entry.IsDir() {
+					if err := os.MkdirAll(shadowChild, 0o755); err != nil {
+						return fmt.Errorf("overlay: create stub dir %q: %w", name, err)
+					}
+				} else if err := os.WriteFile(shadowChild, nil, 0o644); err != nil {
+					return fmt.Errorf("overlay: create stub file %q: %w", name, err)
 				}
 				spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: name != ".git"})
 				continue

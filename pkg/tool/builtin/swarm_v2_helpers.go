@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"m31labs.dev/buckley/internal/textdiff"
@@ -191,6 +193,17 @@ func formatRetryFeedback(attempt, maxRetries int, prevErr, prevSummary, prevAnsw
 	return strings.TrimSpace(b.String())
 }
 
+func injectCombinedGoTestParallelism(cmdStr string, p int) string {
+	trimmed := strings.TrimSpace(cmdStr)
+	if p <= 0 || !strings.HasPrefix(trimmed, "go test ") {
+		return cmdStr
+	}
+	if strings.Contains(trimmed, " -p ") || strings.Contains(trimmed, " -p=") {
+		return cmdStr
+	}
+	return fmt.Sprintf("go test -p %d %s", p, strings.TrimSpace(strings.TrimPrefix(trimmed, "go test ")))
+}
+
 func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string, stagedCount int) func(context.Context, *overlay.Session, overlay.StructuralDelta) error {
 	return func(vCtx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
 		var verifyBin string
@@ -203,6 +216,9 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 		}
 		if cmdToRun != "" {
 			cmdStr := cmdToRun
+			if stagedCount > 1 {
+				cmdStr = injectCombinedGoTestParallelism(cmdStr, 2)
+			}
 			if verificationWrapper != "" && !wrapperTokensAlreadyApplied(verificationWrapper, cmdStr) {
 				cmdStr = verificationWrapper + " " + cmdStr
 			}
@@ -240,7 +256,7 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 					if delta.SignatureChanged && delta.SuggestedRunRegex != "" {
 						runFlag = "-run=" + delta.SuggestedRunRegex
 					}
-					args := append([]string{"test", runFlag}, goPkgs...)
+					args := append([]string{"test", "-p", "2", runFlag}, goPkgs...)
 					if verificationWrapper != "" {
 						wrapParts := strings.Fields(verificationWrapper)
 						idx := 0
@@ -275,6 +291,13 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 			cmd.Dir = verifyDir
 			if goTmpDir != "" {
 				cmd.Env = replaceEnvironmentValue(os.Environ(), "GOTMPDIR", goTmpDir)
+			}
+			if strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+				if cmd.Env == nil {
+					cmd.Env = os.Environ()
+				}
+				gomax := min(6, max(2, runtime.NumCPU()/3))
+				cmd.Env = replaceEnvironmentValue(cmd.Env, "GOMAXPROCS", strconv.Itoa(gomax))
 			}
 			if len(extraEnv) > 0 {
 				if cmd.Env == nil {

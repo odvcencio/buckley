@@ -536,7 +536,7 @@ func (t *SubagentTool) Name() string {
 }
 
 func (t *SubagentTool) Description() string {
-	return "Spawn and manage Buckley subagents with optional explicit limits, including driving a bounded group of workers via action swarm. Address one run, comma-separated runs, an agent:<name> group, or all active children with send, steer, and cancel."
+	return "Spawn and manage Buckley subagents with optional explicit limits, including driving a bounded group of workers via action swarm. Recommended sweet spot for swarms: model=openai/gpt-6-luna, execution_mode=inproc, elastic=true, min_free_mem_mb=1536; recon uses isolation=none with max_concurrency=32..64; overlay writes use isolation=overlay, max_concurrency=8..16, verify_mode=standard, verification_command=auto, ::decl: entity claims, max_verify_concurrency=3, commit_policy=completed, and max_tool_calls=20. Address runs, comma-separated runs, agent:<name>, or active children with send, steer, and cancel."
 }
 
 func (t *SubagentTool) Parameters() ParameterSchema {
@@ -654,13 +654,34 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			},
 			"max_concurrency": {
 				Type:        "integer",
-				Description: "Run 1 to 64 swarm workers at once, subject to host limits. Defaults to 4.",
+				Description: "Run 1 to 64 swarm workers at once, subject to host limits (defaults to 4). Sweet spot: 32..64 for recon (isolation=none), 8..16 for verified overlay edits.",
+			},
+			"min_concurrency": {
+				Type:        "integer",
+				Description: "Elastic concurrency floor for active workers (recommended 8..12 for recon, 4 for overlay writes).",
+			},
+			"elastic": {
+				Type:        "boolean",
+				Description: "Adaptively scale active swarm concurrency between min_concurrency and max_concurrency (recommended true).",
+			},
+			"min_free_mem_mb": {
+				Type:        "integer",
+				Description: "Minimum free host memory floor in MB before elastic scale-up pauses or clamps concurrency (recommended 1536).",
+			},
+			"verify_mode": {
+				Type:        "string",
+				Description: "Verification strategy: standard (per-worker verified via in-flight coalescing train, recommended with verification_command=auto), adversarial (red/blue test+code split), or batch (wave-end verification only; best for mechanical waves with commit_policy=completed).",
+				Enum:        []string{"standard", "adversarial", "batch"},
+			},
+			"max_verify_concurrency": {
+				Type:        "integer",
+				Description: "Maximum concurrent verification subprocesses (defaults to min(3, max(2, NumCPU/6)) when concurrency >= 2; sweet spot 2..3).",
 			},
 			"economy": {
 				Type:        "boolean",
 				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
-			"verification_command": {Type: "string", Description: "Optional accepted verification command automatically executed before final synthesis when edits remain unverified."},
+			"verification_command": {Type: "string", Description: "Verification command or \"auto\" (recommended for Go overlays: Canopy derives ::decl:-targeted tests and coalesces concurrent runs on the verification train)."},
 			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, overlay, or cell.", Enum: []string{"none", "shared", "overlay", "cell"}},
 			"overlay":              {Type: "boolean", Description: "Run writable swarm workers inside copy-on-write filesystem overlays and reconcile changes atomically."},
 			"hydrate":              {Type: "boolean", Description: "Auto-hydrate worker prompts with Canopy structural outlines and claimed declarations."},

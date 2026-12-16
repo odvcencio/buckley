@@ -82,6 +82,97 @@ func CollectSwarmWorkerSpecs(ir *eusocia.IR, params map[string]eusocia.Value, wo
 	return out
 }
 
+func swarmMapInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+// ExplainSweetSpotAdvisories emits actionable advisories when an Eusocia swarm
+// diverges from Buckley's empirically calibrated throughput and verify sweet spot.
+func ExplainSweetSpotAdvisories(ir *eusocia.IR, params map[string]eusocia.Value, workDir string) []string {
+	if ir == nil {
+		return nil
+	}
+	env := buildParamEnv(ir, params)
+	swarmObj, workers, foundSwarm, err := extractSwarmAndWorkers(ir, env, CompileOptions{WorkDir: workDir})
+	if err != nil || (!foundSwarm && len(workers) == 0) {
+		return nil
+	}
+	if len(workers) == 0 {
+		if raw, ok := swarmObj["workers"].([]any); ok {
+			workers = raw
+		}
+	}
+	workerCount := len(workers)
+	profile, _ := swarmObj["profile"].(string)
+	profile = strings.ToLower(strings.TrimSpace(profile))
+	isolation, _ := swarmObj["isolation"].(string)
+	isolation = strings.ToLower(strings.TrimSpace(isolation))
+	execMode, _ := swarmObj["execution_mode"].(string)
+	execMode = strings.ToLower(strings.TrimSpace(execMode))
+	verifyMode, _ := swarmObj["verify_mode"].(string)
+	verifyMode = strings.ToLower(strings.TrimSpace(verifyMode))
+	commitPolicy, _ := swarmObj["commit_policy"].(string)
+	commitPolicy = strings.ToLower(strings.TrimSpace(commitPolicy))
+	swarmVerifyCmd, _ := swarmObj["verification_command"].(string)
+	swarmVerifyCmd = strings.TrimSpace(swarmVerifyCmd)
+	maxConcur, hasMaxConcur := swarmMapInt(swarmObj["max_concurrency"])
+	maxVerifyConcur, _ := swarmMapInt(swarmObj["max_verify_concurrency"])
+	minFreeMem, _ := swarmMapInt(swarmObj["min_free_mem_mb"])
+
+	var out []string
+	if (profile == "recon" || isolation == "none") && workerCount >= 8 && hasMaxConcur && maxConcur <= 4 {
+		out = append(out, "sweet-spot advisory: read-only/recon swarm with >=8 workers caps max_concurrency <= 4; raise max_concurrency to 32..64 with elastic = true and min_free_mem_mb = 1536")
+	}
+	isOverlay := isolation == "overlay" || isolation == "cell"
+	if isOverlay && workerCount >= 4 && (minFreeMem <= 0 || maxVerifyConcur > 4 || execMode != "inproc") {
+		out = append(out, "sweet-spot advisory: overlay write swarm should set execution_mode = \"inproc\", max_concurrency = 8..16, max_verify_concurrency = 3, verify_mode = \"standard\", verification_command = \"auto\", and min_free_mem_mb = 1536")
+	}
+	if isOverlay && verifyMode == "batch" && commitPolicy != "completed" {
+		out = append(out, "sweet-spot advisory: verify_mode = \"batch\" skips per-worker verification and one worker failure rolls back the wave unless commit_policy = \"completed\" is set (or use verify_mode = \"standard\" with the ride-along verification train)")
+	}
+	for i, raw := range workers {
+		wm, ok := raw.(map[string]any)
+		if !ok || wm == nil {
+			continue
+		}
+		wVerifyMode, _ := wm["verify_mode"].(string)
+		effVerifyMode := strings.ToLower(strings.TrimSpace(wVerifyMode))
+		if effVerifyMode == "" {
+			effVerifyMode = verifyMode
+		}
+		if effVerifyMode == "batch" {
+			continue
+		}
+		wVerifyCmd, _ := wm["verification_command"].(string)
+		effVerifyCmd := strings.TrimSpace(wVerifyCmd)
+		if effVerifyCmd == "" {
+			effVerifyCmd = swarmVerifyCmd
+		}
+		if effVerifyCmd == "" {
+			continue
+		}
+		calls, hasCalls := swarmMapInt(wm["max_tool_calls"])
+		if hasCalls && calls > 0 && calls < 16 {
+			id, _ := wm["id"].(string)
+			id = strings.TrimSpace(id)
+			if id == "" {
+				id = fmt.Sprintf("workers[%d]", i)
+			}
+			out = append(out, fmt.Sprintf("sweet-spot advisory: worker %s sets max_tool_calls = %d (< 16) under verification; set max_tool_calls >= 20 so repair cycles can finish cleanly", id, calls))
+		}
+	}
+	return out
+}
+
 // PipelineName chooses a stable pipeline identifier from IR and fallback source path.
 func PipelineName(ir *eusocia.IR, fallbackPath string) string {
 	if ir != nil {

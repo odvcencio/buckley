@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentloop"
@@ -19,7 +20,7 @@ import (
 	"m31labs.dev/buckley/pkg/toolargs"
 )
 
-const defaultVerifyTrainWindow = 150 * time.Millisecond
+const defaultVerifyTrainWindow = 250 * time.Millisecond
 
 type goTestTrainCmd struct {
 	flags      []string
@@ -49,9 +50,30 @@ type swarmVerifyTrain struct {
 	window                time.Duration
 	execCombined          func(ctx context.Context, cmdStr string, changes []overlay.FileChange) (string, int, error)
 
-	mu      sync.Mutex
-	pending []*swarmVerifyTrainTicket
-	timer   *time.Timer
+	mu               sync.Mutex
+	pending          []*swarmVerifyTrainTicket
+	timer            *time.Timer
+	coalescedRuns    atomic.Int64
+	coalescedWorkers atomic.Int64
+	fallbackRuns     atomic.Int64
+}
+
+// Stats returns non-zero coalesced/fallback counters observed by this train.
+func (t *swarmVerifyTrain) Stats() map[string]int64 {
+	if t == nil {
+		return nil
+	}
+	cr := t.coalescedRuns.Load()
+	cw := t.coalescedWorkers.Load()
+	fr := t.fallbackRuns.Load()
+	if cr == 0 && cw == 0 && fr == 0 {
+		return nil
+	}
+	return map[string]int64{
+		"coalesced_runs":    cr,
+		"coalesced_workers": cw,
+		"fallback_runs":     fr,
+	}
 }
 
 func newSwarmVerifyTrain(workDir, verificationWrapper string, verifySem chan struct{}, verifyChildGOMAXPROCS int) *swarmVerifyTrain {
@@ -241,9 +263,12 @@ func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
 
 	out, exitCode, err := t.runCombined(groupCtx, mergedCmd, combinedChanges)
 	if err != nil || exitCode != 0 {
+		t.fallbackRuns.Add(1)
 		sendAllSolo()
 		return
 	}
+	t.coalescedRuns.Add(1)
+	t.coalescedWorkers.Add(int64(len(group)))
 
 	payload := map[string]any{
 		"success": true,

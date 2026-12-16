@@ -1119,3 +1119,25 @@ func TestSession_SnapshotManifestSharedAndRevalidated(t *testing.T) {
 		t.Errorf("snapshot new.txt = %q, want newly created live file", got)
 	}
 }
+
+func TestPrepareSession_GitWorktreeFileDotGit(t *testing.T) {
+	root := t.TempDir()
+	mustWriteOverlayTestFile(t, filepath.Join(root, ".git"), "gitdir: /tmp/fake-worktree-git\n", 0o644)
+	mustWriteOverlayTestFile(t, filepath.Join(root, "a.txt"), "hello\n", 0o644)
+
+	s, err := PrepareSession(root, []string{"a.txt"})
+	if err != nil {
+		t.Fatalf("PrepareSession with worktree .git file: %v", err)
+	}
+	defer s.Close()
+
+	if s.Backend() == BackendBwrapDirs {
+		out, cerr := runWrappedOverlayCommand(t, s, "cat .git")
+		if cerr != nil {
+			t.Fatalf("runWrappedOverlayCommand(cat .git): %v (%s)", cerr, out)
+		}
+		if out != "gitdir: /tmp/fake-worktree-git\n" {
+			t.Fatalf(".git contents inside bwrap = %q", out)
+		}
+	}
+}

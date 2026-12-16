@@ -688,6 +688,13 @@ func explainSizingAdvisories(ir *eusocia.IR, params map[string]eusocia.Value, wo
 		seen[adv] = struct{}{}
 		out = append(out, adv)
 	}
+	for _, adv := range pkgeusocia.ExplainSweetSpotAdvisories(ir, params, workDir) {
+		if _, dup := seen[adv]; dup {
+			continue
+		}
+		seen[adv] = struct{}{}
+		out = append(out, adv)
+	}
 	return out
 }
 

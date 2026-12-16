@@ -318,6 +318,39 @@ func TestRenderPlanEUSRoundTrip(t *testing.T) {
 	if len(deps) != 1 || deps[0] != "w1_1_pkg_a" {
 		t.Fatalf("w1 depends_on = %#v", deps)
 	}
+
+	sweetPlan := overlay.SwarmPlan{
+		Action:               "swarm",
+		Model:                "openai/gpt-6-luna",
+		Profile:              "implementer",
+		Isolation:            "overlay",
+		ExecutionMode:        "inproc",
+		VerifyMode:           "standard",
+		MaxConcurrency:       8,
+		MinConcurrency:       4,
+		MaxVerifyConcurrency: 3,
+		Elastic:              true,
+		MinFreeMemMB:         1536,
+		Overlay:              true,
+		Hydrate:              true,
+		Workers: []overlay.PlannedWorker{{
+			ID:                  "w1",
+			Resources:           []string{"pkg/a/a.go::decl:Alpha"},
+			InitialTask:         "Update Alpha",
+			VerificationCommand: "go test ./pkg/a -run '^(TestAlpha)$'",
+			Hydrate:             true,
+		}},
+	}
+	sweetBytes, err := RenderPlanEUS(sweetPlan)
+	if err != nil {
+		t.Fatalf("RenderPlanEUS sweet: %v", err)
+	}
+	sweetStr := string(sweetBytes)
+	for _, want := range []string{`execution_mode = "inproc"`, `verify_mode = "standard"`, `max_concurrency = 8`, `min_concurrency = 4`, `max_verify_concurrency = 3`, `elastic = true`, `min_free_mem_mb = 1536`} {
+		if !strings.Contains(sweetStr, want) {
+			t.Fatalf("rendered sweet plan missing %q:\n%s", want, sweetStr)
+		}
+	}
 }
 
 func TestCompileWorkersStandaloneAndSwarmAndRejectJSON(t *testing.T) {

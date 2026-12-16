@@ -7,8 +7,13 @@ swarm "package_sweep" {
   fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
   execution_mode = "inproc"
   isolation = "overlay"
+  verify_mode = "standard"
   commit_policy = "completed"
-  max_concurrency = 4
+  max_concurrency = 8
+  min_concurrency = 4
+  max_verify_concurrency = 3
+  elastic = true
+  min_free_mem_mb = 1536
   context_fold_tool_calls = 10
   on_scope_fault = "escalate"
   timeout = 20m
@@ -17,6 +22,7 @@ swarm "package_sweep" {
     worker "${target.id}" {
       resources = [target.resource]
       verification_command = "auto"
+      max_tool_calls = 20
       initial_task = """
         Package goal: ${goal}
         Inspect and tighten ${target.package} (${target.path}): ${target.initial_task}

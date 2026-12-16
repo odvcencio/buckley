@@ -1436,12 +1436,12 @@ Run a swarm from one Eusocia (`.eus`) definition. The input limit is 1 MiB.
 No parent model call is needed. The CLI reads stdin by default.
 Pass a `.eus` path positionally or with `--file PATH` (use `--file -` or omit PATH to read stdin). Use `--param K=V` (repeatable) to bind top-level `param` declarations, and pass `--allow-sunset` to permit running `.eus` files marked `lifecycle { status = "sunset" }`. Non-dry-run `.eus` swarms record run and step diagnostics into `.eusocia/history`.
 
-A root group has 1 to 128 workers. Workers appear in request
+A root group has 1 to 256 workers. Workers appear in request
 order in the result. The default active limit is 4 workers.
-`max_concurrency` can set the active limit from 1 to 32. A
+`max_concurrency` can set the active limit from 1 to 64. A
 smaller host limit still applies. Queued workers start as
 active workers finish so slots refill without waiting for the
-full group. At depth zero the rolling limit is 128 workers per
+full group. At depth zero the rolling limit is 256 workers per
 minute. A nested swarm allows 10 workers per minute per
 parent process. The total deadline includes queueing time
 through `timeout_seconds`.
@@ -1467,7 +1467,7 @@ Economy mode rejects a nonempty tool list and a worker
 ```bash
 cat <<'EUS' | buckley agent swarm --file -
 swarm "investigate" {
-  model = "openrouter/meta/muse-ember-1.1:free"
+  model = "openai/gpt-6-luna"
   economy = true
   concurrency = 2
   timeout = 120s
@@ -1502,6 +1502,12 @@ parent session.
 - `resources` entries support Canopy declaration slices (`pkg/file.go::decl:Symbol`), unlocking minimal `entity_editor` tools (`read_decl`, `edit_decl`, `edit_decls`).
 - `--verification-wrapper WRAPPER` — Wrap `run_verification` commands cleanly; per-command Linux `bwrap` sandboxing isolates shell checks when enabled.
 - Swarm v4 request fields & CLI flags: `quality_gates`, `bisect_on_verify_failure`, `model_pool`, `race_models`, `allow_self_spawn`, `worker_defaults`, `auto_context`, `promote_by_initiative`, `--swarm-id ID`, `--detach`, `--resume ID`, `--plan` / `plan [--isolation MODE] [--effort LEVEL] [-o FILE]`, `--param K=V`, `--dry-run`, `--no-scratch`, `--max-verify-concurrency N`, `--promote-by-initiative`, `--auto-repair`, `--repair-model MODEL`, `--max-retries N`, `--fallback-model MODEL`, `--commit-policy all|completed`, `--auto-commit` / `--no-auto-commit`, `--commit-push`, `--progress`, and `--no-handoff`.
+
+##### Swarm Sweet-Spot Defaults (Calibrated)
+
+- **Shared runtime**: `model = "openai/gpt-6-luna"`, `execution_mode = "inproc"`, `elastic = true`, `min_free_mem_mb = 1536`.
+- **Recon / read-only (`profile = "recon"`, `isolation = "none"`)**: `max_concurrency = 32..64`, `min_concurrency = 8..12` (tested up to `64/64` in `9.25s`, `250 MB` RSS, `14%` CPU).
+- **Write / verify overlays (`profile = "implementer"`, `isolation = "overlay"`)**: `max_concurrency = 8..16`, `min_concurrency = 4`, `verify_mode = "standard"`, `verification_command = "auto"` (rides the 250ms verification train + `::decl:` entity scoping), `max_verify_concurrency = 3`, `commit_policy = "completed"`, `max_tool_calls = 20`. Use explicit file paths in `resources` when workers create new files. Reserve `verify_mode = "batch"` for tightly constrained mechanical waves with `commit_policy = "completed"`.
 
 ##### Live control subcommands
 

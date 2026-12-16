@@ -71,7 +71,7 @@ var canonicalWorkerProfiles = []WorkerProfile{
 		DefaultEffort:               "medium",
 		DefaultContextFoldToolCalls: 10,
 		DefaultOnScopeFault:         "escalate",
-		PromptGuidance:              "Eusocia planner role: read recon findings from scratch_query and relevant files, then author minimal, disjoint-claim *.eus swarm configs. You may modify ONLY *.eus files; validate configs cleanly via eusocia_check and run_verification.",
+		PromptGuidance:              "Author disjoint *.eus waves: inproc, elastic=true, min_free_mem_mb=1536; recon none 32..64; overlay 8..16, standard, auto, ::decl:, max_verify_concurrency=3, completed, max_tool_calls=20. Edit *.eus only; eusocia_check.",
 	},
 	{
 		Name:               "implementer",

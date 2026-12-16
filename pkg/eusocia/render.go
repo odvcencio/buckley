@@ -59,7 +59,9 @@ var swarmAttrPreferredOrder = []string{
 	"hydrate",
 	"max_concurrency",
 	"min_concurrency",
+	"max_verify_concurrency",
 	"elastic",
+	"min_free_mem_mb",
 	"timeout_seconds",
 	"economy",
 	"verification_command",
@@ -130,8 +132,38 @@ func RenderPlanEUS(plan overlay.SwarmPlan) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if em := strings.TrimSpace(plan.ExecutionMode); em != "" {
+		if err := writeEUSAttr(&b, 1, "execution_mode", em); err != nil {
+			return nil, err
+		}
+	}
+	if vm := strings.TrimSpace(plan.VerifyMode); vm != "" {
+		if err := writeEUSAttr(&b, 1, "verify_mode", vm); err != nil {
+			return nil, err
+		}
+	}
 	if plan.MaxConcurrency > 0 {
 		if err := writeEUSAttr(&b, 1, "max_concurrency", plan.MaxConcurrency); err != nil {
+			return nil, err
+		}
+	}
+	if plan.MinConcurrency > 0 {
+		if err := writeEUSAttr(&b, 1, "min_concurrency", plan.MinConcurrency); err != nil {
+			return nil, err
+		}
+	}
+	if plan.MaxVerifyConcurrency > 0 {
+		if err := writeEUSAttr(&b, 1, "max_verify_concurrency", plan.MaxVerifyConcurrency); err != nil {
+			return nil, err
+		}
+	}
+	if plan.Elastic {
+		if err := writeEUSAttr(&b, 1, "elastic", true); err != nil {
+			return nil, err
+		}
+	}
+	if plan.MinFreeMemMB > 0 {
+		if err := writeEUSAttr(&b, 1, "min_free_mem_mb", plan.MinFreeMemMB); err != nil {
 			return nil, err
 		}
 	}

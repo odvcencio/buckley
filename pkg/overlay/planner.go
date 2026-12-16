@@ -49,16 +49,22 @@ type PlannedWorker struct {
 }
 
 type SwarmPlan struct {
-	Action         string          `json:"action"`
-	Model          string          `json:"model,omitempty"`
-	Effort         string          `json:"effort,omitempty"`
-	Profile        string          `json:"profile,omitempty"`
-	Isolation      string          `json:"isolation,omitempty"`
-	MaxConcurrency int             `json:"max_concurrency,omitempty"`
-	Overlay        bool            `json:"overlay"`
-	Hydrate        bool            `json:"hydrate"`
-	Workers        []PlannedWorker `json:"workers"`
-	Waves          [][]string      `json:"waves"`
+	Action               string          `json:"action"`
+	Model                string          `json:"model,omitempty"`
+	Effort               string          `json:"effort,omitempty"`
+	Profile              string          `json:"profile,omitempty"`
+	Isolation            string          `json:"isolation,omitempty"`
+	ExecutionMode        string          `json:"execution_mode,omitempty"`
+	VerifyMode           string          `json:"verify_mode,omitempty"`
+	MaxConcurrency       int             `json:"max_concurrency,omitempty"`
+	MinConcurrency       int             `json:"min_concurrency,omitempty"`
+	MaxVerifyConcurrency int             `json:"max_verify_concurrency,omitempty"`
+	Elastic              bool            `json:"elastic,omitempty"`
+	MinFreeMemMB         int             `json:"min_free_mem_mb,omitempty"`
+	Overlay              bool            `json:"overlay"`
+	Hydrate              bool            `json:"hydrate"`
+	Workers              []PlannedWorker `json:"workers"`
+	Waves                [][]string      `json:"waves"`
 }
 
 // PlanSwarmDAG analyzes target files/directories with Canopy and produces a
@@ -91,10 +97,14 @@ func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (plan
 		opts.MaxEntitiesPerWorker = opts.MaxFilesPerWorker
 	}
 	if opts.MaxConcurrency <= 0 {
-		opts.MaxConcurrency = 4
+		if strings.EqualFold(opts.Profile, "recon") || opts.Isolation == "none" || opts.Isolation == "shared" {
+			opts.MaxConcurrency = 32
+		} else {
+			opts.MaxConcurrency = 8
+		}
 	}
-	if opts.MaxConcurrency > 8 {
-		opts.MaxConcurrency = 8
+	if opts.MaxConcurrency > 64 {
+		opts.MaxConcurrency = 64
 	}
 
 	builder := sharedIndexBuilder()
@@ -409,17 +419,37 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 
 	isolation := strings.TrimSpace(topo.opts.Isolation)
 	overlayEnabled := isolation != "none" && isolation != "shared"
+	elastic := len(workers) >= 4
+	var minConcurrency, maxVerifyConcurrency int
+	var verifyMode string
+	if overlayEnabled {
+		verifyMode = "standard"
+		if len(workers) >= 2 {
+			maxVerifyConcurrency = 3
+		}
+		if elastic {
+			minConcurrency = min(4, topo.opts.MaxConcurrency)
+		}
+	} else if elastic {
+		minConcurrency = min(8, topo.opts.MaxConcurrency)
+	}
 	return SwarmPlan{
-		Action:         "swarm",
-		Model:          strings.TrimSpace(topo.opts.Model),
-		Effort:         strings.TrimSpace(topo.opts.Effort),
-		Profile:        strings.TrimSpace(topo.opts.Profile),
-		Isolation:      isolation,
-		MaxConcurrency: topo.opts.MaxConcurrency,
-		Overlay:        overlayEnabled,
-		Hydrate:        true,
-		Workers:        workers,
-		Waves:          waveWorkerIDs,
+		Action:               "swarm",
+		Model:                strings.TrimSpace(topo.opts.Model),
+		Effort:               strings.TrimSpace(topo.opts.Effort),
+		Profile:              strings.TrimSpace(topo.opts.Profile),
+		Isolation:            isolation,
+		ExecutionMode:        "inproc",
+		VerifyMode:           verifyMode,
+		MaxConcurrency:       topo.opts.MaxConcurrency,
+		MinConcurrency:       minConcurrency,
+		MaxVerifyConcurrency: maxVerifyConcurrency,
+		Elastic:              elastic,
+		MinFreeMemMB:         1536,
+		Overlay:              overlayEnabled,
+		Hydrate:              true,
+		Workers:              workers,
+		Waves:                waveWorkerIDs,
 	}
 }
 

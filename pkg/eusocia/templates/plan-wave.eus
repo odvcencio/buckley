@@ -8,9 +8,13 @@ pipeline "plan_wave" {
     profile = "recon"
     model = model
     fallback_model = "openrouter/deepseek/deepseek-v4.1-flash-1214"
+    effort = "low"
     execution_mode = "inproc"
     isolation = "none"
-    max_concurrency = 4
+    max_concurrency = 32
+    min_concurrency = 8
+    elastic = true
+    min_free_mem_mb = 1536
     timeout = 10m
 
     for_each target in canopy.plan(path = target_dir, mode = "package") {
@@ -42,7 +46,12 @@ pipeline "plan_wave" {
       initial_task = """
         Planning goal: ${goal}
         Query recon findings via scratch_query (query="recon", kind="recon", limit=20), then write a clean, minimal-claim Eusocia configuration to ${output_eus}.
-        Use appropriate worker profiles (recon, implementer, tester, docs, reviewer, verifier), explicit disjoint resources, validate with eusocia_check first, and run run_verification ("buckley eusocia check ${output_eus}") before finishing.
+        Required sweet-spot swarm settings:
+        - execution_mode = "inproc", elastic = true, min_free_mem_mb = 1536, default model = "openai/gpt-6-luna".
+        - For recon/read-only swarms: profile = "recon", isolation = "none", max_concurrency = 32..64, min_concurrency = 8..12.
+        - For overlay write swarms: profile = "implementer" (or specialized write profile), isolation = "overlay", max_concurrency = 8..16, min_concurrency = 4, verify_mode = "standard", verification_command = "auto", ::decl: claims for targeted symbols (explicit file paths when creating new files), max_verify_concurrency = 3, commit_policy = "completed", max_tool_calls = 20.
+        - Reserve verify_mode = "batch" for homogeneous/mechanical waves with explicit file claims and commit_policy = "completed".
+        Validate configs cleanly via eusocia_check first, and run run_verification ("buckley eusocia check ${output_eus}") before finishing.
       """
     }
   }

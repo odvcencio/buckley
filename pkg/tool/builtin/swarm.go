@@ -1939,8 +1939,8 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	concurrency = min(concurrency, len(workers))
-	if !maxVerifyConcurrencyExplicit && concurrency > 4 {
-		maxVerifyConcurrency = min(4, max(2, runtime.GOMAXPROCS(0)/2))
+	if !maxVerifyConcurrencyExplicit && concurrency >= 2 {
+		maxVerifyConcurrency = min(3, max(2, runtime.GOMAXPROCS(0)/6))
 	}
 	overlayCapable := runner != nil && runner.OverlaySupported()
 	if !overlayCapable && coordinator != nil {
@@ -3265,6 +3265,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		if len(bisectRes.CommittedWorkers) > 0 {
 			res.Data["committed_workers"] = bisectRes.CommittedWorkers
+		}
+	}
+	if batch != nil && batch.verifyTrain != nil {
+		if stats := batch.verifyTrain.Stats(); len(stats) > 0 {
+			res.Data["verify_train"] = stats
 		}
 	}
 	return res, nil
