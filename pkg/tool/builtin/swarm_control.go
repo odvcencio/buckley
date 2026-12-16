@@ -2321,6 +2321,57 @@ func (t *SubagentTool) executeSwarmControlAction(ctx context.Context, action str
 	workDir := t.workDir
 	t.mu.Unlock()
 
+	if action == "swarm_list" {
+		includeFinished := parseBoolParam(params["include_finished"], false)
+		swarms, err := ListSwarms(workDir, includeFinished)
+		if err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		if swarms == nil {
+			swarms = []SwarmSummary{}
+		}
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"swarms": swarms,
+				"count":  len(swarms),
+			},
+			DisplayData: map[string]any{
+				"summary": fmt.Sprintf("%d swarm(s) found", len(swarms)),
+			},
+		}, nil
+	}
+
+	if action == "swarm_profiles" {
+		if profile := strings.TrimSpace(delegateStringParam(params, "profile")); profile != "" {
+			prof, ok := pkgeusocia.ResolveWorkerProfile(profile)
+			if !ok {
+				return &Result{
+					Success: false,
+					Error:   fmt.Sprintf("unknown worker profile %q (valid: %s)", profile, strings.Join(pkgeusocia.ValidWorkerProfileNames(), ", ")),
+				}, nil
+			}
+			return &Result{
+				Success: true,
+				Data:    map[string]any{"profile": prof},
+				DisplayData: map[string]any{
+					"summary": fmt.Sprintf("profile %s (%s)", prof.Name, prof.WriteScope),
+				},
+			}, nil
+		}
+		profiles := pkgeusocia.ListWorkerProfiles()
+		return &Result{
+			Success: true,
+			Data: map[string]any{
+				"profiles": profiles,
+				"count":    len(profiles),
+			},
+			DisplayData: map[string]any{
+				"summary": fmt.Sprintf("%d worker profile(s)", len(profiles)),
+			},
+		}, nil
+	}
+
 	if action == "swarm_plan" {
 		targets := delegateStringSliceParam(params, "targets")
 		if len(targets) == 0 {

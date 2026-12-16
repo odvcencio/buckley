@@ -940,15 +940,21 @@ func TestInProcStallTracker_EscalationConditions(t *testing.T) {
 		t.Fatal("two identical failing verifications should escalate even readonly")
 	}
 	tr2 := &inProcStallTracker{}
-	for i := 0; i < 9; i++ {
+	for i := 0; i < 10; i++ {
 		tr2.RecordTurn()
 	}
 	if tr2.ShouldEscalate(false) {
-		t.Fatal("9 turns without mutation should not escalate")
+		t.Fatal("10 turns without mutation should not escalate (read-heavy inspection allowance)")
+	}
+	for i := 10; i < 19; i++ {
+		tr2.RecordTurn()
+	}
+	if tr2.ShouldEscalate(false) {
+		t.Fatal("19 turns without mutation should not escalate")
 	}
 	tr2.RecordTurn()
 	if !tr2.ShouldEscalate(false) {
-		t.Fatal("10 turns without mutation should escalate for non-readonly")
+		t.Fatal("20 turns without mutation should escalate for non-readonly")
 	}
 	if tr2.ShouldEscalate(true) {
 		t.Fatal("readonly profile must not escalate on turn-count alone")

@@ -3,9 +3,17 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/telemetry"
@@ -232,5 +240,225 @@ func TestWithShellOutputStreamingLeavesOtherToolsUnaffected(t *testing.T) {
 	shellCall := model.ToolCall{ID: "call-3", Function: model.FunctionCall{Name: "run_shell"}}
 	if got := ctrl.withShellOutputStreaming(ctx, shellCall); got != ctx {
 		t.Fatal("without a telemetry bridge, ctx should be returned unchanged")
+	}
+}
+
+func TestBuildToolLoopRequestSetsParallelToolCallsWhenSupported(t *testing.T) {
+	const modelID = "openrouter/test/parallel"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":[
+			{"id":"test/parallel","context_length":4096,"supported_parameters":["tools","tool_choice","parallel_tool_calls"]}
+		]}`)
+	}))
+	t.Cleanup(server.Close)
+
+	ctrl, _ := newVariantTestController(t)
+	ctrl.cfg.Models.DefaultProvider = "openrouter"
+	ctrl.cfg.Models.Planning, ctrl.cfg.Models.Execution, ctrl.cfg.Models.Review = modelID, modelID, modelID
+	ctrl.cfg.Providers.OpenRouter = config.ProviderSettings{Enabled: true, APIKey: "fixture", BaseURL: server.URL}
+	mgr, err := model.NewManager(ctrl.cfg)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	ctrl.modelMgr = mgr
+
+	sess := ctrl.sessions[0]
+	sess.Conversation = conversation.New("session-parallel")
+	sess.Conversation.AddUserMessage("hello")
+	sess.ToolRegistry = tool.NewRegistry(tool.WithBuiltinFilter(func(current tool.Tool) bool {
+		return current.Name() == "file_exists"
+	}))
+
+	req, useTools := buildToolLoopRequestForTest(ctrl, sess, modelID, true, nil)
+	if !useTools || len(req.Tools) != 1 {
+		t.Fatalf("expected one enabled tool, got useTools=%t tools=%d", useTools, len(req.Tools))
+	}
+	if req.ParallelToolCalls == nil || !*req.ParallelToolCalls {
+		t.Fatalf("parallel_tool_calls = %v, want true when supported by route", req.ParallelToolCalls)
+	}
+}
+
+func TestStripStaleTUIChatReasoning(t *testing.T) {
+	makeMsgs := func() []model.Message {
+		return []model.Message{
+			{Role: "user", Content: "first"},
+			{
+				Role:             "assistant",
+				Content:          "check",
+				Reasoning:        "old thought",
+				ReasoningContent: true,
+				ReasoningDetails: []model.ReasoningDetail{{Type: "reasoning.text", Text: "old detail"}},
+				ToolCalls:        []model.ToolCall{{ID: "c1", Function: model.FunctionCall{Name: "read_file"}}},
+			},
+			{Role: "tool", ToolCallID: "c1", Name: "read_file", Content: "ok"},
+			{
+				Role:             "assistant",
+				Reasoning:        "reasoning-only kept",
+				ReasoningContent: true,
+			},
+			{
+				Role:             "assistant",
+				Content:          "latest",
+				Reasoning:        "latest thought",
+				ReasoningContent: true,
+				ReasoningDetails: []model.ReasoningDetail{{Type: "reasoning.text", Text: "latest detail"}},
+			},
+		}
+	}
+
+	t.Run("strips older assistant turns on openrouter", func(t *testing.T) {
+		in := makeMsgs()
+		got := stripStaleTUIChatReasoning(in, "openrouter")
+		if got[1].Reasoning != "" || got[1].ReasoningContent || len(got[1].ReasoningDetails) != 0 {
+			t.Fatalf("older assistant reasoning not stripped: %+v", got[1])
+		}
+		if got[3].Reasoning != "reasoning-only kept" || !got[3].ReasoningContent {
+			t.Fatalf("reasoning-only assistant message was altered: %+v", got[3])
+		}
+		if got[4].Reasoning != "latest thought" || !got[4].ReasoningContent || len(got[4].ReasoningDetails) != 1 {
+			t.Fatalf("latest assistant reasoning altered: %+v", got[4])
+		}
+		// Original slice must not be mutated.
+		if in[1].Reasoning != "old thought" {
+			t.Fatalf("input slice mutated unexpectedly: %+v", in[1])
+		}
+	})
+
+	for _, providerID := range []string{"anthropic", "google", "gemini"} {
+		t.Run("preserves "+providerID, func(t *testing.T) {
+			in := makeMsgs()
+			got := stripStaleTUIChatReasoning(in, providerID)
+			if !reflect.DeepEqual(got, in) {
+				t.Fatalf("%s modified reasoning unexpectedly: got=%+v", providerID, got)
+			}
+		})
+	}
+}
+
+type fakeConcurrentReadTool struct {
+	name      string
+	onExecute func(id string) (*builtin.Result, error)
+}
+
+func (f *fakeConcurrentReadTool) Name() string        { return f.name }
+func (f *fakeConcurrentReadTool) Description() string { return f.name }
+func (f *fakeConcurrentReadTool) Parameters() builtin.ParameterSchema {
+	return builtin.ParameterSchema{
+		Type: "object",
+		Properties: map[string]builtin.PropertySchema{
+			"id": {Type: "string"},
+		},
+	}
+}
+func (f *fakeConcurrentReadTool) Execute(params map[string]any) (*builtin.Result, error) {
+	id, _ := params["id"].(string)
+	return f.onExecute(id)
+}
+
+func TestToolLoopDispatch_ConcurrentReadAndSerialMutation(t *testing.T) {
+	app, err := NewWidgetApp(WidgetAppConfig{Backend: sim.New(80, 24)})
+	if err != nil {
+		t.Fatalf("NewWidgetApp: %v", err)
+	}
+	t.Cleanup(app.backend.Fini)
+
+	var (
+		mu             sync.Mutex
+		events         []string
+		readArrived    atomic.Int32
+		activeMutating atomic.Bool
+		twoReadsJoined = make(chan struct{})
+	)
+	var once sync.Once
+
+	reg := tool.NewRegistry(tool.WithBuiltinFilter(func(tool.Tool) bool { return false }))
+	reg.Register(&fakeConcurrentReadTool{
+		name: "test_read",
+		onExecute: func(id string) (*builtin.Result, error) {
+			if activeMutating.Load() {
+				t.Errorf("read %s ran concurrently with mutating tool", id)
+			}
+			mu.Lock()
+			events = append(events, "start:"+id)
+			mu.Unlock()
+			if id == "r1" || id == "r2" {
+				if readArrived.Add(1) == 2 {
+					once.Do(func() { close(twoReadsJoined) })
+				}
+				select {
+				case <-twoReadsJoined:
+				case <-time.After(3 * time.Second):
+					return nil, fmt.Errorf("reads %s did not run concurrently", id)
+				}
+			}
+			mu.Lock()
+			events = append(events, "end:"+id)
+			mu.Unlock()
+			return &builtin.Result{Success: true, Data: map[string]any{"id": id}}, nil
+		},
+	})
+	reg.SetToolKind("test_read", "read")
+
+	reg.Register(&fakeConcurrentReadTool{
+		name: "test_edit",
+		onExecute: func(id string) (*builtin.Result, error) {
+			activeMutating.Store(true)
+			defer activeMutating.Store(false)
+			mu.Lock()
+			events = append(events, "edit:"+id)
+			mu.Unlock()
+			return &builtin.Result{Success: true, Data: map[string]any{"id": id}}, nil
+		},
+	})
+	reg.SetToolKind("test_edit", "edit")
+
+	ctrl := &Controller{app: app}
+	sess := &SessionState{
+		ID:           "sess-dispatch",
+		Conversation: conversation.New("sess-dispatch"),
+		ToolRegistry: reg,
+	}
+	state := &toolLoopState{
+		sessionID:    "sess-dispatch",
+		toolsOffered: true,
+	}
+
+	calls := []model.ToolCall{
+		{ID: "c1", Function: model.FunctionCall{Name: "test_read", Arguments: `{"id":"r1"}`}},
+		{ID: "c2", Function: model.FunctionCall{Name: "test_read", Arguments: `{"id":"r2"}`}},
+		{ID: "c3", Function: model.FunctionCall{Name: "test_edit", Arguments: `{"id":"e1"}`}},
+		{ID: "c4", Function: model.FunctionCall{Name: "test_read", Arguments: `{"id":"r3"}`}},
+	}
+
+	outcomes, err := ctrl.dispatchToolLoopCalls(context.Background(), sess, nil, state, calls)
+	if err != nil {
+		t.Fatalf("dispatchToolLoopCalls: %v", err)
+	}
+	if len(outcomes) != 4 {
+		t.Fatalf("outcomes len = %d, want 4", len(outcomes))
+	}
+	for i, wantID := range []string{"r1", "r2", "e1", "r3"} {
+		if !outcomes[i].Success || !strings.Contains(outcomes[i].Content, wantID) {
+			t.Fatalf("outcome[%d] = %+v, want success containing %q", i, outcomes[i], wantID)
+		}
+	}
+
+	// Verify r1 and r2 both finished before e1 started, and e1 ran before r3.
+	mu.Lock()
+	gotEvents := append([]string(nil), events...)
+	mu.Unlock()
+	if len(gotEvents) != 7 {
+		t.Fatalf("events = %v, want 7 events", gotEvents)
+	}
+	if gotEvents[4] != "edit:e1" || gotEvents[5] != "start:r3" || gotEvents[6] != "end:r3" {
+		t.Fatalf("unexpected ordering in events: %v", gotEvents)
 	}
 }

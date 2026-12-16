@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/conversation"
@@ -15,6 +16,7 @@ import (
 	"m31labs.dev/buckley/pkg/tool"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 	"m31labs.dev/buckley/pkg/tooloutcome"
+	"m31labs.dev/buckley/pkg/types"
 )
 
 type toolLoopState struct {
@@ -334,43 +336,7 @@ func (c *Controller) newToolLoopController(sess *SessionState, modelID string, s
 	})
 
 	dispatch := agentloop.ToolDispatcherFunc(func(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
-		if !state.toolsOffered {
-			return c.rejectUnexpectedToolLoopCalls(ctx, state, calls), nil
-		}
-		outcomes := make([]agentloop.ToolOutcome, 0, len(calls))
-		for i, tc := range calls {
-			if ctx.Err() != nil {
-				return outcomes, ctx.Err()
-			}
-			c.mu.Lock()
-			persistErr := sess.persistenceErr
-			c.mu.Unlock()
-			if persistErr != nil {
-				return outcomes, persistErr
-			}
-			if err := c.checkStorageBudget(ctx); err != nil {
-				return outcomes, err
-			}
-			metadata := c.toolLoopMetadata(sess, tc.Function.Name)
-			observation := tooloutcome.BeginWithMetadata(ctx, c.workDir, metadata)
-			modelResult, result, execErr := c.toolLoopExecuteOne(ctx, sess, tc, i+1, len(calls), allowedTools, state)
-			success := execErr == nil && result != nil && result.Success
-			yield := tool.ResultYieldForTool(tc.Function.Name, result, execErr)
-			outcome := agentloop.ToolOutcome{
-				Content:       modelResult,
-				Success:       success,
-				Error:         toolLoopResultError(result, execErr),
-				Stderr:        toolLoopResultString(result, "stderr"),
-				EffectClass:   string(metadata.Impact),
-				YieldObserved: yield.Observed,
-				YieldCount:    yield.Count,
-				YieldUnit:     yield.Unit,
-			}
-			outcome = observation.Finish(ctx, outcome, metadata, result, execErr)
-			updateToolLoopCompletionDebt(state, outcome)
-			outcomes = append(outcomes, outcome)
-		}
-		return outcomes, nil
+		return c.dispatchToolLoopCalls(ctx, sess, allowedTools, state, calls)
 	})
 
 	history := agentloop.HistorySinkFunc(func(msg model.Message) {
@@ -397,6 +363,7 @@ func (c *Controller) newToolLoopController(sess *SessionState, modelID string, s
 		Governor:                      state.governor,
 		Progress:                      newInteractiveProgressController(c.cfg),
 		FinalizeOnStop:                true,
+		AllowParallelToolBatch:        true,
 		CompletionContract:            toolLoopCompletionContract(taskIntent),
 		StopOnUnavailableVerification: true,
 		LifecycleObserver:             telemetry.NewAgentLoopObserver(c.telemetry),
@@ -612,8 +579,8 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 			req.Tools = tools
 			req.ToolChoice = "auto"
 			if c.modelMgr != nil && c.modelMgr.SupportsParameterForRoute(route, "parallel_tool_calls") {
-				sequential := false
-				req.ParallelToolCalls = &sequential
+				parallel := true
+				req.ParallelToolCalls = &parallel
 			}
 		} else {
 			useTools = false
@@ -681,7 +648,7 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 		pinnedFromIndex = coordinator.PinnedFromIndex()
 	}
 
-	rawMessages := req.Messages
+	rawMessages := stripStaleTUIChatReasoning(req.Messages, route.ProviderID)
 	projected, projection := conversation.ProjectModelMessagesForRequestPinned(rawMessages, req, contextWindow, scale, pinnedFromIndex)
 	if pinnedFromIndex > 0 && projection.ProjectedTokens > projection.BudgetTokens {
 		// Epoch rule (decision 0001): projection cannot fit the request
@@ -1070,26 +1037,89 @@ func (c *Controller) recordToolLoopCalls(sess *SessionState, calls []model.ToolC
 // derive success and apply its own guard/history handling. This is the core
 // the agentloop.Controller-driven Dispatcher (newToolLoopController) calls;
 // neither the loop guard nor conversation persistence happens here.
-func (c *Controller) toolLoopExecuteOne(ctx context.Context, sess *SessionState, tc model.ToolCall, index, total int, allowedTools []string, state *toolLoopState) (string, *builtin.Result, error) {
-	c.appendToolCallProgress(state, tc)
+func (c *Controller) dispatchToolLoopCalls(ctx context.Context, sess *SessionState, allowedTools []string, state *toolLoopState, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
+	if state != nil && !state.toolsOffered {
+		return c.rejectUnexpectedToolLoopCalls(ctx, state, calls), nil
+	}
+	outcomes := make([]agentloop.ToolOutcome, 0, len(calls))
+	for i := 0; i < len(calls); {
+		if ctx.Err() != nil {
+			return outcomes, ctx.Err()
+		}
+		if c != nil && sess != nil {
+			c.mu.Lock()
+			persistErr := sess.persistenceErr
+			c.mu.Unlock()
+			if persistErr != nil {
+				return outcomes, persistErr
+			}
+			if err := c.checkStorageBudget(ctx); err != nil {
+				return outcomes, err
+			}
+		}
+		if isTUIConcurrentReadTool(sess, calls[i].Function.Name) {
+			j := i + 1
+			for j < len(calls) && isTUIConcurrentReadTool(sess, calls[j].Function.Name) {
+				j++
+			}
+			if j-i >= 2 {
+				batchOutcomes := c.dispatchToolLoopReadBatch(ctx, sess, calls[i:j], allowedTools, state)
+				outcomes = append(outcomes, batchOutcomes...)
+				i = j
+				continue
+			}
+		}
+		tc := calls[i]
+		metadata := c.toolLoopMetadata(sess, tc.Function.Name)
+		observation := tooloutcome.BeginWithMetadata(ctx, c.workDir, metadata)
+		modelResult, result, execErr := c.toolLoopExecuteOne(ctx, sess, tc, i+1, len(calls), allowedTools, state)
+		outcome := finishToolLoopObservation(ctx, tc.Function.Name, metadata, observation, modelResult, result, execErr)
+		updateToolLoopCompletionDebt(state, outcome)
+		outcomes = append(outcomes, outcome)
+		i++
+	}
+	return outcomes, nil
+}
+
+const maxTUIConcurrentReadTools = 8
+
+func isTUIConcurrentReadTool(sess *SessionState, toolName string) bool {
+	if sess == nil || sess.ToolRegistry == nil {
+		return false
+	}
+	kind := sess.ToolRegistry.ToolKind(toolName)
+	return kind == "read" || kind == "search"
+}
+
+func finishToolLoopObservation(ctx context.Context, toolName string, metadata tool.ToolMetadata, observation tooloutcome.Observation, modelResult string, result *builtin.Result, execErr error) agentloop.ToolOutcome {
+	success := execErr == nil && result != nil && result.Success
+	yield := tool.ResultYieldForTool(toolName, result, execErr)
+	outcome := agentloop.ToolOutcome{
+		Content:       modelResult,
+		Success:       success,
+		Error:         toolLoopResultError(result, execErr),
+		Stderr:        toolLoopResultString(result, "stderr"),
+		EffectClass:   string(metadata.Impact),
+		YieldObserved: yield.Observed,
+		YieldCount:    yield.Count,
+		YieldUnit:     yield.Unit,
+	}
+	return observation.Finish(ctx, outcome, metadata, result, execErr)
+}
+
+func prepareToolLoopInvocation(sess *SessionState, tc model.ToolCall, allowedTools []string) (map[string]any, string, error) {
 	params, err := parseToolParams(tc.Function.Arguments)
 	if err != nil {
 		guardErr := fmt.Errorf("invalid arguments: %w", err)
-		message := fmt.Sprintf("Error: invalid tool arguments: %v", err)
-		c.appendToolResultProgress(state, tc.Function.Name, nil, guardErr)
-		return message, nil, guardErr
+		return nil, fmt.Sprintf("Error: invalid tool arguments: %v", err), guardErr
 	}
-	if sess.ToolRegistry == nil {
+	if sess == nil || sess.ToolRegistry == nil {
 		guardErr := fmt.Errorf("tool registry unavailable")
-		message := "Error: tool registry unavailable"
-		c.appendToolResultProgress(state, tc.Function.Name, nil, guardErr)
-		return message, nil, guardErr
+		return nil, "Error: tool registry unavailable", guardErr
 	}
 	if !tool.IsToolAllowed(tc.Function.Name, allowedTools) {
 		notAllowedErr := fmt.Errorf("tool %s not allowed by active skills", tc.Function.Name)
-		message := "Error: " + notAllowedErr.Error()
-		c.appendToolResultProgress(state, tc.Function.Name, nil, notAllowedErr)
-		return message, nil, notAllowedErr
+		return nil, "Error: " + notAllowedErr.Error(), notAllowedErr
 	}
 	if params == nil {
 		params = make(map[string]any)
@@ -1097,15 +1127,20 @@ func (c *Controller) toolLoopExecuteOne(ctx context.Context, sess *SessionState,
 	if tc.ID != "" {
 		params[tool.ToolCallIDParam] = tc.ID
 	}
+	return params, "", nil
+}
 
-	toolCtx := c.withShellOutputStreaming(ctx, tc)
-
-	c.app.StartProcessStatus(fmt.Sprintf("Running %s (%d/%d) · Ctrl+C to interrupt", compactStatusText(tc.Function.Name, 36), index, total))
-	result, execErr := sess.ToolRegistry.ExecuteWithContext(toolCtx, tc.Function.Name, params)
-	c.app.StopProcessStatus()
-	c.appendToolResultProgress(state, tc.Function.Name, result, execErr)
+func (c *Controller) formatToolLoopModelResult(sess *SessionState, allowedTools []string, toolName string, state *toolLoopState, result *builtin.Result, execErr error) string {
 	modelResult := formatToolResultForModel(result, execErr)
-	if guidance := tool.CodeModeRecoveryGuidance(c.evaluator, sess.ToolRegistry, allowedTools, tc.Function.Name, result, execErr, state.codeModeRecovery); guidance != "" {
+	var eval types.RuleEvaluator
+	var recoveryState *tool.CodeModeRecoveryState
+	if c != nil {
+		eval = c.evaluator
+	}
+	if state != nil {
+		recoveryState = state.codeModeRecovery
+	}
+	if guidance := tool.CodeModeRecoveryGuidance(eval, sess.ToolRegistry, allowedTools, toolName, result, execErr, recoveryState); guidance != "" {
 		if strings.TrimSpace(modelResult) == "" {
 			modelResult = guidance
 		} else {
@@ -1113,6 +1148,154 @@ func (c *Controller) toolLoopExecuteOne(ctx context.Context, sess *SessionState,
 		}
 		c.appendCodeModeRecoveryProgress(state, guidance)
 	}
+	return modelResult
+}
+
+func (c *Controller) dispatchToolLoopReadBatch(ctx context.Context, sess *SessionState, calls []model.ToolCall, allowedTools []string, state *toolLoopState) []agentloop.ToolOutcome {
+	type readBatchSlot struct {
+		tc          model.ToolCall
+		metadata    tool.ToolMetadata
+		observation tooloutcome.Observation
+		params      map[string]any
+		toolCtx     context.Context
+		result      *builtin.Result
+		execErr     error
+		earlyMsg    string
+		earlyErr    error
+	}
+
+	slots := make([]readBatchSlot, len(calls))
+	runnable := 0
+	for i, tc := range calls {
+		c.appendToolCallProgress(state, tc)
+		metadata := c.toolLoopMetadata(sess, tc.Function.Name)
+		observation := tooloutcome.BeginWithMetadata(ctx, c.workDir, metadata)
+		params, earlyMsg, earlyErr := prepareToolLoopInvocation(sess, tc, allowedTools)
+		slots[i] = readBatchSlot{
+			tc:          tc,
+			metadata:    metadata,
+			observation: observation,
+			params:      params,
+			earlyMsg:    earlyMsg,
+			earlyErr:    earlyErr,
+		}
+		if earlyErr == nil {
+			slots[i].toolCtx = c.withShellOutputStreaming(ctx, tc)
+			runnable++
+		}
+	}
+
+	if runnable > 0 {
+		if c != nil && c.app != nil {
+			c.app.StartProcessStatus(fmt.Sprintf("Running %d read tools in parallel · Ctrl+C to interrupt", runnable))
+		}
+		sem := make(chan struct{}, maxTUIConcurrentReadTools)
+		var wg sync.WaitGroup
+		for i := range slots {
+			if slots[i].earlyErr != nil {
+				continue
+			}
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				res, err := sess.ToolRegistry.ExecuteWithContext(slots[idx].toolCtx, slots[idx].tc.Function.Name, slots[idx].params)
+				slots[idx].result = res
+				slots[idx].execErr = err
+			}(i)
+		}
+		wg.Wait()
+		if c != nil && c.app != nil {
+			c.app.StopProcessStatus()
+		}
+	}
+
+	outcomes := make([]agentloop.ToolOutcome, 0, len(slots))
+	for i := range slots {
+		slot := &slots[i]
+		var modelResult string
+		var res *builtin.Result
+		var execErr error
+		if slot.earlyErr != nil {
+			c.appendToolResultProgress(state, slot.tc.Function.Name, nil, slot.earlyErr)
+			modelResult = slot.earlyMsg
+			execErr = slot.earlyErr
+		} else {
+			res = slot.result
+			execErr = slot.execErr
+			c.appendToolResultProgress(state, slot.tc.Function.Name, res, execErr)
+			modelResult = c.formatToolLoopModelResult(sess, allowedTools, slot.tc.Function.Name, state, res, execErr)
+		}
+		outcome := finishToolLoopObservation(ctx, slot.tc.Function.Name, slot.metadata, slot.observation, modelResult, res, execErr)
+		updateToolLoopCompletionDebt(state, outcome)
+		outcomes = append(outcomes, outcome)
+	}
+	return outcomes
+}
+
+// stripStaleTUIChatReasoning drops reasoning payloads from assistant messages
+// prior to the latest assistant turn when replaying interactive chat history.
+// Anthropic and Google providers are left untouched because they require signed
+// thinking/thought blocks to be replayed intact.
+func stripStaleTUIChatReasoning(msgs []model.Message, providerID string) []model.Message {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	if strings.Contains(pid, "anthropic") || strings.Contains(pid, "google") || strings.Contains(pid, "gemini") {
+		return msgs
+	}
+	lastAssistant := -1
+	for i := range msgs {
+		if msgs[i].Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	if lastAssistant <= 0 {
+		return msgs
+	}
+	var out []model.Message
+	for i := range msgs {
+		if i == lastAssistant || msgs[i].Role != "assistant" {
+			continue
+		}
+		if len(msgs[i].ToolCalls) == 0 && strings.TrimSpace(model.ExtractTextContentOrEmpty(msgs[i].Content)) == "" {
+			continue
+		}
+		if msgs[i].Reasoning == "" && !msgs[i].ReasoningContent && len(msgs[i].ReasoningDetails) == 0 {
+			continue
+		}
+		if out == nil {
+			out = make([]model.Message, len(msgs))
+			copy(out, msgs)
+		}
+		out[i].Reasoning = ""
+		out[i].ReasoningContent = false
+		out[i].ReasoningDetails = nil
+	}
+	if out == nil {
+		return msgs
+	}
+	return out
+}
+
+func (c *Controller) toolLoopExecuteOne(ctx context.Context, sess *SessionState, tc model.ToolCall, index, total int, allowedTools []string, state *toolLoopState) (string, *builtin.Result, error) {
+	c.appendToolCallProgress(state, tc)
+	params, earlyMsg, earlyErr := prepareToolLoopInvocation(sess, tc, allowedTools)
+	if earlyErr != nil {
+		c.appendToolResultProgress(state, tc.Function.Name, nil, earlyErr)
+		return earlyMsg, nil, earlyErr
+	}
+
+	toolCtx := c.withShellOutputStreaming(ctx, tc)
+
+	if c != nil && c.app != nil {
+		c.app.StartProcessStatus(fmt.Sprintf("Running %s (%d/%d) · Ctrl+C to interrupt", compactStatusText(tc.Function.Name, 36), index, total))
+	}
+	result, execErr := sess.ToolRegistry.ExecuteWithContext(toolCtx, tc.Function.Name, params)
+	if c != nil && c.app != nil {
+		c.app.StopProcessStatus()
+	}
+	c.appendToolResultProgress(state, tc.Function.Name, result, execErr)
+	modelResult := c.formatToolLoopModelResult(sess, allowedTools, tc.Function.Name, state, result, execErr)
 	return modelResult, result, execErr
 }
 

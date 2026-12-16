@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	eusocia "github.com/odvcencio/eusocia"
 	"m31labs.dev/buckley/pkg/config"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/scratch"
@@ -1147,56 +1146,10 @@ func (t *eusociaCheckTool) Execute(params map[string]any) (*Result, error) {
 
 	workDir := t.currentWorkDir()
 	checkClaims := parseBool(params["check_claims"], true)
-	res, compileErr := pkgeusocia.CompileEUS(rawPath, src, pkgeusocia.CompileOptions{
+	return compileEUSSourceResult(workDir, rawPath, src, pkgeusocia.CompileOptions{
 		CheckClaims: checkClaims,
 		WorkDir:     workDir,
-	})
-
-	diagSeen := make(map[string]struct{}, len(res.Diagnostics))
-	diags := make([]string, 0, len(res.Diagnostics))
-	for _, d := range res.Diagnostics {
-		formatted := strings.TrimSpace(d.Format())
-		if formatted == "" {
-			continue
-		}
-		if _, dup := diagSeen[formatted]; dup {
-			continue
-		}
-		diagSeen[formatted] = struct{}{}
-		diags = append(diags, formatted)
-	}
-
-	valid := compileErr == nil && !eusocia.HasErrors(res.Diagnostics)
-	if !valid && len(diags) == 0 && compileErr != nil {
-		diags = append(diags, compileErr.Error())
-	}
-
-	workerCount, warnings := summarizeCompiledEUSWorkers(workDir, res)
-	data := map[string]any{
-		"valid":              valid,
-		"path":               rawPath,
-		"has_swarm":          res.HasSwarm,
-		"has_pipeline_nodes": res.HasPipelineNodes,
-		"worker_count":       workerCount,
-		"diagnostics":        diags,
-	}
-	if len(warnings) > 0 {
-		data["warnings"] = warnings
-	}
-
-	errMsg := ""
-	if !valid {
-		if len(diags) > 0 {
-			errMsg = strings.Join(diags, "\n")
-		} else if compileErr != nil {
-			errMsg = compileErr.Error()
-		}
-	}
-	return &Result{
-		Success: valid,
-		Error:   errMsg,
-		Data:    data,
-	}, nil
+	}), nil
 }
 
 func summarizeCompiledEUSWorkers(workDir string, res pkgeusocia.CompileResult) (int, []string) {

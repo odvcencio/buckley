@@ -661,3 +661,104 @@ func TestSwarmControlHardening_RedirectGrantScopeDeliverPeers(t *testing.T) {
 		t.Fatalf("expected error on empty peers slice, got %+v", emptyRes)
 	}
 }
+
+func TestSubagentTool_SwarmProfiles(t *testing.T) {
+	tool := &SubagentTool{workDir: t.TempDir()}
+
+	allRes, err := tool.Execute(map[string]any{"action": "swarm_profiles"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !allRes.Success {
+		t.Fatalf("swarm_profiles list failed: %s", allRes.Error)
+	}
+	profiles, ok := allRes.Data["profiles"].([]pkgeusocia.WorkerProfile)
+	if !ok || len(profiles) == 0 {
+		t.Fatalf("profiles = %#v, want non-empty []WorkerProfile", allRes.Data["profiles"])
+	}
+	if count, _ := allRes.Data["count"].(int); count != len(profiles) {
+		t.Fatalf("count = %v, want %d", allRes.Data["count"], len(profiles))
+	}
+
+	aliasRes, err := tool.Execute(map[string]any{"action": "swarm_profiles", "profile": "scout"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !aliasRes.Success {
+		t.Fatalf("swarm_profiles lookup failed: %s", aliasRes.Error)
+	}
+	prof, ok := aliasRes.Data["profile"].(pkgeusocia.WorkerProfile)
+	if !ok || prof.Name != "recon" {
+		t.Fatalf("profile = %#v, want recon", aliasRes.Data["profile"])
+	}
+
+	unknownRes, err := tool.Execute(map[string]any{"action": "swarm_profiles", "profile": "no-such-profile"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if unknownRes.Success || !strings.Contains(unknownRes.Error, "unknown worker profile") {
+		t.Fatalf("expected unknown profile error, got %#v", unknownRes)
+	}
+}
+
+func TestSubagentTool_SwarmList(t *testing.T) {
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", t.TempDir())
+	dir := t.TempDir()
+	tool := &SubagentTool{workDir: dir}
+
+	emptyRes, err := tool.Execute(map[string]any{"action": "swarm_list"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !emptyRes.Success {
+		t.Fatalf("swarm_list empty failed: %s", emptyRes.Error)
+	}
+	if count, _ := emptyRes.Data["count"].(int); count != 0 {
+		t.Fatalf("count = %v, want 0", emptyRes.Data["count"])
+	}
+
+	ctrlDir, err := SwarmControlDir(dir, "active_swarm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ctrlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	statePayload := `{"swarm_id":"active_swarm","work_dir":"` + filepath.ToSlash(dir) + `","state":"running","workers":[{"id":"w1","index":0,"state":"running"}]}`
+	if err := os.WriteFile(filepath.Join(ctrlDir, "state.json"), []byte(statePayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	finishedDir, err := SwarmControlDir(dir, "done_swarm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(finishedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	donePayload := `{"swarm_id":"done_swarm","work_dir":"` + filepath.ToSlash(dir) + `","state":"completed","workers":[]}`
+	if err := os.WriteFile(filepath.Join(finishedDir, "state.json"), []byte(donePayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	activeRes, err := tool.Execute(map[string]any{"action": "swarm_list"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !activeRes.Success {
+		t.Fatalf("swarm_list active failed: %s", activeRes.Error)
+	}
+	if count, _ := activeRes.Data["count"].(int); count != 1 {
+		t.Fatalf("active count = %v, want 1", activeRes.Data["count"])
+	}
+
+	allRes, err := tool.Execute(map[string]any{"action": "swarm_list", "include_finished": true})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !allRes.Success {
+		t.Fatalf("swarm_list include_finished failed: %s", allRes.Error)
+	}
+	if count, _ := allRes.Data["count"].(int); count != 2 {
+		t.Fatalf("all count = %v, want 2", allRes.Data["count"])
+	}
+}

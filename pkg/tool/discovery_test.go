@@ -166,3 +166,41 @@ func functionNames(functions []map[string]any) []string {
 	}
 	return result
 }
+
+func TestDynamicDiscovery_FindsGovernedBuckleyTools(t *testing.T) {
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{query: "buckbot review", want: "buckbot"},
+		{query: "eusocia pipeline", want: "eusocia"},
+		{query: "verification receipt", want: "verify_receipt"},
+		{query: "experiment", want: "experiment"},
+		{query: "goal", want: "goal"},
+		{query: "hunt dream doctor", want: "buckley_ops"},
+		{query: "worktree", want: "worktree"},
+		{query: "pull request", want: "pull_request"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.want, func(t *testing.T) {
+			registry := NewRegistry()
+			registry.EnableDynamicDiscovery(nil)
+			discovery, ok := registry.Get("discover_tools")
+			if !ok {
+				t.Fatal("discover_tools not registered")
+			}
+			res, err := discovery.Execute(map[string]any{
+				"query": tc.query,
+				"limit": 10,
+			})
+			if err != nil || !res.Success {
+				t.Fatalf("discover_tools(%q) failed: res=%+v err=%v", tc.query, res, err)
+			}
+			visible := functionNames(registry.ToOpenAIFunctionsGoverned(nil, "interactive", "coding", nil, 0))
+			if !slices.Contains(visible, tc.want) {
+				t.Fatalf("query %q enabled %v, want %q", tc.query, visible, tc.want)
+			}
+		})
+	}
+}

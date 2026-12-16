@@ -992,7 +992,9 @@ func (t *inProcStallTracker) ShouldEscalate(isReadOnlyProfile bool) bool {
 	if t.consecutiveSameFailVerify >= 2 {
 		return true
 	}
-	return !isReadOnlyProfile && t.mutatingEdits == 0 && t.turnsSinceMutation >= 10
+	// 20 turns without a mutation: read-heavy workers inspecting several
+	// source files before editing should not escalate prematurely at 10.
+	return !isReadOnlyProfile && t.mutatingEdits == 0 && t.turnsSinceMutation >= 20
 }
 
 // stripStaleInProcReasoning clears reasoning carried on older assistant

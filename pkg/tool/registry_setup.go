@@ -107,6 +107,16 @@ func (r *Registry) registerBuiltins(cfg registryOptions) {
 	// Register fluffy-ui agent tool for AI-driven UI automation
 	register(&builtin.FluffyAgentTool{})
 
+	// Governed interactive access to Buckley CLI and runtime surfaces
+	register(&builtin.BuckbotTool{})
+	register(&builtin.EusociaTool{})
+	register(&builtin.VerifyReceiptTool{})
+	register(&builtin.ExperimentTool{})
+	register(&builtin.GoalTool{})
+	register(&builtin.BuckleyOpsTool{})
+	register(&builtin.WorktreeTool{})
+	register(&builtin.PullRequestTool{})
+
 	// Note: TODO tool is registered separately with SetTodoStore()
 }
 
@@ -219,6 +229,16 @@ func defaultToolKinds() map[string]string {
 		"edit_file_terminal": "execute",
 		"todo":               "edit",
 		"fluffy_agent":       "execute",
+
+		// Governed Buckley CLI and orchestration surfaces
+		"buckbot":        "execute",
+		"eusocia":        "execute",
+		"verify_receipt": "execute",
+		"experiment":     "execute",
+		"goal":           "execute",
+		"buckley_ops":    "execute",
+		"worktree":       "execute",
+		"pull_request":   "execute",
 	}
 }
 

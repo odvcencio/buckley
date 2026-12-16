@@ -545,8 +545,8 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 		Properties: map[string]PropertySchema{
 			"action": {
 				Type:        "string",
-				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, release, or swarm control actions (swarm_status, swarm_steer, swarm_enrich, swarm_redirect, swarm_recall, swarm_pause, swarm_resume, swarm_add, swarm_abort, swarm_plan, swarm_diff, swarm_scratch_put, swarm_scratch_query, swarm_grant_scope, swarm_wait_until) (default spawn)",
-				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan", "swarm_diff", "swarm_scratch_put", "swarm_scratch_query", "swarm_grant_scope", "swarm_wait_until"},
+				Description: "Management action: spawn, swarm, list, status, wait, steer (human priority), send (parent command), messages, cancel, claim, release, or swarm control actions (swarm_list, swarm_profiles, swarm_status, swarm_steer, swarm_enrich, swarm_redirect, swarm_recall, swarm_pause, swarm_resume, swarm_add, swarm_abort, swarm_plan, swarm_diff, swarm_scratch_put, swarm_scratch_query, swarm_grant_scope, swarm_wait_until) (default spawn)",
+				Enum:        []string{"spawn", "swarm", "list", "status", "wait", "steer", "send", "messages", "cancel", "claim", "release", "swarm_list", "swarm_profiles", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan", "swarm_diff", "swarm_scratch_put", "swarm_scratch_query", "swarm_grant_scope", "swarm_wait_until"},
 				Default:     "spawn",
 			},
 			"limit": {
@@ -699,6 +699,8 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			"no_cascade":              {Type: "boolean", Description: "Prevent recall from cascading skips to downstream dependents."},
 			"restart":                 {Type: "boolean", Description: "Cancel/discard and relaunch target worker during swarm_redirect."},
 			"goal":                    {Type: "string", Description: "Goal description for swarm_plan."},
+			"profile":                 {Type: "string", Description: "Worker profile name or alias to inspect (for swarm_profiles)."},
+			"include_finished":        {Type: "boolean", Description: "Include completed, failed, and aborted swarms in swarm_list (default false)."},
 			"targets":                 {Type: "array", Description: "Target paths for swarm_plan.", Items: &PropertySchema{Type: "string"}},
 			"max_files_per_worker":    {Type: "integer", Description: "Shard limit per planned worker in swarm_plan (default 3)."},
 			"max_entities_per_worker": {Type: "integer", Description: "Entity-slice shard limit per planned worker in swarm_plan (default 3)."},
@@ -844,7 +846,7 @@ func (t *SubagentTool) executeWithContext(ctx context.Context, params map[string
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
 		return &Result{Success: true, Data: map[string]any{"id": id}, DisplayData: map[string]any{"summary": fmt.Sprintf("Subagent %s claim release recorded", id)}, ShouldAbridge: true}, nil
-	case "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan":
+	case "swarm_list", "swarm_profiles", "swarm_status", "swarm_steer", "swarm_enrich", "swarm_redirect", "swarm_recall", "swarm_pause", "swarm_resume", "swarm_add", "swarm_abort", "swarm_plan":
 		return t.executeSwarmControlAction(ctx, action, params)
 	case "swarm_diff", "swarm_scratch_put", "swarm_scratch_query", "swarm_grant_scope", "swarm_wait_until":
 		return t.executeSwarmControlActionV3(ctx, action, params)
