@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1035,5 +1036,124 @@ func TestInProcSpawnWorkerWiring(t *testing.T) {
 	}
 	if _, err := st.DirectAddWorkersFn(SwarmAddRequest{}); err != nil || !called {
 		t.Fatalf("DirectAddWorkersFn err=%v called=%v", err, called)
+	}
+}
+
+type fakeGateVerifyTool struct {
+	onExec func(ctx context.Context) (*Result, error)
+}
+
+func (f *fakeGateVerifyTool) Name() string                { return "run_verification" }
+func (f *fakeGateVerifyTool) Description() string         { return "fake verify" }
+func (f *fakeGateVerifyTool) Parameters() ParameterSchema { return ParameterSchema{Type: "object"} }
+func (f *fakeGateVerifyTool) Execute(map[string]any) (*Result, error) {
+	return f.onExec(context.Background())
+}
+func (f *fakeGateVerifyTool) ExecuteWithContext(ctx context.Context, _ map[string]any) (*Result, error) {
+	return f.onExec(ctx)
+}
+
+func TestInProcVerifySemaphoreLimitsConcurrentVerifications(t *testing.T) {
+	var active atomic.Int32
+	var maxSeen atomic.Int32
+	gate := make(chan struct{})
+	twoEntered := make(chan struct{})
+	var once sync.Once
+
+	adapter := inProcToolDispatcherAdapter{
+		tools: map[string]inProcTool{
+			"run_verification": &fakeGateVerifyTool{
+				onExec: func(ctx context.Context) (*Result, error) {
+					cur := active.Add(1)
+					for {
+						prev := maxSeen.Load()
+						if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					if cur == 2 {
+						once.Do(func() { close(twoEntered) })
+					}
+					defer active.Add(-1)
+					select {
+					case <-gate:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &Result{Success: true, Data: map[string]any{"ok": true}}, nil
+				},
+			},
+		},
+		verifySem: make(chan struct{}, 2),
+	}
+
+	var wg sync.WaitGroup
+	results := make([][]agentloop.ToolOutcome, 4)
+	call := []model.ToolCall{{ID: "v1", Function: model.FunctionCall{Name: "run_verification", Arguments: `{}`}}}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			res, err := adapter.Dispatch(context.Background(), call)
+			if err != nil {
+				t.Errorf("dispatch %d err: %v", idx, err)
+				return
+			}
+			results[idx] = res
+		}(i)
+	}
+
+	select {
+	case <-twoEntered:
+	case <-time.After(2 * time.Second):
+		close(gate)
+		t.Fatal("expected 2 concurrent verifications to enter semaphore")
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := maxSeen.Load(); got != 2 {
+		close(gate)
+		t.Fatalf("max concurrent active verifications = %d, want 2", got)
+	}
+	close(gate)
+	wg.Wait()
+
+	for i, res := range results {
+		if len(res) != 1 || !res[0].Success {
+			t.Fatalf("worker %d verify result = %+v, want success", i, res)
+		}
+	}
+
+	// Verify canceled context does not deadlock when semaphore is full.
+	fullSem := make(chan struct{}, 1)
+	fullSem <- struct{}{}
+	canceledAdapter := inProcToolDispatcherAdapter{
+		tools:     adapter.tools,
+		verifySem: fullSem,
+	}
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cRes, err := canceledAdapter.Dispatch(cctx, call)
+	if err != nil || len(cRes) != 1 || cRes[0].Success || !strings.Contains(cRes[0].Error, "canceled") {
+		t.Fatalf("canceled wait outcome = %+v err=%v", cRes, err)
+	}
+}
+
+func TestComputeVerifyChildGOMAXPROCS(t *testing.T) {
+	cases := []struct {
+		verifyConcurrency int
+		hostCPUs          int
+		want              int
+	}{
+		{0, 20, 0},
+		{1, 20, 0},
+		{2, 20, 10},
+		{4, 20, 5},
+		{64, 20, 2},
+		{4, 0, 0},
+	}
+	for _, tc := range cases {
+		if got := computeVerifyChildGOMAXPROCS(tc.verifyConcurrency, tc.hostCPUs); got != tc.want {
+			t.Errorf("computeVerifyChildGOMAXPROCS(%d, %d) = %d, want %d", tc.verifyConcurrency, tc.hostCPUs, got, tc.want)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -737,10 +738,11 @@ func buildInProcTools(
 			if batch != nil && strings.TrimSpace(batch.verificationWrapper) != "" {
 				_ = concrete.SetWrapper(batch.verificationWrapper)
 			}
+			verifyEnv = mergeInProcVerifyEnv(workerEnv, batch)
 			if sess != nil && sess.Backend() == overlay.BackendCells {
 				concrete.SetCommandExecutor(sess.ExecCommand)
-				if len(workerEnv) > 0 {
-					concrete.SetEnv(workerEnv)
+				if len(verifyEnv) > 0 {
+					concrete.SetEnv(verifyEnv)
 				}
 			} else if sess != nil {
 				concrete.SetCommandWrapper(sess.WrapCommand)
@@ -756,15 +758,12 @@ func buildInProcTools(
 					}
 				}
 				if verifyEnv == nil {
-					verifyEnv = maps.Clone(workerEnv)
-					if verifyEnv == nil {
-						verifyEnv = make(map[string]string, 1)
-					}
-					verifyEnv["GOTMPDIR"] = goTmpDir
+					verifyEnv = make(map[string]string, 1)
 				}
+				verifyEnv["GOTMPDIR"] = goTmpDir
 				concrete.SetEnv(verifyEnv)
-			} else if len(workerEnv) > 0 {
-				concrete.SetEnv(workerEnv)
+			} else if len(verifyEnv) > 0 {
+				concrete.SetEnv(verifyEnv)
 			}
 		}
 		tools[name] = t
@@ -888,9 +887,10 @@ func (a inProcModelCallerAdapter) Call(ctx context.Context, req model.ChatReques
 }
 
 type inProcToolDispatcherAdapter struct {
-	tools  map[string]inProcTool
-	folder *diffCheckpointFolder
-	stall  *inProcStallTracker
+	tools     map[string]inProcTool
+	folder    *diffCheckpointFolder
+	stall     *inProcStallTracker
+	verifySem chan struct{}
 }
 
 func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
@@ -925,6 +925,19 @@ func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model
 				i = j
 				continue
 			}
+		}
+		if calls[i].Function.Name == "run_verification" && d.verifySem != nil {
+			select {
+			case d.verifySem <- struct{}{}:
+				outcomes[i] = dispatchInProcToolCall(ctx, d.tools, calls[i])
+				<-d.verifySem
+			case <-ctx.Done():
+				msg := fmt.Sprintf("verification canceled while waiting for verify slot: %v", ctx.Err())
+				outcomes[i] = agentloop.ToolOutcome{Content: msg, Error: msg, EffectClass: "modifying"}
+			}
+			record(calls[i], outcomes[i])
+			i++
+			continue
 		}
 		outcomes[i] = dispatchInProcToolCall(ctx, d.tools, calls[i])
 		record(calls[i], outcomes[i])
@@ -1233,6 +1246,11 @@ func (r *buckleySubagentRunner) runInProcess(
 		}
 	}
 
+	var batchVerifySem chan struct{}
+	if batch != nil {
+		batchVerifySem = batch.verifySem
+	}
+
 	ctrlCfg := agentloop.ControllerConfig{
 		Governor:               governor,
 		AllowParallelToolBatch: true,
@@ -1289,7 +1307,7 @@ func (r *buckleySubagentRunner) runInProcess(
 			return req, nil
 		},
 		CallModel:     caller,
-		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder, stall: stallTracker},
+		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder, stall: stallTracker, verifySem: batchVerifySem},
 	}
 	if mgr != nil {
 		ctrlCfg.CostForUsage = func(usage model.Usage) (float64, error) {
@@ -1444,6 +1462,23 @@ func dispatchInProcToolCall(ctx context.Context, tools map[string]inProcTool, tc
 		outcome.StateChanged = success
 	}
 	return outcome
+}
+
+func mergeInProcVerifyEnv(workerEnv map[string]string, batch *swarmOverlayBatch) map[string]string {
+	var out map[string]string
+	if len(workerEnv) > 0 {
+		out = maps.Clone(workerEnv)
+	}
+	if batch != nil && batch.verifyChildGOMAXPROCS > 0 {
+		_, hasWorkerSetting := out["GOMAXPROCS"]
+		if !hasWorkerSetting && strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+			if out == nil {
+				out = make(map[string]string, 1)
+			}
+			out["GOMAXPROCS"] = strconv.Itoa(batch.verifyChildGOMAXPROCS)
+		}
+	}
+	return out
 }
 
 func inProcReasoningConfig(effort string) *model.ReasoningConfig {

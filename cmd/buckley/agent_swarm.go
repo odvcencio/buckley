@@ -96,7 +96,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
-			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "elastic":
+			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "min_free_mem_mb", "elastic":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}

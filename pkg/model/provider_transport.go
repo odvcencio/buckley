@@ -19,6 +19,13 @@ import (
 // Internal wire safety cap only; this is not a task/tool-call governance budget.
 const maxStreamingToolCallIndex = 1024
 
+// Direct provider defaults allow high-concurrency swarm bursts without
+// serializing workers locally before upstream rate limits apply.
+const (
+	defaultDirectProviderRateLimit = rate.Limit(50)
+	defaultDirectProviderBurstSize = 80
+)
+
 // HeaderFunc sets provider-specific headers (auth scheme, API version, and
 // so on) on an outgoing request. It runs after Content-Type is already set
 // to application/json.
@@ -75,11 +82,11 @@ type ProviderTransportOptions struct {
 func NewProviderTransport(opts ProviderTransportOptions) *ProviderTransport {
 	rateLimit := opts.RateLimit
 	if rateLimit <= 0 {
-		rateLimit = defaultRateLimit
+		rateLimit = defaultDirectProviderRateLimit
 	}
 	burst := opts.BurstSize
 	if burst <= 0 {
-		burst = defaultBurstSize
+		burst = defaultDirectProviderBurstSize
 	}
 	cbConfig := DefaultCircuitBreakerConfig()
 	if opts.CircuitBreakerConfig != nil {

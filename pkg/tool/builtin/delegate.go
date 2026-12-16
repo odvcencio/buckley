@@ -654,7 +654,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			},
 			"max_concurrency": {
 				Type:        "integer",
-				Description: "Run 1 to 8 swarm workers at once, subject to host limits. Defaults to 4.",
+				Description: "Run 1 to 64 swarm workers at once, subject to host limits. Defaults to 4.",
 			},
 			"economy": {
 				Type:        "boolean",
@@ -708,7 +708,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 			"auto_verify":             {Type: "boolean", Description: "Derive suggested verification commands in swarm_plan (default true)."},
 			"workers": {
 				Type:        "array",
-				Description: "Supply 1 to 64 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 64 workers per minute at root and 10 when nested.",
+				Description: "Supply 1 to 256 tasks. Each needs initial_task and a model here or at group level. The rolling limit per parent is 256 workers per minute at root and 10 when nested.",
 
 				Items: &PropertySchema{
 					Type:                 "object",
@@ -1233,21 +1233,23 @@ type swarmWorkerLaunch struct {
 }
 
 type swarmOverlayBatch struct {
-	reconciler          *overlay.Reconciler
-	verificationWrapper string
-	executionMode       string
-	swarmID             string
-	scratchNamespace    string
-	scratchStore        scratch.Store
-	signalFn            func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
-	addWorkersFn        func(SwarmAddRequest) (SwarmControlActionResult, error)
-	mu                  sync.Mutex
-	workerReceipts      map[string]overlay.OverlayReceipt
-	workerModes         map[string]string
-	launches            map[string]swarmWorkerLaunch
-	partialChanges      map[string][]overlay.FileChange
-	verifyTmpPool       chan string
-	verifyTmpDirs       []string
+	reconciler            *overlay.Reconciler
+	verificationWrapper   string
+	executionMode         string
+	swarmID               string
+	scratchNamespace      string
+	scratchStore          scratch.Store
+	signalFn              func(ctx context.Context, workerID, action, message string, resources []string) (SwarmControlActionResult, error)
+	addWorkersFn          func(SwarmAddRequest) (SwarmControlActionResult, error)
+	mu                    sync.Mutex
+	workerReceipts        map[string]overlay.OverlayReceipt
+	workerModes           map[string]string
+	launches              map[string]swarmWorkerLaunch
+	partialChanges        map[string][]overlay.FileChange
+	verifyTmpPool         chan string
+	verifyTmpDirs         []string
+	verifySem             chan struct{}
+	verifyChildGOMAXPROCS int
 }
 
 func (b *swarmOverlayBatch) acquireVerifyTmpDir() (string, func(), error) {

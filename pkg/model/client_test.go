@@ -1454,14 +1454,14 @@ func TestDefaultRetryConfig(t *testing.T) {
 func TestDefaultTransport(t *testing.T) {
 	transport := DefaultTransport()
 
-	if transport.MaxIdleConns != 100 {
-		t.Errorf("MaxIdleConns = %d, want 100", transport.MaxIdleConns)
+	if transport.MaxIdleConns != 256 {
+		t.Errorf("MaxIdleConns = %d, want 256", transport.MaxIdleConns)
 	}
-	if transport.MaxIdleConnsPerHost != 20 {
-		t.Errorf("MaxIdleConnsPerHost = %d, want 20", transport.MaxIdleConnsPerHost)
+	if transport.MaxIdleConnsPerHost != 128 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want 128", transport.MaxIdleConnsPerHost)
 	}
-	if transport.MaxConnsPerHost != 50 {
-		t.Errorf("MaxConnsPerHost = %d, want 50", transport.MaxConnsPerHost)
+	if transport.MaxConnsPerHost != 128 {
+		t.Errorf("MaxConnsPerHost = %d, want 128", transport.MaxConnsPerHost)
 	}
 	if transport.IdleConnTimeout != 90*time.Second {
 		t.Errorf("IdleConnTimeout = %v, want 90s", transport.IdleConnTimeout)

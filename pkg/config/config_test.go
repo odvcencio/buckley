@@ -398,6 +398,42 @@ func TestLoadReadsConfigEnvForOpenRouterKey(t *testing.T) {
 	}
 }
 
+func TestLoad_OpenAICredentialPrecedence(t *testing.T) {
+	for _, tt := range []struct{ name, yaml, env, want string }{
+		{"config.env", "", "", "file-key"},
+		{"yaml", "yaml-key", "", "yaml-key"},
+		{"process", "yaml-key", "process-key", "process-key"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("OPENAI_API_KEY", tt.env)
+			t.Setenv("OPENROUTER_API_KEY", "router-key")
+			t.Chdir(t.TempDir())
+			dir := filepath.Join(home, ".buckley")
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.env"), []byte("export OPENAI_API_KEY='file-key'\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if tt.yaml != "" {
+				yaml := "providers:\n  openai:\n    enabled: true\n    api_key: " + tt.yaml + "\n"
+				if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(yaml), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.Providers.OpenAI.Enabled || cfg.Providers.OpenAI.APIKey != tt.want || os.Getenv("OPENAI_API_KEY") != tt.env {
+				t.Fatal("incorrect OpenAI credential precedence or environment mutation")
+			}
+		})
+	}
+}
+
 func TestEnvOverridesEnableProviders(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "openai-key")
 	t.Setenv("ANTHROPIC_API_KEY", "anthropic-key")

@@ -684,7 +684,15 @@ func newSwarmController(
 	}
 	if pool, perr := parseSwarmModelPool(rawParams); perr == nil {
 		if minConc, elasticEnabled, perr2 := parseSwarmElasticParams(rawParams, concurrency, len(workers), len(pool)); perr2 == nil {
-			ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{Enabled: elasticEnabled, MinConcurrency: minConc, MaxConcurrency: concurrency, InitialConcurrency: concurrency})
+			minFreeMemMB, _ := parseSwarmMinFreeMemMB(rawParams, elasticEnabled)
+			ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{
+				Enabled:            elasticEnabled,
+				MinConcurrency:     minConc,
+				MaxConcurrency:     concurrency,
+				InitialConcurrency: concurrency,
+				Cooldown:           5 * time.Second,
+				MinFreeMemMB:       minFreeMemMB,
+			})
 		}
 	}
 	if ctrl.scaler == nil {

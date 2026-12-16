@@ -253,28 +253,25 @@ func envOpenRouterProvider(ctx envCtx, field reflect.Value, path []string) {
 	}
 }
 
-// envOpenAIProvider applies OPENAI_API_KEY, which also unconditionally
-// enables the provider when set.
 func envOpenAIProvider(ctx envCtx, field reflect.Value, path []string) {
-	p := field.Addr().Interface().(*ProviderSettings)
-	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
-		p.APIKey = v
-		p.Enabled = true
-	}
+	applyDirectCredential(ctx, field, "OPENAI_API_KEY")
 }
 
-// envAnthropicProvider loads the direct API credential without changing model
-// defaults. Process environment takes precedence over YAML and config.env.
 func envAnthropicProvider(ctx envCtx, field reflect.Value, path []string) {
+	applyDirectCredential(ctx, field, "ANTHROPIC_API_KEY")
+}
+
+// Environment takes precedence over YAML, then ~/.buckley/config.env.
+// Keep file credentials local to Buckley even in non-interactive sessions.
+func applyDirectCredential(ctx envCtx, field reflect.Value, key string) {
 	p := field.Addr().Interface().(*ProviderSettings)
-	if v := os.Getenv("ANTHROPIC_API_KEY"); v != "" {
+	v := os.Getenv(key)
+	if v == "" && p.APIKey == "" {
+		v = ctx.configEnv[key]
+	}
+	if v != "" {
 		p.APIKey = v
 		p.Enabled = true
-	} else if p.APIKey == "" {
-		if v := ctx.configEnv["ANTHROPIC_API_KEY"]; v != "" {
-			p.APIKey = v
-			p.Enabled = true
-		}
 	}
 }
 

@@ -30,9 +30,9 @@ import (
 const (
 	defaultSwarmTimeoutSeconds = 120
 	maxSwarmTimeoutSeconds     = 3600
-	maxSwarmWorkers            = 128
+	maxSwarmWorkers            = 256
 	defaultSwarmConcurrency    = 4
-	maxSwarmConcurrency        = 32
+	maxSwarmConcurrency        = 64
 )
 
 type swarmWorker struct {
@@ -256,6 +256,30 @@ func parseSwarmElasticParams(params map[string]any, concurrency, workerCount, mo
 		return 0, false, fmt.Errorf("elastic must be a bool or \"auto\"")
 	}
 	return minConcurrency, enabled, nil
+}
+
+func parseSwarmMinFreeMemMB(params map[string]any, elasticEnabled bool) (int, error) {
+	if v, present := params["min_free_mem_mb"]; present {
+		if v == nil {
+			return 0, fmt.Errorf("min_free_mem_mb must be a non-negative integer")
+		}
+		n, _, err := swarmIntValue(v, "min_free_mem_mb")
+		if err != nil || n < 0 {
+			return 0, fmt.Errorf("min_free_mem_mb must be a non-negative integer")
+		}
+		return n, nil
+	}
+	if elasticEnabled {
+		return defaultSwarmMinFreeMemMB, nil
+	}
+	return 0, nil
+}
+
+func computeVerifyChildGOMAXPROCS(verifyConcurrency, hostCPUs int) int {
+	if verifyConcurrency <= 1 || hostCPUs <= 0 {
+		return 0
+	}
+	return max(2, hostCPUs/verifyConcurrency)
 }
 
 func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
@@ -1762,6 +1786,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if elasticErr != nil {
 		return swarmResult(nil, elasticErr.Error()), nil
 	}
+	elasticMinFreeMemMB, memErr := parseSwarmMinFreeMemMB(params, elasticEnabled)
+	if memErr != nil {
+		return swarmResult(nil, memErr.Error()), nil
+	}
 	qualityGates, err := parseQualityGates(params)
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
@@ -1990,17 +2018,19 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
-	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess) {
+	if runner != nil && (overlayEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {
 		poolSize := max(2, min(4, concurrency))
 		if maxVerifyConcurrency > 0 {
 			poolSize = maxVerifyConcurrency
 		}
 		batch = &swarmOverlayBatch{
-			verificationWrapper: verificationWrapper,
-			executionMode:       executionMode,
-			swarmID:             swarmID,
-			workerReceipts:      make(map[string]overlay.OverlayReceipt),
-			verifyTmpPool:       make(chan string, poolSize),
+			verificationWrapper:   verificationWrapper,
+			executionMode:         executionMode,
+			swarmID:               swarmID,
+			workerReceipts:        make(map[string]overlay.OverlayReceipt),
+			verifyTmpPool:         make(chan string, poolSize),
+			verifySem:             verifySem,
+			verifyChildGOMAXPROCS: computeVerifyChildGOMAXPROCS(maxVerifyConcurrency, runtime.NumCPU()),
 		}
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
@@ -2035,7 +2065,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
-	scaler := newSwarmElasticScaler(swarmElasticConfig{Enabled: elasticEnabled, MinConcurrency: elasticMinConcurrency, MaxConcurrency: concurrency, InitialConcurrency: concurrency})
+	scaler := newSwarmElasticScaler(swarmElasticConfig{
+		Enabled:            elasticEnabled,
+		MinConcurrency:     elasticMinConcurrency,
+		MaxConcurrency:     concurrency,
+		InitialConcurrency: concurrency,
+		Cooldown:           5 * time.Second,
+		MinFreeMemMB:       elasticMinFreeMemMB,
+	})
 	ctrl.scaler = scaler
 	defer ctrl.close()
 	if !scratchEnabled {

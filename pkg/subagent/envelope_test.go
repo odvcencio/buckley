@@ -27,9 +27,9 @@ func validEnvelope() DelegationEnvelope {
 	}
 }
 
-func TestDefaultMaxConcurrent_Is32(t *testing.T) {
-	if DefaultMaxConcurrent != 32 {
-		t.Fatalf("DefaultMaxConcurrent=%d want 32", DefaultMaxConcurrent)
+func TestDefaultMaxConcurrent_Is64(t *testing.T) {
+	if DefaultMaxConcurrent != 64 {
+		t.Fatalf("DefaultMaxConcurrent=%d want 64", DefaultMaxConcurrent)
 	}
 }
 

@@ -37,7 +37,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 8.0, Completion: 40.0, CacheRead: 0.4, CacheWrite: 10.0},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
+		SupportedParameters: []string{"tools", "tool_choice", "parallel_tool_calls", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6.2-sol",
@@ -47,7 +47,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 2.0, Completion: 10.0, CacheRead: 0.1, CacheWrite: 2.5},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
+		SupportedParameters: []string{"tools", "tool_choice", "parallel_tool_calls", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6.1-terra",
@@ -57,7 +57,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 1.0, Completion: 5.0, CacheRead: 0.05, CacheWrite: 1.25},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
+		SupportedParameters: []string{"tools", "tool_choice", "parallel_tool_calls", "reasoning", "structured_output"},
 	},
 	{
 		ID:                  "openai/gpt-6-luna",
@@ -67,7 +67,7 @@ var openAIModels = []ModelInfo{
 		Pricing:             ModelPricing{Prompt: 0.1, Completion: 0.5, CacheRead: 0.01, CacheWrite: 0.125},
 		PricingKnown:        true,
 		Architecture:        Architecture{Modality: "text+image"},
-		SupportedParameters: []string{"tools", "tool_choice", "reasoning", "structured_output"},
+		SupportedParameters: []string{"tools", "tool_choice", "parallel_tool_calls", "reasoning", "structured_output"},
 	},
 }
 

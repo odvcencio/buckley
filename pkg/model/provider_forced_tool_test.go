@@ -392,3 +392,12 @@ func TestOpenAIGPT6FinalizationAndMaxEffortStayOnResponsesAPI(t *testing.T) {
 		}
 	})
 }
+
+func TestNewProviderTransport_HighBurstDefault(t *testing.T) {
+	tr := NewProviderTransport(ProviderTransportOptions{})
+	for i := range 64 {
+		if !tr.rateLimiter.Allow() {
+			t.Fatalf("default direct ProviderTransport blocked burst at request %d/64", i+1)
+		}
+	}
+}

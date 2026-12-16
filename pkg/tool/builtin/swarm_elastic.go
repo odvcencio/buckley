@@ -1,9 +1,14 @@
 package builtin
 
 import (
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
+
+const defaultSwarmMinFreeMemMB = 1536
 
 // swarmElasticConfig configures an AIMD (additive increase / multiplicative
 // decrease) scaler for swarm worker concurrency.
@@ -13,7 +18,9 @@ type swarmElasticConfig struct {
 	MaxConcurrency     int
 	InitialConcurrency int
 	Cooldown           time.Duration
+	MinFreeMemMB       int
 	NowFn              func() time.Time
+	HostMemAvailMBFn   func() (int, bool)
 }
 
 // swarmElasticSnapshot is a point-in-time view of a swarmElasticScaler.
@@ -31,18 +38,23 @@ type swarmElasticSnapshot struct {
 // multiplicative decrease, repeated failures a single step down, and healthy
 // completions under ready-queue pressure a step up (after a cooldown).
 type swarmElasticScaler struct {
-	mu             sync.Mutex
-	enabled        bool
-	minLimit       int
-	maxLimit       int
-	limit          int
-	cooldown       time.Duration
-	nowFn          func() time.Time
-	healthyStreak  int
-	failStreak     int
-	lastScaleAt    time.Time
-	scaleUpCount   int
-	scaleDownCount int
+	mu              sync.Mutex
+	enabled         bool
+	minLimit        int
+	maxLimit        int
+	limit           int
+	cooldown        time.Duration
+	minFreeMemMB    int
+	nowFn           func() time.Time
+	hostMemAvailFn  func() (int, bool)
+	hostMemCachedAt time.Time
+	hostMemAvailMB  int
+	hostMemAvailOK  bool
+	healthyStreak   int
+	failStreak      int
+	lastScaleAt     time.Time
+	scaleUpCount    int
+	scaleDownCount  int
 }
 
 func swarmElasticClamp(v, lo, hi int) int {
@@ -70,6 +82,14 @@ func newSwarmElasticScaler(cfg swarmElasticConfig) *swarmElasticScaler {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	hostMemFn := cfg.HostMemAvailMBFn
+	if hostMemFn == nil {
+		hostMemFn = readHostMemAvailableMB
+	}
+	minFreeMemMB := cfg.MinFreeMemMB
+	if minFreeMemMB < 0 {
+		minFreeMemMB = 0
+	}
 
 	limit := maxLimit
 	if cfg.Enabled {
@@ -88,13 +108,50 @@ func newSwarmElasticScaler(cfg swarmElasticConfig) *swarmElasticScaler {
 	}
 
 	return &swarmElasticScaler{
-		enabled:  cfg.Enabled,
-		minLimit: minLimit,
-		maxLimit: maxLimit,
-		limit:    limit,
-		cooldown: cooldown,
-		nowFn:    nowFn,
+		enabled:        cfg.Enabled,
+		minLimit:       minLimit,
+		maxLimit:       maxLimit,
+		limit:          limit,
+		cooldown:       cooldown,
+		minFreeMemMB:   minFreeMemMB,
+		nowFn:          nowFn,
+		hostMemAvailFn: hostMemFn,
 	}
+}
+
+func readHostMemAvailableMB() (int, bool) {
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if !strings.HasPrefix(line, "MemAvailable:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0, false
+		}
+		kb, err := strconv.Atoi(fields[1])
+		if err != nil || kb < 0 {
+			return 0, false
+		}
+		return kb / 1024, true
+	}
+	return 0, false
+}
+
+func (s *swarmElasticScaler) hostMemoryHeadroomLocked(now time.Time) (int, bool) {
+	if s.hostMemAvailFn == nil {
+		return 0, false
+	}
+	if s.hostMemCachedAt.IsZero() || now.Sub(s.hostMemCachedAt) >= time.Second {
+		mb, ok := s.hostMemAvailFn()
+		s.hostMemAvailMB = mb
+		s.hostMemAvailOK = ok
+		s.hostMemCachedAt = now
+	}
+	return s.hostMemAvailMB, s.hostMemAvailOK
 }
 
 func (s *swarmElasticScaler) now() time.Time {
@@ -115,7 +172,22 @@ func (s *swarmElasticScaler) EffectiveLimit(readyQueueDepth int) int {
 	if !s.enabled {
 		return s.maxLimit
 	}
-	return s.limit
+	eff := s.limit
+	if s.minFreeMemMB > 0 {
+		if availMB, ok := s.hostMemoryHeadroomLocked(s.now()); ok {
+			if availMB < s.minFreeMemMB/2 {
+				return s.minLimit
+			}
+			if availMB < s.minFreeMemMB {
+				halved := s.limit / 2
+				if halved < s.minLimit {
+					halved = s.minLimit
+				}
+				return halved
+			}
+		}
+	}
+	return eff
 }
 
 // RecordCompletion feeds a worker completion outcome into the scaler.
@@ -176,9 +248,14 @@ func (s *swarmElasticScaler) RecordCompletion(ok, rateLimited, timedOut bool, du
 		return false, "", s.limit, ""
 	}
 
-	// Healthy completion: additive increase under queue pressure.
+	// Healthy completion: additive increase under queue pressure unless host memory is tight.
 	s.failStreak = 0
 	s.healthyStreak++
+	if s.minFreeMemMB > 0 {
+		if availMB, ok := s.hostMemoryHeadroomLocked(now); ok && availMB < s.minFreeMemMB {
+			return false, "", s.limit, ""
+		}
+	}
 	if now.Sub(s.lastScaleAt) >= s.cooldown &&
 		readyQueueDepth > 0 &&
 		s.limit < s.maxLimit &&

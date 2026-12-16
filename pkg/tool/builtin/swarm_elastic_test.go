@@ -420,3 +420,53 @@ func TestSwarmElasticConcurrentUse(t *testing.T) {
 		t.Fatalf("EffectiveLimit %d != snapshot active %d", got, snap.ActiveLimit)
 	}
 }
+
+func TestSwarmElasticScaler_HostMemoryPressure(t *testing.T) {
+	clk := &swarmElasticClock{t: time.Unix(1_700_000_000, 0)}
+	availMB := 4096
+	s := newSwarmElasticScaler(swarmElasticConfig{
+		Enabled:            true,
+		MinConcurrency:     2,
+		MaxConcurrency:     16,
+		InitialConcurrency: 8,
+		Cooldown:           time.Second,
+		MinFreeMemMB:       2048,
+		NowFn:              clk.now,
+		HostMemAvailMBFn:   func() (int, bool) { return availMB, true },
+	})
+
+	if got := s.EffectiveLimit(10); got != 8 {
+		t.Fatalf("plenty headroom EffectiveLimit = %d, want 8", got)
+	}
+
+	// Below MinFreeMemMB: halves limit and suppresses scale-up.
+	availMB = 1500
+	clk.advance(2 * time.Second)
+	if got := s.EffectiveLimit(10); got != 4 {
+		t.Fatalf("low mem EffectiveLimit = %d, want 4", got)
+	}
+	s.RecordCompletion(true, false, false, time.Second, 10)
+	changed, _, lim, _ := s.RecordCompletion(true, false, false, time.Second, 10)
+	if changed || lim != 8 {
+		t.Fatalf("scale-up should be suppressed under memory pressure: changed=%v lim=%d", changed, lim)
+	}
+
+	// Critically low (< MinFreeMemMB/2): clamps all the way to minLimit.
+	availMB = 800
+	clk.advance(2 * time.Second)
+	if got := s.EffectiveLimit(10); got != 2 {
+		t.Fatalf("critical mem EffectiveLimit = %d, want 2", got)
+	}
+
+	// Memory recovers: full limit restored and scale-up allowed again.
+	availMB = 4096
+	clk.advance(2 * time.Second)
+	if got := s.EffectiveLimit(10); got != 8 {
+		t.Fatalf("recovered EffectiveLimit = %d, want 8", got)
+	}
+	clk.advance(2 * time.Second)
+	changed, dir, lim, _ := s.RecordCompletion(true, false, false, time.Second, 10)
+	if !changed || dir != "up" || lim <= 8 {
+		t.Fatalf("recovered scale-up = (changed=%v, dir=%q, lim=%d), want up > 8", changed, dir, lim)
+	}
+}

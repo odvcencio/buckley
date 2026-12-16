@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	DefaultMaxConcurrent = 32
+	DefaultMaxConcurrent = 64
 	maxCapturedOutput    = 256 * 1024
 	// DefaultOutputSpoolLimit bounds child output retained on disk. Process
 	// runners should stream into a spool instead of accumulating output in RAM.
