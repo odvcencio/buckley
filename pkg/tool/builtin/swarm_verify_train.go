@@ -1,0 +1,550 @@
+package builtin
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"m31labs.dev/buckley/pkg/agentloop"
+	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/toolargs"
+)
+
+const defaultVerifyTrainWindow = 150 * time.Millisecond
+
+type goTestTrainCmd struct {
+	flags      []string
+	runPattern string
+	packages   []string
+	flagSig    string
+}
+
+type swarmVerifyTrainResult struct {
+	outcome agentloop.ToolOutcome
+	rode    bool
+}
+
+type swarmVerifyTrainTicket struct {
+	ctx     context.Context
+	cmd     goTestTrainCmd
+	changes []overlay.FileChange
+	paths   map[string]bool
+	done    chan swarmVerifyTrainResult
+}
+
+type swarmVerifyTrain struct {
+	workDir               string
+	verificationWrapper   string
+	verifySem             chan struct{}
+	verifyChildGOMAXPROCS int
+	window                time.Duration
+	execCombined          func(ctx context.Context, cmdStr string, changes []overlay.FileChange) (string, int, error)
+
+	mu      sync.Mutex
+	pending []*swarmVerifyTrainTicket
+	timer   *time.Timer
+}
+
+func newSwarmVerifyTrain(workDir, verificationWrapper string, verifySem chan struct{}, verifyChildGOMAXPROCS int) *swarmVerifyTrain {
+	return &swarmVerifyTrain{
+		workDir:               workDir,
+		verificationWrapper:   strings.TrimSpace(verificationWrapper),
+		verifySem:             verifySem,
+		verifyChildGOMAXPROCS: verifyChildGOMAXPROCS,
+		window:                defaultVerifyTrainWindow,
+	}
+}
+
+// Submit enqueues an eligible `go test` verification call from a worker overlay
+// session so concurrent disjoint workers can coalesce into a single combined run.
+// When rode is false, the caller should fall back to running solo in its own overlay.
+func (t *swarmVerifyTrain) Submit(ctx context.Context, cmdStr string, changes []overlay.FileChange) (agentloop.ToolOutcome, bool) {
+	if t == nil || len(changes) == 0 {
+		return agentloop.ToolOutcome{}, false
+	}
+	parsed, ok := parseGoTestTrainCmd(cmdStr)
+	if !ok {
+		return agentloop.ToolOutcome{}, false
+	}
+	paths := make(map[string]bool, len(changes))
+	for _, ch := range changes {
+		rel := strings.TrimSpace(ch.RelPath)
+		if rel != "" {
+			paths[rel] = true
+		}
+	}
+	if len(paths) == 0 {
+		return agentloop.ToolOutcome{}, false
+	}
+
+	tk := &swarmVerifyTrainTicket{
+		ctx:     ctx,
+		cmd:     parsed,
+		changes: slices.Clone(changes),
+		paths:   paths,
+		done:    make(chan swarmVerifyTrainResult, 1),
+	}
+
+	window := t.window
+	if window <= 0 {
+		window = defaultVerifyTrainWindow
+	}
+
+	t.mu.Lock()
+	t.pending = append(t.pending, tk)
+	if t.timer == nil {
+		t.timer = time.AfterFunc(window, t.flush)
+	}
+	t.mu.Unlock()
+
+	select {
+	case res := <-tk.done:
+		return res.outcome, res.rode
+	case <-ctx.Done():
+		return agentloop.ToolOutcome{}, false
+	}
+}
+
+func (t *swarmVerifyTrain) flush() {
+	t.mu.Lock()
+	tickets := t.pending
+	t.pending = nil
+	t.timer = nil
+	t.mu.Unlock()
+	if len(tickets) == 0 {
+		return
+	}
+	go t.dispatchBatch(tickets)
+}
+
+func (t *swarmVerifyTrain) dispatchBatch(tickets []*swarmVerifyTrainTicket) {
+	sendSolo := func(tk *swarmVerifyTrainTicket) {
+		tk.done <- swarmVerifyTrainResult{rode: false}
+	}
+
+	active := make([]*swarmVerifyTrainTicket, 0, len(tickets))
+	for _, tk := range tickets {
+		if tk == nil {
+			continue
+		}
+		if tk.ctx != nil && tk.ctx.Err() != nil {
+			sendSolo(tk)
+			continue
+		}
+		active = append(active, tk)
+	}
+	if len(active) < 2 {
+		for _, tk := range active {
+			sendSolo(tk)
+		}
+		return
+	}
+
+	buckets := make(map[string][]*swarmVerifyTrainTicket)
+	var bucketOrder []string
+	for _, tk := range active {
+		sig := tk.cmd.flagSig
+		if _, exists := buckets[sig]; !exists {
+			bucketOrder = append(bucketOrder, sig)
+		}
+		buckets[sig] = append(buckets[sig], tk)
+	}
+
+	for _, sig := range bucketOrder {
+		bucket := buckets[sig]
+		if len(bucket) < 2 {
+			sendSolo(bucket[0])
+			continue
+		}
+		var group []*swarmVerifyTrainTicket
+		claimedPaths := make(map[string]bool)
+		for _, tk := range bucket {
+			overlaps := false
+			for p := range tk.paths {
+				if claimedPaths[p] {
+					overlaps = true
+					break
+				}
+			}
+			if overlaps {
+				sendSolo(tk)
+				continue
+			}
+			for p := range tk.paths {
+				claimedPaths[p] = true
+			}
+			group = append(group, tk)
+		}
+		if len(group) < 2 {
+			for _, tk := range group {
+				sendSolo(tk)
+			}
+			continue
+		}
+		t.executeGroup(group)
+	}
+}
+
+func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
+	sendAllSolo := func() {
+		for _, tk := range group {
+			tk.done <- swarmVerifyTrainResult{rode: false}
+		}
+	}
+
+	cmds := make([]goTestTrainCmd, len(group))
+	var combinedChanges []overlay.FileChange
+	for i, tk := range group {
+		cmds[i] = tk.cmd
+		combinedChanges = append(combinedChanges, tk.changes...)
+	}
+	mergedCmd, ok := mergeGoTestTrainCmds(cmds)
+	if !ok || strings.TrimSpace(mergedCmd) == "" {
+		sendAllSolo()
+		return
+	}
+
+	groupCtx, cancelGroup := context.WithCancel(context.Background())
+	defer cancelGroup()
+	go func() {
+		for _, tk := range group {
+			if tk.ctx == nil {
+				return
+			}
+			select {
+			case <-tk.ctx.Done():
+			case <-groupCtx.Done():
+				return
+			}
+		}
+		cancelGroup()
+	}()
+
+	if t.verifySem != nil {
+		select {
+		case t.verifySem <- struct{}{}:
+			defer func() { <-t.verifySem }()
+		case <-groupCtx.Done():
+			sendAllSolo()
+			return
+		}
+	}
+
+	out, exitCode, err := t.runCombined(groupCtx, mergedCmd, combinedChanges)
+	if err != nil || exitCode != 0 {
+		sendAllSolo()
+		return
+	}
+
+	payload := map[string]any{
+		"success": true,
+		"data": map[string]any{
+			"command":           mergedCmd,
+			"exit_code":         0,
+			"coalesced_workers": len(group),
+			"output":            strings.TrimSpace(out),
+		},
+	}
+	encoded, mErr := json.Marshal(payload)
+	content := string(encoded)
+	if mErr != nil {
+		content = fmt.Sprintf(`{"success":true,"data":{"command":%q,"exit_code":0,"coalesced_workers":%d}}`, mergedCmd, len(group))
+	}
+	outcome := agentloop.ToolOutcome{
+		Content:              content,
+		Success:              true,
+		EffectClass:          "modifying",
+		VerificationObserved: true,
+		VerificationPassed:   true,
+	}
+	for _, tk := range group {
+		tk.done <- swarmVerifyTrainResult{outcome: outcome, rode: true}
+	}
+}
+
+func (t *swarmVerifyTrain) runCombined(ctx context.Context, cmdStr string, changes []overlay.FileChange) (string, int, error) {
+	if t.execCombined != nil {
+		return t.execCombined(ctx, cmdStr, changes)
+	}
+	tokens, ok := tokenizeTrainCommand(cmdStr)
+	if !ok || len(tokens) == 0 {
+		return "", -1, fmt.Errorf("verify train: invalid command %q", cmdStr)
+	}
+	combined, err := overlay.PrepareCombinedSession(t.workDir, changes)
+	if err != nil {
+		return "", -1, fmt.Errorf("verify train: prepare combined overlay: %w", err)
+	}
+	defer func() { _ = combined.Close() }()
+
+	if t.verificationWrapper != "" && !wrapperTokensAlreadyApplied(t.verificationWrapper, cmdStr) {
+		tokens = append(strings.Fields(t.verificationWrapper), tokens...)
+	}
+	bin, args, dir := combined.WrapCommand(tokens[0], tokens[1:])
+
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = dir
+	env := os.Environ()
+	if goTmpDir, tmpErr := os.MkdirTemp("", "buckley-train-gotmp-"); tmpErr == nil {
+		defer os.RemoveAll(goTmpDir)
+		env = replaceEnvironmentValue(env, "GOTMPDIR", goTmpDir)
+	}
+	if t.verifyChildGOMAXPROCS > 0 && strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+		env = replaceEnvironmentValue(env, "GOMAXPROCS", strconv.Itoa(t.verifyChildGOMAXPROCS))
+	}
+	cmd.Env = env
+
+	outBytes, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			return string(outBytes), exitErr.ExitCode(), nil
+		}
+		return string(outBytes), -1, runErr
+	}
+	return string(outBytes), 0, nil
+}
+
+var goTestValueFlags = map[string]bool{
+	"-count":        true,
+	"-timeout":      true,
+	"-p":            true,
+	"-parallel":     true,
+	"-cpu":          true,
+	"-tags":         true,
+	"-bench":        true,
+	"-benchtime":    true,
+	"-fuzz":         true,
+	"-fuzztime":     true,
+	"-coverpkg":     true,
+	"-covermode":    true,
+	"-coverprofile": true,
+	"-cpuprofile":   true,
+	"-memprofile":   true,
+	"-blockprofile": true,
+	"-mutexprofile": true,
+	"-trace":        true,
+	"-outputdir":    true,
+	"-mod":          true,
+	"-ldflags":      true,
+	"-gcflags":      true,
+}
+
+func tokenizeTrainCommand(raw string) ([]string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r`\\") {
+		return nil, false
+	}
+	var tokens []string
+	var cur strings.Builder
+	inToken := false
+	inSingle := false
+	inDouble := false
+
+	flush := func() {
+		if inToken {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+			inToken = false
+		}
+	}
+
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if inDouble {
+			if c == '$' || c == '`' {
+				return nil, false
+			}
+			if c == '"' {
+				inDouble = false
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t':
+			flush()
+		case '\'':
+			inSingle = true
+			inToken = true
+		case '"':
+			inDouble = true
+			inToken = true
+		case '|', ';', '&', '>', '<', '(', ')', '$':
+			return nil, false
+		default:
+			inToken = true
+			cur.WriteByte(c)
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	flush()
+	return tokens, len(tokens) > 0
+}
+
+func parseGoTestTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
+	tokens, ok := tokenizeTrainCommand(cmdStr)
+	if !ok || len(tokens) < 2 || tokens[0] != "go" || tokens[1] != "test" {
+		return goTestTrainCmd{}, false
+	}
+
+	var out goTestTrainCmd
+	seenRun := false
+	pkgSet := make(map[string]bool)
+
+	for i := 2; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "--" {
+			return goTestTrainCmd{}, false
+		}
+		if tok == "-run" {
+			if seenRun || i+1 >= len(tokens) {
+				return goTestTrainCmd{}, false
+			}
+			i++
+			pat := tokens[i]
+			if pat == "" || strings.ContainsRune(pat, '\'') {
+				return goTestTrainCmd{}, false
+			}
+			out.runPattern = pat
+			seenRun = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-run=") {
+			if seenRun {
+				return goTestTrainCmd{}, false
+			}
+			pat := strings.TrimPrefix(tok, "-run=")
+			if pat == "" || strings.ContainsRune(pat, '\'') {
+				return goTestTrainCmd{}, false
+			}
+			out.runPattern = pat
+			seenRun = true
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if strings.HasPrefix(tok, "-exec") || strings.ContainsRune(tok, '\'') {
+				return goTestTrainCmd{}, false
+			}
+			if eq := strings.IndexByte(tok, '='); eq > 0 {
+				out.flags = append(out.flags, tok)
+				continue
+			}
+			if goTestValueFlags[tok] {
+				if i+1 >= len(tokens) || strings.ContainsRune(tokens[i+1], '\'') {
+					return goTestTrainCmd{}, false
+				}
+				out.flags = append(out.flags, tok+"="+tokens[i+1])
+				i++
+				continue
+			}
+			out.flags = append(out.flags, tok)
+			continue
+		}
+		if strings.ContainsRune(tok, '\'') {
+			return goTestTrainCmd{}, false
+		}
+		pkgSet[tok] = true
+	}
+
+	if len(pkgSet) == 0 {
+		pkgSet["."] = true
+	}
+	out.packages = make([]string, 0, len(pkgSet))
+	for pkg := range pkgSet {
+		out.packages = append(out.packages, pkg)
+	}
+	sort.Strings(out.packages)
+	sort.Strings(out.flags)
+	out.flagSig = strings.Join(out.flags, "\x00")
+	return out, true
+}
+
+func mergeGoTestTrainCmds(cmds []goTestTrainCmd) (string, bool) {
+	if len(cmds) == 0 {
+		return "", false
+	}
+	baseSig := cmds[0].flagSig
+	pkgSet := make(map[string]bool)
+	runSet := make(map[string]bool)
+	allHaveRun := true
+
+	for _, c := range cmds {
+		if c.flagSig != baseSig {
+			return "", false
+		}
+		for _, pkg := range c.packages {
+			pkgSet[pkg] = true
+		}
+		if c.runPattern == "" {
+			allHaveRun = false
+		} else {
+			runSet[c.runPattern] = true
+		}
+	}
+
+	pkgs := make([]string, 0, len(pkgSet))
+	for pkg := range pkgSet {
+		pkgs = append(pkgs, pkg)
+	}
+	sort.Strings(pkgs)
+	// Strip subsumed packages if ./... is present.
+	if slices.Contains(pkgs, "./...") {
+		pkgs = []string{"./..."}
+	}
+
+	var parts []string
+	parts = append(parts, "go", "test")
+	parts = append(parts, pkgs...)
+	parts = append(parts, cmds[0].flags...)
+
+	if allHaveRun && len(runSet) > 0 {
+		runs := make([]string, 0, len(runSet))
+		for r := range runSet {
+			runs = append(runs, r)
+		}
+		sort.Strings(runs)
+		if len(runs) == 1 {
+			parts = append(parts, "-run", "'"+runs[0]+"'")
+		} else {
+			wrapped := make([]string, len(runs))
+			for i, r := range runs {
+				wrapped[i] = "(" + r + ")"
+			}
+			parts = append(parts, "-run", "'^(?:"+strings.Join(wrapped, "|")+")$'")
+		}
+	}
+	return strings.Join(parts, " "), true
+}
+
+func extractVerificationCommandArg(rawArgs string, fallback string) string {
+	normalized, err := toolargs.NormalizeObject(rawArgs)
+	if err == nil {
+		var parsed map[string]any
+		if uerr := json.Unmarshal([]byte(normalized), &parsed); uerr == nil {
+			if cmd, ok := parsed["command"].(string); ok && strings.TrimSpace(cmd) != "" {
+				return strings.TrimSpace(cmd)
+			}
+		}
+	}
+	return strings.TrimSpace(fallback)
+}

@@ -635,7 +635,16 @@ func buildInProcTools(
 	if names == nil {
 		names = defaultInProcImplementerTools
 	}
-	if strings.TrimSpace(request.VerificationCommand) != "" && !slices.Contains(names, "run_verification") {
+	batchVerifyMode := strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_VERIFY_MODE"]), "batch")
+	if batchVerifyMode {
+		filtered := make([]string, 0, len(names))
+		for _, n := range names {
+			if strings.TrimSpace(n) != "run_verification" {
+				filtered = append(filtered, n)
+			}
+		}
+		names = filtered
+	} else if strings.TrimSpace(request.VerificationCommand) != "" && !slices.Contains(names, "run_verification") {
 		names = append(append([]string(nil), names...), "run_verification")
 	}
 
@@ -887,10 +896,13 @@ func (a inProcModelCallerAdapter) Call(ctx context.Context, req model.ChatReques
 }
 
 type inProcToolDispatcherAdapter struct {
-	tools     map[string]inProcTool
-	folder    *diffCheckpointFolder
-	stall     *inProcStallTracker
-	verifySem chan struct{}
+	tools            map[string]inProcTool
+	folder           *diffCheckpointFolder
+	stall            *inProcStallTracker
+	verifySem        chan struct{}
+	sess             *overlay.Session
+	verifyTrain      *swarmVerifyTrain
+	defaultVerifyCmd string
 }
 
 func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model.ToolCall) ([]agentloop.ToolOutcome, error) {
@@ -924,6 +936,17 @@ func (d inProcToolDispatcherAdapter) Dispatch(ctx context.Context, calls []model
 				}
 				i = j
 				continue
+			}
+		}
+		if calls[i].Function.Name == "run_verification" && d.verifyTrain != nil && d.sess != nil {
+			if changes, cerr := d.sess.Changes(); cerr == nil && len(changes) > 0 {
+				cmdStr := extractVerificationCommandArg(calls[i].Function.Arguments, d.defaultVerifyCmd)
+				if outcome, rode := d.verifyTrain.Submit(ctx, cmdStr, changes); rode {
+					outcomes[i] = outcome
+					record(calls[i], outcomes[i])
+					i++
+					continue
+				}
 			}
 		}
 		if calls[i].Function.Name == "run_verification" && d.verifySem != nil {
@@ -1170,7 +1193,7 @@ func (r *buckleySubagentRunner) runInProcess(
 	if prof, ok := pkgeusocia.ResolveWorkerProfile(roleLabel); ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
 		isReadOnlyProfile = true
 	}
-	if tools["run_verification"] != nil && !isReadOnlyProfile {
+	if tools["run_verification"] != nil && !isReadOnlyProfile && !strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_VERIFY_MODE"]), "batch") {
 		cc := &agentloop.CompletionContract{
 			RequirePostChangeVerification: true,
 			AllowGraceVerification:        true,
@@ -1247,8 +1270,10 @@ func (r *buckleySubagentRunner) runInProcess(
 	}
 
 	var batchVerifySem chan struct{}
+	var batchVerifyTrain *swarmVerifyTrain
 	if batch != nil {
 		batchVerifySem = batch.verifySem
+		batchVerifyTrain = batch.verifyTrain
 	}
 
 	ctrlCfg := agentloop.ControllerConfig{
@@ -1306,8 +1331,16 @@ func (r *buckleySubagentRunner) runInProcess(
 			}
 			return req, nil
 		},
-		CallModel:     caller,
-		DispatchTools: inProcToolDispatcherAdapter{tools: tools, folder: folder, stall: stallTracker, verifySem: batchVerifySem},
+		CallModel: caller,
+		DispatchTools: inProcToolDispatcherAdapter{
+			tools:            tools,
+			folder:           folder,
+			stall:            stallTracker,
+			verifySem:        batchVerifySem,
+			sess:             sess,
+			verifyTrain:      batchVerifyTrain,
+			defaultVerifyCmd: request.VerificationCommand,
+		},
 	}
 	if mgr != nil {
 		ctrlCfg.CostForUsage = func(usage model.Usage) (float64, error) {

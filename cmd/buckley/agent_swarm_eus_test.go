@@ -142,6 +142,13 @@ func TestValidateSwarmEnvelopeAndBridgeHygieneWave4(t *testing.T) {
 		t.Fatalf("normalized combinator params = %+v", params)
 	}
 
+	if batchParams, err := validateSwarmEnvelope(map[string]any{
+		"workers":     []any{},
+		"verify_mode": "Batch",
+	}); err != nil || batchParams["verify_mode"] != "batch" {
+		t.Fatalf("expected batch verify_mode to pass, got params=%+v err=%v", batchParams, err)
+	}
+
 	for name, env := range map[string]map[string]any{
 		"neg_timeout":     {"workers": []any{}, "timeout_seconds": -1.0},
 		"nan_timeout":     {"workers": []any{}, "timeout_seconds": math.NaN()},

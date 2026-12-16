@@ -596,6 +596,24 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 	return out, nil
 }
 
+func addClaimedSymbolVariants(dst map[string]bool, sym string) {
+	if dst == nil || sym == "" {
+		return
+	}
+	dst[sym] = true
+	if dot := strings.LastIndex(sym, "."); dot >= 0 && dot < len(sym)-1 {
+		dst[sym[dot+1:]] = true
+		recv := strings.TrimSpace(sym[:dot])
+		if sp := strings.LastIndex(recv, " "); sp >= 0 {
+			recv = strings.TrimSpace(recv[sp+1:])
+		}
+		recv = strings.Trim(recv, "()* ")
+		if recv != "" {
+			dst[recv+"."+sym[dot+1:]] = true
+		}
+	}
+}
+
 func declSymbolName(declKey string) string {
 	s := strings.TrimSpace(declKey)
 	s = strings.TrimPrefix(s, "decl:")
@@ -663,8 +681,17 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 		return ""
 	}
 	goFileSet := map[string]bool{}
+	claimedSymbolsByFile := map[string]map[string]bool{}
 	collect := func(raw string) {
 		rel := cleanOverlayRel(stripDeclSuffix(raw))
+		if idx := strings.Index(raw, "::decl:"); idx >= 0 {
+			if sym := declSymbolName(raw[idx+2:]); sym != "" && ValidateRelPath(rel) == nil {
+				if claimedSymbolsByFile[rel] == nil {
+					claimedSymbolsByFile[rel] = map[string]bool{}
+				}
+				addClaimedSymbolVariants(claimedSymbolsByFile[rel], sym)
+			}
+		}
 		if rel == "" || rel == "." || ValidateRelPath(rel) != nil {
 			return
 		}
@@ -751,30 +778,58 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 			}
 			if report, merr := testmap.Map(afterIdx, testmap.Options{MaxDepth: 3}); merr == nil && report != nil {
 				testSet := map[string]bool{}
-				for _, m := range report.Mappings {
-					mFile := cleanOverlayRel(m.File)
-					if !goFileSet[mFile] && !parentDirs[path.Dir(mFile)] {
-						continue
+				if len(claimedSymbolsByFile) > 0 {
+					for _, m := range report.Mappings {
+						mFile := cleanOverlayRel(m.File)
+						claimed := claimedSymbolsByFile[mFile]
+						if !goFileSet[mFile] || len(claimed) == 0 || !claimed[m.Symbol] {
+							continue
+						}
+						for _, tref := range m.Tests {
+							if strings.HasPrefix(tref.Name, "Test") {
+								testSet[tref.Name] = true
+							}
+						}
 					}
-					for _, tref := range m.Tests {
-						if strings.HasPrefix(tref.Name, "Test") {
-							testSet[tref.Name] = true
+					for _, f := range afterIdx.Files {
+						rel := cleanOverlayRel(f.Path)
+						claimed := claimedSymbolsByFile[rel]
+						if len(claimed) == 0 || !strings.HasSuffix(rel, "_test.go") {
+							continue
+						}
+						for _, sym := range f.Symbols {
+							if strings.HasPrefix(sym.Name, "Test") && claimed[sym.Name] {
+								testSet[sym.Name] = true
+							}
 						}
 					}
 				}
-				for _, f := range afterIdx.Files {
-					rel := cleanOverlayRel(f.Path)
-					if !goFileSet[rel] || !strings.HasSuffix(rel, "_test.go") {
-						continue
+				if len(testSet) == 0 {
+					for _, m := range report.Mappings {
+						mFile := cleanOverlayRel(m.File)
+						if !goFileSet[mFile] {
+							continue
+						}
+						for _, tref := range m.Tests {
+							if strings.HasPrefix(tref.Name, "Test") {
+								testSet[tref.Name] = true
+							}
+						}
 					}
-					for _, sym := range f.Symbols {
-						if strings.HasPrefix(sym.Name, "Test") {
-							testSet[sym.Name] = true
+					for _, f := range afterIdx.Files {
+						rel := cleanOverlayRel(f.Path)
+						if !goFileSet[rel] || !strings.HasSuffix(rel, "_test.go") {
+							continue
+						}
+						for _, sym := range f.Symbols {
+							if strings.HasPrefix(sym.Name, "Test") {
+								testSet[sym.Name] = true
+							}
 						}
 					}
 				}
 				tests := structuralSortedKeys(testSet)
-				if len(tests) > 0 && len(tests) <= 12 {
+				if len(tests) > 0 && len(tests) <= 24 {
 					escaped := make([]string, len(tests))
 					for i, name := range tests {
 						escaped[i] = regexp.QuoteMeta(name)

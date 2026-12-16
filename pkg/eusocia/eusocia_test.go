@@ -1039,6 +1039,22 @@ func TestBuckleyDialectStaticTypesAndEnums(t *testing.T) {
 	if w0["strategy"] != "tournament" || w0["verify_mode"] != "adversarial" || w0["on_scope_fault"] != "escalate" {
 		t.Fatalf("unexpected combinator fields: %+v", w0)
 	}
+
+	batchConfig := `swarm "batch_verify" {
+  isolation = "overlay"
+  verify_mode = "batch"
+  worker "w" {
+    resources = ["a.go"]
+    initial_task = "fix"
+  }
+}`
+	batchRes, err := CompileEUS("batch_verify.eus", []byte(batchConfig), CompileOptions{CheckClaims: true})
+	if err != nil {
+		t.Fatalf("expected valid batch verify_mode config, got %v", err)
+	}
+	if batchRes.Params["verify_mode"] != "batch" {
+		t.Fatalf("batch verify_mode = %v, want batch", batchRes.Params["verify_mode"])
+	}
 }
 
 func TestFormatDiagnosticsSummaryCoalescingAndHints(t *testing.T) {

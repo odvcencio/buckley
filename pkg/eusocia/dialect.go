@@ -50,7 +50,7 @@ func BuckleyDialect() eusocia.Dialect {
 	executionModeSpec := enumSpec(strType, "auto", "inproc", "process", "AUTO", "INPROC", "PROCESS")
 	commitPolicySpec := enumSpec(strType, "all", "completed", "ALL", "COMPLETED")
 	strategySpec := enumSpec(strType, "default", "tournament")
-	verifyModeSpec := enumSpec(strType, "standard", "adversarial")
+	verifyModeSpec := enumSpec(strType, "standard", "adversarial", "batch")
 	onScopeFaultSpec := enumSpec(strType, "fail", "escalate")
 	profileSpec := enumSpec(strType, ValidWorkerProfileNames()...)
 

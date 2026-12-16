@@ -245,6 +245,36 @@ func TestSuggestVerificationCommand_FocusedAndFallback(t *testing.T) {
 	}
 }
 
+func TestSuggestVerificationCommand_EntityScopedSingleFunction(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "pkg", "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/demo\n\ngo 1.22\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "a"), "a.go", "package a\n\nfunc Alpha() int {\n\treturn 1\n}\n\nfunc Beta() int {\n\treturn 2\n}\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "a"), "other.go", "package a\n\nfunc Gamma() int {\n\treturn 3\n}\n")
+	writeHydrateTestFile(t, filepath.Join(dir, "pkg", "a"), "a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestAlpha(t *testing.T) {\n\tif Alpha() != 1 {\n\t\tt.Fatal(\"bad alpha\")\n\t}\n}\n\nfunc TestBeta(t *testing.T) {\n\tif Beta() != 2 {\n\t\tt.Fatal(\"bad beta\")\n\t}\n}\n\nfunc TestGamma(t *testing.T) {\n\tif Gamma() != 3 {\n\t\tt.Fatal(\"bad gamma\")\n\t}\n}\n")
+
+	gotEntity := SuggestVerificationCommand(dir, []string{"pkg/a/a.go::decl:function_declaration::Alpha:0"}, nil)
+	if !strings.Contains(gotEntity, "go test ./pkg/a") {
+		t.Fatalf("entity command = %q, want go test ./pkg/a", gotEntity)
+	}
+	if !strings.Contains(gotEntity, "TestAlpha") {
+		t.Fatalf("entity command = %q, want TestAlpha", gotEntity)
+	}
+	if strings.Contains(gotEntity, "TestBeta") || strings.Contains(gotEntity, "TestGamma") {
+		t.Fatalf("entity command %q leaked unrelated tests", gotEntity)
+	}
+
+	gotFile := SuggestVerificationCommand(dir, []string{"pkg/a/a.go"}, nil)
+	if !strings.Contains(gotFile, "TestAlpha") || !strings.Contains(gotFile, "TestBeta") {
+		t.Fatalf("file command = %q, want TestAlpha and TestBeta", gotFile)
+	}
+	if strings.Contains(gotFile, "TestGamma") {
+		t.Fatalf("file command %q leaked sibling file TestGamma", gotFile)
+	}
+}
+
 func TestHydrateContext_TaskPrioritizedAndOutlineOnly(t *testing.T) {
 	dir := t.TempDir()
 	writeHydrateTestFile(t, dir, "go.mod", "module example.com/prio\n\ngo 1.22\n")

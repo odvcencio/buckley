@@ -1250,6 +1250,43 @@ type swarmOverlayBatch struct {
 	verifyTmpDirs         []string
 	verifySem             chan struct{}
 	verifyChildGOMAXPROCS int
+	verifyTrain           *swarmVerifyTrain
+	batchVerifyUsed       bool
+	batchVerifyCmds       []string
+}
+
+func (b *swarmOverlayBatch) recordBatchVerifyCommand(cmd string) {
+	if b == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(cmd)
+	b.mu.Lock()
+	b.batchVerifyUsed = true
+	if trimmed != "" && !strings.EqualFold(trimmed, "auto") && !slices.Contains(b.batchVerifyCmds, trimmed) {
+		b.batchVerifyCmds = append(b.batchVerifyCmds, trimmed)
+	}
+	b.mu.Unlock()
+}
+
+func (b *swarmOverlayBatch) resolvedCombinedVerifyCommand(defaultCmd string) string {
+	trimmed := strings.TrimSpace(defaultCmd)
+	if trimmed != "" {
+		return trimmed
+	}
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	used := b.batchVerifyUsed
+	cmds := append([]string(nil), b.batchVerifyCmds...)
+	b.mu.Unlock()
+	if !used {
+		return ""
+	}
+	if len(cmds) == 1 {
+		return cmds[0]
+	}
+	return "auto"
 }
 
 func (b *swarmOverlayBatch) acquireVerifyTmpDir() (string, func(), error) {

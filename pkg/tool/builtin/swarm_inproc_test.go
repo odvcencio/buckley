@@ -1157,3 +1157,50 @@ func TestComputeVerifyChildGOMAXPROCS(t *testing.T) {
 		}
 	}
 }
+
+func TestInProcBatchVerifyMode_OmitsVerificationToolAndResolvesCombined(t *testing.T) {
+	tools, defs, cleanup, err := buildInProcTools(
+		t.TempDir(),
+		nil,
+		nil,
+		subagent.Request{
+			AllowedTools:        []string{"read_file", "edit_file", "run_verification"},
+			VerificationCommand: "go test ./pkg/alpha",
+		},
+		nil,
+		map[string]string{"BUCKLEY_VERIFY_MODE": "batch"},
+	)
+	if err != nil {
+		t.Fatalf("buildInProcTools: %v", err)
+	}
+	defer cleanup()
+	if _, hasVerify := tools["run_verification"]; hasVerify {
+		t.Fatal("batch verify_mode must omit run_verification tool")
+	}
+	for _, def := range defs {
+		if fn, _ := def["function"].(map[string]any); fn["name"] == "run_verification" {
+			t.Fatal("batch verify_mode must omit run_verification tool definition")
+		}
+	}
+
+	var nilBatch *swarmOverlayBatch
+	if got := nilBatch.resolvedCombinedVerifyCommand(""); got != "" {
+		t.Fatalf("nil batch resolvedCombinedVerifyCommand = %q, want empty", got)
+	}
+
+	batch := &swarmOverlayBatch{}
+	if got := batch.resolvedCombinedVerifyCommand(""); got != "" {
+		t.Fatalf("unused batch resolvedCombinedVerifyCommand = %q, want empty", got)
+	}
+	batch.recordBatchVerifyCommand("go test ./pkg/alpha")
+	if got := batch.resolvedCombinedVerifyCommand(""); got != "go test ./pkg/alpha" {
+		t.Fatalf("single command batch = %q, want go test ./pkg/alpha", got)
+	}
+	batch.recordBatchVerifyCommand("go test ./pkg/beta")
+	if got := batch.resolvedCombinedVerifyCommand(""); got != "auto" {
+		t.Fatalf("multi command batch = %q, want auto", got)
+	}
+	if got := batch.resolvedCombinedVerifyCommand("go test ./..."); got != "go test ./..." {
+		t.Fatalf("explicit default = %q, want go test ./...", got)
+	}
+}

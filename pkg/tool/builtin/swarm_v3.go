@@ -447,6 +447,9 @@ func buildWorkerEnvExtras(
 	if w.onScopeFault != "" {
 		env["BUCKLEY_ON_SCOPE_FAULT"] = w.onScopeFault
 	}
+	if w.verifyMode != "" {
+		env["BUCKLEY_VERIFY_MODE"] = w.verifyMode
+	}
 	fallbackModel := strings.TrimSpace(w.fallbackModel)
 	if fallbackModel == "" && ctrl != nil {
 		fallbackModel = strings.TrimSpace(ctrl.defaultFallbackModel)
@@ -693,7 +696,8 @@ func maybePromoteReadyInitiative(
 	ctrl.mu.Unlock()
 
 	if len(allowed) > 0 {
-		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, defaultVC, verificationWrapper, len(allowed)))
+		verifyCmd := batch.resolvedCombinedVerifyCommand(defaultVC)
+		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, verifyCmd, verificationWrapper, len(allowed)))
 		receiptVal, err := batch.reconciler.CommitSelected(ctx, allowed, verifyFn)
 		batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 		if err != nil {

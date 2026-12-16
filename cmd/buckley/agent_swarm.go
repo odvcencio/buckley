@@ -429,11 +429,11 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 	if v, present := envelope["verify_mode"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\" or \"adversarial\"")
+			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\", \"adversarial\", or \"batch\"")
 		}
 		trimmed := strings.ToLower(strings.TrimSpace(s))
-		if trimmed != "standard" && trimmed != "adversarial" {
-			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\" or \"adversarial\"")
+		if trimmed != "standard" && trimmed != "adversarial" && trimmed != "batch" {
+			return nil, fmt.Errorf("parse swarm request verify_mode: verify_mode must be \"standard\", \"adversarial\", or \"batch\"")
 		}
 		params["verify_mode"] = trimmed
 	}

@@ -613,14 +613,14 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 	if v, present := m["verify_mode"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard or adversarial", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard, adversarial, or batch", index)
 		}
 		trimmed := strings.ToLower(strings.TrimSpace(s))
 		switch trimmed {
-		case "", "standard", "adversarial":
+		case "", "standard", "adversarial", "batch":
 			w.verifyMode = trimmed
 		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard or adversarial", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].verify_mode must be standard, adversarial, or batch", index)
 		}
 	}
 	w.turnWindow = defaults.turnWindow
@@ -1473,11 +1473,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if v, present := params["verify_mode"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmResult(nil, "verify_mode must be standard or adversarial"), nil
+			return swarmResult(nil, "verify_mode must be standard, adversarial, or batch"), nil
 		}
 		trimmed := strings.ToLower(strings.TrimSpace(s))
-		if trimmed != "" && trimmed != "standard" && trimmed != "adversarial" {
-			return swarmResult(nil, "verify_mode must be standard or adversarial"), nil
+		if trimmed != "" && trimmed != "standard" && trimmed != "adversarial" && trimmed != "batch" {
+			return swarmResult(nil, "verify_mode must be standard, adversarial, or batch"), nil
 		}
 		defaults.verifyMode = trimmed
 	}
@@ -2032,6 +2032,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			verifySem:             verifySem,
 			verifyChildGOMAXPROCS: computeVerifyChildGOMAXPROCS(maxVerifyConcurrency, runtime.NumCPU()),
 		}
+		batch.verifyTrain = newSwarmVerifyTrain(workDir, verificationWrapper, verifySem, batch.verifyChildGOMAXPROCS)
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {
@@ -2234,8 +2235,23 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 
 		applySelfSpawnTools(&w, allowSelfSpawn)
 		launchParams := w.params()
+		batchVerify := strings.EqualFold(w.verifyMode, "batch") && overlayEnabled && !economy
 		resolvedVC := w.verificationCommand
-		if resolvedVC == "auto" {
+		if batchVerify {
+			if batch != nil {
+				batch.recordBatchVerifyCommand(resolvedVC)
+			}
+			delete(launchParams, "verification_command")
+			if w.allowedTools != nil {
+				filtered := make([]string, 0, len(w.allowedTools))
+				for _, tn := range w.allowedTools {
+					if tn != "run_verification" {
+						filtered = append(filtered, tn)
+					}
+				}
+				launchParams["allowed_tools"] = filtered
+			}
+		} else if resolvedVC == "auto" {
 			resolvedVC = overlay.SuggestVerificationCommand(workDir, w.resources, seedChanges)
 			if resolvedVC != "" {
 				launchParams["verification_command"] = resolvedVC
@@ -2314,6 +2330,9 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		if len(queued) > 0 {
 			promptBlocks = append(promptBlocks, strings.Join(queued, "\n\n"))
+		}
+		if batchVerify {
+			promptBlocks = append(promptBlocks, "Verification mode: batch — do not run go test or other verification commands yourself; focus on your scoped edits and one combined verification pass will validate the wave.")
 		}
 		promptBlocks = append(promptBlocks, w.task)
 		launchParams["initial_task"] = strings.Join(promptBlocks, "\n\n")
@@ -3064,7 +3083,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if batch != nil && batch.reconciler != nil {
 		stagedCount := batch.reconciler.StagedWorkerCount()
 		if stagedCount > 0 && groupErr == "" {
-			baseVerifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, stagedCount)
+			baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, stagedCount)
 			baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 			verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
 			var (
@@ -3100,7 +3119,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 					var repairRunID string
 					receiptVal, repairRunID, repairRec, repairErr = runCombinedOverlayAutoRepair(
 						commitCtx, t, coordinator, batch, ctrl, workDir, repairModel,
-						defaults.verificationCommand, verificationWrapper, maxRepairAttempts,
+						batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, maxRepairAttempts,
 						receiptVal, commitErr,
 					)
 					_ = repairRunID
@@ -3121,7 +3140,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 			}
 			if len(allowed) > 0 {
-				baseVerifyFn := buildCombinedVerifyFn(workDir, defaults.verificationCommand, verificationWrapper, len(allowed))
+				baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, len(allowed))
 				baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 				verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
 				receiptVal, selErr := batch.reconciler.CommitSelected(commitCtx, allowed, verifyFn)
