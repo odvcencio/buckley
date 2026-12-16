@@ -1,6 +1,7 @@
 package hunt
 
 import (
+	"bufio"
 	"os"
 	"path/filepath"
 	"strings"
@@ -122,6 +123,20 @@ func TestTODOAnalyzer_SkipsVendor(t *testing.T) {
 
 	if len(results) > 0 && strings.Contains(results[0].File, "vendor") {
 		t.Error("Should not find TODOs in vendor directory")
+	}
+}
+
+func TestTODOAnalyzer_ScannerError(t *testing.T) {
+	tmpDir := t.TempDir()
+	longLine := strings.Repeat("x", bufio.MaxScanTokenSize+1)
+	testFile := filepath.Join(tmpDir, "long.go")
+	if err := os.WriteFile(testFile, []byte(longLine), 0644); err != nil {
+		t.Fatalf("Failed to create test file: %v", err)
+	}
+
+	analyzer := &TODOAnalyzer{}
+	if _, err := analyzer.Analyze(tmpDir); err == nil {
+		t.Fatal("Expected Analyze to return scanner error for oversized line")
 	}
 }
 

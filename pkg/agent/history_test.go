@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,6 +178,58 @@ func TestInMemoryTaskHistory_Stats(t *testing.T) {
 // List all
 
 // List with limit
+
+func TestInMemoryTaskHistory_ConcurrentReadWrite(t *testing.T) {
+	ctx := context.Background()
+	h := NewInMemoryTaskHistory()
+	if err := h.Save(ctx, &TaskResult{TaskID: "seed", Output: "searchable"}); err != nil {
+		t.Fatalf("Save seed failed: %v", err)
+	}
+
+	const writers = 4
+	const readers = 4
+	const operations = 100
+
+	var wg sync.WaitGroup
+	for writer := 0; writer < writers; writer++ {
+		wg.Add(1)
+		go func(writer int) {
+			defer wg.Done()
+			for i := 0; i < operations; i++ {
+				result := &TaskResult{
+					TaskID: fmt.Sprintf("task-%d-%d", writer, i),
+					Output: "searchable",
+				}
+				if err := h.Save(ctx, result); err != nil {
+					t.Errorf("Save failed: %v", err)
+					return
+				}
+			}
+		}(writer)
+	}
+
+	for reader := 0; reader < readers; reader++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < operations; i++ {
+				if _, err := h.Get(ctx, "seed"); err != nil {
+					t.Errorf("Get failed: %v", err)
+					return
+				}
+				if _, err := h.List(ctx, TaskFilter{}); err != nil {
+					t.Errorf("List failed: %v", err)
+					return
+				}
+				if _, err := h.Search(ctx, "searchable", 10); err != nil {
+					t.Errorf("Search failed: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 func TestTaskFilter(t *testing.T) {
 	filter := TaskFilter{

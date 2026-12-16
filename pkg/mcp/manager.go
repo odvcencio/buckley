@@ -168,6 +168,11 @@ func (m *Manager) ConnectServer(ctx context.Context, name string) error {
 	}
 
 	m.mu.Lock()
+	if _, exists := m.clients[name]; exists {
+		m.mu.Unlock()
+		client.Close()
+		return nil
+	}
 	if m.closed {
 		m.mu.Unlock()
 		client.Close()

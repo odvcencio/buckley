@@ -92,6 +92,9 @@ func (a *TODOAnalyzer) Analyze(rootPath string) ([]ImprovementSuggestion, error)
 				})
 			}
 		}
+		if err := scanner.Err(); err != nil {
+			return err
+		}
 
 		return nil
 	})

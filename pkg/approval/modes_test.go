@@ -4,6 +4,12 @@ import (
 	"testing"
 )
 
+func TestOperationString(t *testing.T) {
+	if got := Operation(-1).String(); got != "unknown" {
+		t.Errorf("Operation(-1).String() = %q, want %q", got, "unknown")
+	}
+}
+
 func TestClassifyCommand(t *testing.T) {
 	tests := []struct {
 		command string

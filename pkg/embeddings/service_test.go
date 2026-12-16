@@ -2,7 +2,10 @@ package embeddings
 
 import (
 	"context"
+	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 )
 
@@ -41,8 +44,50 @@ func TestSetModel(t *testing.T) {
 
 	service.SetModel("custom-model")
 
-	if service.model != "custom-model" {
-		t.Errorf("Expected model 'custom-model', got %q", service.model)
+	service.mu.RLock()
+	got := service.model
+	service.mu.RUnlock()
+	if got != "custom-model" {
+		t.Errorf("Expected model 'custom-model', got %q", got)
+	}
+}
+
+func TestSetModelConcurrentWithEmbed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.1,0.2]}]}`))
+	}))
+	defer server.Close()
+
+	service := NewService(ServiceOptions{
+		APIKey:   "test-key",
+		Model:    "initial-model",
+		Provider: ProviderOpenRouter,
+		BaseURL:  server.URL,
+		CacheDir: t.TempDir(),
+	})
+
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				service.SetModel("updated-model")
+			}
+		}
+	}()
+	defer func() {
+		close(done)
+		<-finished
+	}()
+
+	for i := 0; i < 100; i++ {
+		if _, err := service.Embed(context.Background(), fmt.Sprintf("text-%d", i)); err != nil {
+			t.Fatalf("Embed failed: %v", err)
+		}
 	}
 }
 

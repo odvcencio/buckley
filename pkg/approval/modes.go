@@ -54,7 +54,7 @@ func (o Operation) String() string {
 		"shell:read", "shell:write", "shell:network",
 		"network", "git:read", "git:write",
 	}
-	if int(o) < len(names) {
+	if o >= 0 && int(o) < len(names) {
 		return names[o]
 	}
 	return "unknown"

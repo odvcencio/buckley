@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -59,6 +60,7 @@ type SQLiteTaskHistory struct {
 
 // InMemoryTaskHistory implements TaskHistory for testing.
 type InMemoryTaskHistory struct {
+	mu    sync.RWMutex
 	tasks map[string]*TaskResult
 }
 
@@ -70,11 +72,17 @@ func NewInMemoryTaskHistory() *InMemoryTaskHistory {
 }
 
 func (h *InMemoryTaskHistory) Save(ctx context.Context, result *TaskResult) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	h.tasks[result.TaskID] = result
 	return nil
 }
 
 func (h *InMemoryTaskHistory) Get(ctx context.Context, taskID string) (*TaskResult, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	if result, ok := h.tasks[taskID]; ok {
 		return result, nil
 	}
@@ -82,6 +90,9 @@ func (h *InMemoryTaskHistory) Get(ctx context.Context, taskID string) (*TaskResu
 }
 
 func (h *InMemoryTaskHistory) List(ctx context.Context, filter TaskFilter) ([]*TaskResult, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	var results []*TaskResult
 	for _, result := range h.tasks {
 		if filter.Success != nil && result.Success != *filter.Success {
@@ -102,6 +113,9 @@ func (h *InMemoryTaskHistory) List(ctx context.Context, filter TaskFilter) ([]*T
 }
 
 func (h *InMemoryTaskHistory) Search(ctx context.Context, query string, limit int) ([]*TaskResult, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	// Simple substring match for testing
 	var results []*TaskResult
 	for _, result := range h.tasks {

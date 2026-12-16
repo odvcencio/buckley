@@ -15,6 +15,7 @@ type Manager struct {
 	sessions map[string]BrowserSession
 	mu       sync.Mutex
 	metrics  *Metrics
+	closed   bool
 }
 
 // instrumentedSession wraps a BrowserSession to record metrics.
@@ -96,6 +97,10 @@ func (m *Manager) CreateSession(ctx context.Context, cfg SessionConfig) (Browser
 		return nil, fmt.Errorf("session_id is required")
 	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, ErrUnavailable
+	}
 	if _, exists := m.sessions[cfg.SessionID]; exists {
 		m.mu.Unlock()
 		return nil, fmt.Errorf("session already exists: %s", cfg.SessionID)
@@ -107,7 +112,9 @@ func (m *Manager) CreateSession(ctx context.Context, cfg SessionConfig) (Browser
 	sess, err := m.runtime.NewSession(ctx, cfg)
 	if err != nil {
 		m.mu.Lock()
-		delete(m.sessions, cfg.SessionID)
+		if sess, exists := m.sessions[cfg.SessionID]; exists && sess == nil {
+			delete(m.sessions, cfg.SessionID)
+		}
 		m.mu.Unlock()
 		return nil, err
 	}
@@ -116,6 +123,15 @@ func (m *Manager) CreateSession(ctx context.Context, cfg SessionConfig) (Browser
 	wrapped := &instrumentedSession{inner: sess, metrics: m.metrics}
 
 	m.mu.Lock()
+	current, exists := m.sessions[cfg.SessionID]
+	if m.closed || !exists || current != nil {
+		if exists && current == nil {
+			delete(m.sessions, cfg.SessionID)
+		}
+		m.mu.Unlock()
+		_ = sess.Close()
+		return nil, ErrUnavailable
+	}
 	m.sessions[cfg.SessionID] = wrapped
 	m.mu.Unlock()
 
@@ -163,6 +179,7 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.mu.Lock()
+	m.closed = true
 	sessions := make([]BrowserSession, 0, len(m.sessions))
 	for _, sess := range m.sessions {
 		sessions = append(sessions, sess)

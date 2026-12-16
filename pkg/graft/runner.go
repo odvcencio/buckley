@@ -65,7 +65,8 @@ func (r *Runner) Run(ctx context.Context, args ...string) ([]byte, error) {
 
 	var stdout limitWriter
 	stdout.limit = maxOutputBytes
-	var stderr bytes.Buffer
+	var stderr limitWriter
+	stderr.limit = maxOutputBytes
 
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

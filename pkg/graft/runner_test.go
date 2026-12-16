@@ -3,6 +3,9 @@ package graft
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,6 +47,23 @@ func TestRunner_Run_Success(t *testing.T) {
 	got := string(out)
 	if got != "hello world\n" {
 		t.Fatalf("unexpected output: %q", got)
+	}
+}
+
+func TestRunner_Run_StderrLimit(t *testing.T) {
+	if os.Getenv("GRAFT_RUNNER_STDERR_LIMIT_HELPER") == "1" {
+		_, _ = io.WriteString(os.Stderr, strings.Repeat("x", maxOutputBytes+1))
+		os.Exit(1)
+	}
+
+	t.Setenv("GRAFT_RUNNER_STDERR_LIMIT_HELPER", "1")
+	r := &Runner{binary: os.Args[0], timeout: 5 * time.Second}
+	_, err := r.Run(context.Background(), "-test.run=^TestRunner_Run_StderrLimit$")
+	if err == nil {
+		t.Fatal("expected subprocess error, got nil")
+	}
+	if !strings.HasSuffix(err.Error(), strings.Repeat("x", maxOutputBytes)) {
+		t.Fatalf("stderr error output was not capped at %d bytes", maxOutputBytes)
 	}
 }
 

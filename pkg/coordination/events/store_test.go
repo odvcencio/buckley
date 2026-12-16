@@ -59,3 +59,39 @@ func TestInMemoryEventStore(t *testing.T) {
 		assert.Equal(t, 3, read[0].Data["n"])
 	})
 }
+
+func TestInMemoryEventStoreSubscriberCanReadDuringAppend(t *testing.T) {
+	store := NewInMemoryStore()
+	ctx := context.Background()
+	readResult := make(chan []Event, 1)
+	subscription, err := store.Subscribe(ctx, "test-stream", func(ctx context.Context, event Event) error {
+		events, err := store.Read(ctx, "test-stream", 0)
+		if err != nil {
+			return err
+		}
+		readResult <- events
+		return nil
+	})
+	require.NoError(t, err)
+	defer subscription.Unsubscribe()
+
+	appendResult := make(chan error, 1)
+	go func() {
+		appendResult <- store.Append(ctx, "test-stream", []Event{{Type: "test.event"}})
+	}()
+
+	select {
+	case err := <-appendResult:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Append deadlocked while subscriber read from the store")
+	}
+
+	select {
+	case events := <-readResult:
+		require.Len(t, events, 1)
+		assert.Equal(t, "test.event", events[0].Type)
+	case <-time.After(time.Second):
+		t.Fatal("subscriber did not read appended event")
+	}
+}

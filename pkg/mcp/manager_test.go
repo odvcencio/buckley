@@ -31,6 +31,38 @@ func TestManager_ConnectServer_NotConfigured(t *testing.T) {
 	}
 }
 
+func TestManager_ConnectServer_ConcurrentCalls(t *testing.T) {
+	m := NewManager()
+	cfg := fakeConfig(t, "normal", "-tools=0")
+	m.AddServer(cfg)
+	t.Cleanup(func() { m.Close() })
+
+	const callers = 4
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs <- m.ConnectServer(context.Background(), cfg.Name)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Errorf("ConnectServer: %v", err)
+		}
+	}
+
+	if clients := m.ListConnectedServers(); len(clients) != 1 || clients[0] != cfg.Name {
+		t.Fatalf("expected exactly one connected server %q, got %v", cfg.Name, clients)
+	}
+}
+
 func TestManager_Connect_ListToolsAndCall(t *testing.T) {
 	m := NewManager()
 	cfg := fakeConfig(t, "normal", "-tools=1")

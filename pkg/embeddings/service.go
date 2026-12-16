@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -28,6 +29,7 @@ type ServiceOptions struct {
 }
 
 type Service struct {
+	mu         sync.RWMutex
 	apiKey     string
 	apiURL     string
 	model      string
@@ -78,7 +80,9 @@ func NewService(opts ServiceOptions) *Service {
 
 // SetModel changes the embedding model
 func (s *Service) SetModel(model string) {
+	s.mu.Lock()
 	s.model = model
+	s.mu.Unlock()
 }
 
 // Embed generates an embedding vector for the given text
@@ -147,8 +151,11 @@ func (s *Service) EmbedBatch(ctx context.Context, texts []string) ([][]float64, 
 
 // callEmbeddingAPI calls the OpenRouter embeddings API
 func (s *Service) callEmbeddingAPI(ctx context.Context, text string) ([]float64, error) {
+	s.mu.RLock()
+	model := s.model
+	s.mu.RUnlock()
 	reqBody := map[string]any{
-		"model": s.model,
+		"model": model,
 		"input": text,
 	}
 
@@ -195,8 +202,11 @@ func (s *Service) callEmbeddingAPI(ctx context.Context, text string) ([]float64,
 
 // callEmbeddingBatchAPI calls the embeddings API with multiple inputs.
 func (s *Service) callEmbeddingBatchAPI(ctx context.Context, texts []string) ([][]float64, error) {
+	s.mu.RLock()
+	model := s.model
+	s.mu.RUnlock()
 	reqBody := map[string]any{
-		"model": s.model,
+		"model": model,
 		"input": texts,
 	}
 
@@ -275,7 +285,10 @@ func (s *Service) callEmbeddingBatchAPI(ctx context.Context, texts []string) ([]
 
 // computeCacheKey computes a cache key for the text
 func (s *Service) computeCacheKey(text string) string {
-	hash := sha256.Sum256([]byte(s.model + "|" + text))
+	s.mu.RLock()
+	model := s.model
+	s.mu.RUnlock()
+	hash := sha256.Sum256([]byte(model + "|" + text))
 	return fmt.Sprintf("%x", hash)[:32]
 }
 
