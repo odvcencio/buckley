@@ -4124,6 +4124,14 @@ func GuardStopMessage(reason string) string {
 // example, a caller whose continuation wiring predates the shared engine)
 // can share this exact logic without routing through Controller.Run.
 func ProjectForContinuation(req model.ChatRequest, contextWindow int, coordinator *model.ContinuationCoordinator, providerID string, useContinuation bool) model.ChatRequest {
+	projected, _ := ProjectForContinuationWithStats(req, contextWindow, coordinator, providerID, useContinuation)
+	return projected
+}
+
+// ProjectForContinuationWithStats projects the request and returns the stats
+// for the final projection pass. If a pinned projection exceeds its budget,
+// the coordinator is reset and stats describe the unpinned fallback instead.
+func ProjectForContinuationWithStats(req model.ChatRequest, contextWindow int, coordinator *model.ContinuationCoordinator, providerID string, useContinuation bool) (model.ChatRequest, conversation.ContextProjectionStats) {
 	rawMessages := req.Messages
 	pinnedFromIndex := 0
 	if useContinuation && coordinator != nil {
@@ -4133,8 +4141,8 @@ func ProjectForContinuation(req model.ChatRequest, contextWindow int, coordinato
 	projected, stats := conversation.ProjectModelMessagesForRequestPinned(rawMessages, req, contextWindow, 1, pinnedFromIndex)
 	if pinnedFromIndex > 0 && stats.ProjectedTokens > stats.BudgetTokens {
 		coordinator.Reset()
-		projected, _ = conversation.ProjectModelMessagesForRequestPinned(rawMessages, req, contextWindow, 1, 0)
+		projected, stats = conversation.ProjectModelMessagesForRequestPinned(rawMessages, req, contextWindow, 1, 0)
 	}
 	req.Messages = projected
-	return req
+	return req, stats
 }

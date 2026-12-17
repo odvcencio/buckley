@@ -31,7 +31,8 @@ const (
 	// response take 249s. The goal path additionally calls SetTimeout(0) to
 	// disable this deadline entirely (see cmd/buckley/goal_engine.go), so a
 	// durable goal run is never bound by it at all.
-	defaultTimeout = 5 * time.Minute
+	defaultTimeout             = 5 * time.Minute
+	defaultCatalogFetchTimeout = 30 * time.Second
 
 	// Default per-provider rate limiting: 10 requests/second with a burst of 20
 	// so parallel shards and subagents are not serialized at 1 req/s while still
@@ -660,22 +661,36 @@ func (c *Client) DoWithRetry(req *http.Request) (*http.Response, error) {
 	for attempt := 0; attempt <= c.retryConfig.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := c.calculateBackoff(attempt - 1)
+			var apiErr *APIError
+			if errors.As(lastErr, &apiErr) && apiErr.RetryAfter > 0 {
+				delay = c.retryConfig.retryDelay(attempt, lastErr)
+			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-req.Context().Done():
+				timer.Stop()
 				return nil, req.Context().Err()
-			case <-time.After(delay):
+			case <-timer.C:
 			}
 		}
 
 		// Clone the request for retry to ensure body can be re-read
 		reqClone := req.Clone(req.Context())
 		if req.Body != nil && req.Body != http.NoBody {
-			bodyBytes, err := io.ReadAll(req.Body)
-			if err != nil {
-				return nil, fmt.Errorf("reading request body: %w", err)
+			if req.GetBody != nil {
+				bodyCopy, err := req.GetBody()
+				if err != nil {
+					return nil, fmt.Errorf("resetting request body: %w", err)
+				}
+				reqClone.Body = bodyCopy
+			} else {
+				bodyBytes, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, fmt.Errorf("reading request body: %w", err)
+				}
+				req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				reqClone.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 			}
-			req.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-			reqClone.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		}
 
 		// Wait for rate limiter
@@ -712,9 +727,14 @@ func (c *Client) DoWithRetry(req *http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("max retries (%d) exceeded", c.retryConfig.MaxRetries)
 }
 
-// FetchCatalog fetches the model catalog from OpenRouter
+// FetchCatalog fetches the model catalog from OpenRouter.
 func (c *Client) FetchCatalog() (*ModelCatalog, error) {
 	return c.fetchCatalog(false)
+}
+
+// FetchCatalogContext fetches the model catalog from OpenRouter, respecting ctx.
+func (c *Client) FetchCatalogContext(ctx context.Context) (*ModelCatalog, error) {
+	return c.fetchCatalogWithContext(ctx, false)
 }
 
 // RefreshCatalog bypasses the in-memory catalog cache.
@@ -722,7 +742,20 @@ func (c *Client) RefreshCatalog() (*ModelCatalog, error) {
 	return c.fetchCatalog(true)
 }
 
+// RefreshCatalogContext bypasses the in-memory catalog cache, respecting ctx.
+func (c *Client) RefreshCatalogContext(ctx context.Context) (*ModelCatalog, error) {
+	return c.fetchCatalogWithContext(ctx, true)
+}
+
 func (c *Client) fetchCatalog(force bool) (*ModelCatalog, error) {
+	return c.fetchCatalogWithContext(context.Background(), force)
+}
+
+func (c *Client) fetchCatalogWithContext(ctx context.Context, force bool) (*ModelCatalog, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
 	// Return cached catalog if less than 24h old
 	if !force {
 		if catalog, age := c.catalogSnapshot(); catalog != nil && time.Since(age) < 24*time.Hour {
@@ -738,8 +771,16 @@ func (c *Client) fetchCatalog(force bool) (*ModelCatalog, error) {
 		}
 	}
 
-	ctx := context.Background()
-	req, err := http.NewRequestWithContext(ctx, "GET", c.baseURL+"/models", nil)
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("fetching catalog: %w", err)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultCatalogFetchTimeout)
+		defer cancel()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "GET", c.CatalogSourceURL(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}

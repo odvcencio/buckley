@@ -333,11 +333,11 @@ func isPathWithin(path, base string) bool {
 	if strings.TrimSpace(base) == "" {
 		return false
 	}
-	absBase, err := filepath.Abs(base)
+	absBase, err := evalPathWithFallback(base)
 	if err != nil {
 		return false
 	}
-	absPath, err := filepath.Abs(path)
+	absPath, err := evalPathWithFallback(path)
 	if err != nil {
 		return false
 	}
@@ -347,6 +347,63 @@ func isPathWithin(path, base string) bool {
 	}
 	rel = filepath.Clean(rel)
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// evalPathWithFallback resolves every existing symlink in path while allowing
+// the final path (or any trailing components, including dangling symlinks) not
+// to exist yet.
+func evalPathWithFallback(path string) (string, error) {
+	return evalPathWithFallbackHops(path, 40)
+}
+
+func evalPathWithFallbackHops(path string, hops int) (string, error) {
+	if hops < 0 {
+		return "", fmt.Errorf("too many levels of symbolic links: %s", path)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	absPath = filepath.Clean(absPath)
+
+	resolved, err := filepath.EvalSymlinks(absPath)
+	if err == nil {
+		return resolved, nil
+	}
+
+	var missing []string
+	ancestor := absPath
+	for {
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		if info, lerr := os.Lstat(ancestor); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(ancestor)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(ancestor), target)
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				target = filepath.Join(target, missing[i])
+			}
+			return evalPathWithFallbackHops(target, hops-1)
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(ancestor))
+		ancestor = parent
+		resolved, err = filepath.EvalSymlinks(ancestor)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+	}
 }
 
 func (s *Sandbox) isAllowedCommand(command string) bool {
