@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sort"
@@ -82,20 +83,40 @@ func WithAdmissionPolicy(policy AdmissionPolicy) CoordinatorOption {
 	return func(c *Coordinator) { c.policy = policy }
 }
 
+// WithWorkspaceRoot scopes workspace claim reservations to root so independent
+// repositories sharing one durable ledger do not collide on relative paths.
+func WithWorkspaceRoot(root string) CoordinatorOption {
+	return func(c *Coordinator) {
+		trimmed := strings.TrimSpace(root)
+		if trimmed == "" {
+			c.workspaceRoot = ""
+			return
+		}
+		if abs, err := filepath.Abs(trimmed); err == nil {
+			trimmed = abs
+		}
+		if resolved, err := filepath.EvalSymlinks(trimmed); err == nil && resolved != "" {
+			trimmed = resolved
+		}
+		c.workspaceRoot = filepath.Clean(trimmed)
+	}
+}
+
 // Coordinator adapts Manager's local process lifecycle to the shared domain
 // port. Manager remains the process adapter; this type owns stable run IDs,
 // dependency checks, durable lifecycle facts, mailbox semantics, and claims.
 type Coordinator struct {
-	manager     *Manager
-	ledger      runledger.Store
-	claims      runledger.ClaimJournal
-	evidence    evidence.Store
-	mailbox     agentcoord.MailboxStore
-	attachments agentcoord.AttachmentStore
-	contracts   runledger.RoutineRunJournal
-	finalizer   runledger.AttemptFinalizer
-	policy      AdmissionPolicy
-	adapter     string
+	manager       *Manager
+	ledger        runledger.Store
+	claims        runledger.ClaimJournal
+	evidence      evidence.Store
+	mailbox       agentcoord.MailboxStore
+	attachments   agentcoord.AttachmentStore
+	contracts     runledger.RoutineRunJournal
+	finalizer     runledger.AttemptFinalizer
+	policy        AdmissionPolicy
+	adapter       string
+	workspaceRoot string
 
 	mu                    sync.RWMutex
 	runs                  map[string]agentcoord.AgentTaskSpec
@@ -1451,7 +1472,15 @@ func (c *Coordinator) Claim(ctx context.Context, request agentcoord.AgentClaimRe
 		return agentcoord.AgentClaimResult{}, fmt.Errorf("subagent coordinator durable claims require a claim journal")
 	}
 	if !nilPort(c.claims) {
-		claims, err := c.claims.AcquireClaims(ctx, request.RunID, resources)
+		var (
+			claims []runledger.AgentClaim
+			err    error
+		)
+		if scoped, ok := c.claims.(runledger.ScopedClaimJournal); ok && c.workspaceRoot != "" {
+			claims, err = scoped.AcquireScopedClaims(ctx, request.RunID, c.workspaceRoot, resources)
+		} else {
+			claims, err = c.claims.AcquireClaims(ctx, request.RunID, resources)
+		}
 		if err != nil {
 			return agentcoord.AgentClaimResult{}, err
 		}
@@ -1527,20 +1556,24 @@ func (c *Coordinator) acquireFallbackClaims(runID string, resources []string) er
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, resource := range resources {
+		key := c.scopedFallbackKey(resource)
 		for held, holder := range c.fallbackClaims {
-			if holder != runID && workspaceClaimsOverlap(resource, held) {
+			if holder != runID && c.scopedFallbackClaimsOverlap(key, held) {
 				return fmt.Errorf("workspace claim conflict: %q is held by run %s", resource, holder)
 			}
 		}
 	}
 	for _, resource := range resources {
-		c.fallbackClaims[resource] = runID
+		c.fallbackClaims[c.scopedFallbackKey(resource)] = runID
 	}
 	return nil
 }
 
 func (c *Coordinator) releaseClaims(ctx context.Context, runID string, resources []string, reason string) error {
 	if !nilPort(c.claims) {
+		if scoped, ok := c.claims.(runledger.ScopedClaimJournal); ok && c.workspaceRoot != "" {
+			return scoped.ReleaseScopedClaims(ctx, runID, c.workspaceRoot, resources, reason)
+		}
 		return c.claims.ReleaseClaims(ctx, runID, resources, reason)
 	}
 	c.mu.Lock()
@@ -1554,11 +1587,34 @@ func (c *Coordinator) releaseClaims(ctx context.Context, runID string, resources
 		return nil
 	}
 	for _, resource := range resources {
-		if c.fallbackClaims[resource] == runID {
-			delete(c.fallbackClaims, resource)
+		key := c.scopedFallbackKey(resource)
+		if c.fallbackClaims[key] == runID {
+			delete(c.fallbackClaims, key)
 		}
 	}
 	return nil
+}
+
+func (c *Coordinator) scopedFallbackKey(resource string) string {
+	if c.workspaceRoot == "" {
+		return resource
+	}
+	return c.workspaceRoot + "\x00" + resource
+}
+
+func (c *Coordinator) scopedFallbackClaimsOverlap(left, right string) bool {
+	if c.workspaceRoot == "" {
+		return workspaceClaimsOverlap(left, right)
+	}
+	ls, lr, lok := strings.Cut(left, "\x00")
+	rs, rr, rok := strings.Cut(right, "\x00")
+	if !lok || !rok {
+		return lok == rok && workspaceClaimsOverlap(left, right)
+	}
+	if ls != rs {
+		return false
+	}
+	return workspaceClaimsOverlap(lr, rr)
 }
 
 func (c *Coordinator) recordClaims(runID string, resources []string) {

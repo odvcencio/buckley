@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -302,5 +304,27 @@ func WriteResultAtomic(path string, res JobResult) error {
 		return fmt.Errorf("rename temp result file to %s: %w", cleaned, err)
 	}
 	cleanup = false
+	if err := syncDirectory(dir); err != nil {
+		return err
+	}
+	return nil
+}
+
+func syncDirectory(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		if runtime.GOOS == "windows" {
+			return nil
+		}
+		return fmt.Errorf("open result directory %s for sync: %w", dir, err)
+	}
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && runtime.GOOS != "windows" && !errors.Is(syncErr, errors.ErrUnsupported) && !errors.Is(syncErr, syscall.EINVAL) && !strings.Contains(strings.ToLower(syncErr.Error()), "not supported") {
+		return fmt.Errorf("sync result directory %s: %w", dir, syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close result directory %s: %w", dir, closeErr)
+	}
 	return nil
 }

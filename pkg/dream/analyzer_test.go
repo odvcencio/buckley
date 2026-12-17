@@ -3,6 +3,7 @@ package dream
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -142,19 +143,31 @@ func TestDetectArchitecture_Web(t *testing.T) {
 	}
 }
 
+func TestFindGaps_ZeroFilesTestRatio(t *testing.T) {
+	analyzer := &Analyzer{rootPath: t.TempDir()}
+	gaps := analyzer.findGaps(&CodebaseAnalysis{PackageStructure: map[string][]string{}})
+	for _, gap := range gaps {
+		if gap.Category == "testing" {
+			if strings.Contains(gap.Description, "NaN") || !strings.Contains(gap.Description, "0%") {
+				t.Errorf("expected zero test ratio, got %q", gap.Description)
+			}
+			return
+		}
+	}
+	t.Fatal("expected testing gap for empty codebase")
+}
+
 func TestFindGaps_Testing(t *testing.T) {
 	analysis := &CodebaseAnalysis{
 		TotalFiles: 100,
 		PackageStructure: map[string][]string{
 			"pkg/lib": {"lib.go", "helper.go"},
-			// No test files
 		},
 	}
 
 	analyzer := &Analyzer{rootPath: t.TempDir()}
 	gaps := analyzer.findGaps(analysis)
 
-	// Should detect low test coverage
 	foundTestGap := false
 	for _, gap := range gaps {
 		if gap.Category == "testing" {
@@ -169,6 +182,7 @@ func TestFindGaps_Testing(t *testing.T) {
 		t.Error("Expected to find testing gap")
 	}
 }
+
 
 func TestFindGaps_Documentation(t *testing.T) {
 	tmpDir := t.TempDir()

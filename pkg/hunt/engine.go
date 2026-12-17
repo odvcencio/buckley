@@ -2,6 +2,7 @@ package hunt
 
 import (
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"sort"
 )
@@ -29,11 +30,19 @@ func (e *Engine) AddAnalyzer(analyzer Analyzer) {
 
 // Scan runs all analyzers and returns suggestions
 func (e *Engine) Scan() ([]ImprovementSuggestion, error) {
-	// Check cache first
+	// Only reuse commit-level results when the working tree is clean.
 	commitSHA, err := getCurrentCommit(e.rootPath)
+	clean := false
 	if err == nil {
-		if cached, ok := e.cache.Get(commitSHA); ok {
-			return cached, nil
+		cmd := exec.Command("git", "status", "--porcelain", "--", ".", ":(exclude).buckley/cache")
+		cmd.Dir = e.rootPath
+		if output, statusErr := cmd.Output(); statusErr == nil && len(output) == 0 {
+			clean = true
+		}
+		if clean {
+			if cached, ok := e.cache.Get(commitSHA); ok {
+				return cached, nil
+			}
 		}
 	}
 
@@ -55,7 +64,7 @@ func (e *Engine) Scan() ([]ImprovementSuggestion, error) {
 	suggestions = e.scoreAndSort(suggestions)
 
 	// Cache results
-	if commitSHA != "" {
+	if clean && commitSHA != "" {
 		_ = e.cache.Set(commitSHA, suggestions) // Best-effort caching
 	}
 

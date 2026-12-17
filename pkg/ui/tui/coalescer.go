@@ -614,3 +614,14 @@ func (c *Coalescer) Snapshot() CoalescerSnapshot {
 		RejectedBuffers:     c.rejectedBuffers,
 	}
 }
+
+// RetainedBytes reports total retained bytes across stream buffers, pending
+// publications, and in-flight events.
+func (c *Coalescer) RetainedBytes() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.bufferBytes + c.pendingBytes + c.inFlightBytes
+}

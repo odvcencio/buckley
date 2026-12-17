@@ -240,6 +240,9 @@ func CompileSwarm(filename string, src []byte, opts CompileOptions) (CompileResu
 	if !res.HasSwarm {
 		return res, fmt.Errorf("swarm definition requires a swarm { ... } block")
 	}
+	if err := ensureSingleTopLevelSwarm(res.IR); err != nil {
+		return res, fmt.Errorf("compile eus: %w", err)
+	}
 	if res.Params == nil {
 		res.Params = make(map[string]any)
 	}
@@ -426,6 +429,45 @@ func extractSwarmAndWorkers(ir *eusocia.IR, paramEnv map[string]eusocia.Value, o
 		return nil, nil, foundSwarm, err
 	}
 	return swarmObj, workers, foundSwarm, nil
+}
+
+func ensureSingleTopLevelSwarm(ir *eusocia.IR) error {
+	if ir == nil {
+		return nil
+	}
+	var names []string
+	var visit func(r *eusocia.Region)
+	visit = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		for _, n := range r.Nodes {
+			if n.Kind.Name == "swarm" {
+				name := strings.TrimSpace(n.ID)
+				if name == "" {
+					name = "<unnamed>"
+				}
+				names = append(names, name)
+			}
+		}
+		for i := range r.Children {
+			ch := &r.Children[i]
+			if len(ch.Config) > 0 && ch.Kind == eusocia.RegionGraph {
+				name := strings.TrimSpace(ch.ID)
+				if name == "" {
+					name = "<unnamed>"
+				}
+				names = append(names, name)
+				continue
+			}
+			visit(ch)
+		}
+	}
+	visit(&ir.Root)
+	if len(names) > 1 {
+		return fmt.Errorf("multiple swarm definitions found outside pipeline (%s); expected at most one", strings.Join(names, ", "))
+	}
+	return nil
 }
 
 func findFirstSwarmEnvelope(ir *eusocia.IR) ([]eusocia.Attribute, eusocia.Controls, bool) {

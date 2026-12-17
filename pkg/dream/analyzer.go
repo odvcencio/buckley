@@ -191,7 +191,10 @@ func (a *Analyzer) findGaps(analysis *CodebaseAnalysis) []Gap {
 		}
 	}
 
-	testRatio := float64(testFiles) / float64(analysis.TotalFiles)
+	testRatio := 0.0
+	if analysis.TotalFiles > 0 {
+		testRatio = float64(testFiles) / float64(analysis.TotalFiles)
+	}
 	if testRatio < 0.3 {
 		gaps = append(gaps, Gap{
 			Category:    "testing",

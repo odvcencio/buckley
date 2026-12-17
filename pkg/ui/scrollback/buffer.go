@@ -129,6 +129,26 @@ func (b *Buffer) SetMaxBytes(max int) {
 	b.trimExcess()
 }
 
+// CurrentBytes reports the tracked byte size retained in the buffer.
+func (b *Buffer) CurrentBytes() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.bytes
+}
+
+// MaxBytes reports the configured maximum retained bytes for the buffer.
+func (b *Buffer) MaxBytes() int {
+	if b == nil {
+		return 0
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.maxBytes
+}
+
 // Resize updates viewport dimensions.
 func (b *Buffer) Resize(width, height int) {
 	b.mu.Lock()

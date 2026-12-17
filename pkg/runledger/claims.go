@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 type AgentClaim struct {
 	ClaimID       string     `json:"claim_id"`
 	RunID         string     `json:"run_id"`
+	Scope         string     `json:"scope,omitempty"`
 	Resource      string     `json:"resource"`
 	AcquiredAt    time.Time  `json:"acquired_at"`
 	ReleasedAt    *time.Time `json:"released_at,omitempty"`
@@ -27,6 +29,7 @@ type AgentClaim struct {
 type ClaimQuery struct {
 	RunID           string `json:"run_id,omitempty"`
 	IncludeReleased bool   `json:"include_released,omitempty"`
+	Scope           string `json:"scope,omitempty"`
 }
 
 // ClaimJournal is an optional durable extension to Store. It intentionally
@@ -38,7 +41,18 @@ type ClaimJournal interface {
 	ListClaims(ctx context.Context, query ClaimQuery) ([]AgentClaim, error)
 }
 
-var _ ClaimJournal = (*SQLiteStore)(nil)
+// ScopedClaimJournal is an optional extension implemented by stores that
+// isolate claim reservations by canonical workspace root.
+type ScopedClaimJournal interface {
+	ClaimJournal
+	AcquireScopedClaims(ctx context.Context, runID, scope string, resources []string) ([]AgentClaim, error)
+	ReleaseScopedClaims(ctx context.Context, runID, scope string, resources []string, reason string) error
+}
+
+var (
+	_ ClaimJournal       = (*SQLiteStore)(nil)
+	_ ScopedClaimJournal = (*SQLiteStore)(nil)
+)
 
 // AcquireClaims reserves a set of workspace resources atomically. The lock
 // row is deliberately touched before reading active claims so the operation
@@ -46,6 +60,11 @@ var _ ClaimJournal = (*SQLiteStore)(nil)
 // open the same WAL database. Prefix overlap is treated as a conflict: a
 // claim on "pkg" excludes a later claim on "pkg/tool" and vice versa.
 func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources []string) ([]AgentClaim, error) {
+	return s.AcquireScopedClaims(ctx, runID, "", resources)
+}
+
+// AcquireScopedClaims reserves resources in a canonical workspace scope.
+func (s *SQLiteStore) AcquireScopedClaims(ctx context.Context, runID, scope string, resources []string) ([]AgentClaim, error) {
 	if s == nil || s.db == nil {
 		return nil, fmt.Errorf("runledger: claim journal is unavailable")
 	}
@@ -56,9 +75,18 @@ func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources
 	if runID == "" {
 		return nil, fmt.Errorf("runledger: claim run_id is required")
 	}
+	scope = canonicalClaimScope(scope)
 	resources = cleanClaimResources(resources)
 	if len(resources) == 0 {
 		return nil, nil
+	}
+	scopedResources := make([]string, len(resources))
+	for i, res := range resources {
+		if scope != "" {
+			scopedResources[i] = scopedClaimResource(scope, res)
+		} else {
+			scopedResources[i] = res
+		}
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -90,35 +118,41 @@ func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources
 	}
 	byResource := make(map[string]AgentClaim, len(active))
 	for _, claim := range active {
-		byResource[claim.Resource] = claim
+		storedKey := claim.Resource
+		if claim.Scope != "" {
+			storedKey = scopedClaimResource(claim.Scope, claim.Resource)
+		}
+		byResource[storedKey] = claim
 	}
-	for _, resource := range resources {
-		for _, claim := range active {
-			if !claimResourcesOverlap(resource, claim.Resource) {
+	for _, storedRes := range scopedResources {
+		for storedActive, claim := range byResource {
+			if !claimResourcesOverlap(storedRes, storedActive) {
 				continue
 			}
 			if claim.RunID != runID {
-				return nil, fmt.Errorf("runledger: workspace claim conflict: %q is held by run %s", resource, claim.RunID)
+				_, rawRes := splitScopedClaimResource(storedRes)
+				return nil, fmt.Errorf("runledger: workspace claim conflict: %q is held by run %s", rawRes, claim.RunID)
 			}
 		}
 	}
 
-	result := make([]AgentClaim, 0, len(resources))
-	for _, resource := range resources {
-		if existing, ok := byResource[resource]; ok && existing.RunID == runID {
+	result := make([]AgentClaim, 0, len(scopedResources))
+	for i, storedRes := range scopedResources {
+		if existing, ok := byResource[storedRes]; ok && existing.RunID == runID {
 			result = append(result, existing)
 			continue
 		}
 		claim := AgentClaim{
 			ClaimID:    "claim_" + ulid.Make().String(),
 			RunID:      runID,
-			Resource:   resource,
+			Scope:      scope,
+			Resource:   resources[i],
 			AcquiredAt: now,
 		}
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO agent_claims (claim_id, run_id, resource, acquired_at)
 			VALUES (?, ?, ?, ?)
-		`, claim.ClaimID, claim.RunID, claim.Resource, sqliteTimestamp(claim.AcquiredAt)); err != nil {
+		`, claim.ClaimID, claim.RunID, storedRes, sqliteTimestamp(claim.AcquiredAt)); err != nil {
 			return nil, fmt.Errorf("runledger: insert claim: %w", err)
 		}
 		result = append(result, claim)
@@ -133,6 +167,11 @@ func (s *SQLiteStore) AcquireClaims(ctx context.Context, runID string, resources
 // list releases every active claim held by the run, which is useful at a
 // terminal lifecycle boundary.
 func (s *SQLiteStore) ReleaseClaims(ctx context.Context, runID string, resources []string, reason string) error {
+	return s.ReleaseScopedClaims(ctx, runID, "", resources, reason)
+}
+
+// ReleaseScopedClaims releases claims from one workspace scope.
+func (s *SQLiteStore) ReleaseScopedClaims(ctx context.Context, runID, scope string, resources []string, reason string) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("runledger: claim journal is unavailable")
 	}
@@ -143,7 +182,15 @@ func (s *SQLiteStore) ReleaseClaims(ctx context.Context, runID string, resources
 	if runID == "" {
 		return fmt.Errorf("runledger: claim run_id is required")
 	}
+	scope = canonicalClaimScope(scope)
 	resources = cleanClaimResources(resources)
+	if scope != "" && len(resources) > 0 {
+		scoped := make([]string, len(resources))
+		for i, res := range resources {
+			scoped[i] = scopedClaimResource(scope, res)
+		}
+		resources = scoped
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -198,6 +245,12 @@ func listClaimsWith(ctx context.Context, queryer claimQueryer, query ClaimQuery)
 	if !query.IncludeReleased {
 		clauses = append(clauses, "released_at IS NULL")
 	}
+	filterScope := canonicalClaimScope(query.Scope)
+	if filterScope != "" {
+		clauses = append(clauses, "resource LIKE ? ESCAPE '\\'")
+		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(claimScopePrefix + filterScope + "\x00")
+		args = append(args, escaped+"%")
+	}
 	rows, err := queryer.QueryContext(ctx, `
 		SELECT claim_id, run_id, resource, acquired_at, released_at, release_reason
 		FROM agent_claims
@@ -225,12 +278,46 @@ func listClaimsWith(ctx context.Context, queryer claimQueryer, query ClaimQuery)
 			claim.ReleasedAt = &releasedAt
 		}
 		claim.ReleaseReason = reason.String
+		claim.Scope, claim.Resource = splitScopedClaimResource(claim.Resource)
 		claims = append(claims, claim)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("runledger: iterate claims: %w", err)
 	}
 	return claims, nil
+}
+
+const claimScopePrefix = "@scope:"
+
+func canonicalClaimScope(scope string) string {
+	trimmed := strings.TrimSpace(scope)
+	if trimmed == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		abs = filepath.Clean(trimmed)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(abs)
+}
+
+func scopedClaimResource(scope, resource string) string {
+	return claimScopePrefix + scope + "\x00" + strings.TrimSpace(resource)
+}
+
+func splitScopedClaimResource(stored string) (scope, resource string) {
+	if !strings.HasPrefix(stored, claimScopePrefix) {
+		return "", stored
+	}
+	rest := strings.TrimPrefix(stored, claimScopePrefix)
+	idx := strings.IndexByte(rest, '\x00')
+	if idx < 0 {
+		return "", stored
+	}
+	return rest[:idx], rest[idx+1:]
 }
 
 func cleanClaimResources(resources []string) []string {
@@ -252,8 +339,13 @@ func cleanClaimResources(resources []string) []string {
 }
 
 func claimResourcesOverlap(left, right string) bool {
-	left = strings.Trim(strings.TrimSpace(left), "/")
-	right = strings.Trim(strings.TrimSpace(right), "/")
+	leftScope, leftRes := splitScopedClaimResource(left)
+	rightScope, rightRes := splitScopedClaimResource(right)
+	if leftScope != rightScope {
+		return false
+	}
+	left = strings.Trim(strings.TrimSpace(leftRes), "/")
+	right = strings.Trim(strings.TrimSpace(rightRes), "/")
 	if left == "." || right == "." {
 		return true
 	}

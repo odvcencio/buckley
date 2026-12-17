@@ -75,12 +75,28 @@ func NewChatView() *ChatView {
 	return view
 }
 
-// SetMemoryBudget bounds rendered history and the streaming replacement text.
+// SetMemoryBudget bounds rendered history, streaming tail, and markdown cache
+// within totalBudget bytes.
 func (c *ChatView) SetMemoryBudget(bytes int) {
 	c.memoryBytes = bytes
-	c.buffer.SetMaxBytes(bytes - max(0, bytes/16))
+	cacheBudget := c.markdownCacheLimit()
+	tailBudget := max(0, bytes/16)
+	c.buffer.SetMaxBytes(max(0, bytes-tailBudget-cacheBudget))
 	c.lastContent = c.boundedDisplayText(c.lastContent)
 	c.clearMarkdownCache()
+}
+
+// RetainedBytes reports an approximate total of bytes held by the scrollback
+// buffer, active streaming tail, and rendered markdown cache.
+func (c *ChatView) RetainedBytes() int {
+	if c == nil {
+		return 0
+	}
+	total := len(c.lastContent) + c.mdCacheBytes
+	if c.buffer != nil {
+		total += c.buffer.CurrentBytes()
+	}
+	return total
 }
 
 func (c *ChatView) markdownCacheLimit() int {

@@ -1019,6 +1019,9 @@ func (t *SubagentTool) getCoordinator() agentcoord.Coordinator {
 		opts := []subagent.CoordinatorOption{
 			subagent.WithAdmissionPolicy(subagent.NewArbiterAdmissionPolicy(t.evaluator)),
 		}
+		if strings.TrimSpace(t.workDir) != "" {
+			opts = append(opts, subagent.WithWorkspaceRoot(t.workDir))
+		}
 		if t.ledger != nil || t.evidence != nil {
 			opts = append(opts, subagent.WithRunLedger(t.ledger), subagent.WithEvidence(t.evidence))
 		}

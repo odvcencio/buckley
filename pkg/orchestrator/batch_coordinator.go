@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -76,7 +77,9 @@ func (b *BatchCoordinator) DispatchTask(ctx context.Context, plan *Plan, task *T
 
 	// Ensure idempotency by deleting any prior job with the same name
 	propagation := metav1.DeletePropagationBackground
-	_ = b.client.BatchV1().Jobs(b.namespace).Delete(context.Background(), jobName, metav1.DeleteOptions{PropagationPolicy: &propagation})
+	if err := b.client.BatchV1().Jobs(b.namespace).Delete(ctx, jobName, metav1.DeleteOptions{PropagationPolicy: &propagation}); err != nil && !apierrors.IsNotFound(err) {
+		return nil, fmt.Errorf("deleting prior batch job: %w", err)
+	}
 
 	created, err := b.client.BatchV1().Jobs(b.namespace).Create(ctx, job, metav1.CreateOptions{})
 	if err != nil {
@@ -304,9 +307,10 @@ func (b *BatchCoordinator) buildJob(jobName string, vars map[string]string) (*ba
 	}
 	if len(template.Resources.Limits) > 0 || len(template.Resources.Requests) > 0 {
 		resources, err := convertResources(template.Resources)
-		if err == nil {
-			container.Resources = resources
+		if err != nil {
+			return nil, fmt.Errorf("converting resources: %w", err)
 		}
+		container.Resources = resources
 	}
 	if len(envFrom) > 0 {
 		container.EnvFrom = envFrom
@@ -341,11 +345,15 @@ func (b *BatchCoordinator) buildJob(jobName string, vars map[string]string) (*ba
 		if size == "" {
 			size = "20Gi"
 		}
+		sizeQuantity, err := resource.ParseQuantity(size)
+		if err != nil {
+			return nil, fmt.Errorf("parsing workspace volume size %q: %w", size, err)
+		}
 		spec := corev1.PersistentVolumeClaimSpec{
 			AccessModes: modes,
 			Resources: corev1.VolumeResourceRequirements{
 				Requests: corev1.ResourceList{
-					corev1.ResourceStorage: resource.MustParse(size),
+					corev1.ResourceStorage: sizeQuantity,
 				},
 			},
 		}
@@ -545,8 +553,14 @@ func (b *BatchCoordinator) buildJobName(plan *Plan, task *Task) string {
 	if taskSlug == "" {
 		taskSlug = kubeSlug(task.Title)
 	}
-	base := fmt.Sprintf("buckley-%s-%s-%d", planSlug, taskSlug, time.Now().Unix())
+	base := fmt.Sprintf("buckley-%s-%s-%s", planSlug, taskSlug, batchHardeningJobSuffix())
 	return truncateIdentifier(base, 63)
+}
+
+var batchHardeningJobSequence uint64
+
+func batchHardeningJobSuffix() string {
+	return fmt.Sprintf("%x-%x", time.Now().UnixNano(), atomic.AddUint64(&batchHardeningJobSequence, 1))
 }
 
 func truncateIdentifier(value string, max int) string {

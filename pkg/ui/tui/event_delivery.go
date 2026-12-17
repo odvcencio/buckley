@@ -1360,3 +1360,20 @@ func (a *WidgetApp) postStreamDone(m StreamDone) bool {
 	m.FullText = ""
 	return a.coalescer.flushAndPostStream(m.SessionID, m.Generation, m)
 }
+
+func (q *eventDeliveryQueue) RetainedBytes() int {
+	if q == nil {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.overflowBytes + q.coalescedBytes + q.approvalBytes + q.approvalCancellationBytes
+}
+
+// RetainedEventBytes reports retained bytes across queued UI events and stream coalescing.
+func (a *WidgetApp) RetainedEventBytes() int {
+	if a == nil {
+		return 0
+	}
+	return a.delivery.RetainedBytes() + a.coalescer.RetainedBytes()
+}
