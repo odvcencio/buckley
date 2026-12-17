@@ -29,6 +29,8 @@ import (
 
 const maxEnrichBytes = 16 * 1024
 
+var maxSwarmEventTailBytes int64 = 4 << 20
+
 // swarmSnapshotMinInterval coalesces rapid non-terminal state.json writes
 // during concurrent launches/events.
 const swarmSnapshotMinInterval = 100 * time.Millisecond
@@ -268,7 +270,7 @@ func TailSwarmEvents(eventsPath string, offset int64) ([]swarmControlEvent, int6
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return nil, offset, err
 	}
-	buf, err := io.ReadAll(f)
+	buf, err := io.ReadAll(io.LimitReader(f, maxSwarmEventTailBytes))
 	if err != nil {
 		return nil, offset, err
 	}
@@ -742,7 +744,13 @@ func (c *swarmController) startSocketServer() error {
 	mux.HandleFunc("/v1/grant_scope", c.handleGrantScope)
 	mux.HandleFunc("/v1/wait", c.handleWaitUntil)
 
-	c.httpServer = &http.Server{Handler: mux}
+	c.httpServer = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	go func() {
 		_ = c.httpServer.Serve(ln)
 	}()

@@ -109,7 +109,10 @@ func (wm *Manager) startContainers(composePath string) error {
 
 // StopContainers stops containers for a worktree
 func (wm *Manager) StopContainers(branchName string) error {
-	wtPath := wm.getWorktreePath(branchName)
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return err
+	}
 	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
 
 	cmd := exec.Command("docker", "compose", "-f", composePath, "down")
@@ -123,7 +126,10 @@ func (wm *Manager) StopContainers(branchName string) error {
 
 // RemoveWithContainers removes a worktree and cleans up containers
 func (wm *Manager) RemoveWithContainers(branchName string, deleteBranch bool, removeVolumes bool) error {
-	wtPath := wm.getWorktreePath(branchName)
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return err
+	}
 	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
 
 	// Stop and remove containers
@@ -148,14 +154,20 @@ type ContainerStatus = containerexec.ServiceStatus
 
 // GetContainerStatus returns the status of containers for a worktree.
 func (wm *Manager) GetContainerStatus(branchName string) ([]containerexec.ServiceStatus, error) {
-	wtPath := wm.getWorktreePath(branchName)
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return nil, err
+	}
 	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
 	return containerexec.GetStatus(composePath)
 }
 
 // RestartContainers restarts containers for a worktree
 func (wm *Manager) RestartContainers(branchName string) error {
-	wtPath := wm.getWorktreePath(branchName)
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return err
+	}
 	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
 
 	cmd := exec.Command("docker", "compose", "-f", composePath, "restart")
@@ -167,16 +179,37 @@ func (wm *Manager) RestartContainers(branchName string) error {
 	return nil
 }
 
+func validateServiceName(serviceName string) error {
+	if strings.TrimSpace(serviceName) == "" {
+		return fmt.Errorf("invalid service name: empty")
+	}
+	if strings.HasPrefix(serviceName, "-") {
+		return fmt.Errorf("invalid service name %q: cannot start with '-'", serviceName)
+	}
+	for _, r := range serviceName {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("invalid service name %q: contains whitespace or control character", serviceName)
+		}
+	}
+	return nil
+}
+
 // GetContainerLogs retrieves logs for a specific service
 func (wm *Manager) GetContainerLogs(branchName string, serviceName string, follow bool) error {
-	wtPath := wm.getWorktreePath(branchName)
+	if err := validateServiceName(serviceName); err != nil {
+		return err
+	}
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return err
+	}
 	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
 
 	args := []string{"compose", "-f", composePath, "logs"}
 	if follow {
 		args = append(args, "-f")
 	}
-	args = append(args, serviceName)
+	args = append(args, "--", serviceName)
 
 	cmd := exec.Command("docker", args...)
 	cmd.Stdout = nil // Caller should set this
@@ -192,7 +225,20 @@ func (wm *Manager) prepareComposeFile(wtPath string, spec *ContainerSpec) (strin
 
 	source := spec.ComposeFile
 	if !filepath.IsAbs(source) {
-		source = filepath.Join(wm.repoPath, source)
+		joined := filepath.Join(wm.repoPath, source)
+		evalRepo, err := resolvePathWithAncestors(wm.repoPath, 40)
+		if err != nil {
+			return "", fmt.Errorf("resolve repo root: %w", err)
+		}
+		evalSource, err := resolvePathWithAncestors(joined, 40)
+		if err != nil {
+			return "", fmt.Errorf("resolve compose file %q: %w", source, err)
+		}
+		rel, rerr := filepath.Rel(evalRepo, evalSource)
+		if rerr != nil || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("compose file %q escapes repository %q", spec.ComposeFile, wm.repoPath)
+		}
+		source = evalSource
 	}
 
 	data, err := os.ReadFile(source)

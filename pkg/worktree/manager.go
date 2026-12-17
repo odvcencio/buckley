@@ -110,15 +110,112 @@ func (wm *Manager) getWorktreePath(branchName string) string {
 	return filepath.Join(wm.worktreeRoot, repoName, branchName, "source")
 }
 
+func validateBranchName(branchName string) error {
+	if strings.TrimSpace(branchName) == "" {
+		return fmt.Errorf("invalid branch name: empty")
+	}
+	if strings.HasPrefix(branchName, "-") {
+		return fmt.Errorf("invalid branch name %q: cannot start with '-'", branchName)
+	}
+	if strings.HasPrefix(branchName, "/") || strings.HasSuffix(branchName, "/") || strings.HasSuffix(branchName, ".lock") {
+		return fmt.Errorf("invalid branch name %q", branchName)
+	}
+	if strings.Contains(branchName, "..") || strings.Contains(branchName, "@{") || strings.Contains(branchName, "\\") || strings.Contains(branchName, ":") {
+		return fmt.Errorf("invalid branch name %q", branchName)
+	}
+	for _, r := range branchName {
+		if r <= ' ' || r == 0x7f {
+			return fmt.Errorf("invalid branch name %q: contains whitespace or control character", branchName)
+		}
+	}
+	return nil
+}
+
+func (wm *Manager) resolveConfinedWorktreePath(branchName string) (string, error) {
+	if err := validateBranchName(branchName); err != nil {
+		return "", err
+	}
+	wtPath := wm.getWorktreePath(branchName)
+	absRoot, err := filepath.Abs(wm.worktreeRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree root: %w", err)
+	}
+	absWtPath, err := filepath.Abs(wtPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree path: %w", err)
+	}
+	rel, err := filepath.Rel(absRoot, absWtPath)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid branch name: path escapes worktree root")
+	}
+	evalRoot, err := resolvePathWithAncestors(absRoot, 40)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree root symlinks: %w", err)
+	}
+	evalWt, err := resolvePathWithAncestors(absWtPath, 40)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree path symlinks: %w", err)
+	}
+	evalRel, err := filepath.Rel(evalRoot, evalWt)
+	if err != nil || evalRel == "." || evalRel == ".." || filepath.IsAbs(evalRel) || strings.HasPrefix(evalRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid branch name: resolved path escapes worktree root")
+	}
+	return wtPath, nil
+}
+
+func resolvePathWithAncestors(path string, hops int) (string, error) {
+	if hops < 0 {
+		return "", fmt.Errorf("too many levels of symbolic links: %s", path)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cleanPath := filepath.Clean(absPath)
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	if err == nil {
+		return resolved, nil
+	}
+	var missing []string
+	cur := cleanPath
+	for {
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				linkTarget = filepath.Join(linkTarget, missing[i])
+			}
+			return resolvePathWithAncestors(linkTarget, hops-1)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+		resolved, err = filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+	}
+}
+
 // Create creates a new worktree for the given branch name
 func (wm *Manager) Create(branchName string) (*Worktree, error) {
-	// Get the worktree path
-	wtPath := wm.getWorktreePath(branchName)
-
-	absRoot, _ := filepath.Abs(wm.worktreeRoot)
-	absWtPath, _ := filepath.Abs(wtPath)
-	if !strings.HasPrefix(absWtPath, absRoot+string(filepath.Separator)) {
-		return nil, fmt.Errorf("invalid branch name: path escapes worktree root")
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return nil, err
 	}
 
 	// Check if worktree path already exists
@@ -220,7 +317,10 @@ func parseWorktreeList(output []byte) []WorktreeInfo {
 
 // Remove removes a worktree and optionally deletes the branch
 func (wm *Manager) Remove(branchName string, deleteBranch bool) error {
-	wtPath := wm.getWorktreePath(branchName)
+	wtPath, err := wm.resolveConfinedWorktreePath(branchName)
+	if err != nil {
+		return err
+	}
 
 	// Check if worktree exists
 	if _, err := os.Stat(wtPath); os.IsNotExist(err) {
@@ -228,7 +328,7 @@ func (wm *Manager) Remove(branchName string, deleteBranch bool) error {
 	}
 
 	// Remove the worktree
-	cmd := exec.Command("git", "worktree", "remove", wtPath)
+	cmd := exec.Command("git", "worktree", "remove", "--", wtPath)
 	cmd.Dir = wm.repoPath
 	output, err := cmd.CombinedOutput()
 	if err != nil {
@@ -239,7 +339,7 @@ func (wm *Manager) Remove(branchName string, deleteBranch bool) error {
 	// Delete the branch if requested
 	if deleteBranch {
 		// Try to delete with -d (safe delete, only if merged)
-		cmd = exec.Command("git", "branch", "-d", branchName)
+		cmd = exec.Command("git", "branch", "-d", "--", branchName)
 		cmd.Dir = wm.repoPath
 		err = cmd.Run()
 		if err != nil {

@@ -1418,46 +1418,77 @@ func (s *Session) writablePathFor(rel string) (string, error) {
 	}
 }
 
+const maxConfinedSymlinkHops = 40
+
 func ensureConfinedHostTarget(rootAbs, target string) error {
 	if strings.TrimSpace(rootAbs) == "" {
 		return fmt.Errorf("overlay: empty containment root")
 	}
-	cleanRoot := filepath.Clean(rootAbs)
-	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if strings.TrimSpace(target) == "" {
+		return fmt.Errorf("overlay: empty target path")
+	}
+	evalRoot, err := resolveConfinedPathHops(rootAbs, maxConfinedSymlinkHops)
 	if err != nil {
-		evalRoot = cleanRoot
+		return fmt.Errorf("overlay: resolve containment root %q: %w", rootAbs, err)
 	}
-	cleanTarget := filepath.Clean(target)
-	if info, lerr := os.Lstat(cleanTarget); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		resolved, serr := filepath.EvalSymlinks(cleanTarget)
-		if serr == nil {
-			if rel, rerr := filepath.Rel(evalRoot, resolved); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("overlay: symlink target %q escapes root %q", target, rootAbs)
-			}
-		}
+	evalTarget, err := resolveConfinedPathHops(target, maxConfinedSymlinkHops)
+	if err != nil {
+		return fmt.Errorf("overlay: resolve target %q: %w", target, err)
 	}
-	cur := filepath.Dir(cleanTarget)
-	for cur != "" && cur != string(filepath.Separator) && cur != "." {
-		if _, err := os.Lstat(cur); err == nil {
-			evalDir, serr := filepath.EvalSymlinks(cur)
-			if serr != nil {
-				return fmt.Errorf("overlay: resolve parent symlinks for %q: %w", target, serr)
-			}
-			rel, rerr := filepath.Rel(evalRoot, evalDir)
-			if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return fmt.Errorf("overlay: parent symlink %q escapes root %q", cur, rootAbs)
-			}
-			return nil
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("overlay: stat parent %q: %w", cur, err)
-		}
-		next := filepath.Dir(cur)
-		if next == cur {
-			break
-		}
-		cur = next
+	rel, err := filepath.Rel(evalRoot, evalTarget)
+	if err != nil || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("overlay: target %q escapes root %q", target, rootAbs)
 	}
 	return nil
+}
+
+func resolveConfinedPathHops(path string, hops int) (string, error) {
+	if hops < 0 {
+		return "", fmt.Errorf("too many levels of symbolic links resolving %q", path)
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cleanPath := filepath.Clean(absPath)
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	if err == nil {
+		return resolved, nil
+	}
+
+	var missing []string
+	cur := cleanPath
+	for {
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				linkTarget = filepath.Join(linkTarget, missing[i])
+			}
+			return resolveConfinedPathHops(linkTarget, hops-1)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+		resolved, err = filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+	}
 }
 
 // Backend returns the session backend kind.
