@@ -210,7 +210,7 @@ func (s *ExperimentSnapshot) validate() error {
 }
 
 func validateSnapshotReferences(exp *Experiment, runs []Run, evaluations map[string][]CriterionEvaluation) error {
-	if err := validateCompareRunsInputs(exp, runs, evaluations); err != nil {
+	if _, err := validateCompareRunsInputs(exp, runs, evaluations); err != nil {
 		return err
 	}
 	seenRuns := make(map[string]struct{}, len(runs))

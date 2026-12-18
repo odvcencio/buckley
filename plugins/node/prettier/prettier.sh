@@ -1,50 +1,23 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
-# Read JSON from stdin
-INPUT=$(cat)
-
-# Parse params with defaults
-PATH_ARG=$(echo "$INPUT" | jq -r '.path // "."')
-WRITE=$(echo "$INPUT" | jq -r '.write // false')
-CHECK=$(echo "$INPUT" | jq -r '.check // false')
-PARSER=$(echo "$INPUT" | jq -r '.parser // ""')
-
-# Build command
-CMD="prettier"
-
-if [ "$WRITE" = "true" ]; then
-    CMD="$CMD --write"
-fi
-
-if [ "$CHECK" = "true" ]; then
-    CMD="$CMD --check"
-fi
-
-if [ -n "$PARSER" ]; then
-    CMD="$CMD --parser=$PARSER"
-fi
-
-CMD="$CMD $PATH_ARG"
-
-# Run prettier and capture output
-OUTPUT=$(eval "$CMD" 2>&1)
-EXIT_CODE=$?
-
-# Determine success
-if [ $EXIT_CODE -eq 0 ]; then
-    SUCCESS=true
-else
-    SUCCESS=false
-fi
-
-# Return JSON
-cat <<EOF
-{
-  "success": $SUCCESS,
-  "data": {
-    "output": $(echo "$OUTPUT" | jq -Rs .),
-    "exit_code": $EXIT_CODE
-  }
+# Validate the entire request before emitting NUL-delimited arguments.
+jq -sje '
+  if length == 1 and (.[0] | type == "object") then .[0] else error("expected one JSON object") end |
+  ["prettier",
+   (if .write == true then "--write" else empty end),
+   (if .check == true then "--check" else empty end),
+   (if (.parser // "") != "" then "--parser=" + .parser else empty end),
+   (.path // ".")] |
+  if all(.[]; type == "string" and index("\u0000") == null)
+  then .[] | ., "\u0000" else error("invalid command argument") end
+' | {
+    cmd=()
+    while IFS= read -r -d '' arg; do cmd+=("$arg"); done
+    (( ${#cmd[@]} )) || exit 1
+    status=0
+    output=$("${cmd[@]}" 2>&1) || status=$?
+    printf '%s\n' "$output" | jq -Rs --argjson code "$status" \
+        '{success: ($code == 0), data: {output: ., exit_code: $code}}'
+    exit "$status"
 }
-EOF

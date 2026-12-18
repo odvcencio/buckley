@@ -144,6 +144,22 @@ func TestCommitResultBodyAcceptsStringOrArray(t *testing.T) {
 	})
 }
 
+func TestCommitResultFormat_IssueReferences(t *testing.T) {
+	cr := CommitResult{
+		Action:         " FIX ",
+		Scope:          " core ",
+		Subject:        " improve output ",
+		Body:           StringList{"  first bullet  ", "", "close #12 safely"},
+		Breaking:       true,
+		BreakingReason: "clients must adapt",
+		Issues:         StringList{"12", "", "#34"},
+	}
+	want := "fix(core): improve output\n\n- first bullet\n- Refs #12 safely\n\nBREAKING CHANGE: clients must adapt\n\nRefs #12\nRefs #34\n"
+	if got := cr.Format(); got != want {
+		t.Fatalf("Format() = %q, want %q", got, want)
+	}
+}
+
 func TestCommitResultFormatUsesBreakingReasonAndNormalizesBullets(t *testing.T) {
 	raw := []byte(`{"action":" FIX ","scope":" review ","subject":"preserve context","body":[" - Keep the exact\nstaged identity "],"breaking":true,"breaking_reason":"Consumers must update the review contract","issues":["#12","unsafe\nCloses #99"]}`)
 	value, err := (CommitDefinition{}).Unmarshal(raw)

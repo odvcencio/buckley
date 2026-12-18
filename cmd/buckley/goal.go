@@ -194,22 +194,9 @@ func runGoalApprove(args []string) error {
 	defer cleanup()
 
 	ctx := context.Background()
-	events, err := stores.ledger.ListEvents(ctx, runledger.EventQuery{RunID: runID})
+	waiting, err := waitingGoalApprovals(ctx, stores.ledger, runID)
 	if err != nil {
 		return err
-	}
-	// The latest unresolved wait per task is the approval surface.
-	waiting := map[string]string{}
-	for _, ev := range events {
-		instance, _ := ev.Payload["workflow_instance_id"].(string)
-		switch ev.Type {
-		case runledger.EventDurableApprovalWaiting:
-			waiting[ev.TaskID] = instance
-		case runledger.EventDurableApprovalResolved:
-			if waiting[ev.TaskID] == instance {
-				delete(waiting, ev.TaskID)
-			}
-		}
 	}
 	if len(waiting) == 0 {
 		return fmt.Errorf("no task in run %s is waiting for approval", runID)
@@ -248,6 +235,30 @@ func runGoalApprove(args []string) error {
 	}
 	fmt.Printf("Task %s %s; the durable workflow resumes on its own.\n", taskID, verb)
 	return nil
+}
+
+func waitingGoalApprovals(ctx context.Context, ledger runledger.Store, runID string) (map[string]string, error) {
+	events, err := ledger.ListEvents(ctx, runledger.EventQuery{
+		RunID: runID,
+		Types: []string{runledger.EventDurableApprovalWaiting, runledger.EventDurableApprovalResolved},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The latest unresolved wait per task is the approval surface.
+	waiting := map[string]string{}
+	for _, ev := range events {
+		instance, _ := ev.Payload["workflow_instance_id"].(string)
+		switch ev.Type {
+		case runledger.EventDurableApprovalWaiting:
+			waiting[ev.TaskID] = instance
+		case runledger.EventDurableApprovalResolved:
+			if waiting[ev.TaskID] == instance {
+				delete(waiting, ev.TaskID)
+			}
+		}
+	}
+	return waiting, nil
 }
 
 // runGoalAudit prints a run's full decision-and-capability trail from
@@ -973,13 +984,21 @@ func runGoalStatus(args []string) error {
 }
 
 func printGoalStatus(ctx context.Context, stores *goalStores, runID string) error {
-	tree, err := runledger.LoadGoalTree(ctx, stores.ledger, runID)
+	run, err := stores.ledger.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Errorf("load goal %s: %w", runID, err)
+	}
+	events, err := stores.ledger.ListEvents(ctx, runledger.EventQuery{RunID: runID})
+	if err != nil {
+		return fmt.Errorf("load goal %s: %w", runID, err)
+	}
+	state, err := runledger.MaterializeRun(runID, events)
 	if err != nil {
 		return fmt.Errorf("load goal %s: %w", runID, err)
 	}
 
-	fmt.Printf("Run %s status=%s started=%s\n", tree.Run.RunID, tree.Run.Status, tree.Run.StartedAt.Local().Format(time.RFC822))
-	for taskID, task := range tree.State.Tasks {
+	fmt.Printf("Run %s status=%s started=%s\n", run.RunID, run.Status, run.StartedAt.Local().Format(time.RFC822))
+	for taskID, task := range state.Tasks {
 		created, ok := firstGoalEvent(task.Events)
 		label := taskID
 		if ok {
@@ -991,9 +1010,9 @@ func printGoalStatus(ctx context.Context, stores *goalStores, runID string) erro
 		}
 		status := task.Status
 		var debt int
-		if resumed, err := stores.checkpoints.Resume(ctx, taskID); err == nil {
-			status = resumed.State.Status
-			debt = resumed.State.VerificationDebt()
+		if resumed, err := stores.checkpoints.ResumeState(ctx, taskID); err == nil {
+			status = resumed.Status
+			debt = resumed.VerificationDebt()
 		}
 		line := fmt.Sprintf("  [%s] %s (%s)", status, label, taskID)
 		if debt > 0 {
@@ -1010,6 +1029,9 @@ func runGoalList(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *limit < 1 {
+		return errors.New("goal list requires a positive --limit")
+	}
 
 	stores, cleanup, err := openGoalStores()
 	if err != nil {
@@ -1017,21 +1039,14 @@ func runGoalList(args []string) error {
 	}
 	defer cleanup()
 
-	runs, err := stores.ledger.ListRuns(context.Background(), runledger.RunQuery{Limit: *limit * 4})
+	runs, err := stores.ledger.ListRuns(context.Background(), runledger.RunQuery{Backend: "goalloop", Limit: *limit})
 	if err != nil {
 		return fmt.Errorf("list runs: %w", err)
 	}
-	shown := 0
 	for _, run := range runs {
-		if run.Backend != "goalloop" {
-			continue
-		}
 		fmt.Printf("%-28s %-10s %s\n", run.RunID, run.Status, run.StartedAt.Local().Format(time.RFC822))
-		if shown++; shown >= *limit {
-			break
-		}
 	}
-	if shown == 0 {
+	if len(runs) == 0 {
 		fmt.Println("No goals recorded")
 	}
 	return nil

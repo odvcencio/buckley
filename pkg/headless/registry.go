@@ -957,7 +957,7 @@ func (c *combinedHookPlan) Close() error {
 func (r *Registry) buildToolRegistry(sessionID string, project string, ledger runledger.Store, evidenceStore evidence.Store) (*tool.Registry, configuredHookPlan, error) {
 	tools := tool.NewRegistry()
 	if r.store != nil {
-		tools.SetTodoStore(&todoStoreAdapter{store: r.store})
+		tools.SetTodoStore(tool.TodoStoreAdapter{Store: r.store})
 		tools.EnableCodeIndex(r.store)
 	}
 	customPrepareHooks := r.prepareHooks

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"m31labs.dev/buckley/internal/outputcapture"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
@@ -102,8 +103,8 @@ func (cr *ContainerRunner) executeInContainer(ctx context.Context, params map[st
 	cmd.Dir = cr.workDir
 	cmd.Stdin = bytes.NewReader(paramsJSON)
 	cmd.WaitDelay = time.Second
-	stdout := &responseBuffer{limit: cr.outputLimit}
-	stderr := &responseBuffer{limit: diagnosticBytes}
+	stdout := &outputcapture.Buffer{Limit: int64(cr.outputLimit)}
+	stderr := &outputcapture.Buffer{Limit: diagnosticBytes}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	runErr := cmd.Run()
 	if ctx.Err() != nil {
@@ -115,25 +116,25 @@ func (cr *ContainerRunner) executeInContainer(ctx context.Context, params map[st
 		}
 		return &builtin.Result{Error: fmt.Sprintf("container execution interrupted: %v; remote outcome unknown, inspect the target before retrying", ctx.Err()), Data: data}, nil
 	}
-	trimmed := bytes.TrimSpace(stdout.buf.Bytes())
+	trimmed := bytes.TrimSpace(stdout.Bytes())
 	structured := len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[' || bytes.Equal(trimmed, []byte("null")))
-	if stdout.truncated && (structured || runErr != nil) {
+	if stdout.Truncated && (structured || runErr != nil) {
 		return &builtin.Result{Error: fmt.Sprintf("container response exceeded %d bytes; tool may have completed, inspect the target before retrying", cr.outputLimit), Data: map[string]any{"output_truncated": true, "outcome_unknown": true}}, nil
 	}
 	var response struct {
 		builtin.Result
 		Success *bool `json:"success"`
 	}
-	decodeErr := json.Unmarshal(stdout.buf.Bytes(), &response)
+	decodeErr := json.Unmarshal(stdout.Bytes(), &response)
 	if decodeErr != nil && runErr == nil && !structured {
-		data := map[string]any{"output": stdout.buf.String()}
-		if stdout.truncated {
+		data := map[string]any{"output": stdout.String()}
+		if stdout.Truncated {
 			data["output_truncated"] = true
 		}
-		if stderr.buf.Len() > 0 {
-			data["stderr"] = stderr.buf.String()
+		if len(stderr.Bytes()) > 0 {
+			data["stderr"] = stderr.String()
 		}
-		if stderr.truncated {
+		if stderr.Truncated {
 			data["stderr_truncated"] = true
 		}
 		return &builtin.Result{Success: true, Data: data}, nil
@@ -143,8 +144,8 @@ func (cr *ContainerRunner) executeInContainer(ctx context.Context, params map[st
 		if runErr != nil {
 			detail = fmt.Sprintf("container execution failed: %v", runErr)
 		}
-		if stderr.buf.Len() > 0 {
-			detail += "\n" + stderr.buf.String()
+		if len(stderr.Bytes()) > 0 {
+			detail += "\n" + stderr.String()
 		}
 		return &builtin.Result{Error: detail, Data: map[string]any{"outcome_unknown": true}}, nil
 	}
@@ -160,27 +161,13 @@ func (cr *ContainerRunner) executeInContainer(ctx context.Context, params map[st
 		result.Success = false
 		if result.Error == "" {
 			result.Error = fmt.Sprintf("container execution failed: %v", runErr)
-			if stderr.buf.Len() > 0 {
-				result.Error += "\n" + stderr.buf.String()
+			if len(stderr.Bytes()) > 0 {
+				result.Error += "\n" + stderr.String()
 			}
 		}
 	}
 	cr.mapPaths(&result)
 	return &result, nil
-}
-
-type responseBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (b *responseBuffer) Write(data []byte) (int, error) {
-	size := len(data)
-	keep := min(size, max(b.limit-b.buf.Len(), 0))
-	_, _ = b.buf.Write(data[:keep])
-	b.truncated = b.truncated || keep < size
-	return size, nil
 }
 
 // mapPaths converts structured file paths without altering tool output or content.

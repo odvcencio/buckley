@@ -1,6 +1,7 @@
 package dream
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -315,7 +316,7 @@ func countLines(path string) (int, error) {
 		return 0, err
 	}
 
-	return strings.Count(string(data), "\n"), nil
+	return bytes.Count(data, []byte("\n")), nil
 }
 
 func isEntryPoint(path, name string) bool {

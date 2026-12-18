@@ -1,6 +1,7 @@
 package builtin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -37,57 +38,62 @@ const (
 	maxReviewDiffBytes          = 8192
 )
 
-func buildUpstreamHandoffBlock(workers []swarmWorker, records []swarmRecord, depIdxs []int, waived map[int]bool) string {
-	if len(depIdxs) == 0 {
+type swarmHandoff struct {
+	index                                    int
+	id, role, state, commit, answer, summary string
+	promoted                                 []string
+}
+
+// The controller lock protects the dependency list and receipts during capture.
+func snapshotHandoff(w *swarmWorker, rec *swarmRecord) swarmHandoff {
+	h := swarmHandoff{index: w.index, id: w.id, role: w.role, state: rec.State, commit: rec.CommitSHA, answer: rec.Answer, summary: rec.Summary}
+	if rec.Overlay != nil {
+		h.promoted = append([]string(nil), rec.Overlay.PromotedFiles...)
+	}
+	return h
+}
+
+func buildUpstreamHandoffBlock(deps []swarmHandoff) string {
+	if len(deps) == 0 {
 		return ""
 	}
-	var b strings.Builder
+	var b bytes.Buffer
 	b.WriteString("## Upstream Worker Handoffs\n")
-	wrote := false
-	for _, depIdx := range depIdxs {
-		if waived[depIdx] || depIdx < 0 || depIdx >= len(records) {
-			continue
+	for _, dep := range deps {
+		start := b.Len()
+		if dep.id == "" {
+			dep.id = fmt.Sprintf("#%d", dep.index)
 		}
-		rec := records[depIdx]
-		w := workers[depIdx]
-		idLabel := w.id
-		if idLabel == "" {
-			idLabel = fmt.Sprintf("#%d", w.index)
+		if dep.role == "" {
+			dep.role = "worker"
 		}
-		var entry strings.Builder
-		roleLabel := w.role
-		if roleLabel == "" {
-			roleLabel = "worker"
+		fmt.Fprintf(&b, "- **%s** (%s, %s)", dep.id, dep.role, dep.state)
+		if len(dep.promoted) > 0 {
+			fmt.Fprintf(&b, " — changed: %s", strings.Join(dep.promoted, ", "))
 		}
-		fmt.Fprintf(&entry, "- **%s** (%s, %s)", idLabel, roleLabel, rec.State)
-		if rec.Overlay != nil && len(rec.Overlay.PromotedFiles) > 0 {
-			fmt.Fprintf(&entry, " — changed: %s", strings.Join(rec.Overlay.PromotedFiles, ", "))
+		if dep.commit != "" {
+			fmt.Fprintf(&b, " [commit %s]", dep.commit[:min(8, len(dep.commit))])
 		}
-		if rec.CommitSHA != "" {
-			fmt.Fprintf(&entry, " [commit %s]", rec.CommitSHA[:min(8, len(rec.CommitSHA))])
-		}
-		entry.WriteString("\n")
-
-		body := strings.TrimSpace(rec.Answer)
+		b.WriteByte('\n')
+		body := strings.TrimSpace(dep.answer)
 		if body == "" {
-			body = strings.TrimSpace(rec.Summary)
+			body = strings.TrimSpace(dep.summary)
 		}
 		if len(body) > maxUpstreamHandoffPerWorker {
 			body = strings.TrimSpace(body[:maxUpstreamHandoffPerWorker]) + "... [truncated]"
 		}
 		if body != "" {
-			fmt.Fprintf(&entry, "  %s\n", strings.ReplaceAll(body, "\n", "\n  "))
+			for line := range strings.SplitSeq(body, "\n") {
+				b.WriteString("  ")
+				b.WriteString(line)
+				b.WriteByte('\n')
+			}
 		}
-		if b.Len()+entry.Len() > maxUpstreamHandoffBytes {
+		if b.Len() > maxUpstreamHandoffBytes {
+			b.Truncate(start)
 			b.WriteString("- ... [remaining handoffs truncated]\n")
-			wrote = true
 			break
 		}
-		b.WriteString(entry.String())
-		wrote = true
-	}
-	if !wrote {
-		return ""
 	}
 	return strings.TrimSpace(b.String())
 }
@@ -204,12 +210,16 @@ func injectCombinedGoTestParallelism(cmdStr string, p int) string {
 	return fmt.Sprintf("go test -p %d %s", p, strings.TrimSpace(strings.TrimPrefix(trimmed, "go test ")))
 }
 
-func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string, stagedCount int) func(context.Context, *overlay.Session, overlay.StructuralDelta) error {
+func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string, stagedCount, childProcs int) func(context.Context, *overlay.Session, overlay.StructuralDelta) error {
 	return func(vCtx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
 		var verifyBin string
 		var verifyArgs []string
 		var verifyDir string
 		var extraEnv []string
+		pkgLimit := 2
+		if childProcs > 0 {
+			pkgLimit = min(pkgLimit, childProcs)
+		}
 		cmdToRun := strings.TrimSpace(defaultVerifyCmd)
 		if strings.EqualFold(cmdToRun, "auto") {
 			cmdToRun = overlay.SuggestVerificationCommand(combined.Root(), delta.ChangedFiles, nil)
@@ -217,7 +227,7 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 		if cmdToRun != "" {
 			cmdStr := cmdToRun
 			if stagedCount > 1 {
-				cmdStr = injectCombinedGoTestParallelism(cmdStr, 2)
+				cmdStr = injectCombinedGoTestParallelism(cmdStr, pkgLimit)
 			}
 			if verificationWrapper != "" && !wrapperTokensAlreadyApplied(verificationWrapper, cmdStr) {
 				cmdStr = verificationWrapper + " " + cmdStr
@@ -256,7 +266,7 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 					if delta.SignatureChanged && delta.SuggestedRunRegex != "" {
 						runFlag = "-run=" + delta.SuggestedRunRegex
 					}
-					args := append([]string{"test", "-p", "2", runFlag}, goPkgs...)
+					args := append([]string{"test", "-p", strconv.Itoa(pkgLimit), runFlag}, goPkgs...)
 					if verificationWrapper != "" {
 						wrapParts := strings.Fields(verificationWrapper)
 						idx := 0
@@ -305,11 +315,14 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 				}
 				cmd.Env = replaceEnvironmentValue(cmd.Env, "CARGO_TARGET_DIR", cargoTargetDir)
 			}
-			if strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+			if childProcs > 0 || strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
 				if cmd.Env == nil {
 					cmd.Env = os.Environ()
 				}
-				gomax := min(6, max(2, runtime.NumCPU()/3))
+				gomax := childProcs
+				if gomax == 0 {
+					gomax = min(6, runtime.GOMAXPROCS(0))
+				}
 				cmd.Env = replaceEnvironmentValue(cmd.Env, "GOMAXPROCS", strconv.Itoa(gomax))
 			}
 			if len(extraEnv) > 0 {
@@ -322,8 +335,8 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 					}
 				}
 			}
-			if out, err := cmd.CombinedOutput(); err != nil {
-				return fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(string(out)))
+			if out, _, err := runCombinedVerification(vCtx, cmd); err != nil {
+				return fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(out))
 			}
 		}
 		return nil
@@ -477,7 +490,7 @@ func runCombinedOverlayAutoRepair(
 			continue
 		}
 
-		verifyFn := buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper, 2)
+		verifyFn := buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper, 2, batch.verifyChildGOMAXPROCS)
 		receipt, commitErr := batch.reconciler.CommitBatch(ctx, verifyFn)
 		lastReceipt = receipt
 		lastRepairRunID = finalRun.ID

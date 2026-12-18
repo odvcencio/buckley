@@ -91,10 +91,10 @@ func (s *FilePlanStore) LoadPlan(planID string) (*Plan, error) {
 
 // ListPlans returns every saved plan under the plan directory.
 func (s *FilePlanStore) ListPlans() ([]Plan, error) {
-	if _, err := os.Stat(s.planDir); os.IsNotExist(err) {
+	entries, err := os.ReadDir(s.planDir)
+	if errors.Is(err, os.ErrNotExist) {
 		return []Plan{}, nil
 	}
-	entries, err := os.ReadDir(s.planDir)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read plans directory: %w", err)
 	}

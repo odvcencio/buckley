@@ -844,3 +844,56 @@ func TestShellContainment_FlagAttachedOperandsAndInterpreters(t *testing.T) {
 		}
 	}
 }
+
+func TestDerivePermissionRequests_RenamePaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, primary string
+		files         any
+		apply         bool
+		want          []string
+	}{
+		{"missing primary in list", "main.go", []string{"other.go", "other.go"}, true, []string{"main.go", "other.go"}},
+		{"repeated primary", "main.go", []any{" main.go ", "other.go", 42, " main.go", " "}, true, []string{"main.go", "other.go"}},
+		{"primary only", "main.go", nil, true, []string{"main.go"}},
+		{"list only", "", " other.go ", true, []string{"other.go"}},
+		{"preserve primary spelling", " main.go ", []string{"main.go"}, true, []string{" main.go ", "main.go"}},
+		{"preview", "main.go", []string{"other.go"}, false, []string{"main.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := map[string]any{"action": "rename", "apply": tc.apply, "path": tc.primary, "files": tc.files}
+			reqs := derivePermissionRequests("language_server", params, "", "")
+			if len(reqs) != len(tc.want)+1 || reqs[0].Arg != "gopls serve" || reqs[0].Category != "shell" {
+				t.Fatalf("requests = %+v, want shell and %v", reqs, tc.want)
+			}
+			category := policy.CategoryFileRead
+			if tc.apply {
+				category = policy.CategoryFileWrite
+			}
+			for i, name := range tc.want {
+				if req := reqs[i+1]; req.Arg != name || req.Category != string(category) {
+					t.Fatalf("request %d = %+v, want %q as %s", i, req, name, category)
+				}
+			}
+		})
+	}
+}
+
+func TestNewPermissionMiddleware_RenameDeniesSecondaryPath(t *testing.T) {
+	gate := &PermissionGate{WorkspaceRoot: t.TempDir(), Layers: []policy.PermissionLayer{{
+		Name: "project", Rules: []policy.PermissionRule{
+			{Tool: "language_server", ArgPattern: "blocked.go", Action: policy.PermissionDeny},
+			{Tool: "language_server", ArgPattern: "*", Action: policy.PermissionAllow},
+		},
+	}}}
+	exec := NewPermissionMiddleware(gate)(func(*ExecutionContext) (*builtin.Result, error) {
+		t.Fatal("denied rename was executed")
+		return nil, nil
+	})
+	result, err := exec(&ExecutionContext{
+		ToolName: "language_server",
+		Params:   map[string]any{"action": "rename", "apply": true, "path": "main.go", "files": []string{"main.go", "blocked.go"}},
+	})
+	if err != nil || result == nil || result.Success || !strings.Contains(result.Error, "blocked.go") {
+		t.Fatalf("expected secondary path denial, result=%+v err=%v", result, err)
+	}
+}

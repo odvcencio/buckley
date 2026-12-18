@@ -707,7 +707,7 @@ func AddUsage(total Usage, next Usage) Usage {
 // conservative pre-dispatch reservation instead of pricing this estimate.
 func EstimateChatUsage(req ChatRequest, response Message) Usage {
 	promptTokens := EstimateRequestTokens(req).Total
-	responseBytes := estimateMessageBytes(response)
+	responseBytes := EstimateMessageBytes(response)
 	completionTokens := responseBytes / 4
 	if completionTokens == 0 && responseBytes > 0 {
 		completionTokens = 1
@@ -738,7 +738,7 @@ type RequestTokenEstimate struct {
 // byte length so the result tracks the marshal-based byte count.
 func EstimateRequestTokens(req ChatRequest) RequestTokenEstimate {
 	estimate := RequestTokenEstimate{
-		Messages: estimateMessagesBytes(req.Messages) / 4,
+		Messages: EstimateMessagesBytes(req.Messages) / 4,
 		Tools:    estimateToolsBytes(req.Tools) / 4,
 		Fixed:    estimateFixedRequestBytes(req) / 4,
 	}
@@ -919,7 +919,8 @@ func estimateStringSliceBytes(values []string) int {
 	return n
 }
 
-func estimateMessagesBytes(messages []Message) int {
+// EstimateMessagesBytes returns the unrounded message-list byte estimate used by EstimateRequestTokens.
+func EstimateMessagesBytes(messages []Message) int {
 	if messages == nil {
 		return 4
 	}
@@ -931,16 +932,16 @@ func estimateMessagesBytes(messages []Message) int {
 		if i > 0 {
 			n++
 		}
-		n += estimateMessageBytes(msg)
+		n += EstimateMessageBytes(msg)
 	}
 	return n
 }
 
-// estimateMessageBytes mirrors Message.MarshalJSON's field order and
+// EstimateMessageBytes mirrors Message.MarshalJSON's field order and
 // omitempty rules (role and content differ: role has no omitempty tag, and
 // an any-typed content field with omitempty is only skipped when the
 // interface itself is nil, not when it holds an empty string).
-func estimateMessageBytes(msg Message) int {
+func EstimateMessageBytes(msg Message) int {
 	n := 2
 	fields := 0
 

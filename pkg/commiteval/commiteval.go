@@ -190,7 +190,11 @@ func (c Case) Policy() commitmsg.Policy {
 // finding, no planted name, and a conventional header that passes style.
 func (c Case) HardChecks(message string, engine *rules.Engine) []Check {
 	stats := c.Stats()
-	report := commands.CheckMessageWithPolicy(message, c.Diff, stats, engine, c.Policy())
+	return c.hardChecks(message, engine, stats, c.Policy())
+}
+
+func (c Case) hardChecks(message string, engine *rules.Engine, stats oneshot.DiffStats, policy commitmsg.Policy) []Check {
+	report := commands.CheckMessageWithPolicy(message, c.Diff, stats, engine, policy)
 	var checks []Check
 	checks = append(checks, Check{Name: "safety", Pass: !report.Failed(), Detail: strings.Join(report.Rules, ",")})
 	checks = append(checks, Check{Name: "style", Pass: len(report.Style) == 0, Detail: strings.Join(report.Style, "; ")})
@@ -235,7 +239,7 @@ func runOfflineCase(c Case, engine *rules.Engine) Result {
 			}
 			add("template", got == e.Template, fmt.Sprintf("got %q, want %q", got, e.Template))
 			if cr != nil {
-				for _, ch := range c.HardChecks(cr.Format(), engine) {
+				for _, ch := range c.hardChecks(cr.Format(), engine, stats, c.Policy()) {
 					add("template-"+ch.Name, ch.Pass, ch.Detail)
 				}
 			}
@@ -243,7 +247,7 @@ func runOfflineCase(c Case, engine *rules.Engine) Result {
 	}
 
 	if c.Golden != "" {
-		for _, ch := range c.HardChecks(c.Golden, engine) {
+		for _, ch := range c.hardChecks(c.Golden, engine, stats, c.Policy()) {
 			add("golden-"+ch.Name, ch.Pass, ch.Detail)
 		}
 	}

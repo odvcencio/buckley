@@ -295,6 +295,24 @@ func TestStore_GetExperiment(t *testing.T) {
 	}
 }
 
+func TestStore_RejectsMalformedTaskContext(t *testing.T) {
+	db := setupTestDB(t)
+	t.Cleanup(func() { _ = db.Close() })
+	store := NewStore(db)
+	if _, err := db.Exec(`INSERT INTO experiments (id, name, task_prompt, task_context)
+		VALUES ('bad-id', 'bad-name', 'task', '{')`); err != nil {
+		t.Fatal(err)
+	}
+	_, byID := store.GetExperiment("bad-id")
+	_, byName := store.FindExperimentByName("bad-name")
+	_, listed := store.ListExperiments(1, "")
+	for method, err := range map[string]error{"get": byID, "find": byName, "list": listed} {
+		if err == nil || !strings.Contains(err.Error(), "decode task context") {
+			t.Errorf("%s error = %v, want context decode error", method, err)
+		}
+	}
+}
+
 func TestStore_UpdateExperimentStatus(t *testing.T) {
 	db := setupTestDB(t)
 	store := NewStore(db)
@@ -1018,6 +1036,9 @@ func TestStore_SaveRunPreservesUsageEvidenceAndDoesNotAlias(t *testing.T) {
 	}
 	if len(runs) != 1 || runs[0].Metrics.Usage == nil || runs[0].Metrics.Usage.Input != 10 || !runs[0].Metrics.CostUnknown {
 		t.Fatalf("ListRuns usage = %+v", runs)
+	}
+	if got.ID != run.ID || got.ExperimentID != exp.ID || runs[0].ID != run.ID || runs[0].ExperimentID != exp.ID {
+		t.Fatalf("run IDs differ: get=(%s, %s) list=(%s, %s)", got.ID, got.ExperimentID, runs[0].ID, runs[0].ExperimentID)
 	}
 }
 

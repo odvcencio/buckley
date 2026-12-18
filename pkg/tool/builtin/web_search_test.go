@@ -106,6 +106,35 @@ func TestWebSearchTool_ValidatesQueryAndBoundsResults(t *testing.T) {
 	}
 }
 
+func TestWebSearchTool_LimitCountsValidHitsInProviderOrder(t *testing.T) {
+	const hits = `[{"url":"file:///invalid"},{"url":"https://first.test"},{"url":"https://bad@invalid.test"},{"url":"https://second.test"},{"url":"https://extra.test"}]`
+	for _, tc := range []struct{ provider, body string }{
+		{"brave", `{"web":{"results":` + hits + `}}`},
+		{"tavily", `{"results":` + hits + `}`},
+		{"duckduckgo", `{"AbstractText":"bad","AbstractURL":"file:///invalid","RelatedTopics":[{"FirstURL":"https://first.test"},{"FirstURL":"https://bad@invalid.test"},{"FirstURL":"https://second.test"},{"FirstURL":"https://extra.test"}]}`},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			tool := offlineSearch(t, func(*http.Request) (*http.Response, error) {
+				return searchResponse(200, tc.body), nil
+			})
+			switch tc.provider {
+			case "brave":
+				tool.BraveKey = "test"
+			case "tavily":
+				tool.TavilyKey = "test"
+			}
+			result, err := tool.Execute(map[string]any{"query": "test", "limit": 2})
+			if err != nil || !result.Success || result.Data["provider"] != tc.provider || result.Data["count"] != 2 {
+				t.Fatalf("search result: %+v, %v", result, err)
+			}
+			got := result.Data["results"].([]webSearchResult)
+			if len(got) != 2 || got[0].URL != "https://first.test" || got[1].URL != "https://second.test" {
+				t.Fatalf("unexpected ordering or limit: %v", got)
+			}
+		})
+	}
+}
+
 func TestWebSearchTool_NoKeyAndUnavailableProvider(t *testing.T) {
 	tool := offlineSearch(t, func(r *http.Request) (*http.Response, error) {
 		switch r.URL.Hostname() {

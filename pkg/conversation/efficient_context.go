@@ -112,9 +112,8 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 		recentStart = 0
 	}
 	hasReasoning, hasOldToolResult, hasOldToolCall := false, false, false
-	result := cloneProjectionMessages(messages)
-	for i := range result {
-		msg := &result[i]
+	for i := range messages {
+		msg := &messages[i]
 		if msg.Role == "assistant" && (msg.Reasoning != "" || len(msg.ReasoningDetails) > 0) {
 			hasReasoning = true
 		}
@@ -127,6 +126,11 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 			}
 		}
 	}
+	var toolCallSignatures map[string]*model.FunctionCall
+	if hasOldToolResult {
+		toolCallSignatures = make(map[string]*model.FunctionCall)
+	}
+	result := cloneAndIndexProjectionMessages(messages, toolCallSignatures)
 	reasoningStart := len(result) - opts.KeepReasoningRecent
 	if reasoningStart < 0 {
 		reasoningStart = 0
@@ -151,24 +155,9 @@ func prepareModelMessages(messages []model.Message, opts EfficientContextOptions
 		}
 		return toolResultIdentity{name, body}
 	}
-	// Borrow the original call metadata: only result's copied calls are compacted.
-	var toolCallSignatures map[string]*model.FunctionCall
 	var seenToolResults map[toolResultIdentity]int
 	if hasOldToolResult {
-		toolCallSignatures = make(map[string]*model.FunctionCall)
 		seenToolResults = make(map[toolResultIdentity]int)
-		for _, msg := range messages {
-			if msg.Role != "assistant" {
-				continue
-			}
-			for i := range msg.ToolCalls {
-				call := &msg.ToolCalls[i]
-				if call.ID == "" {
-					continue
-				}
-				toolCallSignatures[call.ID] = &call.Function
-			}
-		}
 	}
 	for i := len(result) - 1; i >= 0; i-- {
 		msg := &result[i]

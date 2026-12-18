@@ -246,6 +246,8 @@ func (s *Store) ReplaceMessagesAfter(sessionID string, beforeID int64, messages 
 	return nil
 }
 
+const orderedMessageColumns = `id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)`
+
 // GetMessages retrieves the canonical append sequence using limit/offset pagination.
 // Wall-clock timestamps are metadata and may move backward between turns.
 //
@@ -255,7 +257,7 @@ func (s *Store) ReplaceMessagesAfter(sessionID string, beforeID int64, messages 
 //	CREATE INDEX idx_messages_session_role ON messages(session_id, role);
 func (s *Store) GetMessages(sessionID string, limit int, offset int) ([]Message, error) {
 	query := `
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT ` + orderedMessageColumns + `
 		FROM messages
 		WHERE session_id = ?
 		ORDER BY id ASC
@@ -293,7 +295,7 @@ func (s *Store) getMessagesDescending(sessionID string, beforeID *int64, limit i
 		args = append(args, *beforeID)
 	}
 	query := `
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT ` + orderedMessageColumns + `
 		FROM messages
 		WHERE ` + where + `
 		ORDER BY id DESC
@@ -313,46 +315,37 @@ func (s *Store) getMessagesDescending(sessionID string, beforeID *int64, limit i
 	return messages, nil
 }
 
+func scanMessage(row rowScanner) (Message, error) {
+	var msg Message
+	var contentJSON, contentType, toolCalls, toolCallID, name, reasoning, reasoningDetails sql.NullString
+	err := row.Scan(&msg.ID, &msg.SessionID, &msg.Role, &msg.Content, &contentJSON, &contentType,
+		&toolCalls, &toolCallID, &name, &reasoning, &reasoningDetails, &msg.Timestamp,
+		&msg.Tokens, &msg.IsSummary, &msg.IsTruncated)
+	if err != nil {
+		return Message{}, err
+	}
+	msg.ContentJSON = contentJSON.String
+	msg.ContentType = defaultContentType(contentType.String)
+	msg.ToolCalls = toolCalls.String
+	msg.ToolCallID = toolCallID.String
+	msg.Name = name.String
+	msg.Reasoning = reasoning.String
+	msg.ReasoningDetails = reasoningDetails.String
+	return msg, nil
+}
+
 func scanMessages(rows *sql.Rows) ([]Message, error) {
-	messages := make([]Message, 0, 64)
+	return appendMessages(rows, make([]Message, 0, 64))
+}
+
+func appendMessages(rows *sql.Rows, messages []Message) ([]Message, error) {
 	for rows.Next() {
-		var msg Message
-		var contentJSON sql.NullString
-		var contentType sql.NullString
-		var toolCalls sql.NullString
-		var toolCallID sql.NullString
-		var name sql.NullString
-		var reasoning sql.NullString
-		var reasoningDetails sql.NullString
-		if err := rows.Scan(
-			&msg.ID,
-			&msg.SessionID,
-			&msg.Role,
-			&msg.Content,
-			&contentJSON,
-			&contentType,
-			&toolCalls,
-			&toolCallID,
-			&name,
-			&reasoning,
-			&reasoningDetails,
-			&msg.Timestamp,
-			&msg.Tokens,
-			&msg.IsSummary,
-			&msg.IsTruncated,
-		); err != nil {
+		msg, err := scanMessage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
 		}
-		msg.ContentJSON = contentJSON.String
-		msg.ContentType = defaultContentType(contentType.String)
-		msg.ToolCalls = toolCalls.String
-		msg.ToolCallID = toolCallID.String
-		msg.Name = name.String
-		msg.Reasoning = reasoning.String
-		msg.ReasoningDetails = reasoningDetails.String
 		messages = append(messages, msg)
 	}
-
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterating messages: %w", err)
 	}
@@ -391,7 +384,7 @@ func (s *Store) GetMessagesWithCursor(sessionID string, cursor *Cursor, limit in
 		}
 	}
 	query := `
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT ` + orderedMessageColumns + `
 		FROM messages WHERE ` + where + ` ORDER BY ` + order + ` LIMIT ?`
 	args = append(args, limit+1)
 
@@ -402,56 +395,24 @@ func (s *Store) GetMessagesWithCursor(sessionID string, cursor *Cursor, limit in
 	defer rows.Close()
 
 	messages := make([]Message, 0, limit)
-	count := 0
-
+	hasMore := false
 	for rows.Next() {
-		var msg Message
-		var contentJSON sql.NullString
-		var contentType sql.NullString
-		var toolCalls sql.NullString
-		var toolCallID sql.NullString
-		var name sql.NullString
-		var reasoning sql.NullString
-		var reasoningDetails sql.NullString
-		if err := rows.Scan(
-			&msg.ID,
-			&msg.SessionID,
-			&msg.Role,
-			&msg.Content,
-			&contentJSON,
-			&contentType,
-			&toolCalls,
-			&toolCallID,
-			&name,
-			&reasoning,
-			&reasoningDetails,
-			&msg.Timestamp,
-			&msg.Tokens,
-			&msg.IsSummary,
-			&msg.IsTruncated,
-		); err != nil {
+		if len(messages) == limit {
+			hasMore = true
+			break
+		}
+		msg, err := scanMessage(rows)
+		if err != nil {
 			return nil, nil, fmt.Errorf("scanning message: %w", err)
 		}
-		msg.ContentJSON = contentJSON.String
-		msg.ContentType = defaultContentType(contentType.String)
-		msg.ToolCalls = toolCalls.String
-		msg.ToolCallID = toolCallID.String
-		msg.Name = name.String
-		msg.Reasoning = reasoning.String
-		msg.ReasoningDetails = reasoningDetails.String
-
-		if count < limit {
-			messages = append(messages, msg)
-		}
-		count++
+		messages = append(messages, msg)
 	}
-
 	if err := rows.Err(); err != nil {
 		return nil, nil, fmt.Errorf("iterating messages: %w", err)
 	}
 
 	var nextCursor *Cursor
-	if count > limit {
+	if hasMore {
 		lastReturned := messages[len(messages)-1]
 		nextCursor = &Cursor{
 			ID:        lastReturned.ID,
@@ -489,7 +450,7 @@ func (s *Store) GetMessagesWithSessions(sessionIDs []string) (map[string][]Messa
 	}
 
 	query := fmt.Sprintf(`
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT `+orderedMessageColumns+`
 		FROM messages
 		WHERE session_id IN (%s)
 		ORDER BY session_id, id ASC
@@ -507,40 +468,10 @@ func (s *Store) GetMessagesWithSessions(sessionIDs []string) (map[string][]Messa
 	}
 
 	for rows.Next() {
-		var msg Message
-		var contentJSON sql.NullString
-		var contentType sql.NullString
-		var toolCalls sql.NullString
-		var toolCallID sql.NullString
-		var name sql.NullString
-		var reasoning sql.NullString
-		var reasoningDetails sql.NullString
-		if err := rows.Scan(
-			&msg.ID,
-			&msg.SessionID,
-			&msg.Role,
-			&msg.Content,
-			&contentJSON,
-			&contentType,
-			&toolCalls,
-			&toolCallID,
-			&name,
-			&reasoning,
-			&reasoningDetails,
-			&msg.Timestamp,
-			&msg.Tokens,
-			&msg.IsSummary,
-			&msg.IsTruncated,
-		); err != nil {
+		msg, err := scanMessage(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
 		}
-		msg.ContentJSON = contentJSON.String
-		msg.ContentType = defaultContentType(contentType.String)
-		msg.ToolCalls = toolCalls.String
-		msg.ToolCallID = toolCallID.String
-		msg.Name = name.String
-		msg.Reasoning = reasoning.String
-		msg.ReasoningDetails = reasoningDetails.String
 		result[msg.SessionID] = append(result[msg.SessionID], msg)
 	}
 
@@ -559,123 +490,68 @@ func (s *Store) GetMessagesWithSessions(sessionIDs []string) (map[string][]Messa
 //	CREATE INDEX idx_messages_session_time ON messages(session_id, timestamp);
 //	CREATE INDEX idx_messages_session_role ON messages(session_id, role);
 func (s *Store) GetSessionStats(sessionID string) (*SessionStats, error) {
-	query := `
-		SELECT 
-			COUNT(*) as message_count,
-			COALESCE(SUM(tokens), 0) as total_tokens,
-			MIN(timestamp) as first_message,
-			MAX(timestamp) as last_message
-		FROM messages
-		WHERE session_id = ?
-	`
-
-	var stats SessionStats
-	stats.SessionID = sessionID
-	stats.RoleCounts = make(map[string]int)
-
-	var firstMsgStr, lastMsgStr sql.NullString
-	err := s.db.QueryRow(query, sessionID).Scan(
-		&stats.MessageCount,
-		&stats.TotalTokens,
-		&firstMsgStr,
-		&lastMsgStr,
-	)
+	rows, err := s.db.Query(`
+ SELECT role, COUNT(*), COALESCE(SUM(tokens),0), MIN(timestamp), MAX(timestamp)
+ FROM messages WHERE session_id = ? GROUP BY role`, sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("querying session stats: %w", err)
 	}
-
-	if firstMsgStr.Valid && firstMsgStr.String != "" {
-		stats.FirstMessage = parseSQLiteTimestamp(firstMsgStr.String)
-	}
-	if lastMsgStr.Valid && lastMsgStr.String != "" {
-		stats.LastMessage = parseSQLiteTimestamp(lastMsgStr.String)
-	}
-
-	// Get role distribution
-	roleQuery := `
-		SELECT role, COUNT(*) as count
-		FROM messages
-		WHERE session_id = ?
-		GROUP BY role
-	`
-	roleRows, err := s.db.Query(roleQuery, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("querying role stats: %w", err)
-	}
-	defer roleRows.Close()
-
-	for roleRows.Next() {
+	defer rows.Close()
+	stats := SessionStats{SessionID: sessionID, RoleCounts: make(map[string]int)}
+	var first, last sql.NullString
+	for rows.Next() {
 		var role string
-		var count int
-		if err := roleRows.Scan(&role, &count); err != nil {
-			return nil, fmt.Errorf("scanning role stats: %w", err)
+		var count, tokens int
+		var start, end sql.NullString
+		if err := rows.Scan(&role, &count, &tokens, &start, &end); err != nil {
+			return nil, fmt.Errorf("scanning session stats: %w", err)
 		}
 		stats.RoleCounts[role] = count
+		stats.MessageCount += count
+		stats.TotalTokens += tokens
+		// Preserve SQLite's text ordering for timestamps in legacy formats.
+		if start.Valid && (!first.Valid || start.String < first.String) {
+			first = start
+		}
+		if end.Valid && (!last.Valid || end.String > last.String) {
+			last = end
+		}
 	}
-
-	if err := roleRows.Err(); err != nil {
-		return nil, fmt.Errorf("iterating role stats: %w", err)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating session stats: %w", err)
 	}
-
+	stats.FirstMessage = parseSQLiteTimestamp(first.String)
+	stats.LastMessage = parseSQLiteTimestamp(last.String)
 	return &stats, nil
 }
 
 // GetLatestMessageByRole returns the most recent message for a role in a session.
 func (s *Store) GetLatestMessageByRole(sessionID, role string) (*Message, error) {
 	query := `
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT ` + orderedMessageColumns + `
 		FROM messages
 		WHERE session_id = ? AND role = ?
 		ORDER BY id DESC
 		LIMIT 1
 	`
-	row := s.db.QueryRow(query, sessionID, role)
+	return singleMessage(s.db.QueryRow(query, sessionID, role))
+}
 
-	var msg Message
-	var contentJSON sql.NullString
-	var contentType sql.NullString
-	var toolCalls sql.NullString
-	var toolCallID sql.NullString
-	var name sql.NullString
-	var reasoning sql.NullString
-	var reasoningDetails sql.NullString
-	if err := row.Scan(
-		&msg.ID,
-		&msg.SessionID,
-		&msg.Role,
-		&msg.Content,
-		&contentJSON,
-		&contentType,
-		&toolCalls,
-		&toolCallID,
-		&name,
-		&reasoning,
-		&reasoningDetails,
-		&msg.Timestamp,
-		&msg.Tokens,
-		&msg.IsSummary,
-		&msg.IsTruncated,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("scanning latest message by role: %w", err)
+func singleMessage(row *sql.Row) (*Message, error) {
+	msg, err := scanMessage(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
 	}
-	msg.ContentJSON = contentJSON.String
-	msg.ContentType = defaultContentType(contentType.String)
-	msg.ToolCalls = toolCalls.String
-	msg.ToolCallID = toolCallID.String
-	msg.Name = name.String
-	msg.Reasoning = reasoning.String
-	msg.ReasoningDetails = reasoningDetails.String
-
+	if err != nil {
+		return nil, fmt.Errorf("scanning message by role: %w", err)
+	}
 	return &msg, nil
 }
 
 // GetRecentMessagesByRole returns the most recent messages for a role across sessions.
 func (s *Store) GetRecentMessagesByRole(role string, limit int) ([]Message, error) {
 	query := `
-		SELECT id, session_id, role, content, content_json, content_type, tool_calls, tool_call_id, name, reasoning, reasoning_details, timestamp, tokens, is_summary, COALESCE(is_truncated, FALSE)
+		SELECT ` + orderedMessageColumns + `
 		FROM messages
 		WHERE role = ?
 		ORDER BY timestamp DESC
@@ -687,49 +563,7 @@ func (s *Store) GetRecentMessagesByRole(role string, limit int) ([]Message, erro
 	}
 	defer rows.Close()
 
-	var messages []Message
-	for rows.Next() {
-		var msg Message
-		var contentJSON sql.NullString
-		var contentType sql.NullString
-		var toolCalls sql.NullString
-		var toolCallID sql.NullString
-		var name sql.NullString
-		var reasoning sql.NullString
-		var reasoningDetails sql.NullString
-		if err := rows.Scan(
-			&msg.ID,
-			&msg.SessionID,
-			&msg.Role,
-			&msg.Content,
-			&contentJSON,
-			&contentType,
-			&toolCalls,
-			&toolCallID,
-			&name,
-			&reasoning,
-			&reasoningDetails,
-			&msg.Timestamp,
-			&msg.Tokens,
-			&msg.IsSummary,
-			&msg.IsTruncated,
-		); err != nil {
-			return nil, fmt.Errorf("scanning recent message: %w", err)
-		}
-		msg.ContentJSON = contentJSON.String
-		msg.ContentType = defaultContentType(contentType.String)
-		msg.ToolCalls = toolCalls.String
-		msg.ToolCallID = toolCallID.String
-		msg.Name = name.String
-		msg.Reasoning = reasoning.String
-		msg.ReasoningDetails = reasoningDetails.String
-		messages = append(messages, msg)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterating recent messages: %w", err)
-	}
-	return messages, nil
+	return appendMessages(rows, nil)
 }
 
 // parseSQLiteTimestamp parses timestamps from SQLite which may be in various formats.

@@ -31,6 +31,7 @@ func swarmElasticEnabledScaler(min, max, initial int, cooldown time.Duration, no
 		InitialConcurrency: initial,
 		Cooldown:           cooldown,
 		NowFn:              nowFn,
+		ReadPressure:       func() swarmPressure { return swarmPressure{} },
 	})
 }
 
@@ -91,7 +92,7 @@ func TestSwarmElasticInitialLimit(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			s := swarmElasticEnabledScaler(tc.min, tc.max, tc.initial, time.Second, nil)
-			if got := s.EffectiveLimit(100); got != tc.want {
+			if got := s.EffectiveLimit(); got != tc.want {
 				t.Fatalf("EffectiveLimit = %d, want %d", got, tc.want)
 			}
 			if snap := s.Snapshot(); snap.ActiveLimit != tc.want || snap.MinLimit != tc.min || snap.MaxLimit != tc.max || !snap.Enabled {
@@ -103,10 +104,8 @@ func TestSwarmElasticInitialLimit(t *testing.T) {
 
 func TestSwarmElasticDisabledAlwaysMaxAndNeverScales(t *testing.T) {
 	s := newSwarmElasticScaler(swarmElasticConfig{Enabled: false, MinConcurrency: 2, MaxConcurrency: 7, InitialConcurrency: 3})
-	for _, depth := range []int{-1, 0, 1, 100} {
-		if got := s.EffectiveLimit(depth); got != 7 {
-			t.Fatalf("disabled EffectiveLimit(%d) = %d, want 7", depth, got)
-		}
+	if got := s.EffectiveLimit(); got != 7 {
+		t.Fatalf("disabled EffectiveLimit = %d, want 7", got)
 	}
 	cases := []struct{ ok, rl, to bool }{
 		{true, false, false},
@@ -126,7 +125,7 @@ func TestSwarmElasticDisabledAlwaysMaxAndNeverScales(t *testing.T) {
 	}
 	// Clamped max also applies when disabled.
 	s2 := newSwarmElasticScaler(swarmElasticConfig{Enabled: false, MaxConcurrency: maxSwarmConcurrency + 50})
-	if got := s2.EffectiveLimit(0); got != maxSwarmConcurrency {
+	if got := s2.EffectiveLimit(); got != maxSwarmConcurrency {
 		t.Fatalf("disabled clamped max: got %d, want %d", got, maxSwarmConcurrency)
 	}
 }
@@ -137,7 +136,7 @@ func TestSwarmElasticNilScaler(t *testing.T) {
 	if changed || dir != "" || lim != 0 || reason != "" {
 		t.Fatalf("nil RecordCompletion = (%v,%q,%d,%q), want (false,\"\",0,\"\")", changed, dir, lim, reason)
 	}
-	if got := s.EffectiveLimit(3); got != maxSwarmConcurrency {
+	if got := s.EffectiveLimit(); got != maxSwarmConcurrency {
 		t.Fatalf("nil EffectiveLimit = %d, want %d", got, maxSwarmConcurrency)
 	}
 	if snap := s.Snapshot(); snap != (swarmElasticSnapshot{}) {
@@ -232,7 +231,7 @@ func TestSwarmElasticHealthyResetsFailStreakAndFailureResetsHealthyStreak(t *tes
 	// scale up even with queue pressure and cooldown long past.
 	clk.advance(10 * time.Second)
 	s.RecordCompletion(true, false, false, 0, 0) // healthyStreak = 1
-	if got := s.EffectiveLimit(100); got != 4 {
+	if got := s.EffectiveLimit(); got != 4 {
 		t.Fatalf("after 1 healthy post-failure lim = %d, want 4", got)
 	}
 	// Rate limit resets healthy streak too.
@@ -321,7 +320,7 @@ func TestSwarmElasticScaleUpStepSizesAndCaps(t *testing.T) {
 	// Negative queue depth treated as no pressure.
 	s5 := swarmElasticEnabledScaler(1, 16, 4, time.Second, clk.now)
 	healthyPair(s5, -3)
-	if got := s5.EffectiveLimit(-3); got != 4 {
+	if got := s5.EffectiveLimit(); got != 4 {
 		t.Fatalf("negative queue: lim = %d, want 4", got)
 	}
 }
@@ -369,7 +368,7 @@ func TestSwarmElasticMinFloorAcrossAllDownPaths(t *testing.T) {
 	if changed || dir != "down" || lim != 3 || reason != "consecutive_failures" {
 		t.Fatalf("at min via failures: got (%v,%q,%d,%q), want (false,down,3,consecutive_failures)", changed, dir, lim, reason)
 	}
-	if got := s.EffectiveLimit(0); got != 3 {
+	if got := s.EffectiveLimit(); got != 3 {
 		t.Fatalf("min floor EffectiveLimit = %d, want 3", got)
 	}
 }
@@ -404,7 +403,7 @@ func TestSwarmElasticConcurrentUse(t *testing.T) {
 				case 1:
 					s.RecordCompletion(false, j%17 == 0, j%23 == 0, 0, 0)
 				case 2:
-					_ = s.EffectiveLimit(j)
+					_ = s.EffectiveLimit()
 				case 3:
 					_ = s.Snapshot()
 				}
@@ -416,7 +415,7 @@ func TestSwarmElasticConcurrentUse(t *testing.T) {
 	if snap.ActiveLimit < snap.MinLimit || snap.ActiveLimit > snap.MaxLimit {
 		t.Fatalf("active limit out of bounds after concurrency: %+v", snap)
 	}
-	if got := s.EffectiveLimit(0); got != snap.ActiveLimit {
+	if got := s.EffectiveLimit(); got != snap.ActiveLimit {
 		t.Fatalf("EffectiveLimit %d != snapshot active %d", got, snap.ActiveLimit)
 	}
 }
@@ -432,17 +431,17 @@ func TestSwarmElasticScaler_HostMemoryPressure(t *testing.T) {
 		Cooldown:           time.Second,
 		MinFreeMemMB:       2048,
 		NowFn:              clk.now,
-		HostMemAvailMBFn:   func() (int, bool) { return availMB, true },
+		ReadPressure:       func() swarmPressure { return swarmPressure{freeMB: availMB, memKnown: true} },
 	})
 
-	if got := s.EffectiveLimit(10); got != 8 {
+	if got := s.EffectiveLimit(); got != 8 {
 		t.Fatalf("plenty headroom EffectiveLimit = %d, want 8", got)
 	}
 
 	// Below MinFreeMemMB: halves limit and suppresses scale-up.
 	availMB = 1500
 	clk.advance(2 * time.Second)
-	if got := s.EffectiveLimit(10); got != 4 {
+	if got := s.EffectiveLimit(); got != 4 {
 		t.Fatalf("low mem EffectiveLimit = %d, want 4", got)
 	}
 	s.RecordCompletion(true, false, false, time.Second, 10)
@@ -454,14 +453,14 @@ func TestSwarmElasticScaler_HostMemoryPressure(t *testing.T) {
 	// Critically low (< MinFreeMemMB/2): clamps all the way to minLimit.
 	availMB = 800
 	clk.advance(2 * time.Second)
-	if got := s.EffectiveLimit(10); got != 2 {
+	if got := s.EffectiveLimit(); got != 2 {
 		t.Fatalf("critical mem EffectiveLimit = %d, want 2", got)
 	}
 
 	// Memory recovers: full limit restored and scale-up allowed again.
 	availMB = 4096
 	clk.advance(2 * time.Second)
-	if got := s.EffectiveLimit(10); got != 8 {
+	if got := s.EffectiveLimit(); got != 8 {
 		t.Fatalf("recovered EffectiveLimit = %d, want 8", got)
 	}
 	clk.advance(2 * time.Second)

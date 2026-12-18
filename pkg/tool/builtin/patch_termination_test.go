@@ -12,6 +12,7 @@ func TestPatchFileToolMissingTerminalNewline(t *testing.T) {
 		t.Skip("patch is required")
 	}
 	for _, tc := range []struct{ name, patch, want string }{
+		{"terminated replacement", "--- sample.txt\n+++ sample.txt\n@@ -1 +1 @@\n-old\n+new\n", "new\n"},
 		{"replacement", "--- sample.txt\n+++ sample.txt\n@@ -1 +1 @@\n-old\n+new", "new\n"},
 		{"context", "--- sample.txt\n+++ sample.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n tail", "new\ntail\n"},
 		{"explicit source without newline", "--- sample.txt\n+++ sample.txt\n@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file", "new"},

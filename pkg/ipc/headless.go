@@ -500,33 +500,41 @@ func (s *Server) handleGetHeadlessSession(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (s *Server) handleDeleteHeadlessSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireHeadlessMember(w http.ResponseWriter, r *http.Request) (HeadlessRegistry, string, *requestPrincipal) {
 	registry := s.getHeadlessRegistry()
 	if registry == nil {
 		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("headless sessions not enabled"))
-		return
+		return nil, "", nil
 	}
 	if s.store == nil {
 		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("storage unavailable"))
-		return
+		return nil, "", nil
 	}
 	principal, ok := requireScope(w, r, storage.TokenScopeMember)
 	if !ok {
-		return
+		return nil, "", nil
 	}
 
 	sessionID := chi.URLParam(r, "sessionID")
 	session, err := s.store.GetSession(sessionID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
-		return
+		return nil, "", nil
 	}
 	if session == nil || !principalCanAccessSession(principal, session) {
 		respondError(w, http.StatusNotFound, fmt.Errorf("session not found"))
-		return
+		return nil, "", nil
 	}
 	if !s.validateSessionToken(r, sessionID) {
 		respondError(w, http.StatusUnauthorized, fmt.Errorf("invalid session token"))
+		return nil, "", nil
+	}
+	return registry, sessionID, principal
+}
+
+func (s *Server) handleDeleteHeadlessSession(w http.ResponseWriter, r *http.Request) {
+	registry, sessionID, _ := s.requireHeadlessMember(w, r)
+	if registry == nil {
 		return
 	}
 
@@ -539,32 +547,8 @@ func (s *Server) handleDeleteHeadlessSession(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleHeadlessCommand(w http.ResponseWriter, r *http.Request) {
-	registry := s.getHeadlessRegistry()
+	registry, sessionID, principal := s.requireHeadlessMember(w, r)
 	if registry == nil {
-		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("headless sessions not enabled"))
-		return
-	}
-	if s.store == nil {
-		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("storage unavailable"))
-		return
-	}
-	principal, ok := requireScope(w, r, storage.TokenScopeMember)
-	if !ok {
-		return
-	}
-
-	sessionID := chi.URLParam(r, "sessionID")
-	session, err := s.store.GetSession(sessionID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if session == nil || !principalCanAccessSession(principal, session) {
-		respondError(w, http.StatusNotFound, fmt.Errorf("session not found"))
-		return
-	}
-	if !s.validateSessionToken(r, sessionID) {
-		respondError(w, http.StatusUnauthorized, fmt.Errorf("invalid session token"))
 		return
 	}
 
@@ -618,36 +602,12 @@ func (s *Server) handleHeadlessCommand(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdoptHeadlessSession(w http.ResponseWriter, r *http.Request) {
-	registry := s.getHeadlessRegistry()
+	registry, sessionID, _ := s.requireHeadlessMember(w, r)
 	if registry == nil {
-		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("headless sessions not enabled"))
-		return
-	}
-	if s.store == nil {
-		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("storage unavailable"))
-		return
-	}
-	principal, ok := requireScope(w, r, storage.TokenScopeMember)
-	if !ok {
 		return
 	}
 
-	sessionID := chi.URLParam(r, "sessionID")
-	session, err := s.store.GetSession(sessionID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if session == nil || !principalCanAccessSession(principal, session) {
-		respondError(w, http.StatusNotFound, fmt.Errorf("session not found"))
-		return
-	}
-	if !s.validateSessionToken(r, sessionID) {
-		respondError(w, http.StatusUnauthorized, fmt.Errorf("invalid session token"))
-		return
-	}
-
-	session, err = registry.AdoptSession(sessionID)
+	session, err := registry.AdoptSession(sessionID)
 	if err != nil {
 		respondError(w, http.StatusNotFound, err)
 		return

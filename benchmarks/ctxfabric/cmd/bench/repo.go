@@ -84,22 +84,18 @@ func inspectRepo(name, dir string) *RepoInfo {
 	}
 	info.Available = true
 
-	if mod, goDirective, err := readGoMod(dir); err == nil {
-		info.Module = mod
-		info.GoDirective = goDirective
+	modData, modErr := os.ReadFile(dir + "/go.mod")
+	if modErr == nil {
+		info.Module, info.GoDirective, _ = parseGoMod(modData)
 	}
 
-	if commit, err := gitOutput(dir, "rev-parse", "HEAD"); err == nil {
+	if commit, branch, dirty, err := gitStatus(dir); err == nil {
 		info.GitCommit = commit
-	}
-	if branch, err := gitOutput(dir, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		info.GitBranch = branch
-	}
-	if status, err := gitOutput(dir, "status", "--porcelain"); err == nil {
-		info.GitDirty = status != ""
+		info.GitDirty = dirty
 	}
 
-	if version, direct, err := gotreesitterVersion(dir); err == nil {
+	if version, direct, err := gotreesitterVersionFromData(dir, modData, modErr); err == nil {
 		info.GotreesitterVersion = version
 		info.GotreesitterDirect = direct
 	}
@@ -109,6 +105,32 @@ func inspectRepo(name, dir string) *RepoInfo {
 	}
 
 	return info
+}
+
+func gitStatus(dir string) (commit, branch string, dirty bool, err error) {
+	cmd := exec.Command("git", "status", "--porcelain=v2", "--branch", "--untracked-files=all")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return "", "", false, err
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		switch {
+		case strings.HasPrefix(line, "# branch.oid "):
+			commit = strings.TrimPrefix(line, "# branch.oid ")
+			if commit == "(initial)" {
+				commit = ""
+			}
+		case strings.HasPrefix(line, "# branch.head "):
+			branch = strings.TrimPrefix(line, "# branch.head ")
+			if branch == "(detached)" {
+				branch = ""
+			}
+		case strings.HasPrefix(line, "1 "), strings.HasPrefix(line, "2 "), strings.HasPrefix(line, "u "), strings.HasPrefix(line, "? "):
+			dirty = true
+		}
+	}
+	return commit, branch, dirty, nil
 }
 
 func gitOutput(dir string, args ...string) (string, error) {
@@ -124,20 +146,44 @@ func gitOutput(dir string, args ...string) (string, error) {
 // readGoMod extracts the module path and go directive without adding a
 // golang.org/x/mod dependency; the file format for these two lines is
 // stable and simple to parse directly.
+func parseGoMod(data []byte) (module, goDirective string, direct bool) {
+	inRequireBlock := false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "require (") {
+			inRequireBlock = true
+			continue
+		}
+		if inRequireBlock && line == ")" {
+			inRequireBlock = false
+			continue
+		}
+		if strings.HasPrefix(line, "module ") {
+			module = strings.TrimSpace(strings.TrimPrefix(line, "module"))
+		} else if strings.HasPrefix(line, "go ") {
+			goDirective = strings.TrimSpace(strings.TrimPrefix(line, "go"))
+		}
+		depLine := line
+		if inRequireBlock {
+			depLine = line
+		} else if strings.HasPrefix(line, "require ") {
+			depLine = strings.TrimSpace(strings.TrimPrefix(line, "require"))
+		} else {
+			continue
+		}
+		if strings.HasPrefix(depLine, gotreesitterModule+" ") && !strings.Contains(depLine, "// indirect") {
+			direct = true
+		}
+	}
+	return module, goDirective, direct
+}
+
 func readGoMod(dir string) (module, goDirective string, err error) {
 	data, err := os.ReadFile(dir + "/go.mod")
 	if err != nil {
 		return "", "", err
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		switch {
-		case strings.HasPrefix(line, "module "):
-			module = strings.TrimSpace(strings.TrimPrefix(line, "module"))
-		case strings.HasPrefix(line, "go "):
-			goDirective = strings.TrimSpace(strings.TrimPrefix(line, "go"))
-		}
-	}
+	module, goDirective, _ = parseGoMod(data)
 	return module, goDirective, nil
 }
 
@@ -145,6 +191,12 @@ func readGoMod(dir string) (module, goDirective string, err error) {
 // version in dir's module graph, and reports whether the module's own
 // go.mod requires it directly (vs. only indirectly, through a dependency).
 func gotreesitterVersion(dir string) (version string, direct bool, err error) {
+	data, readErr := os.ReadFile(dir + "/go.mod")
+	return gotreesitterVersionFromData(dir, data, readErr)
+}
+
+func gotreesitterVersionFromData(dir string, data []byte, readErr error) (version string, direct bool, err error) {
+	_, _, direct = parseGoMod(data)
 	cmd := exec.Command("go", "list", "-m", "-f", "{{.Version}}", gotreesitterModule)
 	cmd.Dir = dir
 	var out, stderr bytes.Buffer
@@ -154,17 +206,6 @@ func gotreesitterVersion(dir string) (version string, direct bool, err error) {
 		return "", false, fmt.Errorf("go list -m %s: %w: %s", gotreesitterModule, err, stderr.String())
 	}
 	version = strings.TrimSpace(out.String())
-
-	data, readErr := os.ReadFile(dir + "/go.mod")
-	if readErr == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, gotreesitterModule+" ") && !strings.Contains(trimmed, "// indirect") {
-				direct = true
-				break
-			}
-		}
-	}
 	return version, direct, nil
 }
 

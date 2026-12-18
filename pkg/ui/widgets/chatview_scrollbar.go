@@ -60,7 +60,7 @@ func (c *ChatView) scrollToScrollbarPoint(y int) {
 	if position >= viewport.Height {
 		position = viewport.Height - 1
 	}
-	c.buffer.ScrollToFraction(position, viewport.Height-1)
+	c.currentBuffer().ScrollToFraction(position, viewport.Height-1)
 	c.notifyScroll()
 }
 

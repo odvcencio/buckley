@@ -42,10 +42,11 @@ type DelegationEnvelope struct {
 
 // EncodeEnvelope serializes an envelope for ChildEnvelopeEnv.
 func EncodeEnvelope(envelope DelegationEnvelope) (string, error) {
-	if err := validateDelegationEnvelope(envelope); err != nil {
+	roots, err := validateDelegationEnvelope(envelope)
+	if err != nil {
 		return "", err
 	}
-	envelope.AllowedRoots = normalizeEnvelopeRoots(envelope.AllowedRoots)
+	envelope.AllowedRoots = roots
 	payload, err := json.Marshal(envelope)
 	if err != nil {
 		return "", fmt.Errorf("marshal subagent delegation envelope: %w", err)
@@ -84,10 +85,11 @@ func DecodeEnvelope(value string) (DelegationEnvelope, error) {
 		}
 		return DelegationEnvelope{}, fmt.Errorf("decode subagent delegation envelope: %w", err)
 	}
-	if err := validateDelegationEnvelope(envelope); err != nil {
+	roots, err := validateDelegationEnvelope(envelope)
+	if err != nil {
 		return DelegationEnvelope{}, err
 	}
-	envelope.AllowedRoots = normalizeEnvelopeRoots(envelope.AllowedRoots)
+	envelope.AllowedRoots = roots
 	return envelope, nil
 }
 
@@ -123,7 +125,8 @@ func EnvelopeFromEnv() (DelegationEnvelope, bool, error) {
 // Identity fields (swarm, socket, trace, worker, scratch) are inherited
 // unchanged. Invalid negative or non-finite child limits are rejected.
 func (e DelegationEnvelope) Attenuate(childReq int, childCost float64, childDeadline time.Time, childRoots []string) (DelegationEnvelope, error) {
-	if err := validateDelegationEnvelope(e); err != nil {
+	parentRoots, err := validateDelegationEnvelope(e)
+	if err != nil {
 		return DelegationEnvelope{}, err
 	}
 	if childReq < 0 {
@@ -143,8 +146,6 @@ func (e DelegationEnvelope) Attenuate(childReq int, childCost float64, childDead
 			return DelegationEnvelope{}, fmt.Errorf("subagent delegation envelope child deadline is before the unix epoch: %v", childDeadline)
 		}
 	}
-
-	parentRoots := normalizeEnvelopeRoots(e.AllowedRoots)
 
 	child := e
 	child.Depth = e.Depth + 1
@@ -208,27 +209,26 @@ func decodeEnvelopePayload(value string) ([]byte, error) {
 	return nil, fmt.Errorf("decode subagent delegation envelope: invalid base64 encoding")
 }
 
-func validateDelegationEnvelope(envelope DelegationEnvelope) error {
+func validateDelegationEnvelope(envelope DelegationEnvelope) ([]string, error) {
 	if envelope.RemainingRequests < 0 {
-		return fmt.Errorf("subagent delegation envelope remaining_requests must not be negative: %d", envelope.RemainingRequests)
+		return nil, fmt.Errorf("subagent delegation envelope remaining_requests must not be negative: %d", envelope.RemainingRequests)
 	}
 	if envelope.RemainingCostUSD < 0 || math.IsNaN(envelope.RemainingCostUSD) || math.IsInf(envelope.RemainingCostUSD, 0) {
-		return fmt.Errorf("subagent delegation envelope remaining_cost_usd must be finite and non-negative: %v", envelope.RemainingCostUSD)
+		return nil, fmt.Errorf("subagent delegation envelope remaining_cost_usd must be finite and non-negative: %v", envelope.RemainingCostUSD)
 	}
 	if envelope.DeadlineUnix < 0 {
-		return fmt.Errorf("subagent delegation envelope deadline_unix must not be negative: %d", envelope.DeadlineUnix)
+		return nil, fmt.Errorf("subagent delegation envelope deadline_unix must not be negative: %d", envelope.DeadlineUnix)
 	}
 	if envelope.Depth < 0 {
-		return fmt.Errorf("subagent delegation envelope depth must not be negative: %d", envelope.Depth)
+		return nil, fmt.Errorf("subagent delegation envelope depth must not be negative: %d", envelope.Depth)
 	}
 	if envelope.MaxDepth < 0 {
-		return fmt.Errorf("subagent delegation envelope max_depth must not be negative: %d", envelope.MaxDepth)
+		return nil, fmt.Errorf("subagent delegation envelope max_depth must not be negative: %d", envelope.MaxDepth)
 	}
 	if envelope.MaxDepth > 0 && envelope.Depth > envelope.MaxDepth {
-		return fmt.Errorf("subagent delegation envelope depth %d exceeds max depth %d", envelope.Depth, envelope.MaxDepth)
+		return nil, fmt.Errorf("subagent delegation envelope depth %d exceeds max depth %d", envelope.Depth, envelope.MaxDepth)
 	}
-	_, err := checkedEnvelopeRoots(envelope.AllowedRoots)
-	return err
+	return checkedEnvelopeRoots(envelope.AllowedRoots)
 }
 
 // checkedEnvelopeRoots validates and copies roots, preserving their

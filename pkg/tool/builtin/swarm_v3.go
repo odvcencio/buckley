@@ -697,7 +697,7 @@ func maybePromoteReadyInitiative(
 
 	if len(allowed) > 0 {
 		verifyCmd := batch.resolvedCombinedVerifyCommand(defaultVC)
-		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, verifyCmd, verificationWrapper, len(allowed)))
+		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, verifyCmd, verificationWrapper, len(allowed), batch.verifyChildGOMAXPROCS))
 		receiptVal, err := batch.reconciler.CommitSelected(ctx, allowed, verifyFn)
 		batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 		if err != nil {

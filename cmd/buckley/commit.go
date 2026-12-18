@@ -483,7 +483,7 @@ func prepareCommitIndex(opts commitCommandOptions) error {
 		return nil
 	}
 
-	matched, err := stagedFilesMatchingPaths(opts.paths)
+	matched, outsiders, err := stagedFilesByPathScope(opts.paths)
 	if err != nil {
 		return fmt.Errorf("check staged paths: %w", err)
 	}
@@ -493,10 +493,6 @@ func prepareCommitIndex(opts commitCommandOptions) error {
 
 	if !opts.exclusive {
 		return nil
-	}
-	outsiders, err := stagedFilesOutsidePaths(opts.paths)
-	if err != nil {
-		return fmt.Errorf("check exclusive paths: %w", err)
 	}
 	if len(outsiders) > 0 {
 		return fmt.Errorf("--exclusive: staged file(s) outside given paths (commit nothing):\n  %s",
@@ -619,7 +615,7 @@ func applyBreakingPolicy(cr *commands.CommitResult, opts commitCommandOptions) {
 		cr.Breaking = false
 		return
 	}
-	files, err := stagedFilesMatchingPaths(opts.paths)
+	files, _, err := stagedFilesByPathScope(opts.paths)
 	if len(opts.paths) == 0 {
 		files, err = listStagedFiles()
 	}
@@ -945,36 +941,19 @@ func listStagedFiles() ([]string, error) {
 	return files, nil
 }
 
-// stagedFilesMatchingPaths returns staged files that are under any of the given paths.
-// A file matches if it equals a path, starts with "<path>/", or the path is a prefix
-// of the file (allowing both "dir/" and "dir" spellings).
-func stagedFilesMatchingPaths(paths []string) ([]string, error) {
+func stagedFilesByPathScope(paths []string) (matched, outsiders []string, err error) {
 	all, err := listStagedFiles()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var matched []string
 	for _, f := range all {
 		if fileMatchesPaths(f, paths) {
 			matched = append(matched, f)
+		} else {
+			outsiders = append(outsiders, f)
 		}
 	}
-	return matched, nil
-}
-
-// stagedFilesOutsidePaths returns staged files that do NOT match any of the given paths.
-func stagedFilesOutsidePaths(paths []string) ([]string, error) {
-	all, err := listStagedFiles()
-	if err != nil {
-		return nil, err
-	}
-	var outside []string
-	for _, f := range all {
-		if !fileMatchesPaths(f, paths) {
-			outside = append(outside, f)
-		}
-	}
-	return outside, nil
+	return matched, outsiders, nil
 }
 
 // fileMatchesPaths reports whether the file matches at least one of the given

@@ -1,6 +1,8 @@
 package tool
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/tool/builtin"
@@ -178,4 +180,79 @@ func (m *mockEvaluator) EvalStrategy(domain, name string, facts map[string]any) 
 		return r, nil
 	}
 	return types.StrategyResult{Params: map[string]any{"timeout_seconds": float64(120)}}, nil
+}
+
+type governedMetadataCounter struct {
+	governedTestTool
+	reads int
+}
+
+func (t *governedMetadataCounter) Metadata() ToolMetadata {
+	t.reads++
+	return t.metadata
+}
+
+func TestGovernedTools_RefreshSelectionAndReadMetadataOnce(t *testing.T) {
+	registry := NewEmptyRegistry()
+	read := &governedMetadataCounter{governedTestTool: governedTestTool{name: "read_file", metadata: ToolMetadata{Impact: ImpactReadOnly}}}
+	write := &governedMetadataCounter{governedTestTool: governedTestTool{name: "write_file", metadata: ToolMetadata{Impact: ImpactModifying, Category: CategoryFilesystem}}}
+	registry.Register(read)
+	registry.Register(write)
+	registry.EnableDynamicDiscovery([]string{"read_file"})
+	registry.SetDefaultPoolMode(" READ_only ")
+	allowed := []string{" write_file ", "read_file", "read_file"}
+	build := func() []string {
+		return functionNames(registry.ToOpenAIFunctionsGoverned(nil, "", "", allowed, 0))
+	}
+	if names := build(); !slices.Equal(names, []string{"read_file"}) || read.reads != 1 || write.reads != 0 {
+		t.Fatalf("initial names %v, metadata reads %d and %d", names, read.reads, write.reads)
+	}
+	registry.SetDiscoveredTools("write_file")
+	registry.SetDefaultPoolMode("SimPle")
+	if names := build(); !slices.Equal(names, []string{"read_file", "write_file"}) || read.reads != 2 || write.reads != 1 {
+		t.Fatalf("updated names %v, metadata reads %d and %d", names, read.reads, write.reads)
+	}
+	registry.SetDefaultPoolMode("read_only")
+	if names := build(); !slices.Equal(names, []string{"read_file"}) || read.reads != 3 || write.reads != 2 {
+		t.Fatalf("restricted names %v, metadata reads %d and %d", names, read.reads, write.reads)
+	}
+	allowed = []string{}
+	if names := build(); len(names) != 0 {
+		t.Fatalf("explicit empty allowlist exposed %v", names)
+	}
+}
+
+func TestPrioritizeOpenAIFunction_PreservesOtherTools(t *testing.T) {
+	for _, names := range [][]string{{"a", "b"}, {"exec_program", "a", "b"}, {"a", "exec_program", "b"}, {"a", "b", "exec_program"}} {
+		var functions []map[string]any
+		for _, name := range names {
+			functions = append(functions, ToOpenAIFunction(&governedTestTool{name: name}))
+		}
+		want := []string{"a", "b"}
+		if len(names) == 3 {
+			want = []string{"exec_program", "a", "b"}
+		}
+		got := prioritizeOpenAIFunction(functions, "exec_program")
+		if &got[0] != &functions[0] || !slices.Equal(functionNames(got), want) {
+			t.Fatalf("promoting %v gave %v, want %v in the original slice", names, functionNames(got), want)
+		}
+	}
+}
+
+func BenchmarkToOpenAIFunctionsGoverned(b *testing.B) {
+	registry := NewEmptyRegistry()
+	for i := range 128 {
+		registry.Register(&governedTestTool{name: fmt.Sprintf("tool_%03d", i)})
+	}
+	for _, tc := range []struct {
+		name    string
+		allowed []string
+	}{{"full", nil}, {"narrow", []string{"tool_005", "tool_017", "tool_100"}}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				registry.ToOpenAIFunctionsGoverned(nil, "interactive", "coding", tc.allowed, 0)
+			}
+		})
+	}
 }

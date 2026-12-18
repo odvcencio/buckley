@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -383,5 +384,29 @@ func TestExternalTool_ExecuteWithContext_EnforcesMaxOutputBytes(t *testing.T) {
 	}
 	if res.Success || !strings.Contains(res.Error, "exceeded maximum size") {
 		t.Fatalf("expected max output size error, got %+v", res)
+	}
+}
+
+func TestExternalTool_SetEnvKeepsValidatedPairs(t *testing.T) {
+	tool := NewTool(&ToolManifest{}, "")
+	raw := map[string]string{" A ": "first", "A1": "a=b", "A-B": "invalid", "NO=KEY": "invalid", "a": "last"}
+	tool.SetEnv(raw)
+	raw["A1"] = "changed"
+	want := []string{"A=first", "A1=a=b", "a=last"}
+	if !slices.Equal(tool.env, want) {
+		t.Fatalf("saved overrides = %q, want %q", tool.env, want)
+	}
+	tool.SetEnv(nil)
+	if tool.env != nil {
+		t.Fatal("nil overrides did not clear the saved environment")
+	}
+}
+
+func TestMergeEnv_HookValidatesRawOverrides(t *testing.T) {
+	base := []string{"=C:=C:\\work", "Path=base"}
+	got := mergeEnv(base, map[string]string{"NO-KEY": "invalid", " 0 ": "invalid", " PATH ": "plugin", "a": "x=y"})
+	want := []string{"=C:=C:\\work", "Path=base", "PATH=plugin", "a=x=y"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("hook environment = %q, want %q", got, want)
 	}
 }

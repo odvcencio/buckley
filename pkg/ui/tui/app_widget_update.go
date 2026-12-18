@@ -112,7 +112,6 @@ func (a *WidgetApp) handleStreamFlushMsg(m StreamFlush) bool {
 		return a.renderPresentation(m.Generation)
 	}
 	a.chatView.AppendText(m.Text)
-	a.updateScrollStatus()
 	return true
 }
 
@@ -122,6 +121,8 @@ func (a *WidgetApp) handleStreamDoneMsg(m StreamDone) bool {
 	}
 	if a.presentationTargeted(m.Generation) {
 		a.renderPresentation(m.Generation)
+	} else {
+		a.updateScrollStatus()
 	}
 	return true
 }
@@ -158,7 +159,6 @@ func (a *WidgetApp) handleAddMessageMsg(m AddMessageMsg) bool {
 
 func (a *WidgetApp) handleAppendMsg(m AppendMsg) bool {
 	a.chatView.AppendText(m.Text)
-	a.updateScrollStatus()
 	return true
 }
 

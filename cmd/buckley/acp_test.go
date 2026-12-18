@@ -845,3 +845,64 @@ func TestConfineACPWorkspacePath(t *testing.T) {
 		}
 	}
 }
+
+func TestReadACPLineRange(t *testing.T) {
+	long := strings.Repeat("z", 1<<17)
+	for _, tc := range []struct {
+		body       string
+		start, end int
+		want       string
+	}{
+		{"a\r\nb\r\nc", 0, 2, "a\r\nb\r"},
+		{"a\nb\n", 2, 0, "b\n"},
+		{"a\nb\n", 2, 2, "b"},
+		{"a\nb\n", 3, 3, ""},
+		{"a\nb\n", 2, 99, "b\n"},
+		{"a\nb", 4, 5, ""},
+		{"a\nb", 2, 1, ""},
+		{long + "\nselected\n" + long, 2, 2, "selected"},
+		{"a\n" + long + "\nb", 2, 2, long},
+	} {
+		reader := strings.NewReader(tc.body)
+		got, err := readACPLineRange(reader, tc.start, tc.end)
+		if err != nil || got != tc.want {
+			t.Fatalf("range %d-%d returned %d bytes, %v, want %d", tc.start, tc.end, len(got), err, len(tc.want))
+		}
+		if tc.want == "selected" && reader.Len() == 0 {
+			t.Fatal("read entire trailing line beyond selection")
+		}
+	}
+}
+
+type acpMetadataCounter struct {
+	acpStateTestTool
+	reads int
+}
+
+func (c *acpMetadataCounter) Metadata() tool.ToolMetadata {
+	c.reads++
+	return c.metadata
+}
+
+func TestBuildACPToolTurn_CombinedRestrictions(t *testing.T) {
+	registry := tool.NewEmptyRegistry()
+	shell := &acpMetadataCounter{acpStateTestTool: acpStateTestTool{name: "run_shell", metadata: tool.ToolMetadata{Impact: tool.ImpactDestructive}}}
+	registry.Register(shell)
+	registry.Register(&acpStateTestTool{name: "git_log", metadata: tool.ToolMetadata{Impact: tool.ImpactReadOnly}})
+	registry.Register(&acpStateTestTool{name: "read_file", metadata: tool.ToolMetadata{Impact: tool.ImpactReadOnly}})
+	registry.Register(&acpStateTestTool{name: "write_file", metadata: tool.ToolMetadata{Impact: tool.ImpactModifying}})
+	for _, tc := range []struct {
+		host, shell bool
+		want        []string
+	}{
+		{false, false, []string{"write_file"}},
+		{true, false, []string{"git_log", "write_file"}},
+		{false, true, []string{"git_log", "run_shell", "write_file"}},
+	} {
+		shell.reads = 0
+		turn := buildACPToolTurn(registry, nil, nil, true, false, true, agentloop.MutationIntent, tc.host, tc.shell)
+		if !reflect.DeepEqual(turn.AllowedTools, tc.want) || shell.reads != 1 {
+			t.Fatalf("host %t shell %t got %v and %d metadata reads", tc.host, tc.shell, turn.AllowedTools, shell.reads)
+		}
+	}
+}

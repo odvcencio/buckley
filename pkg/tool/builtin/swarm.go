@@ -280,7 +280,7 @@ func computeVerifyChildGOMAXPROCS(verifyConcurrency, hostCPUs int) int {
 	if verifyConcurrency <= 1 || hostCPUs <= 0 {
 		return 0
 	}
-	return max(2, hostCPUs/verifyConcurrency)
+	return max(1, hostCPUs/verifyConcurrency)
 }
 
 func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) (swarmWorker, error) {
@@ -2083,7 +2083,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			workerReceipts:        make(map[string]overlay.OverlayReceipt),
 			verifyTmpPool:         make(chan string, poolSize),
 			verifySem:             verifySem,
-			verifyChildGOMAXPROCS: computeVerifyChildGOMAXPROCS(maxVerifyConcurrency, runtime.NumCPU()),
+			verifyChildGOMAXPROCS: verifierCPUShare(maxVerifyConcurrency),
 		}
 		if cargoEnabled {
 			batch.cargoTargetPool = make(chan string, poolSize)
@@ -2115,22 +2115,20 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		coordinator, batch, waitCtx, cancel, progressWriter,
 		params, defaults,
 		hydrateDefault, handoffDefault, overlayEnabled, economy,
-		defaultMaxRetries, defaultFallbackModel, topIsolation, concurrency,
+		defaultMaxRetries, defaultFallbackModel, topIsolation, swarmElasticConfig{
+			Enabled:            elasticEnabled,
+			MinConcurrency:     elasticMinConcurrency,
+			MaxConcurrency:     concurrency,
+			InitialConcurrency: concurrency,
+			Cooldown:           5 * time.Second,
+			MinFreeMemMB:       elasticMinFreeMemMB,
+		},
 		autoCommitDefault, commitPush, commitPolicy, pauseAfterMap,
 		workers, depIndices,
 	)
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
-	scaler := newSwarmElasticScaler(swarmElasticConfig{
-		Enabled:            elasticEnabled,
-		MinConcurrency:     elasticMinConcurrency,
-		MaxConcurrency:     concurrency,
-		InitialConcurrency: concurrency,
-		Cooldown:           5 * time.Second,
-		MinFreeMemMB:       elasticMinFreeMemMB,
-	})
-	ctrl.scaler = scaler
 	defer ctrl.close()
 	if !scratchEnabled {
 		_ = ctrl.SetScratchDisabled(true)
@@ -2245,13 +2243,22 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		ctrl.nextToken++
 		token := ctrl.nextToken
 		ctrl.activeAttemptToken[i] = token
+		wantHandoff := handoffDefault
+		if w.handoff != nil {
+			wantHandoff = *w.handoff
+		}
 		var depRunIDs []string
+		var handoffs []swarmHandoff
 		for _, depIdx := range ctrl.depIndices[i] {
 			if ctrl.waivedDeps[i][depIdx] {
 				continue
 			}
-			if runID := ctrl.records[depIdx].RunID; runID != "" {
-				depRunIDs = append(depRunIDs, runID)
+			rec := &ctrl.records[depIdx]
+			if rec.RunID != "" {
+				depRunIDs = append(depRunIDs, rec.RunID)
+			}
+			if wantHandoff {
+				handoffs = append(handoffs, snapshotHandoff(&ctrl.workers[depIdx], rec))
 			}
 		}
 		queued := append([]string(nil), ctrl.queuedUpdates[i]...)
@@ -2265,14 +2272,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		taskID := "swarm-" + uuid.NewString()
 		ctrl.workerTaskIDs[i] = taskID
 		workerLabel := ctrl.workerIDOrIndex(i)
-		workersSnap := append([]swarmWorker(nil), ctrl.workers...)
-		recordsSnap := append([]swarmRecord(nil), ctrl.records...)
-		depListSnap := append([]int(nil), ctrl.depIndices[i]...)
-		waivedSnap := maps.Clone(ctrl.waivedDeps[i])
 		ctrl.mu.Unlock()
 
 		var seedChanges []overlay.FileChange
-		if batch != nil && batch.reconciler != nil && len(depListSnap) > 0 {
+		if batch != nil && batch.reconciler != nil && len(depRunIDs) > 0 {
 			var sErr error
 			seedChanges, sErr = batch.reconciler.SeedChangesForWorkers(depRunIDs)
 			if sErr != nil {
@@ -2354,14 +2357,8 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				promptBlocks = append(promptBlocks, hydrated)
 			}
 		}
-		wantHandoff := handoffDefault
-		if w.handoff != nil {
-			wantHandoff = *w.handoff
-		}
-		if wantHandoff && len(depListSnap) > 0 {
-			if handoffText := buildUpstreamHandoffBlock(workersSnap, recordsSnap, depListSnap, waivedSnap); handoffText != "" {
-				promptBlocks = append(promptBlocks, handoffText)
-			}
+		if text := buildUpstreamHandoffBlock(handoffs); text != "" {
+			promptBlocks = append(promptBlocks, text)
 		}
 		if workerReceivesReviewDiff(w) {
 			promptBlocks = append(promptBlocks, buildReviewContextBlock(seedChanges))
@@ -2527,25 +2524,26 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		return true
 	}
 
+	launch := func(idx int, notify bool) {
+		ok := launchOne(idx)
+		ctrl.mu.Lock()
+		ctrl.launching--
+		if !ok {
+			ctrl.releasePkgsLocked(idx)
+		}
+		ctrl.mu.Unlock()
+		if notify {
+			select {
+			case ctrl.launchWake <- struct{}{}:
+			default:
+			}
+		}
+	}
+
 	for {
 		ctrl.mu.Lock()
 		skipped := ctrl.cascadeSkippedLocked()
-		readyCount := 0
-		for _, pendingIdx := range ctrl.pending {
-			if ctrl.canLaunchLocked(pendingIdx) {
-				readyCount++
-			}
-		}
-		launchLimit := concurrency
-		if ctrl.scaler != nil {
-			launchLimit = ctrl.scaler.EffectiveLimit(readyCount)
-			if launchLimit < 1 {
-				launchLimit = 1
-			}
-			if launchLimit > concurrency {
-				launchLimit = concurrency
-			}
-		}
+		launchLimit := ctrl.scaler.EffectiveLimit()
 		var toLaunch []int
 		for {
 			if ctrl.paused || ctrl.aborted || waitCtx.Err() != nil || (ctrl.running+ctrl.launching) >= launchLimit {
@@ -2596,28 +2594,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			ctrl.mu.Unlock()
 			asyncLaunch := !economy && overlayEnabled && (strings.EqualFold(lw.strategy, "tournament") || strings.EqualFold(lw.verifyMode, "adversarial"))
 			if asyncLaunch {
-				go func(idx int) {
-					ok := launchOne(idx)
-					ctrl.mu.Lock()
-					ctrl.launching--
-					if !ok {
-						ctrl.releasePkgsLocked(idx)
-					}
-					ctrl.mu.Unlock()
-					select {
-					case ctrl.launchWake <- struct{}{}:
-					default:
-					}
-				}(launchIdx)
-				continue
+				go launch(launchIdx, true)
+			} else {
+				launch(launchIdx, false)
 			}
-			ok := launchOne(launchIdx)
-			ctrl.mu.Lock()
-			ctrl.launching--
-			if !ok {
-				ctrl.releasePkgsLocked(launchIdx)
-			}
-			ctrl.mu.Unlock()
 		}
 
 		if len(toLaunch) > 0 {
@@ -3139,7 +3119,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if batch != nil && batch.reconciler != nil {
 		stagedCount := batch.reconciler.StagedWorkerCount()
 		if stagedCount > 0 && groupErr == "" {
-			baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, stagedCount)
+			baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, stagedCount, batch.verifyChildGOMAXPROCS)
 			baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 			verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
 			var (
@@ -3196,7 +3176,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 			}
 			if len(allowed) > 0 {
-				baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, len(allowed))
+				baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, len(allowed), batch.verifyChildGOMAXPROCS)
 				baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 				verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
 				receiptVal, selErr := batch.reconciler.CommitSelected(commitCtx, allowed, verifyFn)

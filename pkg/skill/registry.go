@@ -311,9 +311,10 @@ func (r *Registry) GetDescriptions() string {
 		return ""
 	}
 
-	result := "# Available Skills\n\n"
-	result += "Lightweight triggers; full instructions load on activation. "
-	result += "Use `activate_skill` when relevant; `/skill <name>` is the shortcut; phase tags auto-activate.\n\n"
+	var result strings.Builder
+	result.WriteString("# Available Skills\n\n")
+	result.WriteString("Lightweight triggers; full instructions load on activation. ")
+	result.WriteString("Use `activate_skill` when relevant; `/skill <name>` is the shortcut; phase tags auto-activate.\n\n")
 
 	names := make([]string, 0, len(r.skills))
 	for name := range r.skills {
@@ -322,15 +323,15 @@ func (r *Registry) GetDescriptions() string {
 	sort.Strings(names)
 	for _, name := range names {
 		skill := r.skills[name]
-		result += fmt.Sprintf("- %s: %s", skill.Name, promptSkillDescription(skill.Description))
+		fmt.Fprintf(&result, "- %s: %s", skill.Name, promptSkillDescription(skill.Description))
 		if skill.Phase != "" {
-			result += fmt.Sprintf(" [auto-activates in %s phase]", skill.Phase)
+			fmt.Fprintf(&result, " [auto-activates in %s phase]", skill.Phase)
 		}
-		result += "\n"
+		result.WriteByte('\n')
 	}
 
-	result += "\nWhen a skill is active, follow its instructions precisely.\n"
-	return result
+	result.WriteString("\nWhen a skill is active, follow its instructions precisely.\n")
+	return result.String()
 }
 
 func promptSkillDescription(description string) string {

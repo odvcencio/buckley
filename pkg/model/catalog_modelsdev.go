@@ -1,7 +1,6 @@
 package model
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -45,30 +44,33 @@ type ModelsDevModel struct {
 // present, preserving the public bool fields for existing Go literal callers.
 func (m *ModelsDevModel) UnmarshalJSON(data []byte) error {
 	type modelsDevModelAlias ModelsDevModel
-	var decoded modelsDevModelAlias
+	var decoded struct {
+		modelsDevModelAlias
+		Reasoning        *bool `json:"reasoning"`
+		ToolCall         *bool `json:"tool_call"`
+		Attachment       *bool `json:"attachment"`
+		Temperature      *bool `json:"temperature"`
+		StructuredOutput *bool `json:"structured_output"`
+	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
+		return fmt.Errorf("models.dev: decode model: %w", err)
 	}
-	*m = ModelsDevModel(decoded)
-
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	for _, field := range modelsDevCapabilityFieldNames {
-		value, ok := raw[field]
-		if !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			continue
-		}
-		var present bool
-		if err := json.Unmarshal(value, &present); err != nil {
-			return fmt.Errorf("models.dev: decode %s capability: %w", field, err)
+	*m = ModelsDevModel(decoded.modelsDevModelAlias)
+	set := func(field string, dst *bool, value *bool) {
+		if value == nil {
+			return
 		}
 		if m.capabilityFields == nil {
 			m.capabilityFields = make(map[string]struct{})
 		}
 		m.capabilityFields[field] = struct{}{}
+		*dst = *value
 	}
+	set("reasoning", &m.Reasoning, decoded.Reasoning)
+	set("tool_call", &m.ToolCall, decoded.ToolCall)
+	set("attachment", &m.Attachment, decoded.Attachment)
+	set("temperature", &m.Temperature, decoded.Temperature)
+	set("structured_output", &m.StructuredOutput, decoded.StructuredOutput)
 	return nil
 }
 
@@ -196,14 +198,6 @@ var modelsDevCapabilityUpdates = []modelsDevCapabilityUpdate{
 	{field: "attachment", add: "attachment", remove: []string{"attachment"}},
 	{field: "temperature", add: "temperature", remove: []string{"temperature"}},
 	{field: "structured_output", add: "structured_output", remove: []string{"structured_output"}},
-}
-
-var modelsDevCapabilityFieldNames = []string{
-	"tool_call",
-	"reasoning",
-	"attachment",
-	"temperature",
-	"structured_output",
 }
 
 func mergeModelsDevSupportedParameters(existing []string, m ModelsDevModel) []string {

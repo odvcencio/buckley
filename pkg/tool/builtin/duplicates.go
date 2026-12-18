@@ -185,10 +185,11 @@ func (t *FindDuplicatesTool) ExecuteWithContext(parent context.Context, params m
 }
 
 func duplicateLanguage(file string) string {
-	if language, _ := complexityLanguage(file); language != "" {
+	extension := strings.ToLower(filepath.Ext(file))
+	if language, _ := complexityLanguageExtension(extension); language != "" {
 		return language
 	}
-	switch strings.ToLower(filepath.Ext(file)) {
+	switch extension {
 	case ".java":
 		return "java"
 	case ".c", ".h":

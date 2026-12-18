@@ -611,7 +611,7 @@ func inspectTrackedFileWithHook(root *os.Root, path string, afterContentRead fun
 }
 
 type secretStreamScanner struct {
-	tail   []byte
+	buffer []byte
 	secret bool
 }
 
@@ -621,18 +621,16 @@ func (s *secretStreamScanner) Write(chunk []byte) {
 	if s == nil || s.secret || len(chunk) == 0 {
 		return
 	}
-	combined := make([]byte, 0, len(s.tail)+len(chunk))
-	combined = append(combined, s.tail...)
-	combined = append(combined, chunk...)
-	if secretsafety.SecretContent(combined) {
+	s.buffer = append(s.buffer, chunk...)
+	if secretsafety.SecretContent(s.buffer) {
 		s.secret = true
 		return
 	}
 	const overlap = 2048
-	if len(combined) > overlap {
-		combined = combined[len(combined)-overlap:]
+	if n := len(s.buffer); n > overlap {
+		copy(s.buffer, s.buffer[n-overlap:])
+		s.buffer = s.buffer[:overlap]
 	}
-	s.tail = append(s.tail[:0], combined...)
 }
 
 func (s *secretStreamScanner) Secret() bool { return s != nil && s.secret }

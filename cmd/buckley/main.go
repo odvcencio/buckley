@@ -209,11 +209,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Completion hooks and direct sandboxed programs do not initialize a workspace.
-	if len(opts.args) == 0 || (opts.args[0] != "completion-check" && opts.args[0] != "exec-program") {
-		ensureBuckleyRuntimeIgnored()
-	}
-
 	encodingOverrideFlag = opts.encodingOverride
 	quietMode = opts.quiet
 	noColor = opts.noColor
@@ -226,6 +221,7 @@ func main() {
 	if handled, exitCode := dispatchSubcommand(opts.args); handled {
 		os.Exit(exitCode)
 	}
+	ensureBuckleyRuntimeIgnored()
 
 	resumeSessionID := opts.resumeSessionID
 	plainMode := true
@@ -251,16 +247,18 @@ func main() {
 		if cfg.Providers.HasReadyProvider() {
 			checker = setup.NewCheckerForReadyProvider()
 		}
-		if err := resolveDependencies(checker); err != nil {
+		ranWizard, err := resolveDependencies(checker)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Setup error: %v\n", err)
 			os.Exit(1)
 		}
-
-		// Reload configuration in case the setup wizard populated a key or config.env.
-		cfg, err = loadConfiguredConfig()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
-			os.Exit(2)
+		if ranWizard {
+			// The wizard may have populated a provider key or config.env.
+			cfg, err = loadConfiguredConfig()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error loading config: %v\n", err)
+				os.Exit(2)
+			}
 		}
 	}
 	applySandboxOverride(cfg)
@@ -1610,6 +1608,14 @@ func dispatchSubcommand(args []string) (bool, int) {
 	case "--help", "-h", "help":
 		printHelp()
 		return true, 0
+	case "completion-check":
+		return true, runCommand(runCompletionCheckCommand, args[1:])
+	case "exec-program":
+		return true, runCommand(runExecProgramCommand, args[1:])
+	}
+
+	ensureBuckleyRuntimeIgnored()
+	switch args[0] {
 	case "plan":
 		return true, runCommand(runPlanCommand, args[1:])
 	case "execute":
@@ -1622,8 +1628,6 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runGoalCommand, args[1:])
 	case "verify":
 		return true, runCommand(runVerifyCommand, args[1:])
-	case "completion-check":
-		return true, runCommand(runCompletionCheckCommand, args[1:])
 	case "batch":
 		return true, runCommand(runBatchCommand, args[1:])
 	case "git-webhook":
@@ -1638,8 +1642,6 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runRecallCommand, args[1:])
 	case "execute-task":
 		return true, runCommand(runExecuteTaskCommand, args[1:])
-	case "exec-program":
-		return true, runCommand(runExecProgramCommand, args[1:])
 	case "commit":
 		return true, runCommand(runCommitCommand, args[1:])
 	case "commit-check":
@@ -2402,34 +2404,26 @@ func sanitizeTerminalInput(input string) string {
 	return ansiEscapePattern.ReplaceAllString(input, "")
 }
 
-func resolveDependencies(checker *setup.Checker) error {
+func resolveDependencies(checker *setup.Checker) (ranWizard bool, err error) {
 	missing, err := checker.CheckAll()
-	if err != nil {
-		return err
+	if err != nil || len(missing) == 0 {
+		return false, err
 	}
-
-	if len(missing) == 0 {
-		return nil
-	}
-
 	if err := checker.RunWizard(missing); err != nil {
-		return err
+		return true, err
 	}
-
 	missing, err = checker.CheckAll()
 	if err != nil {
-		return err
+		return true, err
 	}
-
 	if len(missing) > 0 {
 		names := make([]string, 0, len(missing))
 		for _, dep := range missing {
 			names = append(names, dep.Name)
 		}
-		return fmt.Errorf("missing dependencies: %s", strings.Join(names, ", "))
+		return true, fmt.Errorf("missing dependencies: %s", strings.Join(names, ", "))
 	}
-
-	return nil
+	return true, nil
 }
 
 func hasACPTLS(cfg config.ACPConfig) bool {

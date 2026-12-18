@@ -80,36 +80,45 @@ func (g *Generator) Generate(config PromptConfig) string {
 		basePrompt = PlanningPrompt(config.SystemTime, persona)
 	}
 
+	var prompt strings.Builder
+	prompt.WriteString(basePrompt)
+
 	// Add artifact references if provided
 	if config.PlanningArtifact != "" {
-		basePrompt += "\n\n## Planning Artifact\n\n"
-		basePrompt += "The planning artifact is available at: " + config.PlanningArtifact + "\n"
-		basePrompt += "Load this artifact to understand the strategic contract you must follow.\n"
+		prompt.WriteString("\n\n## Planning Artifact\n\n")
+		prompt.WriteString("The planning artifact is available at: ")
+		prompt.WriteString(config.PlanningArtifact)
+		prompt.WriteString("\nLoad this artifact to understand the strategic contract you must follow.\n")
 	}
 
 	if config.ExecutionArtifact != "" {
-		basePrompt += "\n\n## Execution Artifact\n\n"
-		basePrompt += "The execution artifact is available at: " + config.ExecutionArtifact + "\n"
-		basePrompt += "Load this artifact to understand what was implemented and any deviations.\n"
+		prompt.WriteString("\n\n## Execution Artifact\n\n")
+		prompt.WriteString("The execution artifact is available at: ")
+		prompt.WriteString(config.ExecutionArtifact)
+		prompt.WriteString("\nLoad this artifact to understand what was implemented and any deviations.\n")
 	}
 
 	// Add project context if provided
 	if config.ProjectContext != "" {
-		basePrompt += "\n\n## Project Context\n\n"
-		basePrompt += config.ProjectContext + "\n"
+		prompt.WriteString("\n\n## Project Context\n\n")
+		prompt.WriteString(config.ProjectContext)
+		prompt.WriteString("\n")
 	}
 
 	if config.AutonomyLevel != "" {
-		basePrompt += "\n\n## Autonomy\n\n"
-		basePrompt += "Operate at autonomy level: " + strings.ToUpper(config.AutonomyLevel) + ". Adjust initiative accordingly.\n"
+		prompt.WriteString("\n\n## Autonomy\n\n")
+		prompt.WriteString("Operate at autonomy level: ")
+		prompt.WriteString(strings.ToUpper(config.AutonomyLevel))
+		prompt.WriteString(". Adjust initiative accordingly.\n")
 	}
 
 	if config.SteeringNotes != "" {
-		basePrompt += "\n\n## Steering Notes\n\n"
-		basePrompt += config.SteeringNotes + "\n"
+		prompt.WriteString("\n\n## Steering Notes\n\n")
+		prompt.WriteString(config.SteeringNotes)
+		prompt.WriteString("\n")
 	}
 
-	return basePrompt
+	return prompt.String()
 }
 
 // GeneratePlanning is a convenience method for generating planning prompts

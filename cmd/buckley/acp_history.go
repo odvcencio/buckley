@@ -109,32 +109,15 @@ func (h *acpHistory) Create(ctx context.Context, s *acp.AgentSession, forkFrom s
 	if source == nil {
 		return errors.New("unknown ACP session")
 	}
-	if err := h.store.CreateSessionUnpublished(row); err != nil {
+	if err := h.store.ForkSession(ctx, source.ID, source.MessageCount, row); err != nil {
 		return err
 	}
-	err = h.pages(ctx, source, func(page []storage.Message) error {
-		copied := make([]*storage.Message, len(page))
-		for i := range page {
-			page[i].SessionID = s.ID
-			page[i].ID = 0
-			copied[i] = &page[i]
-		}
-		return h.store.SaveMessagesBatch(copied)
-	})
-	if err == nil {
-		err = h.store.UpdateSessionActivity(s.ID)
-	}
-	if err != nil {
-		return errors.Join(err, h.store.DeleteSessionUnpublished(s.ID))
-	}
-	s.MessageCount = source.MessageCount
-	row.MessageCount = source.MessageCount
-	h.store.PublishSessionCreated(row)
+	s.MessageCount = row.MessageCount
 	return nil
 }
 
 // Snapshot the message count at Open so a simultaneous turn cannot extend a
-// replay or fork indefinitely. Fetch a small page at a time for image prompts.
+// replay indefinitely. Fetch a small page at a time for image prompts.
 func (h *acpHistory) pages(ctx context.Context, s *acp.AgentSession, consume func([]storage.Message) error) error {
 	var cursor *storage.Cursor
 	for offset := 0; offset < s.MessageCount; {

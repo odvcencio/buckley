@@ -1,6 +1,10 @@
 package builtin
 
-import "context"
+import (
+	"context"
+	"strings"
+	"unicode/utf8"
+)
 
 // ResourceProvider resolves a single authorized resource into text. Implementations
 // must enforce host-specific scope and inherited permissions before returning data.
@@ -48,10 +52,10 @@ func (t *ResourceReadTool) ExecuteWithContext(ctx context.Context, params map[st
 	if len(raw) > 2<<20 {
 		return &Result{Error: "resource exceeds 2 MiB"}, nil
 	}
-	text := []rune(raw)
+	total := utf8.RuneCountInString(raw)
 	offset := parseInt(params["offset"], 0)
 	limit := parseInt(params["limit"], 4000)
-	if offset < 0 || offset > len(text) {
+	if offset < 0 || offset > total {
 		return &Result{Success: false, Error: "offset out of range"}, nil
 	}
 	if limit < 1 {
@@ -60,9 +64,24 @@ func (t *ResourceReadTool) ExecuteWithContext(ctx context.Context, params map[st
 	if limit > 20000 {
 		limit = 20000
 	}
-	end := offset + limit
-	if end > len(text) {
-		end = len(text)
+	end := min(total, offset+limit)
+	var content string
+	if total == len(raw) && utf8.ValidString(raw[offset:end]) {
+		content = strings.Clone(raw[offset:end])
+	} else {
+		var page strings.Builder
+		page.Grow(end - offset)
+		i := 0
+		for _, r := range raw {
+			if i == end {
+				break
+			}
+			if i >= offset {
+				page.WriteRune(r)
+			}
+			i++
+		}
+		content = page.String()
 	}
-	return &Result{Success: true, Data: map[string]any{"uri": parsed.String(), "content": string(text[offset:end]), "offset": offset, "total": len(text), "has_more": end < len(text)}}, nil
+	return &Result{Success: true, Data: map[string]any{"uri": parsed.String(), "content": content, "offset": offset, "total": total, "has_more": end < total}}, nil
 }

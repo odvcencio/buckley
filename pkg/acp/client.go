@@ -48,14 +48,21 @@ func (a *Agent) requestEditor(ctx context.Context, method string, params, out an
 	if out == nil {
 		return nil
 	}
-	data, err := json.Marshal(resp.Result)
-	if err != nil {
-		return err
-	}
-	if err := json.Unmarshal(data, out); err != nil {
+	if err := resp.decodeResult(out); err != nil {
 		return fmt.Errorf("decode %s result: %w", method, err)
 	}
 	return nil
+}
+
+func (r *Response) decodeResult(out any) error {
+	if raw, ok := r.Result.(json.RawMessage); ok && len(raw) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	data, err := json.Marshal(r.Result)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
 }
 
 type textFileRequest struct {

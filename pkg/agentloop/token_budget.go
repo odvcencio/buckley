@@ -5,6 +5,7 @@ import (
 	"math"
 	"sync"
 
+	"m31labs.dev/buckley/internal/jsonsize"
 	"m31labs.dev/buckley/pkg/conversation"
 	"m31labs.dev/buckley/pkg/model"
 )
@@ -195,11 +196,11 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 	if requestContainsUnpricedImageContent(normalized) {
 		return req, requestTokens{}, &costCeilingError{reason: "review token budget cannot bound image input"}
 	}
-	reserved := requestTokens{output: explicitRequestOutputAllowance(normalized)}
-	reserved.input, err = conservativeRequestInputTokenBound(normalized)
+	bound, err := measureRequestInput(normalized)
 	if err != nil {
 		return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound model input: %v", err)}
 	}
+	reserved := requestTokens{input: bound.tokens(), output: explicitRequestOutputAllowance(normalized)}
 	inspectionAvail := inputAvail
 	synthesisFloor := 0
 	if c.cfg.FinalizeOnStop && requestOffersTools(req) {
@@ -221,11 +222,9 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 		if !changed {
 			continue
 		}
+		bound.applyToolProjection(normalized.Messages, projected)
 		normalized.Messages = projected
-		reserved.input, err = conservativeRequestInputTokenBound(normalized)
-		if err != nil {
-			return req, requestTokens{}, &costCeilingError{reason: fmt.Sprintf("review token budget cannot bound projected model input: %v", err)}
-		}
+		reserved.input = bound.tokens()
 	}
 	if reserved.input > inspectionAvail {
 		if synthesisFloor > 0 {
@@ -237,6 +236,27 @@ func (c *Controller) prepareRequestTokens(req model.ChatRequest, inputAvail, out
 		return req, requestTokens{}, &costCeilingError{reason: "review token budget cannot enforce the model output allowance"}
 	}
 	return normalized, reserved, nil
+}
+
+// ProjectToolResultMessages replaces only strings in tool content. The JSON
+// envelope, framing, schemas and every other message stay identical. Keep
+// planning bytes unrounded until after applying all deltas.
+func (b *requestInputBound) applyToolProjection(previous, projected []model.Message) {
+	for i := range projected {
+		if projected[i].Role != "tool" {
+			continue
+		}
+		before, ok := previous[i].Content.(string)
+		if !ok {
+			continue
+		}
+		after := projected[i].Content.(string)
+		if before == after {
+			continue
+		}
+		b.serialized += jsonsize.EscapedLen(after) - jsonsize.EscapedLen(before)
+		b.messageBytes += model.EstimateMessageBytes(projected[i]) - model.EstimateMessageBytes(previous[i])
+	}
 }
 
 func (b *TokenBudget) release(reserved requestTokens) {

@@ -129,7 +129,7 @@ func (p *OpenAIProvider) ChatCompletionWithContinuation(ctx context.Context, con
 		if err != nil {
 			return nil, err
 		}
-		priorItems = cloneRawMessages(state.Items)
+		priorItems = state.Items
 	}
 
 	newItems, err := openAIResponseInputItems(req.Messages)
@@ -150,9 +150,12 @@ func (p *OpenAIProvider) ChatCompletionWithContinuation(ctx context.Context, con
 		return nil, err
 	}
 
+	stateItems := make([]json.RawMessage, 0, len(input)+len(apiResp.Output))
+	stateItems = append(stateItems, input...)
+	stateItems = append(stateItems, apiResp.Output...)
 	state := openAIContinuationState{
 		Version: openAIContinuationVersion,
-		Items:   append(cloneRawMessages(input), cloneRawMessages(apiResp.Output)...),
+		Items:   stateItems,
 	}
 	opaque, err := json.Marshal(state)
 	if err != nil {
@@ -185,14 +188,6 @@ func decodeOpenAIContinuation(raw json.RawMessage) (*openAIContinuationState, er
 		return nil, fmt.Errorf("unsupported openai continuation version: %d", state.Version)
 	}
 	return &state, nil
-}
-
-func cloneRawMessages(items []json.RawMessage) []json.RawMessage {
-	cloned := make([]json.RawMessage, len(items))
-	for i := range items {
-		cloned[i] = append(json.RawMessage(nil), items[i]...)
-	}
-	return cloned
 }
 
 func openAIResponseRequest(req ChatRequest, input []json.RawMessage) (openAIResponsesRequest, error) {

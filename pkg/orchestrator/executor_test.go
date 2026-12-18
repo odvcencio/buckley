@@ -198,18 +198,18 @@ func TestExecutor_DependenciesMet(t *testing.T) {
 		},
 	}
 
-	executor := &Executor{plan: plan}
+	completed := map[string]bool{"1": true}
 
 	// Task 3 depends on task 2, but task 2 is not completed
 	task3 := &plan.Tasks[2]
-	if executor.dependenciesMet(task3) {
+	if dependenciesMet(task3, completed) {
 		t.Error("Expected dependenciesMet to return false for task with unmet dependencies")
 	}
 
 	// Complete task 2
-	plan.Tasks[1].Status = TaskCompleted
+	completed["2"] = true
 
-	if !executor.dependenciesMet(task3) {
+	if !dependenciesMet(task3, completed) {
 		t.Error("Expected dependenciesMet to return true when all dependencies are met")
 	}
 }
@@ -311,7 +311,7 @@ func TestExecutor_HandleError(t *testing.T) {
 	testErr := fmt.Errorf("test error")
 
 	// First call should retry
-	err := executor.handleError(task, testErr)
+	_, err := executor.handleError(task, testErr)
 	if err == nil {
 		t.Error("Expected error on first retry (max retries not exceeded)")
 	}
@@ -321,7 +321,7 @@ func TestExecutor_HandleError(t *testing.T) {
 	}
 
 	// Second call should retry again
-	err = executor.handleError(task, testErr)
+	_, err = executor.handleError(task, testErr)
 	if err == nil {
 		t.Error("Expected error on second retry")
 	}
@@ -331,7 +331,7 @@ func TestExecutor_HandleError(t *testing.T) {
 	}
 
 	// Third call should exceed max retries
-	err = executor.handleError(task, testErr)
+	_, err = executor.handleError(task, testErr)
 	if err == nil || !contains(err.Error(), "max retries exceeded") {
 		t.Errorf("Expected 'max retries exceeded' error, got: %v", err)
 	}
@@ -371,7 +371,7 @@ func TestExecutor_HandleError_FirstAttemptNotLoop(t *testing.T) {
 	task := &plan.Tasks[0]
 	testErr := fmt.Errorf("test error")
 
-	err := executor.handleError(task, testErr)
+	_, err := executor.handleError(task, testErr)
 	if err == nil {
 		t.Fatal("Expected error on first retry")
 	}
@@ -418,12 +418,12 @@ func TestExecutor_HandleError_LoopDetectedOnRepeatedError(t *testing.T) {
 	task := &plan.Tasks[0]
 	testErr := fmt.Errorf("test error")
 
-	firstErr := executor.handleError(task, testErr)
+	_, firstErr := executor.handleError(task, testErr)
 	if firstErr == nil || !contains(firstErr.Error(), "failed to generate fix") {
 		t.Fatalf("Expected fix-generation error on first attempt, got: %v", firstErr)
 	}
 
-	secondErr := executor.handleError(task, testErr)
+	_, secondErr := executor.handleError(task, testErr)
 	if secondErr == nil || !contains(secondErr.Error(), "retry loop detected") {
 		t.Fatalf("Expected retry loop detected on second attempt, got: %v", secondErr)
 	}
@@ -509,7 +509,7 @@ func TestExecutor_HandleErrorRejectsIncompleteSelfHealBeforeApply(t *testing.T) 
 	executor := NewExecutor(plan, &storage.Store{}, mockModel, tool.NewRegistry(), &config.Config{}, &Planner{}, nil, nil)
 	executor.maxRetries = 1
 
-	err := executor.handleError(&plan.Tasks[0], fmt.Errorf("verification failed"))
+	_, err := executor.handleError(&plan.Tasks[0], fmt.Errorf("verification failed"))
 	if err == nil {
 		t.Fatal("expected incomplete self-heal response to fail")
 	}
@@ -809,4 +809,40 @@ func TestExecutor_emitTaskEvent(t *testing.T) {
 
 	// With nil emitter is safe
 	executor.emitTaskEvent(task, "completed")
+}
+
+func TestExecutor_VerificationRetainsSecondRepairResult(t *testing.T) {
+	if os.PathSeparator != '/' {
+		t.Skip("requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("go.mod", []byte("module test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	script := `#!/bin/sh
+echo attempt >> attempts
+case $(wc -l < attempts) in
+  *1) echo first; exit 1;;
+  *2) echo second; exit 1;;
+esac
+`
+	if err := os.WriteFile("go", []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctrl, mgr := setupMockModel(t)
+	defer ctrl.Finish()
+	mgr.EXPECT().ChatCompletion(gomock.Any(), gomock.Any()).Return(mockChatResponse("retry verification"), nil).Times(2)
+	plan := &Plan{ID: "repair", Tasks: []Task{{ID: "task", Type: TaskTypeAnalysis, Verification: []string{"go test"}}}}
+	executor := NewExecutor(plan, &storage.Store{}, mgr, tool.NewRegistry(), &config.Config{}, &Planner{}, nil, nil)
+	executor.maxRetries = 2
+	report, err := executor.runVerificationPhase(&plan.Tasks[0])
+	if err != nil || report == nil || !report.Passed || len(report.Artifacts) == 0 {
+		t.Fatalf("verification report = %+v, error = %v", report, err)
+	}
+	attempts, err := os.ReadFile("attempts")
+	if err != nil || strings.Count(string(attempts), "attempt") != 3 {
+		t.Fatalf("expected initial attempt and two repairs, got %q, error = %v", attempts, err)
+	}
 }

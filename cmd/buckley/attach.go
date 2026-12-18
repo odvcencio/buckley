@@ -62,12 +62,22 @@ func runAttachCommand(args []string) error {
 
 func parseAttachFlags(args []string) (attachOptions, error) {
 	fs := flag.NewFlagSet("attach", flag.ContinueOnError)
-	addr := fs.String("addr", resolveDefaultAttachAddress(), "Address of the local Buckley IPC server")
+	addr := fs.String("addr", "", "Address of the local Buckley IPC server (BUCKLEY_IPC_ADDR, config, or loopback by default)")
 	defaultToken := strings.TrimSpace(os.Getenv("BUCKLEY_IPC_TOKEN"))
 	token := fs.String("token", defaultToken, "IPC bearer token (BUCKLEY_IPC_TOKEN by default)")
 	tuiMode := fs.Bool("tui", false, "Observe the session in the full-screen TUI instead of line mode")
 	if err := fs.Parse(args); err != nil {
 		return attachOptions{}, err
+	}
+
+	addrSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "addr" {
+			addrSet = true
+		}
+	})
+	if !addrSet {
+		*addr = resolveDefaultAttachAddress()
 	}
 
 	opts := attachOptions{

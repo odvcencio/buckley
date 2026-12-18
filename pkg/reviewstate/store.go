@@ -624,6 +624,43 @@ func (s *Store) ListReviews(ctx context.Context, filter ReviewFilter) ([]ReviewR
 	return records, nil
 }
 
+// FindingCounts summarizes findings for the selected review IDs.
+type FindingCounts struct {
+	Open  int
+	Total int
+}
+
+// CountFindingsByReview avoids fetching finding bodies for the history view.
+// Reviews with no findings are represented by the zero value.
+func (s *Store) CountFindingsByReview(ctx context.Context, reviews []ReviewRecord) (map[string]FindingCounts, error) {
+	if len(reviews) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 1, len(reviews)+1)
+	args[0] = FindingStatusOpen
+	for _, review := range reviews {
+		args = append(args, review.ID)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+ SELECT review_id,COUNT(*),COUNT(*) FILTER (WHERE status=?)
+ FROM review_findings WHERE review_id IN (?`+strings.Repeat(",?", len(reviews)-1)+`)
+ GROUP BY review_id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("reviewstate: count findings: %w", err)
+	}
+	defer rows.Close()
+	counts := make(map[string]FindingCounts, len(reviews))
+	for rows.Next() {
+		var id string
+		var count FindingCounts
+		if err := rows.Scan(&id, &count.Total, &count.Open); err != nil {
+			return nil, fmt.Errorf("reviewstate: scan finding counts: %w", err)
+		}
+		counts[id] = count
+	}
+	return counts, rows.Err()
+}
+
 // ListFindings returns findings matching filter ordered newest-first.
 func (s *Store) ListFindings(ctx context.Context, filter FindingFilter) ([]Finding, error) {
 	if s == nil || s.db == nil {

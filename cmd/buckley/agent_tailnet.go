@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/netip"
@@ -149,8 +148,7 @@ func tailnetStreamSender(head string, writes, stream bool) func(context.Context,
 		var out []byte
 		var readErr error
 		if stream {
-			out, readErr = readSwarmStream(stdout, streamID, func(raw json.RawMessage) {
-				idx, _ := swarmWorkerIndex(raw)
+			out, readErr = readSwarmStream(stdout, streamID, func(idx int) {
 				fmt.Fprintf(os.Stderr, "tailnet swarm peer=%s id=%s worker=%d received\n", peer, streamID, idx)
 			})
 			if readErr != nil {

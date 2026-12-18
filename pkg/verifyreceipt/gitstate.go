@@ -49,14 +49,15 @@ func StateOf(ctx context.Context, dir string) (State, error) {
 	if err != nil {
 		return State{}, fmt.Errorf("verify: %w", err)
 	}
-	commit, err := git(ctx, root, "rev-parse", "HEAD")
+	revisions, err := git(ctx, root, "rev-parse", "HEAD", "HEAD^{tree}")
 	if err != nil {
 		return State{}, fmt.Errorf("verify: %w", err)
 	}
-	tree, err := git(ctx, root, "rev-parse", "HEAD^{tree}")
-	if err != nil {
-		return State{}, fmt.Errorf("verify: %w", err)
+	parts := strings.Split(revisions, "\n")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return State{}, fmt.Errorf("verify: unexpected git revision output %q", revisions)
 	}
+	commit, tree := parts[0], parts[1]
 	all, err := git(ctx, root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 	if err != nil {
 		return State{}, fmt.Errorf("verify: %w", err)

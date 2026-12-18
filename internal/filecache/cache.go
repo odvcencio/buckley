@@ -243,13 +243,31 @@ func (c *Cache) finishIndex() error {
 }
 
 func (c *Cache) evictTo(maxBytes int64, maxEntries int) error {
+	if maxEntries < 0 || maxBytes < 0 {
+		return errors.New("negative cache limit")
+	}
+	var entries oldestEntries
+	first := true
 	for len(c.entries) > maxEntries || c.bytes > maxBytes {
 		var oldest cacheEntry
-		for _, entry := range c.entries {
-			if oldest.name == "" || entry.modified.Before(oldest.modified) || entry.modified.Equal(oldest.modified) && entry.name < oldest.name {
-				oldest = entry
+		if first && len(c.entries)-maxEntries <= 1 {
+			// A write at capacity usually needs one eviction. Avoid copying the map.
+			for _, entry := range c.entries {
+				if oldest.name == "" || entry.olderThan(oldest) {
+					oldest = entry
+				}
 			}
+		} else {
+			if entries == nil {
+				entries = make(oldestEntries, 0, len(c.entries))
+				for _, entry := range c.entries {
+					entries = append(entries, entry)
+				}
+				heap.Init(&entries)
+			}
+			oldest = heap.Pop(&entries).(cacheEntry)
 		}
+		first = false
 		if err := os.Remove(filepath.Join(c.dir, oldest.name)); err != nil {
 			return err
 		}
@@ -288,12 +306,13 @@ type cacheEntry struct {
 }
 type oldestEntries []cacheEntry
 
-func (h oldestEntries) Len() int { return len(h) }
-func (h oldestEntries) Less(i, j int) bool {
-	if h[i].modified.Equal(h[j].modified) {
-		return h[i].name < h[j].name
+func (h oldestEntries) Len() int           { return len(h) }
+func (h oldestEntries) Less(i, j int) bool { return h[i].olderThan(h[j]) }
+func (e cacheEntry) olderThan(other cacheEntry) bool {
+	if e.modified.Equal(other.modified) {
+		return e.name < other.name
 	}
-	return h[i].modified.Before(h[j].modified)
+	return e.modified.Before(other.modified)
 }
 func (h oldestEntries) Swap(i, j int)   { h[i], h[j] = h[j], h[i] }
 func (h *oldestEntries) Push(value any) { *h = append(*h, value.(cacheEntry)) }

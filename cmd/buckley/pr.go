@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -242,55 +243,48 @@ var prTemplatePaths = []string{
 // fills in by hand, so it is ignored with a warning.
 const prTemplateMaxBytes = 32 * 1024
 
-// loadPRTemplate reads the repository's pull request template from git
-// objects, like the rest of the PR evidence: from the base branch, where
-// GitHub reads it, and from the head when the base has none (a branch that
-// adds the template). It returns nil when there is no template.
+// loadPRTemplate uses the base branch's template first, then the head's.
 func loadPRTemplate(plan *prPlan) *commands.PRTemplate {
-	for _, ref := range []string{plan.Base.Ref, plan.Head.Ref} {
-		if ref == "" {
-			continue
-		}
-		for _, path := range prTemplatePaths {
-			text, err := gitOutputRaw("show", ref+":"+path) // untrimmed: the template guard looks at its first line
-			if err != nil {
-				continue
-			}
-			if len(text) > prTemplateMaxBytes {
-				prWarnf("%s is %d bytes, more than the %d a pull request template may have; the body uses Buckley's own sections", path, len(text), prTemplateMaxBytes)
-				return nil
-			}
-			tmpl := commands.ParsePRTemplate(text)
-			if tmpl != nil {
-				tmpl.Source = ref + ":" + path
-			}
-			return tmpl
-		}
-	}
-	return nil
+	tmpl, _ := findPRTemplate(plan, false)
+	return tmpl
 }
 
-// loadPRTemplateForBody refuses oversized templates rather than silently
-// bypassing validation. The lookup order matches generated-body handling.
 func loadPRTemplateForBody(plan *prPlan) (*commands.PRTemplate, error) {
+	return findPRTemplate(plan, true)
+}
+
+// findPRTemplate lists all candidate paths in one tree query per ref.
+// A saved body must pass strict validation even if lookup or reading fails.
+func findPRTemplate(plan *prPlan, strict bool) (*commands.PRTemplate, error) {
 	for _, ref := range []string{plan.Base.Ref, plan.Head.Ref} {
 		if ref == "" {
 			continue
 		}
-		for _, path := range prTemplatePaths {
-			entry, err := gitOutputRaw("ls-tree", "--full-tree", "--name-only", ref, "--", path)
-			if err != nil {
+		entries, err := gitOutputRaw(append([]string{"ls-tree", "--full-tree", "--name-only", ref, "--"}, prTemplatePaths...)...)
+		if err != nil {
+			if strict {
 				return nil, fmt.Errorf("inspect template at %s: %w", ref, err)
 			}
-			if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		found := strings.Fields(entries)
+		for _, path := range prTemplatePaths {
+			if !slices.Contains(found, path) {
 				continue
 			}
 			text, err := gitOutputRaw("show", ref+":"+path)
 			if err != nil {
-				return nil, fmt.Errorf("read template %s:%s: %w", ref, path, err)
+				if strict {
+					return nil, fmt.Errorf("read template %s:%s: %w", ref, path, err)
+				}
+				continue
 			}
 			if len(text) > prTemplateMaxBytes {
-				return nil, fmt.Errorf("template %s:%s exceeds %d bytes", ref, path, prTemplateMaxBytes)
+				if strict {
+					return nil, fmt.Errorf("template %s:%s exceeds %d bytes", ref, path, prTemplateMaxBytes)
+				}
+				prWarnf("%s is %d bytes, more than the %d a pull request template may have; the body uses Buckley's own sections", path, len(text), prTemplateMaxBytes)
+				return nil, nil
 			}
 			tmpl := commands.ParsePRTemplate(text)
 			if tmpl != nil {

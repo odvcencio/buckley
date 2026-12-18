@@ -61,6 +61,18 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 	}
 	shards := make([][]int, len(peers))
 	assignment := make([]int, len(workers))
+	limits := make([]int, len(peers))
+	baseLimit := concurrency / len(peers)
+	remLimit := concurrency % len(peers)
+	for p := range peers {
+		limits[p] = baseLimit
+		if p < remLimit {
+			limits[p]++
+		}
+		if limits[p] == 0 {
+			limits[p] = 1
+		}
+	}
 	if swarmBalancingEnabled(ctx) && len(workers) > 0 {
 		type weightedWorker struct {
 			index int
@@ -80,18 +92,6 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 			weighted[i] = weightedWorker{index: i, cost: cost}
 		}
 		sort.SliceStable(weighted, func(a, b int) bool { return weighted[a].cost > weighted[b].cost })
-		limits := make([]int, len(peers))
-		baseLimit := concurrency / len(peers)
-		remLimit := concurrency % len(peers)
-		for p := range peers {
-			limits[p] = baseLimit
-			if p < remLimit {
-				limits[p]++
-			}
-			if limits[p] == 0 {
-				limits[p] = 1
-			}
-		}
 		assigned := make([]int, len(peers))
 		for _, w := range weighted {
 			best := 0
@@ -115,8 +115,6 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 		}
 	}
 	payloads := make([][]byte, len(peers))
-	base := concurrency / len(peers)
-	rem := concurrency % len(peers)
 	for p, shard := range shards {
 		cloned := maps.Clone(params)
 		filtered := make([]any, len(shard))
@@ -124,11 +122,7 @@ func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []s
 			filtered[j] = rawWorkers[idx]
 		}
 		cloned["workers"] = filtered
-		limit := base
-		if p < rem {
-			limit++
-		}
-		cloned["max_concurrency"] = limit
+		cloned["max_concurrency"] = limits[p]
 		data, err := pkgeusocia.RenderSwarmEUS("", cloned)
 		if err != nil {
 			return swarmResult(nil, fmt.Sprintf("peer %s: render workers: %v", peers[p], err))

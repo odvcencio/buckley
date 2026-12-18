@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +11,28 @@ import (
 
 	ipcpb "m31labs.dev/buckley/pkg/ipc/proto"
 )
+
+func TestParseAttachFlags_Address(t *testing.T) {
+	t.Setenv("BUCKLEY_IPC_ADDR", "env.example:4488")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, "http://env.example:4488"},
+		{[]string{"--addr", "explicit.example"}, "http://explicit.example"},
+		{[]string{"--addr="}, defaultAttachAddress},
+	} {
+		opts, err := parseAttachFlags(tc.args)
+		if err != nil || opts.Addr != tc.want {
+			t.Errorf("parseAttachFlags(%q) = %q, %v, want %q", tc.args, opts.Addr, err, tc.want)
+		}
+	}
+	var err error
+	help := captureStderr(t, func() { _, err = parseAttachFlags([]string{"--help"}) })
+	if err != flag.ErrHelp || !strings.Contains(help, "-addr string") || !strings.Contains(help, "BUCKLEY_IPC_ADDR") {
+		t.Fatalf("help = %q, %v", help, err)
+	}
+}
 
 func TestNormalizeAttachAddress(t *testing.T) {
 	tests := []struct {

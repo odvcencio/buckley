@@ -223,7 +223,7 @@ func NewServer(cfg Config, store *storage.Store, telemetryHub *telemetry.Hub, co
 		})
 	})
 
-	store.AddObserver(storage.ObserverFunc(s.onStorageEvent))
+	store.AddObserverWithResync(storage.ObserverFunc(s.onStorageEvent), s.resyncSessionView)
 	s.attachTelemetryMetrics()
 	return s
 }
@@ -983,38 +983,46 @@ func (s *Server) handleListPlans(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireViewerPlan(w http.ResponseWriter, r *http.Request) (string, *orchestrator.Plan) {
 	principal, ok := requireScope(w, r, storage.TokenScopeViewer)
 	if !ok {
-		return
+		return "", nil
 	}
 	planID := strings.TrimSpace(chi.URLParam(r, "planID"))
 	if planID == "" {
 		respondError(w, http.StatusBadRequest, fmt.Errorf("missing plan id"))
-		return
+		return "", nil
 	}
 	if s.planStore == nil {
 		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("plan store unavailable"))
-		return
+		return "", nil
 	}
 	if !isOperatorPrincipal(principal) && s.store != nil {
 		allowed, err := s.store.PrincipalHasPlan(principal.Name, planID)
 		if err != nil {
 			respondError(w, http.StatusInternalServerError, err)
-			return
+			return "", nil
 		}
 		if !allowed {
 			respondError(w, http.StatusNotFound, stdliberrors.New("plan not found"))
-			return
+			return "", nil
 		}
 	}
 	plan, err := s.planStore.LoadPlan(planID)
 	if err != nil {
 		respondError(w, http.StatusInternalServerError, err)
-		return
+		return "", nil
 	}
 	if plan == nil {
 		respondError(w, http.StatusNotFound, stdliberrors.New("plan not found"))
+		return "", nil
+	}
+	return planID, plan
+}
+
+func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
+	_, plan := s.requireViewerPlan(w, r)
+	if plan == nil {
 		return
 	}
 	respondJSON(w, map[string]any{
@@ -1023,37 +1031,8 @@ func (s *Server) handleGetPlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetPlanTasks(w http.ResponseWriter, r *http.Request) {
-	principal, ok := requireScope(w, r, storage.TokenScopeViewer)
-	if !ok {
-		return
-	}
-	planID := strings.TrimSpace(chi.URLParam(r, "planID"))
-	if planID == "" {
-		respondError(w, http.StatusBadRequest, fmt.Errorf("missing plan id"))
-		return
-	}
-	if s.planStore == nil {
-		respondError(w, http.StatusServiceUnavailable, fmt.Errorf("plan store unavailable"))
-		return
-	}
-	if !isOperatorPrincipal(principal) && s.store != nil {
-		allowed, err := s.store.PrincipalHasPlan(principal.Name, planID)
-		if err != nil {
-			respondError(w, http.StatusInternalServerError, err)
-			return
-		}
-		if !allowed {
-			respondError(w, http.StatusNotFound, stdliberrors.New("plan not found"))
-			return
-		}
-	}
-	plan, err := s.planStore.LoadPlan(planID)
-	if err != nil {
-		respondError(w, http.StatusInternalServerError, err)
-		return
-	}
+	planID, plan := s.requireViewerPlan(w, r)
 	if plan == nil {
-		respondError(w, http.StatusNotFound, stdliberrors.New("plan not found"))
 		return
 	}
 	tasks := make([]map[string]any, 0, len(plan.Tasks))
@@ -2325,9 +2304,19 @@ func (s *Server) onStorageEvent(event storage.Event) {
 	}
 	s.hub.Broadcast(ipcEvent)
 
-	if event.SessionID != "" && s.viewAssembler != nil {
+	// Both individual and batch saves publish one session update after all
+	// raw message events. Only that update needs a fresh snapshot.
+	if event.Type != storage.EventMessageCreated && event.SessionID != "" && s.viewAssembler != nil {
 		s.broadcastViewPatch(event.SessionID)
 	}
+}
+
+func (s *Server) resyncSessionView(sessionID string) {
+	if !s.beginViewPatch() {
+		return
+	}
+	defer s.viewPatchWG.Done()
+	s.broadcastViewPatch(sessionID)
 }
 
 func (s *Server) beginViewPatch() bool {

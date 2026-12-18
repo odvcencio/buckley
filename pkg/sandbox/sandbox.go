@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"m31labs.dev/buckley/internal/outputcapture"
 )
 
 var (
@@ -209,14 +211,21 @@ func (s *Sandbox) Execute(ctx context.Context, command string) *Result {
 	}
 
 	// Capture output
-	var stdout, stderr strings.Builder
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &outputcapture.Buffer{Limit: s.config.MaxOutputSize}
+	stderr := &outputcapture.Buffer{Limit: s.config.MaxOutputSize}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
 	result.Duration = time.Since(start)
 	result.Stdout = stdout.String()
+	if stdout.Truncated {
+		result.Stdout += "\n... (output truncated)"
+	}
 	result.Stderr = stderr.String()
+	if stderr.Truncated {
+		result.Stderr += "\n... (output truncated)"
+	}
 
 	if ctx.Err() == context.DeadlineExceeded {
 		result.Killed = true
@@ -231,16 +240,6 @@ func (s *Sandbox) Execute(ctx context.Context, command string) *Result {
 		} else {
 			result.Error = err
 			result.ExitCode = 1
-		}
-	}
-
-	// Truncate output if too large
-	if s.config.MaxOutputSize > 0 {
-		if int64(len(result.Stdout)) > s.config.MaxOutputSize {
-			result.Stdout = result.Stdout[:s.config.MaxOutputSize] + "\n... (output truncated)"
-		}
-		if int64(len(result.Stderr)) > s.config.MaxOutputSize {
-			result.Stderr = result.Stderr[:s.config.MaxOutputSize] + "\n... (output truncated)"
 		}
 	}
 

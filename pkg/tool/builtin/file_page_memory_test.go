@@ -68,3 +68,31 @@ func BenchmarkReadFileTool_ShortPage(b *testing.B) {
 		})
 	}
 }
+
+func TestReadFileTool_ScopedPageByteBoundary(t *testing.T) {
+	for _, n := range []int{DefaultReadFilePageBytes - 4, DefaultReadFilePageBytes - 3, DefaultReadFilePageBytes + 1} {
+		row := strings.Repeat("x", n) + "\r"
+		source := "private\n" + row + "\ny\nprivate\n"
+		reader, _ := scopedRuntimeReader(t, source, 2, 3)
+		for _, numbered := range []bool{false, true} {
+			result, err := reader.Execute(map[string]any{"path": "source.txt", "line_numbers": numbered})
+			if err != nil || !result.Success {
+				t.Fatalf("read: %v %v", result, err)
+			}
+			want := row
+			next := "y"
+			if numbered {
+				want = "2: " + row
+				next = "3: y"
+			}
+			more := n+4 > DefaultReadFilePageBytes
+			if !more {
+				want += "\n" + next
+			}
+			page := result.DisplayData["page"].(map[string]any)
+			if result.DisplayData["content"] != want || result.Data["content"] != source || page["has_more"] != more {
+				t.Fatalf("n=%d, numbered=%v, page=%v", n, numbered, page)
+			}
+		}
+	}
+}

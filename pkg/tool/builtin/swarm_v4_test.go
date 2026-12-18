@@ -122,7 +122,7 @@ func TestSwarmV4_ElasticScalerRiseFallInController(t *testing.T) {
 	if !snap.ElasticScaling || snap.MinConcurrency != 2 || snap.ActiveConcurrencyLimit != 2 {
 		t.Fatalf("initial snapshot = %+v, want elastic min=2 active=2", snap)
 	}
-	if got := ctrl.scaler.EffectiveLimit(4); got != 2 {
+	if got := ctrl.scaler.EffectiveLimit(); got != 2 {
 		t.Fatalf("initial EffectiveLimit = %d, want 2", got)
 	}
 
@@ -269,7 +269,7 @@ func TestSwarmV4_SpeculativeRaceModelsWinnerCancelsLoser(t *testing.T) {
 		coord, nil, context.Background(), func() {}, nil,
 		map[string]any{}, swarmDefaults{},
 		false, false, false, false,
-		0, "", "", 1,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 1},
 		false, false, "all", nil,
 		workers, make([][]int, 1),
 	)
@@ -338,7 +338,7 @@ func TestSubgraphFaultTrap_PausesOnlyDependents(t *testing.T) {
 		coord, nil, context.Background(), func() {}, nil,
 		map[string]any{}, swarmDefaults{},
 		false, false, false, false,
-		0, "", "", 2,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 2},
 		false, false, "all", nil,
 		workers, depIndices,
 	)

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"m31labs.dev/buckley/internal/jsonsize"
 	"m31labs.dev/buckley/pkg/encoding/toon"
 )
 
@@ -157,20 +158,7 @@ func (t *ExplainCodeTool) Execute(params map[string]any) (*Result, error) {
 	if baseBytes >= budget {
 		return &Result{Error: fmt.Sprintf("analysis metadata exceeds %d-byte output budget; use a narrower selection", budget)}, nil
 	}
-	low, high := 0, min(len(code), budget)
-	for low < high {
-		mid := low + (high-low+1)/2
-		boundary := mid
-		for boundary > 0 && boundary < len(code) && !utf8.RuneStart(code[boundary]) {
-			boundary--
-		}
-		encoded, _ := json.Marshal(code[:boundary])
-		if len(encoded)-2 <= budget-baseBytes {
-			low = mid
-		} else {
-			high = mid - 1
-		}
-	}
+	low := jsonsize.Prefix(code, budget-baseBytes)
 	for {
 		for low > 0 && low < len(code) && !utf8.RuneStart(code[low]) {
 			low--

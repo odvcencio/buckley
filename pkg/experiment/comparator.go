@@ -104,7 +104,8 @@ func CompareRuns(exp *Experiment, runs []Run, evaluations map[string][]Criterion
 	if exp == nil {
 		return nil, errors.New("experiment is nil")
 	}
-	if err := validateCompareRunsInputs(exp, runs, evaluations); err != nil {
+	outcomes, err := validateCompareRunsInputs(exp, runs, evaluations)
+	if err != nil {
 		return nil, err
 	}
 
@@ -141,7 +142,7 @@ func CompareRuns(exp *Experiment, runs []Run, evaluations map[string][]Criterion
 		if err := validateComparisonCriteria(run.ID, criteriaDefinitions); err != nil {
 			return nil, err
 		}
-		criteria := assessCriteria(criteriaDefinitions, evaluations[run.ID])
+		criteria := assessOutcomes(criteriaDefinitions, outcomes[run.ID])
 		verificationStatus := criteria.Status
 		if run.Status != RunCompleted && criteria.Verified {
 			verificationStatus = "unverified: run not completed (criteria passed)"
@@ -190,61 +191,63 @@ func CompareRuns(exp *Experiment, runs []Run, evaluations map[string][]Criterion
 	}, nil
 }
 
-func validateCompareRunsInputs(exp *Experiment, runs []Run, evaluations map[string][]CriterionEvaluation) error {
+func validateCompareRunsInputs(exp *Experiment, runs []Run, evaluations map[string][]CriterionEvaluation) (map[string]map[int64]bool, error) {
 	variantIDs := make(map[string]struct{}, len(exp.Variants))
 	for _, variant := range exp.Variants {
 		if strings.TrimSpace(variant.ID) == "" {
 			continue
 		}
 		if _, ok := variantIDs[variant.ID]; ok {
-			return fmt.Errorf("compare experiment contains duplicate variant id %q", variant.ID)
+			return nil, fmt.Errorf("compare experiment contains duplicate variant id %q", variant.ID)
 		}
 		variantIDs[variant.ID] = struct{}{}
 	}
 	seenRunIDs := make(map[string]struct{}, len(runs))
 	for _, run := range runs {
 		if strings.TrimSpace(run.ID) == "" {
-			return errors.New("compare runs require non-empty run ids")
+			return nil, errors.New("compare runs require non-empty run ids")
 		}
 		if _, ok := seenRunIDs[run.ID]; ok {
-			return fmt.Errorf("compare runs contain duplicate run id %q", run.ID)
+			return nil, fmt.Errorf("compare runs contain duplicate run id %q", run.ID)
 		}
 		seenRunIDs[run.ID] = struct{}{}
 		if run.ExperimentID != "" && exp.ID != "" && run.ExperimentID != exp.ID {
-			return fmt.Errorf("compare run %s belongs to experiment %s, not %s", run.ID, run.ExperimentID, exp.ID)
+			return nil, fmt.Errorf("compare run %s belongs to experiment %s, not %s", run.ID, run.ExperimentID, exp.ID)
 		}
 		if run.ModelExecutions != nil {
 			if err := validateModelExecutions(run.ModelExecutions); err != nil {
-				return fmt.Errorf("compare run %s model executions: %w", run.ID, err)
+				return nil, fmt.Errorf("compare run %s model executions: %w", run.ID, err)
 			}
 		}
 		if run.InputManifest != nil {
 			if err := run.InputManifest.Validate(); err != nil {
-				return fmt.Errorf("compare run %s input manifest: %w", run.ID, err)
+				return nil, fmt.Errorf("compare run %s input manifest: %w", run.ID, err)
 			}
 			if run.InputManifest.Variant.ID != "" && run.InputManifest.Variant.ID != run.VariantID {
-				return fmt.Errorf("compare run %s input manifest variant id %s does not match run variant id %s", run.ID, run.InputManifest.Variant.ID, run.VariantID)
+				return nil, fmt.Errorf("compare run %s input manifest variant id %s does not match run variant id %s", run.ID, run.InputManifest.Variant.ID, run.VariantID)
 			}
 		} else if _, ok := variantIDs[run.VariantID]; !ok {
-			return fmt.Errorf("compare legacy run %s references missing variant id %s", run.ID, run.VariantID)
+			return nil, fmt.Errorf("compare legacy run %s references missing variant id %s", run.ID, run.VariantID)
 		}
 	}
+	outcomes := make(map[string]map[int64]bool, len(runs))
 	for runID, evals := range evaluations {
 		if _, ok := seenRunIDs[runID]; !ok {
 			continue
 		}
-		seenCriterionIDs := make(map[int64]struct{}, len(evals))
+		passed := make(map[int64]bool, len(evals))
+		outcomes[runID] = passed
 		for _, eval := range evals {
 			if eval.RunID != "" && eval.RunID != runID {
-				return fmt.Errorf("compare evaluation for run %s has mismatched run id %s", runID, eval.RunID)
+				return nil, fmt.Errorf("compare evaluation for run %s has mismatched run id %s", runID, eval.RunID)
 			}
-			if _, ok := seenCriterionIDs[eval.CriterionID]; ok {
-				return fmt.Errorf("compare evaluations for run %s contain duplicate criterion evaluation for criterion id %d", runID, eval.CriterionID)
+			if _, ok := passed[eval.CriterionID]; ok {
+				return nil, fmt.Errorf("compare evaluations for run %s contain duplicate criterion evaluation for criterion id %d", runID, eval.CriterionID)
 			}
-			seenCriterionIDs[eval.CriterionID] = struct{}{}
+			passed[eval.CriterionID] = eval.Passed
 		}
 	}
-	return nil
+	return outcomes, nil
 }
 
 func validateComparisonCriteria(runID string, criteria []SuccessCriterion) error {
@@ -271,17 +274,17 @@ type criteriaAssessment struct {
 }
 
 func assessCriteria(criteria []SuccessCriterion, evaluations []CriterionEvaluation) criteriaAssessment {
-	if len(criteria) == 0 {
-		return criteriaAssessment{
-			Status: "unverified: no success criteria configured",
-		}
-	}
-
-	evalByCriterion := make(map[int64]CriterionEvaluation, len(evaluations))
+	outcomes := make(map[int64]bool, len(evaluations))
 	for _, eval := range evaluations {
-		evalByCriterion[eval.CriterionID] = eval
+		outcomes[eval.CriterionID] = eval.Passed
 	}
+	return assessOutcomes(criteria, outcomes)
+}
 
+func assessOutcomes(criteria []SuccessCriterion, outcomes map[int64]bool) criteriaAssessment {
+	if len(criteria) == 0 {
+		return criteriaAssessment{Status: "unverified: no success criteria configured"}
+	}
 	totalWeight := 0.0
 	earnedWeight := 0.0
 	var passed []string
@@ -307,13 +310,13 @@ func assessCriteria(criteria []SuccessCriterion, evaluations []CriterionEvaluati
 			continue
 		}
 
-		eval, ok := evalByCriterion[crit.ID]
+		succeeded, ok := outcomes[crit.ID]
 		if !ok {
 			pending = append(pending, crit.Name)
 			continue
 		}
 		evaluatedAutomated++
-		if eval.Passed {
+		if succeeded {
 			earnedWeight += weight
 			passed = append(passed, crit.Name)
 		} else {

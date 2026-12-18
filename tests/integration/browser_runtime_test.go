@@ -5,9 +5,12 @@ package integration
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,36 +21,7 @@ import (
 // TestBrowserRuntimeLifecycle tests the full browser runtime lifecycle:
 // start session, navigate, observe, act, stream, close.
 func TestBrowserRuntimeLifecycle(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	browserdPath := findBrowserd(t)
-	if browserdPath == "" {
-		t.Skip("browserd binary not found; skipping browser runtime test")
-	}
-
-	tempDir := t.TempDir()
-	socketDir := filepath.Join(tempDir, "sockets")
-
-	cfg := servo.Config{
-		BrowserdPath:     browserdPath,
-		SocketDir:        socketDir,
-		ConnectTimeout:   10 * time.Second,
-		OperationTimeout: 30 * time.Second,
-		FrameRate:        12,
-		MaxReconnects:    2,
-	}
-
-	runtime, err := servo.NewRuntime(cfg)
-	if err != nil {
-		t.Fatalf("failed to create runtime: %v", err)
-	}
-	defer runtime.Close()
-
-	mgr := browser.NewManager(runtime)
-	defer mgr.Close()
-
+	mgr := newBrowserManager(t, servo.Config{FrameRate: 12, MaxReconnects: 2})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -224,34 +198,7 @@ func TestBrowserRuntimeLifecycle(t *testing.T) {
 
 // TestBrowserMultipleSessions tests creating and managing multiple concurrent sessions.
 func TestBrowserMultipleSessions(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	browserdPath := findBrowserd(t)
-	if browserdPath == "" {
-		t.Skip("browserd binary not found; skipping browser runtime test")
-	}
-
-	tempDir := t.TempDir()
-	socketDir := filepath.Join(tempDir, "sockets")
-
-	cfg := servo.Config{
-		BrowserdPath:     browserdPath,
-		SocketDir:        socketDir,
-		ConnectTimeout:   10 * time.Second,
-		OperationTimeout: 30 * time.Second,
-	}
-
-	runtime, err := servo.NewRuntime(cfg)
-	if err != nil {
-		t.Fatalf("failed to create runtime: %v", err)
-	}
-	defer runtime.Close()
-
-	mgr := browser.NewManager(runtime)
-	defer mgr.Close()
-
+	mgr := newBrowserManager(t, servo.Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -282,7 +229,7 @@ func TestBrowserMultipleSessions(t *testing.T) {
 	}
 
 	// Verify duplicate session ID is rejected
-	_, err = mgr.CreateSession(ctx, browser.SessionConfig{SessionID: "session-a"})
+	_, err := mgr.CreateSession(ctx, browser.SessionConfig{SessionID: "session-a"})
 	if err == nil {
 		t.Error("expected error creating duplicate session, got nil")
 	}
@@ -304,34 +251,7 @@ func TestBrowserMultipleSessions(t *testing.T) {
 
 // TestBrowserClipboardOperations tests clipboard read/write actions.
 func TestBrowserClipboardOperations(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test in short mode")
-	}
-
-	browserdPath := findBrowserd(t)
-	if browserdPath == "" {
-		t.Skip("browserd binary not found; skipping browser runtime test")
-	}
-
-	tempDir := t.TempDir()
-	socketDir := filepath.Join(tempDir, "sockets")
-
-	cfg := servo.Config{
-		BrowserdPath:     browserdPath,
-		SocketDir:        socketDir,
-		ConnectTimeout:   10 * time.Second,
-		OperationTimeout: 30 * time.Second,
-	}
-
-	runtime, err := servo.NewRuntime(cfg)
-	if err != nil {
-		t.Fatalf("failed to create runtime: %v", err)
-	}
-	defer runtime.Close()
-
-	mgr := browser.NewManager(runtime)
-	defer mgr.Close()
-
+	mgr := newBrowserManager(t, servo.Config{})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -375,56 +295,52 @@ func TestBrowserClipboardOperations(t *testing.T) {
 	t.Log("clipboard operations test passed")
 }
 
-// findBrowserd locates the browserd binary.
-func findBrowserd(t *testing.T) string {
+var browserdExecutable = sync.OnceValues(findBrowserd)
+
+func newBrowserManager(t *testing.T, cfg servo.Config) *browser.Manager {
 	t.Helper()
-
-	// Check common locations in order of preference
-	candidates := []string{
-		// Debug build in apps/browserd
-		filepath.Join(findRepoRoot(t), "apps", "browserd", "target", "debug", "browserd"),
-		// Release build
-		filepath.Join(findRepoRoot(t), "apps", "browserd", "target", "release", "browserd"),
-		// In PATH
-		"browserd",
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
 	}
 
-	for _, path := range candidates {
-		if path == "browserd" {
-			if p, err := exec.LookPath(path); err == nil {
-				return p
-			}
-			continue
-		}
-		if _, err := os.Stat(path); err == nil {
-			return path
+	path, err := browserdExecutable()
+	if err != nil {
+		t.Skipf("browserd unavailable: %v", err)
+	}
+	cfg.BrowserdPath = path
+	cfg.SocketDir = filepath.Join(t.TempDir(), "sockets")
+	cfg.ConnectTimeout = 10 * time.Second
+	cfg.OperationTimeout = 30 * time.Second
+	runtime, err := servo.NewRuntime(cfg)
+	if err != nil {
+		t.Fatalf("failed to create runtime: %v", err)
+	}
+	mgr := browser.NewManager(runtime)
+	t.Cleanup(func() { _ = mgr.Close() })
+	return mgr
+}
+
+func findBrowserd() (string, error) {
+	dir := filepath.Join(findRepoRoot(), "apps", "browserd")
+	debug := filepath.Join(dir, "target", "debug", "browserd")
+	for _, candidate := range []string{debug, filepath.Join(dir, "target", "release", "browserd"), "browserd"} {
+		if path, err := exec.LookPath(candidate); err == nil {
+			return path, nil
 		}
 	}
-
-	// Try to build it
-	repoRoot := findRepoRoot(t)
-	browserdDir := filepath.Join(repoRoot, "apps", "browserd")
-	if _, err := os.Stat(filepath.Join(browserdDir, "Cargo.toml")); err == nil {
-		t.Log("attempting to build browserd...")
-		cmd := exec.Command("cargo", "build")
-		cmd.Dir = browserdDir
-		if output, err := cmd.CombinedOutput(); err != nil {
-			t.Logf("cargo build failed: %v\n%s", err, output)
-			return ""
-		}
-		debugPath := filepath.Join(browserdDir, "target", "debug", "browserd")
-		if _, err := os.Stat(debugPath); err == nil {
-			return debugPath
-		}
+	if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err != nil {
+		return "", err
 	}
-
-	return ""
+	cmd := exec.Command("cargo", "build")
+	cmd.Dir = dir
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("cargo build failed: %w\n%s", err, output)
+	}
+	return exec.LookPath(debug)
 }
 
 // findRepoRoot finds the repository root by walking up from the current directory.
-func findRepoRoot(t *testing.T) string {
-	t.Helper()
-
+func findRepoRoot() string {
 	dir, err := os.Getwd()
 	if err != nil {
 		return ""
@@ -439,5 +355,32 @@ func findRepoRoot(t *testing.T) string {
 			return ""
 		}
 		dir = parent
+	}
+}
+
+func TestFindBrowserd_CachesFailedBuild(t *testing.T) {
+	dir := t.TempDir()
+	app := filepath.Join(dir, "apps", "browserd")
+	if err := os.MkdirAll(app, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(dir, "go.mod"), filepath.Join(app, "Cargo.toml")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cargo"), []byte("#!/bin/sh\necho attempt >> calls\necho unavailable >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+	t.Setenv("PATH", dir)
+	resolve := sync.OnceValues(findBrowserd)
+	for range 3 {
+		if path, err := resolve(); path != "" || err == nil || !strings.Contains(err.Error(), "unavailable") {
+			t.Fatalf("got %q, %v, want cached build failure", path, err)
+		}
+	}
+	if calls, err := os.ReadFile(filepath.Join(app, "calls")); err != nil || string(calls) != "attempt\n" {
+		t.Fatalf("build attempts %q, %v", calls, err)
 	}
 }

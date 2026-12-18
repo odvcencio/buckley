@@ -267,6 +267,27 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 	return result, nil
 }
 
+func (t *ProviderTransport) doProviderStreamRequest(ctx context.Context, httpClient *http.Client, method, url string, body []byte, setHeaders HeaderFunc, attempt int, lastErr error) (*http.Response, error, bool) {
+	if err := t.waitBeforeProviderRetry(ctx, attempt, lastErr); err != nil {
+		return nil, err, false
+	}
+	httpReq, err := newProviderRequest(ctx, method, url, body, true, setHeaders)
+	if err != nil {
+		return nil, err, false
+	}
+	if err := t.waitForRateLimit(ctx); err != nil {
+		return nil, err, false
+	}
+	resp, err := httpClient.Do(httpReq)
+	if err == nil {
+		return resp, nil, false
+	}
+	if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, err) {
+		return nil, err, true
+	}
+	return nil, retryExhaustedError(attempt, err), false
+}
+
 // DoStream marshals payload, retries the initial connection with the same
 // 429/5xx semantics as Do, and returns the open response body once connected
 // with a 200 status. Callers that consume OpenAI-compatible SSE should prefer
@@ -282,26 +303,13 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 	call := func() error {
 		var lastErr error
 		for attempt := 0; ; attempt++ {
-			if err := t.waitBeforeProviderRetry(ctx, attempt, lastErr); err != nil {
-				return err
-			}
-
-			httpReq, err := newProviderRequest(ctx, method, url, body, true, setHeaders)
-			if err != nil {
-				return err
-			}
-
-			if err := t.waitForRateLimit(ctx); err != nil {
-				return err
-			}
-
-			resp, err := httpClient.Do(httpReq)
-			if err != nil {
+			resp, err, retry := t.doProviderStreamRequest(ctx, httpClient, method, url, body, setHeaders, attempt, lastErr)
+			if retry {
 				lastErr = err
-				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
-					continue
-				}
-				return retryExhaustedError(attempt, lastErr)
+				continue
+			}
+			if err != nil {
+				return err
 			}
 
 			if resp.StatusCode != http.StatusOK {
@@ -349,25 +357,13 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 	call := func() error {
 		var lastErr error
 		for attempt := 0; ; attempt++ {
-			if err := t.waitBeforeProviderRetry(ctx, attempt, lastErr); err != nil {
-				return err
-			}
-
-			httpReq, err := newProviderRequest(ctx, method, url, body, true, setHeaders)
-			if err != nil {
-				return err
-			}
-			if err := t.waitForRateLimit(ctx); err != nil {
-				return err
-			}
-
-			resp, err := httpClient.Do(httpReq)
-			if err != nil {
+			resp, err, retry := t.doProviderStreamRequest(ctx, httpClient, method, url, body, setHeaders, attempt, lastErr)
+			if retry {
 				lastErr = err
-				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, lastErr) {
-					continue
-				}
-				return retryExhaustedError(attempt, lastErr)
+				continue
+			}
+			if err != nil {
+				return err
 			}
 			if resp.StatusCode != http.StatusOK {
 				apiErr := parseProviderError(resp)

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -469,5 +470,30 @@ func BenchmarkBatchDispatcher_CanceledQueue(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+func TestBatchDispatcher_EmptyPoolsNeedNoWorkspace(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, timeoutFinalResponse("empty", "done", 2, 1))
+	}))
+	t.Cleanup(server.Close)
+	// Independent roots with a missing work directory make an accidental
+	// registration fail deterministically, without depending on a race.
+	done := make(chan error, 2)
+	for range 2 {
+		registry := tool.NewEmptyRegistry()
+		registry.SetWorkDir(filepath.Join(t.TempDir(), "missing"))
+		rt := newTaskResultRuntime(t, server, registry, nil)
+		go func() {
+			_, err := rt.dispatcher.Execute(t.Context(), BatchRequest{Parallel: true, Tasks: []SubTask{{ID: "a", Prompt: "finish"}, {ID: "b", Prompt: "finish"}}})
+			done <- err
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Errorf("empty registry required a workspace: %v", err)
+		}
 	}
 }

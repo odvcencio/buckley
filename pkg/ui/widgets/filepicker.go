@@ -139,11 +139,13 @@ func (f *FilePickerWidget) renderMatches(buf *runtime.Buffer, b runtime.Rect) {
 		y := startY + i
 
 		style := f.textStyle
+		highlights := match.Highlights
 		if i == selected {
 			style = f.selectedStyle
+			highlights = nil
 		}
 
-		path, highlights := truncateFilePickerPath(match.Path, match.Highlights, b.Width-4)
+		path, highlights := truncateFilePickerPath(match.Path, highlights, b.Width-4)
 		f.renderMatch(buf, b.X+2, y, path, highlights, style, i == selected)
 	}
 }
@@ -162,15 +164,15 @@ func (f *FilePickerWidget) renderStatus(buf *runtime.Buffer, b runtime.Rect) {
 
 // renderMatch draws a path with character highlights.
 func (f *FilePickerWidget) renderMatch(buf *runtime.Buffer, x, y int, path string, highlights []int, baseStyle backend.Style, selected bool) {
-	highlightSet := make(map[int]bool)
-	for _, h := range highlights {
-		highlightSet[h] = true
+	var cursor highlightCursor
+	if !selected {
+		cursor = newHighlightCursor(highlights)
 	}
 
 	col := 0
 	for _, ch := range path {
 		style := baseStyle
-		if highlightSet[col] && !selected {
+		if cursor.at(col) {
 			style = f.highlightStyle
 		}
 		buf.Set(x+col, y, ch, style)

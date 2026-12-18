@@ -158,3 +158,47 @@ func TestParseSearchLine_PreservesRecordSeparatorsInText(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchReplaceTool_CappedLiteral(t *testing.T) {
+	original := strings.Repeat("ababa", 1<<16)
+	tool := &SearchReplaceTool{}
+	for _, tc := range []struct {
+		search, repl string
+		limit        int
+	}{
+		{"not found", "longer", 1}, {"aba", "xyz", 1}, {"aba", "", 3}, {"a", "$1", 64}, {"ba", "b", 65}, {"a", "xy", 0}, {"ab", "b", -1},
+	} {
+		got, count, err := tool.replaceLiteral(original, tc.search, tc.repl, tc.limit)
+		limit := tc.limit
+		if limit <= 0 {
+			limit = -1
+		}
+		wantCount := strings.Count(original, tc.search)
+		if limit > 0 {
+			wantCount = min(wantCount, limit)
+		}
+		if err != nil || count != wantCount || got != strings.Replace(original, tc.search, tc.repl, limit) {
+			t.Fatalf("%+v: count=%d want=%d err=%v", tc, count, wantCount, err)
+		}
+	}
+	tool.SetMaxFileSizeBytes(int64(len(original) + 1))
+	if _, _, err := tool.replaceLiteral(original, "a", "xxx", 1); err == nil {
+		t.Fatal("replacement over file budget accepted")
+	}
+}
+
+func TestSearchTextTool_RecordSizeMatchesJSON(t *testing.T) {
+	var size searchEncodedBytes
+	enc := json.NewEncoder(&size)
+	for _, text := range []string{"\x00\t\\\"<>\n&\u2028", "α💾\xff"} {
+		record := map[string]any{"match": text, "line": 25}
+		size = 0
+		if err := enc.Encode(record); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(record)
+		if err != nil || int(size)-1 != len(raw) {
+			t.Fatalf("measured %d bytes, want %d: %v", int(size)-1, len(raw), err)
+		}
+	}
+}

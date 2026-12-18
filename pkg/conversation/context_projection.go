@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"math"
+	"slices"
 
 	"m31labs.dev/buckley/pkg/model"
 )
@@ -114,19 +115,21 @@ func packProjectionToRequestBudget(messages []model.Message, requestBudget, requ
 			protectedExchanges = protectedToolExchangeIndices(prepared)
 		}
 	}
-	fits := func(candidate []model.Message) (bool, int) {
-		return projectionFitsRequestBudget(candidate, requestBudget, requestOverhead)
-	}
 	projected := prepared
 	if modelMessagesBytes(prepared) > opts.MaxBytes {
 		ensureProtected()
 		projected = compactToBudgetCached(cloneProjectionMessages(prepared), opts, protectedExchanges, rootTaskIndex, cache)
 	}
-	if ok, messageTokens := fits(projected); ok {
+	if ok, messageTokens := projectionFitsRequestBudget(projected, requestBudget, requestOverhead); ok {
 		return projected, messageTokens
 	}
 	ensureProtected()
 
+	var estimates projectionEstimateCache
+	fits := func(candidate []model.Message) (bool, int) {
+		tokens := estimates.tokens(candidate)
+		return tokens+requestOverhead <= requestBudget, tokens
+	}
 	const minimumBytes = 4 * 1024
 	low := minimumBytes
 	high := opts.MaxBytes - 1
@@ -299,10 +302,23 @@ func projectionReductions(original, projected []model.Message) (toolResults, too
 }
 
 func cloneProjectionMessages(messages []model.Message) []model.Message {
+	return cloneAndIndexProjectionMessages(messages, nil)
+}
+
+// Index original arguments before the clone's tool calls are compacted.
+func cloneAndIndexProjectionMessages(messages []model.Message, signatures map[string]*model.FunctionCall) []model.Message {
 	cloned := make([]model.Message, len(messages))
 	copy(cloned, messages)
 	toolTotal, reasoningTotal := 0, 0
 	for i := range messages {
+		if signatures != nil && messages[i].Role == "assistant" {
+			for j := range messages[i].ToolCalls {
+				call := &messages[i].ToolCalls[j]
+				if call.ID != "" {
+					signatures[call.ID] = &call.Function
+				}
+			}
+		}
 		toolTotal += len(messages[i].ToolCalls)
 		reasoningTotal += len(messages[i].ReasoningDetails)
 	}
@@ -362,6 +378,47 @@ func maxProjectionInt(a, b int) int {
 }
 
 func projectionFitsRequestBudget(messages []model.Message, requestBudget, requestOverhead int) (bool, int) {
-	tokens := model.EstimateRequestTokens(model.ChatRequest{Messages: messages}).Messages
+	tokens := model.EstimateMessagesBytes(messages) / 4
 	return tokens+requestOverhead <= requestBudget, tokens
+}
+
+// Each probe owns its clone, so the previous probe stays immutable. Keep at
+// most one set of costs and compare values even when prefix collapse moves
+// a different message into the same slot.
+type projectionEstimateCache struct {
+	previous []model.Message
+	sizes    []int
+}
+
+func (c *projectionEstimateCache) tokens(messages []model.Message) int {
+	if len(messages) == 0 {
+		return model.EstimateMessagesBytes(messages) / 4
+	}
+	if len(c.sizes) < len(messages) {
+		c.sizes = make([]int, len(messages))
+		c.previous = nil
+	}
+	total := 1 + len(messages) // brackets and inter-message commas
+	for i := range messages {
+		if i >= len(c.previous) || !sameProjectionMessage(&c.previous[i], &messages[i]) {
+			c.sizes[i] = model.EstimateMessageBytes(messages[i])
+		}
+		total += c.sizes[i]
+	}
+	c.previous = messages
+	return total / 4
+}
+
+func sameProjectionMessage(a, b *model.Message) bool {
+	// Structured content and provider reasoning can contain mutable or
+	// uncomparable values. Always remeasure those messages.
+	switch a.Content.(type) {
+	case nil, string:
+		return a.Content == b.Content && a.Role == b.Role && a.ToolCallID == b.ToolCallID &&
+			a.Name == b.Name && a.Reasoning == b.Reasoning &&
+			len(a.ReasoningDetails) == 0 && len(b.ReasoningDetails) == 0 &&
+			slices.Equal(a.ToolCalls, b.ToolCalls)
+	default:
+		return false
+	}
 }

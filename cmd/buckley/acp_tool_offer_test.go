@@ -28,7 +28,7 @@ func TestACPModelCanUseTools_OffersUnknownRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResolveModelRoute unknown: %v", err)
 	}
-	if !acpModelCanUseTools(tool.NewEmptyRegistry(), unknownMgr, unknownRoute) {
+	if offer, unavailable := unknownMgr.ToolAvailabilityForRoute(unknownRoute); !offer || unavailable {
 		t.Fatal("unknown route should remain tool-eligible")
 	}
 

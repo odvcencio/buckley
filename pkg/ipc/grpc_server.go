@@ -384,6 +384,33 @@ func toStructValue(v reflect.Value) (any, bool) {
 	}
 }
 
+type payloadField struct {
+	index     int
+	name      string
+	omitEmpty bool
+}
+
+var payloadFields sync.Map // reflect.Type -> []payloadField, immutable after publication
+
+func fieldsForPayload(t reflect.Type) []payloadField {
+	if fields, ok := payloadFields.Load(t); ok {
+		return fields.([]payloadField)
+	}
+	fields := make([]payloadField, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		name, omitEmpty, skip := parseJSONFieldTag(field)
+		if !skip {
+			fields = append(fields, payloadField{index: i, name: name, omitEmpty: omitEmpty})
+		}
+	}
+	cached, _ := payloadFields.LoadOrStore(t, fields)
+	return cached.([]payloadField)
+}
+
 func structValueToMap(v reflect.Value) (map[string]any, bool) {
 	if v.Kind() == reflect.Pointer {
 		if v.IsNil() {
@@ -394,26 +421,18 @@ func structValueToMap(v reflect.Value) (map[string]any, bool) {
 	if v.Kind() != reflect.Struct {
 		return nil, false
 	}
-	out := make(map[string]any)
-	t := v.Type()
-	for i := 0; i < t.NumField(); i++ {
-		field := t.Field(i)
-		if field.PkgPath != "" {
-			continue
-		}
-		name, omitEmpty, skip := parseJSONFieldTag(field)
-		if skip {
-			continue
-		}
-		value := v.Field(i)
-		if omitEmpty && value.IsZero() {
+	fields := fieldsForPayload(v.Type())
+	out := make(map[string]any, len(fields))
+	for _, field := range fields {
+		value := v.Field(field.index)
+		if field.omitEmpty && value.IsZero() {
 			continue
 		}
 		converted, ok := toStructValue(value)
 		if !ok {
 			continue
 		}
-		out[name] = converted
+		out[field.name] = converted
 	}
 	return out, true
 }
@@ -550,10 +569,6 @@ func (s *GRPCService) subscriberAllowsEvent(sub *eventSubscriber, event Event, s
 		return false
 	}
 
-	if strings.HasPrefix(event.Type, "agent.") && !sub.filter.IncludeAgentEvents {
-		return false
-	}
-
 	if sub.operator {
 		return true
 	}
@@ -681,7 +696,7 @@ func (s *GRPCService) Subscribe(
 		return err
 	}
 
-	replayedThrough, err := s.replaySessionEvents(req.Msg, stream)
+	replayedThrough, err := s.replaySessionEvents(subCtx, sub, stream.Send)
 	if err != nil {
 		return err
 	}
@@ -759,30 +774,39 @@ func (s *GRPCService) Subscribe(
 	}
 }
 
-func (s *GRPCService) replaySessionEvents(filter *ipcpb.SubscribeRequest, stream *connect.ServerStream[ipcpb.Event]) (string, error) {
+func (s *GRPCService) replaySessionEvents(ctx context.Context, sub *eventSubscriber, send func(*ipcpb.Event) error) (string, error) {
+	filter := sub.filter
 	if filter == nil || strings.TrimSpace(filter.SessionId) == "" || strings.TrimSpace(filter.LastEventId) == "" || s.server == nil || s.server.store == nil {
 		return "", nil
 	}
-	events, err := s.server.store.ListIPCEventsAfter(filter.SessionId, filter.LastEventId, 5000)
+	store := s.server.store
+	through, err := store.IPCEventHighWater(ctx, filter.SessionId)
 	if err != nil {
 		return "", connect.NewError(connect.CodeInternal, err)
 	}
+	after := strings.TrimSpace(filter.LastEventId)
 	replayedThrough := ""
-	for _, stored := range events {
-		event := Event{
-			EventID:   stored.ID,
-			Type:      stored.Type,
-			SessionID: stored.SessionID,
-			Payload:   stored.Payload,
-			Timestamp: stored.CreatedAt,
+	const pageSize = 64
+	for after < through {
+		events, err := store.ListIPCEventPage(ctx, filter.SessionId, after, through, pageSize)
+		if err != nil {
+			return replayedThrough, connect.NewError(connect.CodeInternal, err)
 		}
-		if !matchesEventFilter(event, filter) {
-			continue
+		owner := s.sessionOwner(filter.SessionId)
+		for _, stored := range events {
+			after = stored.ID
+			event := Event{EventID: stored.ID, Type: stored.Type, SessionID: stored.SessionID, Payload: stored.Payload, Timestamp: stored.CreatedAt}
+			if !s.subscriberAllowsEvent(sub, event, owner) || !matchesEventFilter(event, filter) {
+				continue
+			}
+			if err := send(convertToProtoEvent(event)); err != nil {
+				return replayedThrough, err
+			}
+			replayedThrough = stored.ID
 		}
-		if err := stream.Send(convertToProtoEvent(event)); err != nil {
-			return replayedThrough, err
+		if len(events) < pageSize {
+			break
 		}
-		replayedThrough = stored.ID
 	}
 	return replayedThrough, nil
 }

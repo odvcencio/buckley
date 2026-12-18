@@ -83,10 +83,11 @@ func TestGoogleProvider_ReplaysSignedPartsAndCountsThoughts(t *testing.T) {
 }
 
 func TestAppendGooglePart_JoinsStreamedTextAndBareSignature(t *testing.T) {
-	var parts []googlePart
+	var stream googlePartStream
 	for _, part := range []googlePart{{Text: "Hel"}, {Text: "lo"}, {ThoughtSignature: "sig"}, {Text: "next"}, {Text: ""}} {
-		parts = appendGooglePart(parts, part)
+		stream.append(part)
 	}
+	parts := stream.parts
 	if len(parts) != 2 || parts[0].Text != "Hello" || parts[0].ThoughtSignature != "sig" || parts[1].Text != "next" {
 		t.Fatalf("parts = %#v", parts)
 	}

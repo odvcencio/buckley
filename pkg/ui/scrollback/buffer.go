@@ -2,6 +2,8 @@
 package scrollback
 
 import (
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -246,6 +248,7 @@ func (b *Buffer) ReplaceLastMessage(lines []Line) {
 			b.bytes -= lineRetainedBytes(b.lines[i])
 			b.lines[i] = Line{}
 		}
+		b.spliceSearchLocked(b.lastMessageStart, len(b.lines), b.lastMessageStart)
 		b.lines = b.lines[:b.lastMessageStart]
 	}
 
@@ -392,8 +395,8 @@ func (b *Buffer) spliceTargetLocked(start, end int, id uint64, lines []Line) {
 			}
 		}
 	}
+	b.spliceSearchLocked(start, end, start+len(prepared))
 	b.trimExcess()
-	b.searchLocked(b.searchQuery)
 	if b.scrollMode == ScrollModeFollow {
 		b.scrollToBottom()
 	} else {
@@ -438,6 +441,7 @@ func (b *Buffer) AppendText(text string) {
 
 	b.totalRows += len(last.Wrapped) - oldRows
 	b.bytes += lineRetainedBytes(*last) - oldBytes
+	b.spliceSearchLocked(len(b.lines)-1, len(b.lines), len(b.lines))
 	b.trimExcess()
 
 	if b.scrollMode == ScrollModeFollow {
@@ -463,6 +467,9 @@ func (b *Buffer) appendLineLocked(line Line, trackMessage bool) {
 	line.Wrapped = wrapLineWithSpans(line.Content, line.Spans, line.Prefix, b.width-2, line.IsCode)
 
 	b.lines = append(b.lines, line)
+	if b.searchQueryLower != "" {
+		b.searchMatches = b.appendSearchMatches(b.searchMatches, len(b.lines)-1, len(b.lines))
+	}
 	b.totalRows += len(line.Wrapped)
 	b.bytes += lineRetainedBytes(line)
 
@@ -718,25 +725,47 @@ func (b *Buffer) searchLocked(query string) int {
 		return 0
 	}
 
-	queryLower := b.searchQueryLower
+	b.searchMatches = b.appendSearchMatches(nil, 0, len(b.lines))
+	return len(b.searchMatches)
+}
 
-	for i, line := range b.lines {
-		contentLower := strings.ToLower(line.Content)
-		offset := 0
-		for {
-			idx := strings.Index(contentLower[offset:], queryLower)
-			if idx == -1 {
-				break
-			}
-			b.searchMatches = append(b.searchMatches, Position{
-				Line:   i,
-				Column: offset + idx,
-			})
-			offset += idx + len(query)
-		}
+// spliceSearchLocked updates the sorted matches for lines [start, oldEnd)
+// replaced by [start, newEnd). The usual streaming update is at the tail.
+func (b *Buffer) spliceSearchLocked(start, oldEnd, newEnd int) {
+	if b.searchQueryLower == "" {
+		return
+	}
+	b.searchIndex = 0
+	matches := b.searchMatches
+	first := sort.Search(len(matches), func(i int) bool { return matches[i].Line >= start })
+	if first == len(matches) || matches[len(matches)-1].Line < oldEnd {
+		b.searchMatches = b.appendSearchMatches(matches[:first], start, newEnd)
+		return
 	}
 
-	return len(b.searchMatches)
+	last := sort.Search(len(matches), func(i int) bool { return matches[i].Line >= oldEnd })
+	if delta := newEnd - oldEnd; delta != 0 {
+		for i := last; i < len(matches); i++ {
+			matches[i].Line += delta
+		}
+	}
+	replacement := b.appendSearchMatches(nil, start, newEnd)
+	b.searchMatches = slices.Replace(matches, first, last, replacement...)
+}
+
+func (b *Buffer) appendSearchMatches(matches []Position, start, end int) []Position {
+	for i := start; i < end; i++ {
+		lower := strings.ToLower(b.lines[i].Content)
+		for offset := 0; ; {
+			idx := strings.Index(lower[offset:], b.searchQueryLower)
+			if idx < 0 {
+				break
+			}
+			matches = append(matches, Position{Line: i, Column: offset + idx})
+			offset += idx + len(b.searchQueryLower)
+		}
+	}
+	return matches
 }
 
 // NextMatch moves to next search match.
@@ -1033,9 +1062,8 @@ func (b *Buffer) clampScroll() {
 }
 
 func (b *Buffer) trimExcess() {
-	evicted := false
+	before := len(b.lines)
 	for len(b.lines) > 0 && (len(b.lines) > b.maxLines || (b.maxBytes > 0 && b.bytes > b.maxBytes)) {
-		evicted = true
 		removed := b.lines[0]
 		b.totalRows -= len(removed.Wrapped)
 		if b.scrollMode == ScrollModeManual {
@@ -1064,9 +1092,8 @@ func (b *Buffer) trimExcess() {
 			}
 		}
 	}
-	if evicted {
-		b.searchMatches = nil
-		b.searchIndex = 0
+	if evicted := before - len(b.lines); evicted > 0 {
+		b.spliceSearchLocked(0, evicted, 0)
 		if cap(b.lines) > 2*max(1, len(b.lines)) {
 			b.lines = append([]Line(nil), b.lines...)
 		}
@@ -1143,14 +1170,17 @@ func (b *Buffer) getSearchHighlights(lineIdx, wrapIdx int, content string) []int
 	var highlights []int
 	contentLower := strings.ToLower(content)
 
-	offset := 0
-	for {
+	for offset, column := 0, 0; ; {
 		idx := strings.Index(contentLower[offset:], b.searchQueryLower)
-		if idx == -1 {
+		if idx < 0 {
 			break
 		}
-		highlights = append(highlights, offset+idx)
-		offset += idx + 1
+		column += utf8.RuneCountInString(contentLower[offset : offset+idx])
+		highlights = append(highlights, column)
+		// Advance by one rune so overlapping matches stay visible.
+		_, width := utf8.DecodeRuneInString(contentLower[offset+idx:])
+		offset += idx + width
+		column++
 	}
 
 	return highlights

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
@@ -338,5 +341,93 @@ func TestSwarmCtlListMarksDeadPIDAsStale(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].State != "stale" {
 		t.Fatalf("expected state=stale for dead PID, got %+v", items)
+	}
+}
+
+func TestSwarmPoller_DelaysAfterWorkAndCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var poll swarmPoller
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		for range 3 {
+			time.Sleep(250 * time.Millisecond)
+			start := time.Now()
+			if err := poll.wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if got := time.Since(start); got != 100*time.Millisecond {
+				t.Fatalf("poll delay = %s", got)
+			}
+		}
+		cancel()
+		start := time.Now()
+		if err := poll.wait(ctx); err != context.Canceled || time.Since(start) != 0 {
+			t.Fatalf("cancelled wait = %v after %s", err, time.Since(start))
+		}
+	})
+}
+
+func TestSwarmCtlStatus_MissingState(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", root)
+	if err := os.Mkdir(filepath.Join(root, "missing"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := runSwarmCtlStatus(root, []string{"missing"}); !os.IsNotExist(err) {
+		t.Fatalf("missing state returned %v", err)
+	}
+}
+
+func TestLoadSwarmState_FailedLiveStatusUsesDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix control socket")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir) // Use a short socket path on systems with a small sun_path.
+	state := []byte("{\"swarm_id\":\"disk\",\"state\":\"completed\",\"socket_path\":\"test.sock\"}")
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), state, 0600); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", "test.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requested atomic.Bool
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requested.Store(r.URL.Path == "/v1/status")
+		http.Error(w, "status unavailable", http.StatusServiceUnavailable)
+	})}
+	t.Cleanup(func() { _ = server.Close() })
+	go func() { _ = server.Serve(listener) }()
+	got, err := loadSwarmState(dir)
+	if err != nil || got.SwarmID != "disk" || got.State != "completed" || !requested.Load() {
+		t.Fatalf("live requested=%v disk=%+v err=%v", requested.Load(), got, err)
+	}
+}
+
+func TestSwarmCtlWatchAndWait_TerminalState(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("BUCKLEY_SWARM_CONTROL_DIR", root)
+	for _, state := range []string{"completed", "failed", "aborted"} {
+		t.Run(state, func(t *testing.T) {
+			dir := filepath.Join(root, state)
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := json.Marshal(builtin.SwarmStateSnapshot{SwarmID: state, State: state})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "state.json"), snapshot, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := runSwarmCtlWatch(root, []string{state}); err != nil {
+				t.Fatal(err)
+			}
+			err = runSwarmCtlWait(root, []string{"--timeout", "1", state})
+			if state == "completed" && err != nil || state != "completed" && (err == nil || !strings.Contains(err.Error(), state)) {
+				t.Fatalf("wait for %s returned %v", state, err)
+			}
+		})
 	}
 }

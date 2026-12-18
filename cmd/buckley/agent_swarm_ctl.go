@@ -264,21 +264,9 @@ func runSwarmCtlStatus(workDir string, args []string) error {
 	if err != nil {
 		return err
 	}
-	var snap builtin.SwarmStateSnapshot
-	if cli, cerr := builtin.NewSwarmControlClient(dir); cerr == nil {
-		if live, lerr := cli.Status(context.Background()); lerr == nil {
-			snap = live
-		} else {
-			snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		snap, err = builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
-		if err != nil {
-			return err
-		}
+	snap, err := loadSwarmState(dir)
+	if err != nil {
+		return err
 	}
 	if jsonFlag {
 		return encodeCtlJSON(snap)
@@ -399,6 +387,28 @@ func loadSwarmState(dir string) (builtin.SwarmStateSnapshot, error) {
 	return builtin.ReadSwarmStateFile(filepath.Join(dir, "state.json"))
 }
 
+// Start the delay after each poll, including slow file reads. Each wait
+// consumes the timer event or stops the timer on cancellation.
+type swarmPoller struct {
+	timer *time.Timer
+}
+
+func (p *swarmPoller) wait(ctx context.Context) error {
+	const delay = 100 * time.Millisecond
+	if p.timer == nil {
+		p.timer = time.NewTimer(delay)
+	} else {
+		p.timer.Reset(delay)
+	}
+	select {
+	case <-ctx.Done():
+		p.timer.Stop()
+		return ctx.Err()
+	case <-p.timer.C:
+		return nil
+	}
+}
+
 func runSwarmCtlWatch(workDir string, args []string) error {
 	var jsonFlag bool
 	swarmID, err := parseCtlFlagSet("watch", args, func(fs *flag.FlagSet) {
@@ -417,6 +427,7 @@ func runSwarmCtlWatch(workDir string, args []string) error {
 	eventsPath := filepath.Join(dir, "events.jsonl")
 	statePath := filepath.Join(dir, "state.json")
 	var offset int64
+	var poll swarmPoller
 	for {
 		evs, nextOff, _ := builtin.TailSwarmEvents(eventsPath, offset)
 		offset = nextOff
@@ -446,10 +457,8 @@ func runSwarmCtlWatch(workDir string, args []string) error {
 				return nil
 			}
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		if err := poll.wait(ctx); err != nil {
+			return err
 		}
 	}
 }
@@ -503,6 +512,7 @@ func runSwarmCtlWait(workDir string, args []string) error {
 	}
 	statePath := filepath.Join(dir, "state.json")
 	resultPath := filepath.Join(dir, "result.json")
+	var poll swarmPoller
 	for {
 		snap, serr := builtin.ReadSwarmStateFile(statePath)
 		if serr == nil && (snap.State == "completed" || snap.State == "failed" || snap.State == "aborted") {
@@ -522,10 +532,8 @@ func runSwarmCtlWait(workDir string, args []string) error {
 			}
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		if err := poll.wait(ctx); err != nil {
+			return err
 		}
 	}
 }

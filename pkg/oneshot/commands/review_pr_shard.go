@@ -27,6 +27,26 @@ type ShardReview struct {
 	Review     *ParsedReview
 }
 
+// PRShardPrompts shares the compact description and CI summary between
+// cost projection and concurrent reviewers for one read-only PR context.
+type PRShardPrompts struct {
+	ctx              *PRContext
+	secondarySummary func() string
+}
+
+// NewPRShardPrompts defers formatting until a secondary shard is needed.
+func NewPRShardPrompts(ctx *PRContext) PRShardPrompts {
+	ctx = promptPRContext(ctx)
+	return PRShardPrompts{
+		ctx: ctx,
+		secondarySummary: sync.OnceValue(func() string {
+			var sb strings.Builder
+			appendPRShardSummary(&sb, ctx, false)
+			return sb.String()
+		}),
+	}
+}
+
 // BuildPRShardPrompt builds the user prompt for one shard of a fanned-out PR
 // review. Every shard sees the PR's identity, CI status, and (for the
 // primary shard only) prior review feedback to disposition; every shard
@@ -39,7 +59,12 @@ type ShardReview struct {
 // checks satisfied without any change to that validation code: each shard's
 // ChangedFiles is simply its own Files slice.
 func BuildPRShardPrompt(ctx *PRContext, shard diffsignal.Shard, index, total int, primary bool) string {
-	ctx = promptPRContext(ctx)
+	return NewPRShardPrompts(ctx).Build(shard, index, total, primary)
+}
+
+// Build renders the shard's scope, instructions, evidence and diff.
+func (p PRShardPrompts) Build(shard diffsignal.Shard, index, total int, primary bool) string {
+	ctx := p.ctx
 	if ctx == nil || ctx.PR == nil {
 		return ""
 	}
@@ -87,47 +112,8 @@ func BuildPRShardPrompt(ctx *PRContext, shard diffsignal.Shard, index, total int
 
 	appendPRContextCurationNotice(&sb, ctx.ContextCuration)
 
-	if ctx.PR.Body != "" {
-		sb.WriteString("## PR Description\n\n")
-		if primary {
-			sb.WriteString(ctx.PR.Body)
-		} else {
-			sb.WriteString(compactPRBodyForSecondaryShard(ctx.PR.Body))
-		}
-		sb.WriteString("\n\n")
-	}
-
-	if len(ctx.Checks) > 0 {
-		sb.WriteString("## CI Checks\n\n")
-		if primary {
-			for _, c := range ctx.Checks {
-				status := c.Conclusion
-				if status == "" {
-					status = c.Status
-				}
-				fmt.Fprintf(&sb, "- %s: %s\n", c.Name, status)
-			}
-		} else {
-			passing, nonPassing := secondaryShardCheckPartition(ctx.Checks)
-			fmt.Fprintf(&sb, "- Summary: %d passing check(s) collapsed; %d non-passing or unknown check(s) listed below.\n", passing, nonPassing)
-			for _, c := range ctx.Checks {
-				if isPassingPRCheck(c) {
-					continue
-				}
-				status := c.Conclusion
-				if status == "" {
-					status = c.Status
-				}
-				if status == "" {
-					status = "unknown"
-				}
-				fmt.Fprintf(&sb, "- %s: %s\n", c.Name, status)
-			}
-		}
-		sb.WriteString("\n")
-	}
-
 	if primary {
+		appendPRShardSummary(&sb, ctx, true)
 		feedbackIDs := ctx.feedbackIDs()
 		if len(ctx.Comments) > 0 {
 			sb.WriteString("## Top-Level PR Comments\n\n")
@@ -148,6 +134,8 @@ func BuildPRShardPrompt(ctx *PRContext, shard diffsignal.Shard, index, total int
 				fmt.Fprintf(&sb, "**@%s** — Feedback ID: `%s`:\n%s\n\n", comment.Author, feedbackIDs.InlineComments[i], comment.Body)
 			}
 		}
+	} else {
+		sb.WriteString(p.secondarySummary())
 	}
 
 	appendPRContextProviderEvidence(&sb, prContextEvidenceForShard(ctx.ProviderEvidence, shard.Files, primary))
@@ -179,27 +167,45 @@ func compactPRBodyForSecondaryShard(body string) string {
 	return body[:cut] + "\n... [truncated for secondary shard context reduction; primary shard receives the full PR body]\n"
 }
 
-func isPassingPRCheck(c PRCheck) bool {
-	status := c.Conclusion
-	if status == "" {
-		status = c.Status
-	}
-	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "success", "pass", "passed":
-		return true
-	}
-	return false
-}
-
-func secondaryShardCheckPartition(checks []PRCheck) (passing, nonPassing int) {
-	for _, c := range checks {
-		if isPassingPRCheck(c) {
-			passing++
-		} else {
-			nonPassing++
+func appendPRShardSummary(sb *strings.Builder, ctx *PRContext, primary bool) {
+	if body := ctx.PR.Body; body != "" {
+		if !primary {
+			body = compactPRBodyForSecondaryShard(body)
 		}
+		sb.WriteString("## PR Description\n\n")
+		sb.WriteString(body)
+		sb.WriteString("\n\n")
 	}
-	return passing, nonPassing
+	if len(ctx.Checks) == 0 {
+		return
+	}
+	sb.WriteString("## CI Checks\n\n")
+	var nonPassing strings.Builder
+	passing := 0
+	for _, c := range ctx.Checks {
+		status := c.Conclusion
+		if status == "" {
+			status = c.Status
+		}
+		if primary {
+			fmt.Fprintf(sb, "- %s: %s\n", c.Name, status)
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(status)) {
+		case "success", "pass", "passed":
+			passing++
+			continue
+		}
+		if status == "" {
+			status = "unknown"
+		}
+		fmt.Fprintf(&nonPassing, "- %s: %s\n", c.Name, status)
+	}
+	if !primary {
+		fmt.Fprintf(sb, "- Summary: %d passing check(s) collapsed; %d non-passing or unknown check(s) listed below.\n", passing, len(ctx.Checks)-passing)
+		sb.WriteString(nonPassing.String())
+	}
+	sb.WriteString("\n")
 }
 
 // ShardCostProjection is the cost/size estimate a caller logs and checks
@@ -222,6 +228,11 @@ func ProjectShardCostWithContext(
 	ctx *PRContext,
 	costPerMillionTokens float64,
 ) ShardCostProjection {
+	return NewPRShardPrompts(ctx).ProjectCost(shards, costPerMillionTokens)
+}
+
+// ProjectCost estimates the prompt cost for the complete shard set.
+func (p PRShardPrompts) ProjectCost(shards diffsignal.ShardResult, costPerMillionTokens float64) ShardCostProjection {
 	projection := ShardCostProjection{
 		ShardCount:      len(shards.Shards),
 		HighSignalBytes: shards.HighSignalBytes,
@@ -229,8 +240,8 @@ func ProjectShardCostWithContext(
 	}
 	for index, shard := range shards.Shards {
 		prompt := shard.Context
-		if ctx != nil {
-			prompt = BuildPRShardPrompt(ctx, shard, index, len(shards.Shards), index == 0)
+		if p.ctx != nil {
+			prompt = p.Build(shard, index, len(shards.Shards), index == 0)
 		}
 		projection.EstimatedTotalTokens += reviewEstimateTokens(prompt)
 	}

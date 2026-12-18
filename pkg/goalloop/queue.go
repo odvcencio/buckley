@@ -2,7 +2,6 @@ package goalloop
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -51,41 +50,47 @@ func (l *Loop) BuildQueue(ctx context.Context, runID string) ([]QueueItem, error
 		item QueueItem
 		seq  int64
 	}
-	items := make([]ordered, 0, len(createdByTask))
-	for taskID, created := range createdByTask {
-		if payloadString(created.Payload, "kind") != "task" {
-			continue
+	ids := make([]string, 0, len(createdByTask))
+	for id, created := range createdByTask {
+		if payloadString(created.Payload, "kind") == "task" {
+			ids = append(ids, id)
 		}
-
+	}
+	items := make([]ordered, 0, len(ids))
+	enqueue := func(taskID string, state taskstate.CheckpointState) {
+		created, ok := createdByTask[taskID]
+		if !ok {
+			return
+		}
+		delete(createdByTask, taskID)
 		item := QueueItem{
-			TaskID:   taskID,
-			Title:    payloadString(created.Payload, "title"),
-			Priority: payloadInt(created.Payload, "priority"),
-			Status:   taskstate.StatusPending,
+			TaskID: taskID, Title: payloadString(created.Payload, "title"), Priority: payloadInt(created.Payload, "priority"),
+			Status: state.Status, NextActions: state.NextActions, blocker: state.Blocker,
 		}
-		if state, err := l.checkpoints.ResumeState(ctx, taskID); err == nil {
-			item.Status = state.Status
-			item.NextActions = state.NextActions
-			item.blocker = state.Blocker
-		} else if !errors.Is(err, taskstate.ErrNoCheckpoint) {
-			return nil, fmt.Errorf("goalloop: resume %s: %w", taskID, err)
-		}
-
 		switch item.Status {
 		case taskstate.StatusCompleted:
-			continue
+			return
 		case taskstate.StatusBlocked, taskstate.StatusParked:
 			// Retry-after unparking (design 5.5): a blocked or parked
 			// task whose retry timer has passed re-enters the queue;
 			// one with no timer waits for an external state change.
 			if !retryDue(item.blocker) {
-				continue
+				return
 			}
 			item.Status = taskstate.StatusPending
 		}
 		items = append(items, ordered{item: item, seq: created.Sequence})
 	}
 
+	if err := l.checkpoints.VisitResumeStates(ctx, ids, enqueue); err != nil {
+		return nil, fmt.Errorf("goalloop: %w", err)
+	}
+	// Created tasks without a saved checkpoint remain runnable.
+	for _, id := range ids {
+		if _, ok := createdByTask[id]; ok {
+			enqueue(id, taskstate.CheckpointState{Status: taskstate.StatusPending})
+		}
+	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].item.Priority != items[j].item.Priority {
 			return items[i].item.Priority < items[j].item.Priority

@@ -303,6 +303,7 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 	}
 	for _, rel := range delta.ChangedFiles {
 		ch := changesByRel[rel]
+		var beforeLines, afterLines []string
 		baseFile, ok := baseFilesByPath[rel]
 		if !ok {
 			continue
@@ -320,9 +321,13 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 			if !ok {
 				continue
 			}
-			beforeText := structuralLineRange(ch.Base, beforeSym.StartLine, beforeSym.EndLine)
-			afterText := structuralLineRange(ch.After, afterSym.StartLine, afterSym.EndLine)
-			if beforeText != afterText {
+			if beforeLines == nil {
+				beforeLines = strings.Split(string(ch.Base), "\n")
+				afterLines = strings.Split(string(ch.After), "\n")
+			}
+			beforeText := structuralLineRange(beforeLines, beforeSym.StartLine, beforeSym.EndLine)
+			afterText := structuralLineRange(afterLines, afterSym.StartLine, afterSym.EndLine)
+			if !slices.Equal(beforeText, afterText) {
 				modSet[afterSym.Name] = true
 			}
 		}
@@ -423,21 +428,14 @@ func structuralSymbolKey(sym model.Symbol) string {
 	return sym.Kind + "|" + sym.Receiver + "|" + sym.Name
 }
 
-func structuralLineRange(content []byte, start, end int) string {
-	if start < 1 {
-		start = 1
+func structuralLineRange(lines []string, start, end int) []string {
+	start = max(start, 1)
+	end = min(end, len(lines))
+	// Both missing ranges and a single empty line previously joined to "".
+	if start > end || (start == end && lines[start-1] == "") {
+		return nil
 	}
-	if end < start || len(content) == 0 {
-		return ""
-	}
-	lines := strings.Split(string(content), "\n")
-	if start > len(lines) {
-		return ""
-	}
-	if end > len(lines) {
-		end = len(lines)
-	}
-	return strings.Join(lines[start-1:end], "\n")
+	return lines[start-1 : end]
 }
 
 func structuralShouldSkipWide(rel string) bool {

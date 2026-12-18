@@ -81,11 +81,27 @@ func (s *MemoryStore) Get(ctx context.Context, modelID, version string) (Profile
 }
 
 func (s *MemoryStore) Latest(ctx context.Context, modelID string) (Profile, bool, error) {
-	profiles, err := s.List(ctx, modelID)
-	if err != nil || len(profiles) == 0 {
+	if err := contextErr(ctx); err != nil {
 		return Profile{}, false, err
 	}
-	return profiles[len(profiles)-1], true, nil
+	if s == nil {
+		return Profile{}, false, fmt.Errorf("profile store is unavailable")
+	}
+	s.mu.RLock()
+	var latest Profile
+	found := false
+	for _, profile := range s.profiles[strings.TrimSpace(modelID)] {
+		if !found || profile.MeasuredAt.After(latest.MeasuredAt) ||
+			(profile.MeasuredAt.Equal(latest.MeasuredAt) && profile.Version > latest.Version) {
+			latest = profile
+			found = true
+		}
+	}
+	if found {
+		latest = latest.Normalize()
+	}
+	s.mu.RUnlock()
+	return latest, found, nil
 }
 
 func (s *MemoryStore) List(ctx context.Context, modelID string) ([]Profile, error) {

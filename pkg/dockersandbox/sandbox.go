@@ -1,7 +1,6 @@
 package dockersandbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"m31labs.dev/buckley/internal/outputcapture"
 	"m31labs.dev/buckley/pkg/config"
 )
 
@@ -160,12 +160,12 @@ func boundedCommandRunner(maxOutputBytes int64, isolated bool) CommandRunner {
 			}
 		}
 		stdoutLimit, stderrLimit := splitOutputLimit(maxOutputBytes)
-		stdout := newBoundedCapture(stdoutLimit)
-		stderr := newBoundedCapture(stderrLimit)
+		stdout := outputcapture.Buffer{Limit: int64(stdoutLimit)}
+		stderr := outputcapture.Buffer{Limit: int64(stderrLimit)}
 		cmd.Stdout = &stdout
 		cmd.Stderr = &stderr
 		err := cmd.Run()
-		return stdout.String(), stderr.String(), err
+		return markedOutput(stdout.String(), stdoutLimit, stdout.Truncated), markedOutput(stderr.String(), stderrLimit, stderr.Truncated), err
 	}
 }
 
@@ -423,44 +423,6 @@ const (
 	outputTruncatedMarker           = "\n...[output truncated]"
 	launchSupervisorFailureExitCode = 125
 )
-
-type boundedCapture struct {
-	bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func newBoundedCapture(limit int) boundedCapture { return boundedCapture{limit: limit} }
-
-func (b *boundedCapture) Write(p []byte) (int, error) {
-	written := len(p)
-	if b == nil || b.limit <= 0 {
-		if b == nil {
-			return written, nil
-		}
-		_, _ = b.Buffer.Write(p)
-		return written, nil
-	}
-	remaining := b.limit - b.Buffer.Len()
-	if remaining > 0 {
-		visible := p
-		if len(visible) > remaining {
-			visible = visible[:remaining]
-		}
-		_, _ = b.Buffer.Write(visible)
-	}
-	if len(p) > remaining {
-		b.truncated = true
-	}
-	return written, nil
-}
-
-func (b *boundedCapture) String() string {
-	if b == nil {
-		return ""
-	}
-	return markedOutput(b.Buffer.String(), b.limit, b.truncated)
-}
 
 func splitOutputLimit(max int64) (int, int) {
 	if max <= 0 {

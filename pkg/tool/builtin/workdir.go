@@ -12,6 +12,7 @@ import (
 	"time"
 	"unsafe"
 
+	"m31labs.dev/buckley/internal/toolenv"
 	"m31labs.dev/buckley/pkg/overlay"
 )
 
@@ -149,7 +150,7 @@ func (w *workDirAware) SetEnv(env map[string]string) {
 	if w == nil {
 		return
 	}
-	sanitized := sanitizeEnvMap(env)
+	sanitized := toolenv.Sanitize(env)
 	mu := w.rwmu()
 	mu.Lock()
 	w.env = sanitized

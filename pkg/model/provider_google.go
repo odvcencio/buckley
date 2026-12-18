@@ -249,7 +249,7 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 	sawToolCall := false
 	sentRole := false
 	events := 0
-	var nativeParts []googlePart
+	var native googlePartStream
 
 	for scanner.Scan() {
 		select {
@@ -290,7 +290,7 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 		if len(ev.Candidates) > 0 {
 			cand := ev.Candidates[0]
 			for _, part := range cand.Content.Parts {
-				nativeParts = appendGooglePart(nativeParts, part)
+				native.append(part)
 				if part.Thought {
 					thoughtBuilder.WriteString(part.Text)
 					continue
@@ -320,7 +320,7 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 			if rawFinish := strings.TrimSpace(cand.FinishReason); rawFinish != "" {
 				normalized := normalizeGoogleFinishReason(rawFinish, sawToolCall)
 				finishReason = &normalized
-				details = googlePartsDetail(nativeParts)
+				details = googlePartsDetail(native.parts)
 			}
 		}
 
@@ -889,28 +889,34 @@ func googleNativeParts(msg Message) ([]googlePart, bool) {
 	return nil, false
 }
 
-// appendGooglePart accumulates streamed parts, joining unsigned text
-// fragments of the same kind so the replayed turn matches the one Gemini sent.
-func appendGooglePart(parts []googlePart, part googlePart) []googlePart {
-	n := len(parts)
-	if part.Text == "" && part.FunctionCall == nil && part.InlineData == nil && part.FileData == nil {
-		// An empty part (Gemini ends a stream with {"text":""}) carries no
-		// data, which the API rejects on replay; a bare signature belongs to
-		// the part before it.
-		if n > 0 && part.ThoughtSignature != "" && parts[n-1].ThoughtSignature == "" {
-			parts[n-1].ThoughtSignature = part.ThoughtSignature
+// googlePartStream coalesces unsigned text fragments. A signature seals the
+// preceding run, which must be replayed exactly as Gemini returned it.
+type googlePartStream struct {
+	parts []googlePart
+	text  strings.Builder
+}
+
+func (s *googlePartStream) append(part googlePart) {
+	n := len(s.parts)
+	if part.FunctionCall == nil && part.InlineData == nil && part.FileData == nil && part.FunctionResponse == nil {
+		if part.Text == "" {
+			if n > 0 && s.parts[n-1].ThoughtSignature == "" {
+				s.parts[n-1].ThoughtSignature = part.ThoughtSignature
+			}
+			return
 		}
-		return parts
-	}
-	if n > 0 && part.Text != "" && part.FunctionCall == nil && part.InlineData == nil {
-		last := &parts[n-1]
-		if last.FunctionCall == nil && last.InlineData == nil && last.ThoughtSignature == "" && last.Thought == part.Thought && last.Text != "" {
-			last.Text += part.Text
-			last.ThoughtSignature = part.ThoughtSignature
-			return parts
+		if s.text.Len() > 0 && s.parts[n-1].Thought == part.Thought && s.parts[n-1].ThoughtSignature == "" {
+			s.text.WriteString(part.Text)
+			s.parts[n-1].Text = s.text.String()
+			s.parts[n-1].ThoughtSignature = part.ThoughtSignature
+			return
 		}
+		s.text.Reset()
+		s.text.WriteString(part.Text)
+	} else {
+		s.text.Reset()
 	}
-	return append(parts, part)
+	s.parts = append(s.parts, part)
 }
 
 // googleThinking maps a reasoning effort to a Gemini thinking level. Gemini

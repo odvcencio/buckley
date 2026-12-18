@@ -113,9 +113,9 @@ func TestStagedFilesMatchingPaths(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	matched, err := stagedFilesMatchingPaths([]string{"a"})
+	matched, _, err := stagedFilesByPathScope([]string{"a"})
 	if err != nil {
-		t.Fatalf("stagedFilesMatchingPaths: %v", err)
+		t.Fatalf("stagedFilesByPathScope: %v", err)
 	}
 	if len(matched) != 1 || matched[0] != "a/file.go" {
 		t.Fatalf("expected [a/file.go], got %v", matched)
@@ -131,9 +131,9 @@ func TestStagedFilesMatchingPathsNoMatch(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
-	matched, err := stagedFilesMatchingPaths([]string{"c"})
+	matched, _, err := stagedFilesByPathScope([]string{"c"})
 	if err != nil {
-		t.Fatalf("stagedFilesMatchingPaths: %v", err)
+		t.Fatalf("stagedFilesByPathScope: %v", err)
 	}
 	if len(matched) != 0 {
 		t.Fatalf("expected no matches, got %v", matched)
@@ -150,9 +150,9 @@ func TestStagedFilesOutsidePaths(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
 	// a/ is in scope; b/ is outside
-	outside, err := stagedFilesOutsidePaths([]string{"a"})
+	_, outside, err := stagedFilesByPathScope([]string{"a"})
 	if err != nil {
-		t.Fatalf("stagedFilesOutsidePaths: %v", err)
+		t.Fatalf("stagedFilesByPathScope: %v", err)
 	}
 	if len(outside) != 1 || outside[0] != "b/file.go" {
 		t.Fatalf("expected [b/file.go], got %v", outside)
@@ -268,7 +268,7 @@ func TestCreateCommitWithMetadataAddsTrailers(t *testing.T) {
 	}
 }
 
-// TestExclusivePathCheckBlocksWhenOutsiders verifies that stagedFilesOutsidePaths
+// TestExclusivePathCheckBlocksWhenOutsiders verifies that stagedFilesByPathScope
 // detects files outside the scope (simulates --exclusive logic).
 func TestExclusivePathCheckBlocksWhenOutsiders(t *testing.T) {
 	repo := setupTwoAreaRepo(t)
@@ -279,9 +279,9 @@ func TestExclusivePathCheckBlocksWhenOutsiders(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
 	// With only a/ in scope, b/ is an outsider
-	outsiders, err := stagedFilesOutsidePaths([]string{"a"})
+	_, outsiders, err := stagedFilesByPathScope([]string{"a"})
 	if err != nil {
-		t.Fatalf("stagedFilesOutsidePaths: %v", err)
+		t.Fatalf("stagedFilesByPathScope: %v", err)
 	}
 	if len(outsiders) == 0 {
 		t.Fatal("expected outsiders, got none")
@@ -302,9 +302,9 @@ func TestExclusivePathCheckPassesWhenAllInScope(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chdir(oldWd) })
 
 	// Both a/ and b/ are in scope
-	outsiders, err := stagedFilesOutsidePaths([]string{"a", "b"})
+	_, outsiders, err := stagedFilesByPathScope([]string{"a", "b"})
 	if err != nil {
-		t.Fatalf("stagedFilesOutsidePaths: %v", err)
+		t.Fatalf("stagedFilesByPathScope: %v", err)
 	}
 	if len(outsiders) != 0 {
 		t.Errorf("expected no outsiders, got: %v", outsiders)

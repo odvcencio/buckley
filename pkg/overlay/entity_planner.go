@@ -34,14 +34,18 @@ func ListEntitySlices(sumByPath map[string]model.FileSummary, rel string) []Plan
 		return a.EndLine - b.EndLine
 	})
 
-	counts := map[string]int{}
+	counts := map[string]bool{}
 	candidates := make([]PlannedSlice, 0, len(syms))
 	for _, sym := range syms {
 		display := hydrateDisplayName(sym)
 		if display == "" {
 			continue
 		}
-		counts[strings.TrimPrefix(display, "*")]++
+		normalized := strings.TrimPrefix(display, "*")
+		if counts[normalized] {
+			return []PlannedSlice{{Resource: rel, RelPath: rel}}
+		}
+		counts[normalized] = true
 		lines := 0
 		if sym.EndLine >= sym.StartLine && sym.StartLine > 0 {
 			lines = sym.EndLine - sym.StartLine + 1
@@ -56,11 +60,6 @@ func ListEntitySlices(sumByPath map[string]model.FileSummary, rel string) []Plan
 	}
 	if len(candidates) < 2 {
 		return []PlannedSlice{{Resource: rel, RelPath: rel}}
-	}
-	for _, c := range candidates {
-		if counts[strings.TrimPrefix(c.Symbol, "*")] != 1 {
-			return []PlannedSlice{{Resource: rel, RelPath: rel}}
-		}
 	}
 	return candidates
 }

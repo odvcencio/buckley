@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"os"
@@ -296,35 +297,26 @@ func (t *ReadFileTool) ExecuteWithContext(ctx context.Context, params map[string
 		numbered = typed
 	}
 
-	pageLines := make([]string, 0, endLine-startLine+1)
+	pageSource := contentStr[mutationLineOffset(contentStr, startLine):]
 	pageBytes := 0
-	if endLine >= startLine {
-		lineNumber := 0
-		for line := range strings.SplitSeq(contentStr, "\n") {
-			lineNumber++
-			if lineNumber < startLine {
-				continue
-			}
-			if len(pageLines) > 0 && pageBytes+len(line)+1 > DefaultReadFilePageBytes {
-				endLine = lineNumber - 1
-				break
-			}
-			pageLines = append(pageLines, line)
-			pageBytes += len(line) + 1
-			if lineNumber == endLine {
-				break
-			}
+	var sb strings.Builder
+	for n := startLine; n <= endLine; n++ {
+		line, _, _ := strings.Cut(pageSource[pageBytes:], "\n")
+		if n > startLine && pageBytes+len(line)+1 > DefaultReadFilePageBytes {
+			endLine = n - 1
+			break
 		}
-	}
-	pageContent := strings.Join(pageLines, "\n")
-	if numbered {
-		var sb strings.Builder
-		for i, line := range pageLines {
-			if i > 0 {
+		if numbered {
+			if n > startLine {
 				sb.WriteByte('\n')
 			}
-			fmt.Fprintf(&sb, "%d: %s", startLine+i, line)
+			fmt.Fprintf(&sb, "%d: %s", n, line)
 		}
+		pageBytes += len(line) + 1
+	}
+	// Account for the final separator in the byte budget, but omit it from the display.
+	pageContent := pageSource[:max(0, pageBytes-1)]
+	if numbered {
 		pageContent = sb.String()
 	}
 	hasMore := endLine < totalLines
@@ -660,9 +652,6 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil
 	}
-	if !strings.HasSuffix(rawPatch, "\n") {
-		rawPatch += "\n"
-	}
 
 	strip := inferPatchStrip(files)
 	if v, exists := params["strip"]; exists {
@@ -753,6 +742,9 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 		}
 		cmd.Env = env
 		cmd.Stdin = strings.NewReader(rawPatch)
+		if !strings.HasSuffix(rawPatch, "\n") {
+			cmd.Stdin = io.MultiReader(cmd.Stdin, strings.NewReader("\n"))
+		}
 		configureCommandCancellation(cmd)
 		defer func() {
 			if cmd.Process != nil {

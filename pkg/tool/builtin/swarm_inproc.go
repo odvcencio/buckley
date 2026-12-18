@@ -616,6 +616,53 @@ func (g *inProcOverlayGuard) ValidateEdit(absPath, before, after string) error {
 	return verr
 }
 
+// Cache only immutable names. Each worker still gets its own tools, scope,
+// overlay, and verification environment.
+type inProcToolNames struct {
+	allowed, sorted               []string
+	batchVerify, verify, escalate bool
+}
+
+func (batch *swarmOverlayBatch) inProcToolNames(request subagent.Request, env map[string]string) []string {
+	names := request.AllowedTools
+	if names == nil {
+		names = defaultInProcImplementerTools
+	}
+	batchVerify := strings.EqualFold(strings.TrimSpace(env["BUCKLEY_VERIFY_MODE"]), "batch")
+	verify := !batchVerify && strings.TrimSpace(request.VerificationCommand) != ""
+	escalate := strings.EqualFold(strings.TrimSpace(env["BUCKLEY_ON_SCOPE_FAULT"]), "escalate")
+	if batch != nil {
+		batch.mu.Lock()
+		defer batch.mu.Unlock()
+		for _, set := range batch.toolNameSets {
+			if set.batchVerify == batchVerify && set.verify == verify && set.escalate == escalate && slices.Equal(set.allowed, names) {
+				return set.sorted
+			}
+		}
+	}
+	sorted := make([]string, 0, len(names)+2)
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name != "" && !(batchVerify && name == "run_verification") {
+			sorted = append(sorted, name)
+		}
+	}
+	if verify {
+		sorted = append(sorted, "run_verification")
+	}
+	if escalate {
+		sorted = append(sorted, "escalate")
+	}
+	slices.Sort(sorted)
+	sorted = slices.Compact(sorted)
+	if batch != nil && len(batch.toolNameSets) < 16 {
+		batch.toolNameSets = append(batch.toolNameSets, inProcToolNames{
+			allowed: slices.Clone(names), sorted: sorted, batchVerify: batchVerify, verify: verify, escalate: escalate,
+		})
+	}
+	return sorted
+}
+
 func buildInProcTools(
 	workDir string,
 	sess *overlay.Session,
@@ -631,43 +678,10 @@ func buildInProcTools(
 		}
 	}
 
-	names := request.AllowedTools
-	if names == nil {
-		names = defaultInProcImplementerTools
-	}
-	batchVerifyMode := strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_VERIFY_MODE"]), "batch")
-	if batchVerifyMode {
-		filtered := make([]string, 0, len(names))
-		for _, n := range names {
-			if strings.TrimSpace(n) != "run_verification" {
-				filtered = append(filtered, n)
-			}
-		}
-		names = filtered
-	} else if strings.TrimSpace(request.VerificationCommand) != "" && !slices.Contains(names, "run_verification") {
-		names = append(append([]string(nil), names...), "run_verification")
-	}
-
-	seen := make(map[string]bool, len(names))
-	sortedNames := make([]string, 0, len(names))
-	for _, raw := range names {
-		name := strings.TrimSpace(raw)
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		sortedNames = append(sortedNames, name)
-	}
-	sort.Strings(sortedNames)
-
+	sortedNames := batch.inProcToolNames(request, workerEnv)
 	workerID := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_ID"])
 	if workerID == "" {
 		workerID = strings.TrimSpace(request.TaskID)
-	}
-	if strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_ON_SCOPE_FAULT"]), "escalate") && !seen["escalate"] {
-		seen["escalate"] = true
-		sortedNames = append(sortedNames, "escalate")
-		sort.Strings(sortedNames)
 	}
 	swarmID := strings.TrimSpace(workerEnv["BUCKLEY_SWARM_ID"])
 	if swarmID == "" && batch != nil {
@@ -1107,11 +1121,11 @@ func (r *buckleySubagentRunner) runInProcess(
 
 	r.mu.Lock()
 	factory := r.modelCallerFactory
+	cfg := r.cfg
 	ledger := r.ledger
 	evStore := r.evidence
 	r.mu.Unlock()
 
-	var cfg *config.Config
 	var mgr *model.Manager
 	var caller agentloop.ModelCaller
 	if factory != nil {
@@ -1164,6 +1178,13 @@ func (r *buckleySubagentRunner) runInProcess(
 		return subagent.CapturedOutput{}, err
 	}
 	defer cleanupTools()
+	if cfg != nil {
+		for _, name := range []string{"scratch_put", "scratch_query", "repo_recall"} {
+			if setter, ok := tools[name].(interface{ SetScratchConfig(*config.ScratchConfig) }); ok {
+				setter.SetScratchConfig(&cfg.Scratch)
+			}
+		}
+	}
 
 	roleLabel := strings.TrimSpace(workerEnv["BUCKLEY_WORKER_PROFILE"])
 	if roleLabel == "" {
@@ -1373,7 +1394,6 @@ func (r *buckleySubagentRunner) runInProcess(
 	if err != nil {
 		return subagent.CapturedOutput{}, fmt.Errorf("create inproc controller: %w", err)
 	}
-	_ = cfg
 
 	res, runErr := ctrl.Run(ctx)
 
@@ -1518,7 +1538,7 @@ func mergeInProcVerifyEnv(workerEnv map[string]string, batch *swarmOverlayBatch)
 	}
 	if batch != nil && batch.verifyChildGOMAXPROCS > 0 {
 		_, hasWorkerSetting := out["GOMAXPROCS"]
-		if !hasWorkerSetting && strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+		if !hasWorkerSetting {
 			if out == nil {
 				out = make(map[string]string, 1)
 			}
@@ -1708,24 +1728,35 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	f.turnsSinceFold++
 	byTools := f.foldEveryToolCalls > 0 && f.toolCallsSinceFold >= f.foldEveryToolCalls
 	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
-	hasDiag := f.lastFailureDiag != ""
 	f.mu.Unlock()
 	if !byTools && !byTurns {
 		return false
 	}
 
+	return f.fold(conv, sess, basePrefixLen, "", false)
+}
+
+// ForceFold unconditionally folds history past basePrefixLen into a diff
+// checkpoint carrying reason, even when MaybeFold's thresholds/diff gates
+// would not fire. It preserves the prefix untouched for KV caching and
+// returns true when a fold happened. Safe for concurrent use.
+func (f *diffCheckpointFolder) ForceFold(conv *conversation.Conversation, sess *overlay.Session, basePrefixLen int, reason string) bool {
+	if f == nil || conv == nil || basePrefixLen <= 0 || len(conv.Messages) <= basePrefixLen {
+		return false
+	}
+	return f.fold(conv, sess, basePrefixLen, reason, true)
+}
+
+func (f *diffCheckpointFolder) fold(conv *conversation.Conversation, sess *overlay.Session, basePrefixLen int, reason string, forced bool) bool {
 	var changes []overlay.FileChange
 	if sess != nil {
 		changes, _ = sess.Changes()
 	}
 	diffText := formatOverlayChangesUnifiedDiff(changes, maxDiffCheckpointBytes)
-	if diffText == "" && !hasDiag {
-		return false
-	}
 
 	f.mu.Lock()
 	diag := f.lastFailureDiag
-	if diffText == "" && diag == "" {
+	if !forced && diffText == "" && diag == "" {
 		f.mu.Unlock()
 		return false
 	}
@@ -1737,72 +1768,12 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	f.mu.Unlock()
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "[DIFF CHECKPOINT #%d]\n", foldNum)
-	b.WriteString("Previous intermediate tool chatter was folded. The system prompt and original task above remain authoritative.\n\n")
-	if diffText != "" {
-		b.WriteString("Current overlay changes vs workspace base:\n```diff\n")
-		b.WriteString(diffText)
-		if !strings.HasSuffix(diffText, "\n") {
-			b.WriteByte('\n')
-		}
-		b.WriteString("```\n")
-	} else {
-		b.WriteString("Current overlay changes: (none yet)\n")
-	}
-	if diag != "" {
-		b.WriteString("\nLatest failing check/diagnostic:\n")
-		b.WriteString(diag)
-		b.WriteByte('\n')
-	}
-	if len(notes) > 0 {
-		b.WriteString("\nCoordinator updates / granted scope:\n")
-		for _, note := range notes {
-			b.WriteString("- ")
-			b.WriteString(note)
-			b.WriteByte('\n')
-		}
-	}
-	b.WriteString("\nContinue cleanly from this checkpoint toward completing and verifying the task.")
-
-	// Preserve conv.Messages[:basePrefixLen] untouched for KV prefix caching.
-	prefix := make([]conversation.Message, basePrefixLen)
-	copy(prefix, conv.Messages[:basePrefixLen])
-	conv.Messages = prefix
-	conv.TokenCount = 0
-	for _, msg := range prefix {
-		conv.TokenCount += msg.Tokens
-	}
-	conv.AddUserMessage(b.String())
-	return true
-}
-
-// ForceFold unconditionally folds history past basePrefixLen into a diff
-// checkpoint carrying reason, even when MaybeFold's thresholds/diff gates
-// would not fire. It preserves the prefix untouched for KV caching and
-// returns true when a fold happened. Safe for concurrent use.
-func (f *diffCheckpointFolder) ForceFold(conv *conversation.Conversation, sess *overlay.Session, basePrefixLen int, reason string) bool {
-	if f == nil || conv == nil || basePrefixLen <= 0 || len(conv.Messages) <= basePrefixLen {
-		return false
-	}
-	var changes []overlay.FileChange
-	if sess != nil {
-		changes, _ = sess.Changes()
-	}
-	diffText := formatOverlayChangesUnifiedDiff(changes, maxDiffCheckpointBytes)
-	f.mu.Lock()
-	diag := f.lastFailureDiag
-	notes := append([]string(nil), f.coordinatorNotes...)
-	foldNum := f.foldCount + 1
-	f.toolCallsSinceFold = 0
-	f.turnsSinceFold = 0
-	f.foldCount = foldNum
-	f.mu.Unlock()
-
-	var b strings.Builder
+	b.Grow(len(diffText) + len(diag) + len(reason) + 320)
 	fmt.Fprintf(&b, "[DIFF CHECKPOINT #%d]\n", foldNum)
 	b.WriteString("Previous intermediate tool chatter was folded. The system prompt and original task above remain authoritative.\n")
-	if strings.TrimSpace(reason) != "" {
-		b.WriteString(strings.TrimSpace(reason) + "\n")
+	if reason = strings.TrimSpace(reason); reason != "" {
+		b.WriteString(reason)
+		b.WriteByte('\n')
 	}
 	b.WriteString("\n")
 	if diffText != "" {

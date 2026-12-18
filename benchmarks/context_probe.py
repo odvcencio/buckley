@@ -2,6 +2,7 @@
 """Compare raw-prefix vs Buckley-packed context on sourced numeric questions."""
 
 import argparse
+import functools
 import json
 import subprocess
 import sys
@@ -68,22 +69,21 @@ INSTRUCTION = "Answer from the supplied source only. Return just the requested n
 CONDITIONS = ["baseline", "packed"]
 
 
-def load_source(path, start, end):
-    raw = subprocess.run(
-        ["git", "show", f"v0.11.6:{path}"], check=True, stdout=subprocess.PIPE
-    ).stdout
-    lines = raw.splitlines(keepends=True)
-    if end > len(lines):
-        raise ValueError(
-            f"{path}: requested lines {start}-{end}, file has {len(lines)}"
-        )
-    return b"".join(lines[start - 1 : end])
-
-
 def build_cases(args):
+    @functools.cache
+    def source_lines(revision, path):
+        return subprocess.run(
+            ["git", "show", f"{revision}:{path}"], check=True, stdout=subprocess.PIPE
+        ).stdout.splitlines(keepends=True)
+
     built = []
     for path, start, end, question, gold in CASES:
-        source_bytes = load_source(path, start, end)
+        lines = source_lines("v0.11.6", path)
+        if end > len(lines):
+            raise ValueError(
+                f"{path}: requested lines {start}-{end}, file has {len(lines)}"
+            )
+        source_bytes = b"".join(lines[start - 1 : end])
         baseline = source_bytes[: args.bytes].decode("utf-8", "ignore")
         result = subprocess.run(
             [

@@ -52,24 +52,6 @@ func (r *Registry) EnableDynamicDiscovery(core []string) {
 	r.mu.Unlock()
 }
 
-func (r *Registry) filterDiscoveredToolNames(governed []string) []string {
-	if r == nil {
-		return nil
-	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if !r.discoveryEnabled {
-		return governed
-	}
-	visible := make([]string, 0, len(governed))
-	for _, name := range governed {
-		if _, ok := r.discoveryExposed[name]; ok {
-			visible = append(visible, name)
-		}
-	}
-	return visible
-}
-
 // SetDiscoveredTools replaces the specialized schema working set. It has no
 // effect when discovery is disabled; caller permission filters still apply.
 func (r *Registry) SetDiscoveredTools(names ...string) {

@@ -18,7 +18,7 @@ type Client struct {
 // NewClient creates a graft Client for the given working directory and agent name.
 // Auto-detects the graft binary. If not found, all operations become no-ops.
 func NewClient(workDir string, agentName string) *Client {
-	_, err := exec.LookPath("graft")
+	binary, err := exec.LookPath("graft")
 	if err != nil {
 		return &Client{
 			available:    false,
@@ -28,7 +28,7 @@ func NewClient(workDir string, agentName string) *Client {
 		}
 	}
 
-	runner := NewRunner(WithWorkDir(workDir))
+	runner := newRunner(binary, WithWorkDir(workDir))
 	return &Client{
 		runner:       runner,
 		available:    true,

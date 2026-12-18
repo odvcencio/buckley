@@ -56,7 +56,8 @@ func (s *shellOutputCapture) record(ctx context.Context, scope evidence.CommandO
 	data[stream+"_truncated"] = true
 	data[stream+"_bytes"] = seen
 	if s.spool != nil && s.written > retained {
-		body, err := io.ReadAll(io.NewSectionReader(s.spool, 0, s.written))
+		body := make([]byte, s.written)
+		_, err := io.ReadFull(io.NewSectionReader(s.spool, 0, s.written), body)
 		if err == nil {
 			var object evidence.Object
 			object, err = scope.Store.Put(ctx, evidence.Object{

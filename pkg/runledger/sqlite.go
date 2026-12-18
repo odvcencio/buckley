@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+	"m31labs.dev/buckley/internal/sqlitepath"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/storage"
 )
@@ -70,7 +70,7 @@ var _ FencedStepJournal = (*SQLiteStore)(nil)
 // New creates a SQLiteStore backed by SQLite at dbPath, initializing WAL
 // mode, foreign keys, and the run ledger schema.
 func New(dbPath string) (*SQLiteStore, error) {
-	filePath, onDisk := sqliteFilePathFromDSN(dbPath)
+	filePath, onDisk := sqlitepath.FromDSN(dbPath)
 	if onDisk {
 		if dir := filepath.Dir(filePath); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1224,14 +1224,49 @@ func (s *SQLiteStore) CreateTaskCheckpoint(ctx context.Context, checkpoint TaskC
 	return checkpoint, nil
 }
 
+const taskCheckpointColumns = `checkpoint_id, parent_checkpoint_id, task_id, session_id, run_id, version,
+ status, snapshot_id, reason, state_json, markdown_evidence_id, created_at`
+
 // LatestTaskCheckpoint implements Store.
 func (s *SQLiteStore) LatestTaskCheckpoint(ctx context.Context, taskID string) (TaskCheckpoint, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT checkpoint_id, parent_checkpoint_id, task_id, session_id, run_id, version,
-		       status, snapshot_id, reason, state_json, markdown_evidence_id, created_at
-		FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT 1
-	`, taskID)
+	return scanTaskCheckpoint(s.db.QueryRowContext(ctx, `SELECT `+taskCheckpointColumns+`
+ FROM task_checkpoints WHERE task_id = ? ORDER BY version DESC LIMIT 1`, taskID))
+}
 
+// VisitLatestTaskCheckpoints visits each available task head once. The
+// correlated lookup seeks the task/version index without scanning older states.
+// The visitor runs with rows open and must not re-enter the ledger.
+func (s *SQLiteStore) VisitLatestTaskCheckpoints(ctx context.Context, taskIDs []string, visit func(TaskCheckpoint) error) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	ids, err := json.Marshal(taskIDs)
+	if err != nil {
+		return fmt.Errorf("runledger: encode checkpoint task IDs: %w", err)
+	}
+	rows, err := s.db.QueryContext(ctx, `
+ SELECT `+taskCheckpointColumns+` FROM task_checkpoints
+ WHERE rowid IN (
+ SELECT (SELECT rowid FROM task_checkpoints WHERE task_id = requested.value ORDER BY version DESC LIMIT 1)
+ FROM json_each(?) AS requested
+ )`, string(ids))
+	if err != nil {
+		return fmt.Errorf("runledger: list latest checkpoints: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		cp, err := scanTaskCheckpoint(rows)
+		if err != nil {
+			return err
+		}
+		if err := visit(cp); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func scanTaskCheckpoint(row rowScanner) (TaskCheckpoint, error) {
 	var (
 		cp                 TaskCheckpoint
 		parentCheckpointID sql.NullString
@@ -1492,31 +1527,6 @@ func parseSQLiteTimestamp(raw string) time.Time {
 		return t
 	}
 	return time.Time{}
-}
-
-func sqliteFilePathFromDSN(dsn string) (string, bool) {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" || dsn == ":memory:" {
-		return "", false
-	}
-	if strings.HasPrefix(dsn, "file:") {
-		u, err := url.Parse(dsn)
-		if err != nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "file") {
-			return "", false
-		}
-		path := strings.TrimSpace(u.Path)
-		if path == "" {
-			path = strings.TrimSpace(u.Opaque)
-		}
-		if path == "" || path == ":memory:" {
-			return "", false
-		}
-		return path, true
-	}
-	if strings.Contains(dsn, "://") {
-		return "", false
-	}
-	return dsn, true
 }
 
 func ensurePrivateSQLiteFile(path string) error {

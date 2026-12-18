@@ -48,7 +48,21 @@ type loadedPageData struct {
 	err  error
 }
 
+// IsPartialRequest identifies the live.js refresh of the active page.
+func IsPartialRequest(r *http.Request) bool {
+	return r != nil && r.Method == http.MethodGet && r.URL != nil && r.URL.Path == "/" && r.Header.Get("X-Buckley-Partial") == "1"
+}
+
 func partialETag(data PageData, uri string) (string, error) {
+	// Only the sidebar and active panels are swapped. Keep identity, scope,
+	// CSRF token, selection and refresh state in the validator.
+	data.Sessions, data.AgentSpecs, data.Models = nil, nil, nil
+	data.ProjectRoot = ""
+	if isReviewsView(data) {
+		data.Messages, data.Todos = nil, nil
+	} else {
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+	}
 	b, err := json.Marshal(struct {
 		Data PageData `json:"data"`
 		URI  string   `json:"uri"`
@@ -294,6 +308,9 @@ func NewHandler(backend Backend) http.Handler {
 			gosx.Attr("src", "/assets/mission-control.js"),
 			gosx.BoolAttr("defer"),
 		)))
+		if IsPartialRequest(ctx.Request) && data.Authenticated && data.Error == "" {
+			return renderLiveRegions(data)
+		}
 		return renderDocument(data)
 	})
 	app.Mount("/assets/mission-control.css", embeddedAsset("styles.css", "text/css; charset=utf-8"))
@@ -337,9 +354,11 @@ func NewHandler(backend Backend) http.Handler {
 	handler := app.Build()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		isPartial := r.Method == http.MethodGet && r.URL != nil && r.URL.Path == "/" && r.Header.Get("X-Buckley-Partial") == "1"
-		if isPartial {
+		if IsPartialRequest(r) {
 			data, err := backend.Load(r.Context(), r)
+			if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), ViewReviews) {
+				data.ActiveView = ViewReviews
+			}
 			if err == nil && data.Error == "" {
 				uri := r.RequestURI
 				if uri == "" {
@@ -479,13 +498,28 @@ func renderMissionControl(data PageData) gosx.Node {
 	return el("main", shellAttrs, root...)
 }
 
+func renderLiveRegions(data PageData) gosx.Node {
+	agents, _ := renderAgentRuns(data.AgentRuns)
+	regions := []gosx.Node{
+		gosx.El("div", gosx.Attrs(gosx.Attr("id", "mc-sidebar-workspaces")), renderWorkspaces(data.Workspaces, data.Current)),
+		gosx.El("div", gosx.Attrs(gosx.Attr("id", "mc-sidebar-agents")), agents),
+	}
+	if isReviewsView(data) {
+		regions = append(regions, renderReviewsView(data))
+	} else if data.Current != nil {
+		regions = append(regions, renderTranscript(data), renderEvidence(data))
+	}
+	return el("main", gosx.Attrs(gosx.Attr("class", "app-shell"), gosx.Attr("data-live-refresh", strconv.FormatBool(data.Refresh))), regions...)
+}
+
 func renderSidebar(data PageData) gosx.Node {
+	agents, count := renderAgentRuns(data.AgentRuns)
 	sections := []gosx.Node{
 		renderSideSection("directories", "Directories", len(data.Workspaces), true, "mc-sidebar-workspaces", renderWorkspaces(data.Workspaces, data.Current)),
 	}
 	sections = append(sections,
 		renderSideSection("agent-catalog", "Agent catalog", len(data.AgentSpecs), false, "", renderAgentSpecs(data.AgentSpecs)),
-		renderSideSection("agent-activity", "Agent activity", countAgentViews(data.AgentRuns), len(data.AgentRuns) > 0, "mc-sidebar-agents", renderAgentRuns(data.AgentRuns)),
+		renderSideSection("agent-activity", "Agent activity", count, len(data.AgentRuns) > 0, "mc-sidebar-agents", agents),
 	)
 	return gosx.El("aside", cls("sidebar"),
 		gosx.El("div", cls("sidebar-head"), gosx.El("div", cls("eyebrow"), gosx.Text("WORKSPACE OPERATIONS")), gosx.El("h2", gosx.Text("Work in motion")), gosx.El("p", cls("muted"), gosx.Text("Directories are the control plane. Runs, agents, and evidence stay attached to the worktree."))),
@@ -562,18 +596,21 @@ func renderAgentSpecs(specs []AgentSpecView) gosx.Node {
 	return el("div", cls("agent-list"), children...)
 }
 
-func renderAgentRuns(agents []AgentView) gosx.Node {
+func renderAgentRuns(agents []AgentView) (gosx.Node, int) {
 	if len(agents) == 0 {
-		return gosx.El("p", cls("muted empty"), gosx.Text("No recent agent activity."))
+		return gosx.El("p", cls("muted empty"), gosx.Text("No recent agent activity.")), 0
 	}
 	children := make([]gosx.Node, 0, len(agents))
+	count := 0
 	for _, agent := range agents {
-		children = append(children, renderAgentRun(agent))
+		node, n := renderAgentRun(agent)
+		children = append(children, node)
+		count += n
 	}
-	return el("div", cls("agent-list"), children...)
+	return el("div", cls("agent-list"), children...), count
 }
 
-func renderAgentRun(agent AgentView) gosx.Node {
+func renderAgentRun(agent AgentView) (gosx.Node, int) {
 	label := firstNonEmpty(agent.Persona, agent.Agent, agent.ID)
 	if agent.Persona != "" && agent.Agent != "" && agent.Persona != agent.Agent {
 		label = agent.Persona + " · " + agent.Agent
@@ -595,22 +632,17 @@ func renderAgentRun(agent AgentView) gosx.Node {
 	if agent.Task != "" {
 		parts = append(parts, gosx.El("p", cls("muted tiny truncate"), gosx.Text(agent.Task)))
 	}
+	count := 1
 	if len(agent.Children) > 0 {
-		parts = append(parts, renderAgentRuns(agent.Children))
+		children, n := renderAgentRuns(agent.Children)
+		parts = append(parts, children)
+		count += n
 	}
 	return el("div", gosx.Attrs(
 		gosx.Attr("class", "agent-card"),
 		gosx.Attr("data-agent-id", agent.ID),
 		gosx.Attr("data-parent-id", agent.ParentID),
-	), parts...)
-}
-
-func countAgentViews(agents []AgentView) int {
-	count := 0
-	for _, agent := range agents {
-		count += 1 + countAgentViews(agent.Children)
-	}
-	return count
+	), parts...), count
 }
 
 func renderDetail(data PageData) gosx.Node {

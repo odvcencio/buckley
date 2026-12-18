@@ -136,6 +136,7 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 	if principal == nil {
 		return gosxui.PageData{RequireToken: s.cfg.RequireToken}, nil
 	}
+	partial := gosxui.IsPartialRequest(r)
 	activeView := gosxui.ViewSessions
 	if r != nil && r.URL != nil && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), gosxui.ViewReviews) {
 		activeView = gosxui.ViewReviews
@@ -189,15 +190,17 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		}
 	}
 	if data.Current != nil {
-		messages, messageErr := s.store.GetLatestMessages(data.Current.ID, 100)
-		if messageErr != nil {
-			data.Error = fmt.Sprintf("load transcript: %v", messageErr)
-		} else {
-			data.Messages = messageViews(messages)
-		}
-		todos, todoErr := s.store.GetTodos(data.Current.ID)
-		if todoErr == nil {
-			data.Todos = todoViews(todos)
+		if !partial || activeView != gosxui.ViewReviews {
+			messages, messageErr := s.store.GetLatestMessages(data.Current.ID, 100)
+			if messageErr != nil {
+				data.Error = fmt.Sprintf("load transcript: %v", messageErr)
+			} else {
+				data.Messages = messageViews(messages)
+			}
+			todos, todoErr := s.store.GetTodos(data.Current.ID)
+			if todoErr == nil {
+				data.Todos = todoViews(todos)
+			}
 		}
 		data.Approvals = b.pendingApprovals(data.Current.ID)
 		var liveRuns []viewmodel.AgentRun
@@ -227,6 +230,12 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		data.Refresh = isLiveSession(data.Current.Status) || len(data.Approvals) > 0
 	}
 
+	if partial {
+		if activeView == gosxui.ViewReviews {
+			b.populateReviewsAndDecisions(ctx, &data)
+		}
+		return data, nil
+	}
 	project := s.projectRoot
 	if data.Current != nil && data.Current.Project != "" {
 		project = data.Current.Project

@@ -110,6 +110,7 @@ type SwarmStateSnapshot struct {
 
 	ElasticScaling         bool `json:"elastic_scaling"`
 	MinConcurrency         int  `json:"min_concurrency"`
+	MaxConcurrency         int  `json:"max_concurrency"`
 	ActiveConcurrencyLimit int  `json:"active_concurrency_limit"`
 	ScaleUpCount           int  `json:"scale_up_count"`
 	ScaleDownCount         int  `json:"scale_down_count"`

@@ -114,22 +114,38 @@ type pending struct {
 	Blobs  map[string][]byte         `json:"blobs"`
 }
 
-// Record saves a durable retry entry before making any network request.
-func (l *Ledger) Record(ctx context.Context, record orchestrator.ReviewRecord, blobs map[string][]byte) error {
-	if _, err := ManifestKey(record); err != nil {
-		return err
+// validate checks every referenced key and every submitted body before the
+// first upload. Evidence and verification logs can refer to the same blob.
+func (item pending) validate() (string, error) {
+	key, err := ManifestKey(item.Record)
+	if err != nil {
+		return "", err
 	}
-	needed := append([]string(nil), record.Evidence...)
-	for _, command := range record.Verification {
-		needed = append(needed, command.LogHash)
-	}
-	for _, hash := range needed {
-		body, ok := blobs[hash]
-		if !ok || Hash(body) != hash {
-			return fmt.Errorf("missing or invalid evidence blob %s", hash)
+	for _, hash := range item.Record.Evidence {
+		if _, ok := item.Blobs[hash]; !ok {
+			return "", fmt.Errorf("missing evidence blob %s", hash)
 		}
 	}
+	for _, command := range item.Record.Verification {
+		if _, ok := item.Blobs[command.LogHash]; !ok {
+			return "", fmt.Errorf("missing verification blob %s", command.LogHash)
+		}
+	}
+	for hash, body := range item.Blobs {
+		if Hash(body) != hash {
+			return "", fmt.Errorf("blob hash mismatch: %s", hash)
+		}
+	}
+	return key, nil
+}
+
+// Record saves a durable retry entry before making any network request.
+func (l *Ledger) Record(ctx context.Context, record orchestrator.ReviewRecord, blobs map[string][]byte) error {
 	item := pending{Bucket: l.bucket, Prefix: l.prefix, Record: record, Blobs: blobs}
+	key, err := item.validate()
+	if err != nil {
+		return err
+	}
 	data, err := json.Marshal(item)
 	if err != nil {
 		return fmt.Errorf("encode retry entry: %w", err)
@@ -141,7 +157,7 @@ func (l *Ledger) Record(ctx context.Context, record orchestrator.ReviewRecord, b
 	if err := durableWrite(filename, data); err != nil {
 		return err
 	}
-	if err := l.upload(ctx, item); err != nil {
+	if err := l.uploadValidated(ctx, item, key); err != nil {
 		return fmt.Errorf("review %s queued: %w", record.ReviewID, err)
 	}
 	return removePending(filename)
@@ -239,22 +255,16 @@ func (l *Ledger) key(key string) string {
 }
 
 func (l *Ledger) upload(ctx context.Context, item pending) error {
-	key, err := ManifestKey(item.Record)
+	key, err := item.validate()
 	if err != nil {
 		return err
 	}
-	needed := append([]string(nil), item.Record.Evidence...)
-	for _, command := range item.Record.Verification {
-		needed = append(needed, command.LogHash)
-	}
-	for _, hash := range needed {
-		body, ok := item.Blobs[hash]
-		if !ok || Hash(body) != hash {
-			return fmt.Errorf("invalid queued blob %s", hash)
-		}
-	}
+	return l.uploadValidated(ctx, item, key)
+}
+
+func (l *Ledger) uploadValidated(ctx context.Context, item pending, key string) error {
 	for hash, body := range item.Blobs {
-		if err := l.UploadBlob(ctx, hash, body); err != nil {
+		if err := l.uploadVerifiedBlob(ctx, hash, body); err != nil {
 			return err
 		}
 	}
@@ -277,12 +287,16 @@ func (l *Ledger) upload(ctx context.Context, item pending) error {
 }
 
 func (l *Ledger) UploadBlob(ctx context.Context, hash string, body []byte) error {
+	if Hash(body) != hash {
+		return fmt.Errorf("blob hash mismatch: %s", hash)
+	}
+	return l.uploadVerifiedBlob(ctx, hash, body)
+}
+
+func (l *Ledger) uploadVerifiedBlob(ctx context.Context, hash string, body []byte) error {
 	key, err := BlobKey(hash)
 	if err != nil {
 		return err
-	}
-	if Hash(body) != hash {
-		return fmt.Errorf("blob hash mismatch: %s", hash)
 	}
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {

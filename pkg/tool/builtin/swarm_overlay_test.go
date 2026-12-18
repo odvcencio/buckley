@@ -268,14 +268,16 @@ case "$task" in
       echo "sibling edit leaked into edit_a overlay" >&2
       exit 1
     fi
-    sed -i 's/return 1/return 10/' "$PWD/calc.go"
+    sed 's/return 1/return 10/' "$PWD/calc.go" > "$PWD/calc.tmp"
+    mv "$PWD/calc.tmp" "$PWD/calc.go"
     ;;
   *edit_b*)
     if grep -q "return 10" "$PWD/calc.go"; then
       echo "sibling edit leaked into edit_b overlay" >&2
       exit 1
     fi
-    sed -i 's/return 2/return 20/' "$PWD/calc.go"
+    sed 's/return 2/return 20/' "$PWD/calc.go" > "$PWD/calc.tmp"
+    mv "$PWD/calc.tmp" "$PWD/calc.go"
     ;;
   *)
     echo "unexpected task: $task" >&2

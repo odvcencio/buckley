@@ -569,15 +569,14 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 		SessionID: sess.ID,
 		Route:     route,
 	}
-	if c.modelMgr != nil && c.modelMgr.ToolsCatalogConfirmedUnavailableForRoute(route) {
-		req.ToolsCatalogConfirmedUnavailable = true
-	}
+	offerTools, unavailable := c.modelMgr.ToolAvailabilityForRoute(route)
+	req.ToolsCatalogConfirmedUnavailable = unavailable
 	// The raw transcript is compacted once, by the projection below, and only
 	// when it exceeds the context budget. A sliding compaction window here
 	// rewrote history every turn, so the prompt cache never got past it.
 	req.Messages = c.buildContinuationMessagesForSession(sess)
 
-	if useTools && sess.ToolRegistry != nil && (c.modelMgr == nil || c.modelMgr.OfferToolsForRoute(route)) {
+	if useTools && sess.ToolRegistry != nil && (c.modelMgr == nil || offerTools) {
 		if allowedTools != nil {
 			sess.ToolRegistry.SetDiscoveredTools(allowedTools...)
 		}
@@ -594,7 +593,7 @@ func (c *Controller) buildToolLoopRequestWithStateForRoute(sess *SessionState, r
 		}
 	} else {
 		useTools = false
-		if sess.ToolRegistry != nil && len(sess.ToolRegistry.List()) > 0 {
+		if sess.ToolRegistry.Count() > 0 {
 			req.Messages = append(req.Messages, model.Message{
 				Role:    "system",
 				Content: "No local tools are available in this request. Do not claim to have inspected, changed, or verified external state unless it is already present in the conversation.",

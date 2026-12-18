@@ -390,17 +390,17 @@ func (r *Runner) subTaskForPlanTask(task orchestrator.Task) rlm.SubTask {
 
 func (r *Runner) renderTaskPrompt(task orchestrator.Task) string {
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("# Task: %s\n\n", task.Title))
-	sb.WriteString(fmt.Sprintf("ID: %s\n", task.ID))
-	sb.WriteString(fmt.Sprintf("Type: %s\n", task.Type))
-	sb.WriteString(fmt.Sprintf("Description: %s\n\n", task.Description))
+	fmt.Fprintf(&sb, "# Task: %s\n\n", task.Title)
+	fmt.Fprintf(&sb, "ID: %s\n", task.ID)
+	fmt.Fprintf(&sb, "Type: %s\n", task.Type)
+	fmt.Fprintf(&sb, "Description: %s\n\n", task.Description)
 	if len(task.Files) > 0 {
-		sb.WriteString(fmt.Sprintf("Target Files: %s\n\n", strings.Join(task.Files, ", ")))
+		fmt.Fprintf(&sb, "Target Files: %s\n\n", strings.Join(task.Files, ", "))
 	}
 	if len(task.Verification) > 0 {
 		sb.WriteString("Requested Verification:\n")
 		for _, v := range task.Verification {
-			sb.WriteString(fmt.Sprintf("- %s\n", v))
+			fmt.Fprintf(&sb, "- %s\n", v)
 		}
 		sb.WriteString("\n")
 		sb.WriteString("Report verification evidence separately; requested verification is not auto-passed by task execution.\n")
@@ -408,8 +408,8 @@ func (r *Runner) renderTaskPrompt(task orchestrator.Task) string {
 	if len(task.VerificationChecks) > 0 {
 		sb.WriteString("Structured Verification Checks:\n")
 		for _, check := range task.VerificationChecks {
-			sb.WriteString(fmt.Sprintf("- id=%s kind=%s language=%s path=%s pattern=%s timeout_seconds=%d\n",
-				check.ID, check.Kind, check.Language, check.Path, check.Pattern, check.TimeoutSeconds))
+			fmt.Fprintf(&sb, "- id=%s kind=%s language=%s path=%s pattern=%s timeout_seconds=%d\n",
+				check.ID, check.Kind, check.Language, check.Path, check.Pattern, check.TimeoutSeconds)
 		}
 		sb.WriteString("\nThese checks are host-executed after your task result; do not claim they passed unless the host reports evidence.\n")
 	}

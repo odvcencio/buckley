@@ -43,9 +43,8 @@ func (m *Manager) OfferTools(modelID string) bool {
 	if m == nil {
 		return true
 	}
-	tools := m.ResolveParameterCapability(modelID, "tools")
-	functions := m.ResolveParameterCapability(modelID, "functions")
-	return shouldOfferToolsFromCapabilities(tools, functions)
+	info, _, _, err := m.modelCapabilityInfo(strings.TrimSpace(modelID))
+	return err != nil || !info.toolsUnavailable()
 }
 
 // OfferToolsForRoute applies OfferTools semantics to an already-resolved
@@ -53,15 +52,8 @@ func (m *Manager) OfferTools(modelID string) bool {
 // metadata. The result is still only request eligibility; provider support can
 // fail at dispatch time.
 func (m *Manager) OfferToolsForRoute(route ModelRoute) bool {
-	if strings.TrimSpace(route.SelectedModel) == "" {
-		return false
-	}
-	if m == nil {
-		return true
-	}
-	tools := m.ResolveParameterCapabilityForRoute(route, "tools")
-	functions := m.ResolveParameterCapabilityForRoute(route, "functions")
-	return shouldOfferToolsFromCapabilities(tools, functions)
+	offer, _ := m.ToolAvailabilityForRoute(route)
+	return offer
 }
 
 // ToolsCatalogConfirmedUnavailableForRoute reports the exact route-safe
@@ -70,18 +62,27 @@ func (m *Manager) OfferToolsForRoute(route ModelRoute) bool {
 // currently attached" and should only mark requests whose omission is a
 // catalog-confirmed capability decision.
 func (m *Manager) ToolsCatalogConfirmedUnavailableForRoute(route ModelRoute) bool {
-	if strings.TrimSpace(route.SelectedModel) == "" || m == nil {
-		return false
-	}
-	tools := m.ResolveParameterCapabilityForRoute(route, "tools")
-	functions := m.ResolveParameterCapabilityForRoute(route, "functions")
-	return tools.State == CapabilityNotAdvertised &&
-		functions.State == CapabilityNotAdvertised
+	_, unavailable := m.ToolAvailabilityForRoute(route)
+	return unavailable
 }
 
-func shouldOfferToolsFromCapabilities(tools, functions CapabilityResolution) bool {
-	return tools.State != CapabilityNotAdvertised ||
-		functions.State != CapabilityNotAdvertised
+// ToolAvailabilityForRoute resolves both tool aliases from the same route
+// metadata. An empty model is ineligible without being a catalog rejection.
+func (m *Manager) ToolAvailabilityForRoute(route ModelRoute) (offer, confirmedUnavailable bool) {
+	if strings.TrimSpace(route.SelectedModel) == "" {
+		return false, false
+	}
+	if m == nil || strings.TrimSpace(route.ProviderID) == "" {
+		return true, false
+	}
+	info, _, err := m.modelCapabilityInfoForRoute(route)
+	confirmedUnavailable = err == nil && info.toolsUnavailable()
+	return !confirmedUnavailable, confirmedUnavailable
+}
+
+func (m ModelInfo) toolsUnavailable() bool {
+	return m.resolveParameterCapability("tools") == CapabilityNotAdvertised &&
+		m.resolveParameterCapability("functions") == CapabilityNotAdvertised
 }
 
 func (m *ModelInfo) markSupportedParameterEvidence(params ...string) {

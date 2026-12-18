@@ -285,11 +285,12 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 	}
 
 	// Build result
+	convertedToolCalls, toolNames := convertAgentToolCallsWithNames(agentResult.ToolCalls)
 	result := &AgentResult{
 		Response:          response,
 		Incomplete:        resultErr != nil,
 		FinishReason:      agentResult.FinishReason,
-		ToolCalls:         convertAgentToolCalls(agentResult.ToolCalls),
+		ToolCalls:         convertedToolCalls,
 		TokensUsed:        agentResult.TokensUsed,
 		InputTokens:       agentResult.InputTokens,
 		OutputTokens:      agentResult.OutputTokens,
@@ -308,11 +309,6 @@ func (r *AgentRunner) Run(ctx context.Context, systemPrompt, task string, allowe
 	builder := transparency.NewTraceBuilder(traceID, modelToUse, providerID)
 	tokens := agentResultTokenUsage(result)
 
-	// Extract tool names for trace
-	var toolNames []string
-	for _, tc := range agentResult.ToolCalls {
-		toolNames = append(toolNames, tc.Name)
-	}
 	builder.WithRequest(&transparency.RequestTrace{
 		Tools:              toolNames,
 		MaxTokens:          maxOutputTokens,
@@ -608,11 +604,18 @@ func collectAgentEvidenceRequest(ctx context.Context, registry *tool.Registry, i
 }
 
 func convertAgentToolCalls(calls []rlm.SubAgentToolCall) []AgentToolCall {
+	converted, _ := convertAgentToolCallsWithNames(calls)
+	return converted
+}
+
+func convertAgentToolCallsWithNames(calls []rlm.SubAgentToolCall) ([]AgentToolCall, []string) {
 	if len(calls) == 0 {
-		return nil
+		return nil, nil
 	}
 	converted := make([]AgentToolCall, len(calls))
+	names := make([]string, len(calls))
 	for i, call := range calls {
+		names[i] = call.Name
 		converted[i] = AgentToolCall{
 			ID:        call.ID,
 			Name:      call.Name,
@@ -625,7 +628,7 @@ func convertAgentToolCalls(calls []rlm.SubAgentToolCall) []AgentToolCall {
 			Duration:  call.Duration,
 		}
 	}
-	return converted
+	return converted, names
 }
 
 func reviewAgentOutputTokenLimit(reasoningMaxTokens int) int {

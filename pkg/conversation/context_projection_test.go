@@ -250,3 +250,65 @@ func TestProjectionFitsRequestBudget_MatchesFullEstimate(t *testing.T) {
 		t.Fatal("projection should not fit below the full request estimate")
 	}
 }
+
+func TestProjectionEstimateCache_MatchesFullEstimate(t *testing.T) {
+	var cache projectionEstimateCache
+	messages := []model.Message{
+		{Role: "user", Content: strings.Repeat("question <>&\n", 512)},
+		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "call", Function: model.FunctionCall{Name: "read_file", Arguments: "long arguments"}}}},
+		{Role: "tool", ToolCallID: "call", Content: strings.Repeat("中\t\xff", 8000)},
+		{Role: "assistant", Reasoning: "original reasoning"},
+	}
+	check := func(candidate []model.Message) {
+		t.Helper()
+		if got, want := cache.tokens(candidate), model.EstimateRequestTokens(model.ChatRequest{Messages: candidate}).Messages; got != want {
+			t.Fatalf("cached projection = %d tokens, want %d", got, want)
+		}
+	}
+	check(nil)
+	check([]model.Message{})
+	check(messages)
+	for _, mutate := range []func([]model.Message){
+		func([]model.Message) {},
+		func(m []model.Message) { m[1].ToolCalls[0].Function.Arguments = "x" },
+		func(m []model.Message) { m[2].ToolCallID = "other-call"; m[2].Name = "read_file" },
+		func(m []model.Message) { m[3].Reasoning = "" },
+		func(m []model.Message) {
+			m[3].ReasoningDetails = []model.ReasoningDetail{{Type: "reasoning.text", Text: "thought"}}
+		},
+		func(m []model.Message) { m[2].Content = []model.ContentPart{{Type: "text", Text: "tool"}} },
+		func(m []model.Message) { m[2].Content = strings.Repeat("shorter", 100) },
+	} {
+		candidate := cloneProjectionMessages(messages)
+		mutate(candidate)
+		check(candidate)
+		messages = candidate
+	}
+	check(messages[2:])
+	check(messages)
+}
+
+func TestPrepareModelMessages_DuplicateCallIDUsesLastOriginalArguments(t *testing.T) {
+	call := func(id, args string) model.Message {
+		return model.Message{Role: "assistant", ToolCalls: []model.ToolCall{{ID: id, Function: model.FunctionCall{Name: "read_file", Arguments: args}}}}
+	}
+	args := strings.Repeat("original arguments ", 200)
+	messages := []model.Message{
+		call("a", "different arguments"),
+		{Role: "tool", ToolCallID: "a", Content: "old result"},
+		call("a", args),
+		call("b", args),
+		{Role: "tool", ToolCallID: "b", Content: "new result"},
+		{Role: "user", Content: "next"},
+	}
+	opts := DefaultEfficientContextOptions()
+	opts.RecentMessages = 3
+	opts.OldToolArgumentBytes = 128
+	projected, _, _ := prepareModelMessages(messages, opts)
+	if !strings.Contains(projected[1].Content.(string), "[duplicate ") || projected[4].Content != "new result" {
+		t.Fatalf("unexpected deduplication: old=%v new=%v", projected[1].Content, projected[4].Content)
+	}
+	if messages[2].ToolCalls[0].Function.Arguments != args {
+		t.Fatal("projection mutated the original call")
+	}
+}

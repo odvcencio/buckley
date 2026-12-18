@@ -246,18 +246,18 @@ func (t *GitLogTool) ExecuteWithContext(parent context.Context, params map[strin
 		return &Result{Error: formatGitFailure(waitErr, stderr.String())}, nil
 	}
 	codec := toon.New(true)
-	for keep := len(rows); ; keep /= 2 {
-		texts := make([]string, 0, keep)
-		sizes := make(map[string]int64, keep)
-		cursors := make(map[string]string)
-		for _, r := range rows[:keep] {
-			texts = append(texts, r.text)
-			sizes[r.id] = r.bytes
-			if r.next != "" {
-				cursors[r.id] = r.next
-			}
+	texts := make([]string, len(rows))
+	sizes := make(map[string]int64, len(rows))
+	cursors := make(map[string]string, len(rows))
+	for i, row := range rows {
+		texts[i] = row.text
+		sizes[row.id] = row.bytes
+		if row.next != "" {
+			cursors[row.id] = row.next
 		}
-		data := map[string]any{"commits": texts, "count": keep, "anchor": anchor, "skip": skip, "oneline": oneline, "text_bytes": sizes, "text_offset": textOffset, "next_text_cursors": cursors, "has_more": more || keep < len(rows)}
+	}
+	for keep := len(rows); ; {
+		data := map[string]any{"commits": texts[:keep], "count": keep, "anchor": anchor, "skip": skip, "oneline": oneline, "text_bytes": sizes, "text_offset": textOffset, "next_text_cursors": cursors, "has_more": more || keep < len(rows)}
 		if more || keep < len(rows) {
 			if next := skip + int64(keep); next <= maxGitLogSkip {
 				data["next_skip"] = next
@@ -266,15 +266,11 @@ func (t *GitLogTool) ExecuteWithContext(parent context.Context, params map[strin
 			}
 		}
 		result := &Result{Success: true, Data: data}
-		raw, e := json.Marshal(result)
-		if e != nil {
-			return nil, e
+		fits, err := gitPageFits(codec, result, budget)
+		if err != nil {
+			return nil, err
 		}
-		text, e := codec.MarshalString(result)
-		if e != nil {
-			return nil, e
-		}
-		if max(len(raw), len(text)) <= budget {
+		if fits {
 			if err := ctx.Err(); err != nil {
 				return &Result{Error: "git log canceled: " + err.Error()}, nil
 			}
@@ -282,6 +278,12 @@ func (t *GitLogTool) ExecuteWithContext(parent context.Context, params map[strin
 		}
 		if keep <= 1 {
 			return &Result{Error: fmt.Sprintf("git log result exceeds %d-byte output budget; reduce count", budget)}, nil
+		}
+		previous := keep
+		keep /= 2
+		for i := keep; i < previous; i++ {
+			delete(sizes, rows[i].id)
+			delete(cursors, rows[i].id)
 		}
 	}
 }

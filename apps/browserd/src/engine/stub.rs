@@ -1,6 +1,7 @@
 use crate::proto as pb;
 use super::{allowlist_allows, BrowserEngine, EngineError};
 use prost_types::{value, Struct, Value};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -17,6 +18,8 @@ pub struct StubEngine {
     url: String,
     title: String,
     state_version: u64,
+    dom_diff: OnceCell<Vec<u8>>,
+    accessibility_diff: OnceCell<Vec<u8>>,
     viewport_width: u32,
     viewport_height: u32,
     frame_rate: u32,
@@ -64,6 +67,8 @@ impl StubEngine {
             url: "about:blank".to_string(),
             title: "Stub Page".to_string(),
             state_version: 1,
+            dom_diff: OnceCell::new(),
+            accessibility_diff: OnceCell::new(),
             viewport_width: DEFAULT_VIEWPORT_WIDTH,
             viewport_height: DEFAULT_VIEWPORT_HEIGHT,
             frame_rate: DEFAULT_FRAME_RATE,
@@ -101,6 +106,8 @@ impl StubEngine {
 
     fn bump_state(&mut self) {
         self.state_version = self.state_version.saturating_add(1);
+        self.dom_diff.take();
+        self.accessibility_diff.take();
     }
 
     fn build_observation(
@@ -164,20 +171,12 @@ impl StubEngine {
         )
     }
 
-    fn dom_diff_json(&self) -> String {
-        let snapshot = self.dom_snapshot_json();
+    fn replacement_diff(&self, snapshot: String) -> Vec<u8> {
         format!(
             "{{\"type\":\"replace\",\"state_version\":{},\"snapshot\":{}}}",
             self.state_version, snapshot
         )
-    }
-
-    fn accessibility_diff_json(&self) -> String {
-        let snapshot = self.accessibility_snapshot_json();
-        format!(
-            "{{\"type\":\"replace\",\"state_version\":{},\"snapshot\":{}}}",
-            self.state_version, snapshot
-        )
+        .into_bytes()
     }
 
     fn build_stream_event(&self, event_type: pb::StreamEventType) -> pb::StreamEvent {
@@ -196,10 +195,16 @@ impl StubEngine {
                 event.frame = Some(self.build_frame());
             }
             pb::StreamEventType::DomDiff => {
-                event.dom_diff = self.dom_diff_json().into_bytes();
+                event.dom_diff = self
+                    .dom_diff
+                    .get_or_init(|| self.replacement_diff(self.dom_snapshot_json()))
+                    .clone();
             }
             pb::StreamEventType::AccessibilityDiff => {
-                event.accessibility_diff = self.accessibility_diff_json().into_bytes();
+                event.accessibility_diff = self
+                    .accessibility_diff
+                    .get_or_init(|| self.replacement_diff(self.accessibility_snapshot_json()))
+                    .clone();
             }
             pb::StreamEventType::HitTest => {
                 event.hit_test = Some(self.build_hit_test_map());
@@ -570,5 +575,51 @@ fn timestamp_now() -> prost_types::Timestamp {
     prost_types::Timestamp {
         seconds: now.as_secs() as i64,
         nanos: now.subsec_nanos() as i32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_diffs(engine: &StubEngine) {
+        assert!(engine.dom_diff.get().is_none());
+        assert!(engine.accessibility_diff.get().is_none());
+        for _ in 0..2 {
+            let dom = engine.build_stream_event(pb::StreamEventType::DomDiff);
+            let a11y = engine.build_stream_event(pb::StreamEventType::AccessibilityDiff);
+            assert_eq!(dom.dom_diff, engine.replacement_diff(engine.dom_snapshot_json()));
+            assert_eq!(
+                a11y.accessibility_diff,
+                engine.replacement_diff(engine.accessibility_snapshot_json())
+            );
+        }
+        assert!(engine.dom_diff.get().is_some());
+        assert!(engine.accessibility_diff.get().is_some());
+    }
+
+    #[test]
+    fn diffs_refresh_after_navigation_input_and_scroll() {
+        let mut engine = StubEngine::new(&pb::SessionConfig {
+            session_id: "diff-test".into(),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("{}", e.message));
+        assert_diffs(&engine);
+        assert!(engine.navigate("https://example.org").is_ok());
+        assert_diffs(&engine);
+        for action in [pb::ActionType::Type, pb::ActionType::Scroll] {
+            let result = engine.act(&pb::Action {
+                r#type: action as i32,
+                text: "hello".into(),
+                scroll: Some(pb::ScrollDelta {
+                    y: 20,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            assert!(result.is_ok());
+            assert_diffs(&engine);
+        }
     }
 }

@@ -1512,7 +1512,7 @@ func buildRegistry(cfg *config.Config, store *storage.Store, workDir string, hub
 
 	// Enable todo tracking and code index before runtime configuration.
 	if store != nil {
-		registry.SetTodoStore(&todoStoreAdapter{store: store})
+		registry.SetTodoStore(tool.TodoStoreAdapter{Store: store})
 		registry.EnableCodeIndex(store)
 	}
 

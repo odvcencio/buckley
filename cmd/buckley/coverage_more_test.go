@@ -18,8 +18,8 @@ import (
 func TestResolveDependenciesWhenNothingMissing(t *testing.T) {
 	t.Setenv("OPENROUTER_API_KEY", "dummy")
 	checker := setup.NewChecker()
-	if err := resolveDependencies(checker); err != nil {
-		t.Fatalf("expected no missing deps, got %v", err)
+	if ranWizard, err := resolveDependencies(checker); err != nil || ranWizard {
+		t.Fatalf("expected ready dependencies, wizard=%v err=%v", ranWizard, err)
 	}
 }
 

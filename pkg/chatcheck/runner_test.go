@@ -378,6 +378,18 @@ func TestLoadScenarioFile(t *testing.T) {
 		t.Fatalf("unexpected turns: %+v", scenario.Turns)
 	}
 	turn := scenario.Turns[0]
+	if len(turn.compiledWantRegex) != 1 || turn.compiledWantRegex[0].String() != "^ALPHA$" {
+		t.Fatalf("response patterns not compiled: %v", turn.compiledWantRegex)
+	}
+	var checks []CheckResult
+	if err := regexCheck(1, turn, model.Message{}, "ALPHA", &checks); err != nil {
+		t.Fatal(err)
+	}
+	edited := turn
+	edited.WantRegex = []string{"^BETA$"}
+	if err := regexCheck(1, edited, model.Message{}, "BETA", &checks); err != nil {
+		t.Fatalf("should honor edited patterns: %v", err)
+	}
 	if turn.WantNotContains[0] != "BETA" || turn.WantRegex[0] != "^ALPHA$" || turn.MaxChars != 12 || turn.MaxToolCalls == nil || *turn.MaxToolCalls != 0 {
 		t.Fatalf("unexpected extended assertions: %+v", turn)
 	}

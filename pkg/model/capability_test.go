@@ -283,3 +283,42 @@ func TestManagerOfferToolsOnlyFalseWhenBothToolAliasesNotAdvertised(t *testing.T
 		}
 	}
 }
+
+type toolCapabilityProvider struct {
+	stubProvider
+	lookups int
+}
+
+func (p *toolCapabilityProvider) GetModelInfo(id string) (*ModelInfo, error) {
+	p.lookups++
+	return p.stubProvider.GetModelInfo(id)
+}
+
+func TestManager_ToolAvailabilityForRouteUsesOneLookup(t *testing.T) {
+	const id = "vendor/shared"
+	negative := ModelInfo{ID: id, supportedParametersComplete: true}
+	unknown := ModelInfo{ID: id}
+	unknown.markSupportedParameterEvidence("tools")
+	selected := &toolCapabilityProvider{stubProvider: stubProvider{id: "selected", catalog: ModelCatalog{Data: []ModelInfo{negative}}}}
+	other := &toolCapabilityProvider{stubProvider: stubProvider{id: "other", catalog: ModelCatalog{Data: []ModelInfo{unknown}}}}
+	manager := &Manager{config: &config.Config{}, providers: map[string]Provider{"selected": selected, "other": other}}
+	for _, tc := range []struct {
+		model, provider    string
+		offer, unavailable bool
+	}{
+		{"", "selected", false, false},
+		{id, "", true, false},
+		{id, "missing", true, false},
+		{id, "selected", false, true},
+		{id, "other", true, false},
+	} {
+		route := ModelRoute{SelectedModel: tc.model, ProviderID: tc.provider}
+		offer, unavailable := manager.ToolAvailabilityForRoute(route)
+		if offer != tc.offer || unavailable != tc.unavailable {
+			t.Errorf("route %+v got (%t, %t), want (%t, %t)", route, offer, unavailable, tc.offer, tc.unavailable)
+		}
+	}
+	if selected.lookups != 1 || other.lookups != 1 {
+		t.Fatalf("lookup counts %d and %d, want one per selected provider", selected.lookups, other.lookups)
+	}
+}

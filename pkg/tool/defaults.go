@@ -17,8 +17,10 @@ func ApplyToolMiddlewareConfig(registry *Registry, cfg *config.Config) {
 	if registry == nil {
 		return
 	}
+	var scratch *config.ScratchConfig
 	defaults := DefaultRegistryConfig()
 	if cfg != nil {
+		scratch = &cfg.Scratch
 		middleware := cfg.ToolMiddleware
 		defaults.Middleware.DefaultTimeout = middleware.DefaultTimeout
 		defaults.Middleware.PerToolTimeouts = middleware.PerToolTimeouts
@@ -33,6 +35,12 @@ func ApplyToolMiddlewareConfig(registry *Registry, cfg *config.Config) {
 		defaults.MaxOutputBytes = middleware.MaxResultBytes
 		defaults.DefaultPoolMode = cfg.Tools.DefaultPoolMode
 		defaults.AllowAgentHarness = cfg.Permissions.AllowAgentHarness
+	}
+	for _, name := range []string{"scratch_put", "scratch_query", "repo_recall"} {
+		registered, _ := registry.Get(name)
+		if setter, ok := registered.(interface{ SetScratchConfig(*config.ScratchConfig) }); ok {
+			setter.SetScratchConfig(scratch)
+		}
 	}
 	ApplyRegistryConfig(registry, defaults)
 }

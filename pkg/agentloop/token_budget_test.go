@@ -460,3 +460,35 @@ func TestRequestBudget_SharedAcrossControllers(t *testing.T) {
 		t.Fatalf("provider calls after denial = %d, want 3", calls)
 	}
 }
+
+func TestRequestInputBound_ProjectionMatchesFullEstimate(t *testing.T) {
+	req := costBoundTestRequests()["multi_message_history"]
+	req.Messages = append(req.Messages,
+		model.Message{Role: "tool", Content: strings.Repeat("<>&\u2028\u2029🌍\n\t\x00\"\\\xff", 1200), Name: "read_file", ToolCallID: "a"},
+		model.Message{Role: "tool", Content: strings.Repeat("abc\b\r\f\x80", 480), ToolCallID: "b"},
+		model.Message{Role: "tool", Content: []model.ContentPart{{Type: "text", Text: strings.Repeat("x", 10<<10)}}},
+	)
+	bound, err := measureRequestInput(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := req.Messages
+	for limit := 8192; limit >= 1024; limit /= 2 {
+		projected, changed := conversation.ProjectToolResultMessages(source, limit)
+		if !changed {
+			t.Fatalf("expected a projection at %d bytes", limit)
+		}
+		bound.applyToolProjection(req.Messages, projected)
+		req.Messages = projected
+		want, err := marshalBaselineConservativeBound(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := bound.tokens(); got != want {
+			t.Fatalf("bound at %d bytes = %d, want %d", limit, got, want)
+		}
+		if got, want := bound.messageBytes, model.EstimateMessagesBytes(projected); got != want {
+			t.Fatalf("planning bytes at %d = %d, want %d", limit, got, want)
+		}
+	}
+}

@@ -301,7 +301,11 @@ func stagedDeclSymbol(relPath string) (string, bool) {
 	return strings.TrimPrefix(sym, "*"), true
 }
 
-func reconcileStagedWorkers(staged []stagedWorker) (accByRel map[string]FileChange, merged map[string]bool, conflicts map[string]bool) {
+func reconcileStagedWorkers(staged []stagedWorker) (map[string]FileChange, map[string]bool, map[string]bool) {
+	return reconcileOrdered(staged, orderedStagedWorkers(staged), stagedWorkerAncestors(staged))
+}
+
+func reconcileOrdered(staged, ordered []stagedWorker, ancestors map[string]map[string]bool) (accByRel map[string]FileChange, merged map[string]bool, conflicts map[string]bool) {
 	accByRel = make(map[string]FileChange)
 	merged = make(map[string]bool)
 	conflicts = make(map[string]bool)
@@ -323,79 +327,6 @@ func reconcileStagedWorkers(staged []stagedWorker) (accByRel map[string]FileChan
 		return accByRel, merged, conflicts
 	}
 
-	indexByID := map[string]int{}
-	for i, sw := range staged {
-		if _, ok := indexByID[sw.workerID]; !ok {
-			indexByID[sw.workerID] = i
-		}
-	}
-
-	ancestors := map[string]map[string]bool{}
-	for _, sw := range staged {
-		set, ok := ancestors[sw.workerID]
-		if !ok {
-			set = map[string]bool{}
-			ancestors[sw.workerID] = set
-		}
-		processed := map[string]bool{}
-		stack := append([]string(nil), sw.dependsOn...)
-		for len(stack) > 0 {
-			dep := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if dep == sw.workerID || processed[dep] {
-				continue
-			}
-			processed[dep] = true
-			idx, ok := indexByID[dep]
-			if !ok {
-				continue
-			}
-			set[dep] = true
-			stack = append(stack, staged[idx].dependsOn...)
-		}
-	}
-
-	indegree := make([]int, len(staged))
-	dependents := make([][]int, len(staged))
-	for i, sw := range staged {
-		seenDepIdx := map[int]bool{}
-		for _, dep := range sw.dependsOn {
-			depIdx, ok := indexByID[dep]
-			if !ok || depIdx == i || seenDepIdx[depIdx] {
-				continue
-			}
-			seenDepIdx[depIdx] = true
-			dependents[depIdx] = append(dependents[depIdx], i)
-			indegree[i]++
-		}
-	}
-	order := make([]int, 0, len(staged))
-	emitted := make([]bool, len(staged))
-	for len(order) < len(staged) {
-		nextIdx := -1
-		for i := range staged {
-			if !emitted[i] && indegree[i] == 0 {
-				nextIdx = i
-				break
-			}
-		}
-		if nextIdx < 0 {
-			// Unreachable after validateStagedWorkers above; fail
-			// closed instead of inventing a fallback order.
-			for _, sw := range staged {
-				for _, ch := range sw.changes {
-					conflicts[stripDeclSuffix(ch.RelPath)] = true
-				}
-			}
-			return make(map[string]FileChange), make(map[string]bool), conflicts
-		}
-		emitted[nextIdx] = true
-		order = append(order, nextIdx)
-		for _, dependent := range dependents[nextIdx] {
-			indegree[dependent]--
-		}
-	}
-
 	type fileAcc struct {
 		change    FileChange
 		owners    map[string]bool
@@ -414,8 +345,7 @@ func reconcileStagedWorkers(staged []stagedWorker) (accByRel map[string]FileChan
 		}
 	}
 
-	for _, idx := range order {
-		sw := staged[idx]
+	for _, sw := range ordered {
 		for _, next := range sw.changes {
 			rel := stripDeclSuffix(next.RelPath)
 			acc, ok := accMap[rel]
@@ -784,12 +714,12 @@ func (r *Reconciler) PrepareRepairChanges() (changes []FileChange, conflictFiles
 	staged := append([]stagedWorker(nil), r.staged...)
 	r.mu.Unlock()
 
-	accByRel, _, conflicts := reconcileStagedWorkers(staged)
+	ordered := orderedStagedWorkers(staged)
+	ancestors := stagedWorkerAncestors(staged)
+	accByRel, _, conflicts := reconcileOrdered(staged, ordered, ancestors)
 
 	// Recompute explicit conflict-marked content for conflicted staged files.
 	if len(conflicts) > 0 {
-		ordered := orderedStagedWorkers(staged)
-		ancestors := stagedWorkerAncestors(staged)
 		type repairAcc struct {
 			change FileChange
 			owners map[string]bool

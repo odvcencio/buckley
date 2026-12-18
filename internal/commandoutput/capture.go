@@ -84,11 +84,17 @@ func (b *Capture) tailBytes() []byte {
 // Finish returns a valid UTF-8 preview and whether any output was omitted.
 func (b *Capture) Finish() (string, bool) {
 	tailOrdered := b.tailBytes()
+	const marker = "\n... (output omitted) ...\n"
+	if b.total > int64(b.max) && b.max > len(marker) {
+		head := strings.ToValidUTF8(string(b.head), "�")
+		tail := strings.ToValidUTF8(string(tailOrdered), "�")
+		headBytes := (b.max - len(marker) + 1) / 2
+		return capturePrefix(head, headBytes) + marker + captureSuffix(tail, b.max-len(marker)-headBytes), true
+	}
 	text := strings.ToValidUTF8(string(b.head)+string(tailOrdered), "�")
 	if b.total <= int64(b.max) && len(text) <= b.max {
 		return text, false
 	}
-	const marker = "\n... (output omitted) ...\n"
 	if b.max <= len(marker) {
 		return captureSuffix(text, b.max), true
 	}

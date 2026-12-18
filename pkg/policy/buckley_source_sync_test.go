@@ -140,10 +140,10 @@ func clauseSetsPending(clause *ast.CaseClause) bool {
 	return found
 }
 
-// buckleySwitchClauses returns the case clauses of the first switch on tag
-// inside the function fn of the named cmd/buckley file. It writes tag as Go
-// source, for example "arg" or "args[0]". It finds the file from this test's own
-// location, so the working directory does not matter.
+// buckleySwitchClauses reads every top-level switch on tag in fn. For
+// example, dispatchSubcommand handles workspace-free commands first, then
+// other commands in a second switch on args[0]. Nested switches may refer
+// to another command level and must not satisfy the parent dispatch check.
 func buckleySwitchClauses(t *testing.T, name, fn, tag string) []*ast.CaseClause {
 	t.Helper()
 	_, here, _, ok := runtime.Caller(0)
@@ -161,22 +161,23 @@ func buckleySwitchClauses(t *testing.T, name, fn, tag string) []*ast.CaseClause 
 		if !ok || function.Name.Name != fn {
 			continue
 		}
-		ast.Inspect(function.Body, func(n ast.Node) bool {
-			stmt, ok := n.(*ast.SwitchStmt)
-			if !ok || clauses != nil {
-				return true
+		for _, statement := range function.Body.List {
+			stmt, ok := statement.(*ast.SwitchStmt)
+			if !ok || stmt.Tag == nil || types.ExprString(stmt.Tag) != tag {
+				continue
 			}
-			if stmt.Tag != nil && types.ExprString(stmt.Tag) == tag {
-				for _, entry := range stmt.Body.List {
-					clauses = append(clauses, entry.(*ast.CaseClause))
-				}
+			for _, entry := range stmt.Body.List {
+				clauses = append(clauses, entry.(*ast.CaseClause))
 			}
-			return true
-		})
+		}
 	}
 	if len(clauses) == 0 {
 		t.Fatalf("%s has no switch on %s in %s: update this test and the guard in"+
 			" pkg/policy/shell_classification.go with the code they read", name, tag, fn)
+	}
+	names := caseStrings(t, clauses, func(*ast.CaseClause) bool { return true })
+	if len(slices.Compact(names)) != len(names) {
+		t.Fatalf("%s in %s dispatches the same %s value in multiple switches", fn, name, tag)
 	}
 	return clauses
 }

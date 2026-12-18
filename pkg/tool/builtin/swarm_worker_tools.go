@@ -16,7 +16,7 @@ import (
 // swarm control socket is configured the entry is forwarded to the parent;
 // otherwise it is written to the local CorkScrewDB-backed scratch store.
 type ScratchPutTool struct {
-	workDirAware
+	scratchToolSettings
 
 	// DirectStore, when non-nil, is used in-process: Put is called directly
 	// on it (and it is never closed by the tool), bypassing the swarm
@@ -36,19 +36,94 @@ func NewScratchPutTool(workDir ...string) *ScratchPutTool {
 	return t
 }
 
-// configuredScratchOptions loads the shared Buckley config and returns the
-// scratch embedder settings from it, falling back to defaults when the
-// config cannot be loaded.
-func configuredScratchOptions() scratch.Options {
-	opts := scratch.Options{}
-	cfg, err := config.Load()
-	if err == nil && cfg != nil {
-		opts.Disabled = !cfg.Scratch.IsEnabled()
-		opts.Embedder = cfg.Scratch.EffectiveEmbedder()
-		opts.EmbedderDim = cfg.Scratch.EmbedderDim
-		opts.ModelsDir = cfg.Scratch.EffectiveModelsDir()
+type scratchToolSettings struct {
+	workDirAware
+	settings *config.ScratchConfig
+}
+
+// SetScratchConfig snapshots the active configuration. Environment overrides
+// are resolved when opening the store so they can change between calls.
+func (s *scratchToolSettings) SetScratchConfig(cfg *config.ScratchConfig) {
+	if cfg != nil {
+		cp := *cfg
+		if cp.Enabled != nil {
+			enabled := *cp.Enabled
+			cp.Enabled = &enabled
+		}
+		cfg = &cp
 	}
-	return opts
+	mu := s.rwmu()
+	mu.Lock()
+	s.settings = cfg
+	mu.Unlock()
+}
+
+func (s *scratchToolSettings) SetWorkDir(root string) {
+	root = strings.TrimSpace(root)
+	mu := s.rwmu()
+	mu.Lock()
+	// Registry setup may provide configuration before binding the first root.
+	if s.workDir != "" && s.workDir != root {
+		s.settings = nil
+	}
+	s.workDir = root
+	mu.Unlock()
+}
+
+func (s *scratchToolSettings) workspace() (string, *config.ScratchConfig) {
+	var root string
+	var cfg *config.ScratchConfig
+	if s != nil {
+		mu := s.rwmu()
+		mu.RLock()
+		root, cfg = s.workDir, s.settings
+		mu.RUnlock()
+	}
+	if root == "" {
+		root, _ = os.Getwd()
+	}
+	return root, cfg
+}
+
+func configuredScratchOptions() scratch.Options {
+	return workspaceScratchOptions("", nil)
+}
+
+func workspaceScratchOptions(root string, cfg *config.ScratchConfig) scratch.Options {
+	if cfg == nil {
+		// Standalone tools without a registry still observe project file edits.
+		var loaded *config.Config
+		if root == "" {
+			loaded, _ = config.Load()
+		} else {
+			loaded, _ = config.LoadForWorkspace(root)
+		}
+		if loaded == nil {
+			return scratch.Options{}
+		}
+		cfg = &loaded.Scratch
+	}
+	return scratch.Options{
+		Disabled: !cfg.IsEnabled(), Embedder: cfg.EffectiveEmbedder(),
+		EmbedderDim: cfg.EmbedderDim, ModelsDir: cfg.EffectiveModelsDir(),
+	}
+}
+
+func (s *scratchToolSettings) openScratch() (scratch.Store, error) {
+	root, cfg := s.workspace()
+	opts := workspaceScratchOptions(root, cfg)
+	if addr := swarmScratchGRPCAddr(); addr != "" {
+		store, err := scratch.OpenRemote(addr, opts)
+		if err != nil {
+			return nil, fmt.Errorf("connect grpc scratch: %w", err)
+		}
+		return store, nil
+	}
+	store, err := scratch.Open(swarmScratchDir(root), opts)
+	if err != nil {
+		return nil, fmt.Errorf("open scratch store: %w", err)
+	}
+	return store, nil
 }
 
 func (t *ScratchPutTool) Name() string { return "scratch_put" }
@@ -100,9 +175,11 @@ func (t *ScratchPutTool) Parameters() ParameterSchema {
 }
 
 func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
+	var settings *scratchToolSettings
 	var directStore scratch.Store
 	var directSwarmID, directWorkerID string
 	if t != nil {
+		settings = &t.scratchToolSettings
 		directStore = t.DirectStore
 		directSwarmID = t.DirectSwarmID
 		directWorkerID = t.DirectWorkerID
@@ -164,20 +241,9 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	var (
-		store scratch.Store
-		err   error
-	)
-	if grpcAddr := swarmScratchGRPCAddr(); grpcAddr != "" {
-		store, err = scratch.OpenRemote(grpcAddr, configuredScratchOptions())
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("scratch_put: connect grpc scratch: %v", err)}, nil
-		}
-	} else {
-		store, err = scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("scratch_put: open scratch store: %v", err)}, nil
-		}
+	store, err := settings.openScratch()
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("scratch_put: %v", err)}, nil
 	}
 	defer store.Close()
 
@@ -197,7 +263,7 @@ func (t *ScratchPutTool) Execute(params map[string]any) (*Result, error) {
 // ScratchQueryTool searches the swarm scratch space, forwarding to the
 // parent swarm via the control socket when configured.
 type ScratchQueryTool struct {
-	workDirAware
+	scratchToolSettings
 
 	// DirectStore, when non-nil, is queried in-process (and never closed by
 	// the tool), bypassing the swarm control socket, gRPC endpoint, and
@@ -266,9 +332,11 @@ func (t *ScratchQueryTool) Parameters() ParameterSchema {
 }
 
 func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
+	var settings *scratchToolSettings
 	var directStore scratch.Store
 	var directSwarmID string
 	if t != nil {
+		settings = &t.scratchToolSettings
 		directStore = t.DirectStore
 		directSwarmID = t.DirectSwarmID
 	}
@@ -342,20 +410,9 @@ func (t *ScratchQueryTool) Execute(params map[string]any) (*Result, error) {
 		}, nil
 	}
 
-	var (
-		store scratch.Store
-		err   error
-	)
-	if grpcAddr := swarmScratchGRPCAddr(); grpcAddr != "" {
-		store, err = scratch.OpenRemote(grpcAddr, configuredScratchOptions())
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("scratch_query: connect grpc scratch: %v", err)}, nil
-		}
-	} else {
-		store, err = scratch.Open(swarmScratchDir(swarmToolRoot(t)), configuredScratchOptions())
-		if err != nil {
-			return &Result{Success: false, Error: fmt.Sprintf("scratch_query: open scratch store: %v", err)}, nil
-		}
+	store, err := settings.openScratch()
+	if err != nil {
+		return &Result{Success: false, Error: fmt.Sprintf("scratch_query: %v", err)}, nil
 	}
 	defer store.Close()
 
@@ -512,7 +569,7 @@ func swarmScratchGRPCAddr() string {
 // RepoRecallTool searches or records persistent repository memories and
 // gotchas in <workDir>/.buckley/repo.csdb.
 type RepoRecallTool struct {
-	workDirAware
+	scratchToolSettings
 
 	// DirectRepoStore, when non-nil, is used in-process for gotcha puts and
 	// queries (and never closed by the tool), bypassing opening/closing
@@ -579,14 +636,16 @@ func (t *RepoRecallTool) Parameters() ParameterSchema {
 }
 
 func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
+	var settings *scratchToolSettings
 	var directStore scratch.Store
 	if t != nil {
+		settings = &t.scratchToolSettings
 		directStore = t.DirectRepoStore
 	}
 	if directStore == nil && scratch.IsDisabledByEnv() {
 		return &Result{Success: true, Data: map[string]any{"disabled": true}}, nil
 	}
-	root := swarmToolRoot(t)
+	root, cfg := settings.workspace()
 	ctx, cancel := swarmExecContext(t)
 	defer cancel()
 
@@ -604,7 +663,7 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 		var err error
 		if store == nil {
 			var opened scratch.Store
-			opened, err = scratch.OpenRepoMemory(root, configuredScratchOptions())
+			opened, err = scratch.OpenRepoMemory(root, workspaceScratchOptions(root, cfg))
 			if err != nil {
 				return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
 			}
@@ -648,7 +707,7 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 
 	store := directStore
 	if store == nil {
-		opened, err := scratch.OpenRepoMemory(root, configuredScratchOptions())
+		opened, err := scratch.OpenRepoMemory(root, workspaceScratchOptions(root, cfg))
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("repo_recall: open repo memory: %v", err)}, nil
 		}
@@ -686,38 +745,6 @@ func (t *RepoRecallTool) Execute(params map[string]any) (*Result, error) {
 			"backend": store.Backend(),
 		},
 	}, nil
-}
-
-// swarmToolRoot resolves the effective work directory for a tool whose
-// embedded workDirAware may be unset (nil tools fall back to the cwd).
-func swarmToolRoot(t any) string {
-	var workDir string
-	switch tool := t.(type) {
-	case *ScratchPutTool:
-		if tool != nil {
-			workDir = tool.workDir
-		}
-	case *ScratchQueryTool:
-		if tool != nil {
-			workDir = tool.workDir
-		}
-	case *RepoRecallTool:
-		if tool != nil {
-			workDir = tool.workDir
-		}
-	case *RequestScopeTool:
-		if tool != nil {
-			workDir = tool.workDir
-		}
-	}
-	root := strings.TrimSpace(workDir)
-	if root != "" {
-		return root
-	}
-	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
-		return cwd
-	}
-	return "."
 }
 
 func swarmExecContext(t any) (context.Context, context.CancelFunc) {

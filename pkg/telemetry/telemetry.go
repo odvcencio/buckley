@@ -127,7 +127,9 @@ type Hub struct {
 	droppedEvents atomic.Uint64
 	nextHookID    uint64
 	eventHooks    map[uint64]func(Event)
+	eventSnapshot []func(Event)
 	dropHooks     map[uint64]func(Event)
+	dropSnapshot  []func(Event)
 	attachedKeys  map[any]struct{}
 }
 
@@ -163,9 +165,15 @@ func (h *Hub) AddEventHook(fn func(Event)) func() {
 	h.nextHookID++
 	id := h.nextHookID
 	h.eventHooks[id] = fn
+	h.eventSnapshot = append([]func(Event){}, h.eventSnapshot...)
+	h.eventSnapshot = append(h.eventSnapshot, fn)
 	return func() {
 		h.mu.Lock()
 		delete(h.eventHooks, id)
+		h.eventSnapshot = make([]func(Event), 0, len(h.eventHooks))
+		for _, hook := range h.eventHooks {
+			h.eventSnapshot = append(h.eventSnapshot, hook)
+		}
 		h.mu.Unlock()
 	}
 }
@@ -187,9 +195,15 @@ func (h *Hub) AddDropHook(fn func(Event)) func() {
 	h.nextHookID++
 	id := h.nextHookID
 	h.dropHooks[id] = fn
+	h.dropSnapshot = append([]func(Event){}, h.dropSnapshot...)
+	h.dropSnapshot = append(h.dropSnapshot, fn)
 	return func() {
 		h.mu.Lock()
 		delete(h.dropHooks, id)
+		h.dropSnapshot = make([]func(Event), 0, len(h.dropHooks))
+		for _, hook := range h.dropHooks {
+			h.dropSnapshot = append(h.dropSnapshot, hook)
+		}
 		h.mu.Unlock()
 	}
 }
@@ -229,13 +243,7 @@ func (h *Hub) Publish(event Event) {
 		h.mu.RUnlock()
 		return
 	}
-	var eventHooks []func(Event)
-	if len(h.eventHooks) > 0 {
-		eventHooks = make([]func(Event), 0, len(h.eventHooks))
-		for _, fn := range h.eventHooks {
-			eventHooks = append(eventHooks, fn)
-		}
-	}
+	eventHooks := h.eventSnapshot
 	var dropCount int
 	for ch := range h.subscribers {
 		select {
@@ -246,13 +254,7 @@ func (h *Hub) Publish(event Event) {
 			dropCount++
 		}
 	}
-	var dropHooks []func(Event)
-	if dropCount > 0 && len(h.dropHooks) > 0 {
-		dropHooks = make([]func(Event), 0, len(h.dropHooks))
-		for _, fn := range h.dropHooks {
-			dropHooks = append(dropHooks, fn)
-		}
-	}
+	dropHooks := h.dropSnapshot
 	h.mu.RUnlock()
 
 	for _, fn := range eventHooks {
@@ -303,6 +305,8 @@ func (h *Hub) Close() {
 		delete(h.subscribers, ch)
 	}
 	h.eventHooks = nil
+	h.eventSnapshot = nil
 	h.dropHooks = nil
+	h.dropSnapshot = nil
 	h.attachedKeys = nil
 }

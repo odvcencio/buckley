@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +15,7 @@ import (
 	sqlite "modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
+	"m31labs.dev/buckley/internal/sqlitepath"
 	"m31labs.dev/buckley/pkg/storage"
 )
 
@@ -98,7 +98,7 @@ func New(dbPath string, opts ...Option) (*SQLiteStore, error) {
 		opt(&cfg)
 	}
 
-	filePath, onDisk := sqliteFilePathFromDSN(dbPath)
+	filePath, onDisk := sqlitepath.FromDSN(dbPath)
 	if onDisk {
 		if dir := filepath.Dir(filePath); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -599,31 +599,6 @@ func isUniqueConstraintError(err error) bool {
 		return code == sqlite3.SQLITE_CONSTRAINT || code == sqlite3.SQLITE_CONSTRAINT_UNIQUE || code == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
 	}
 	return false
-}
-
-func sqliteFilePathFromDSN(dsn string) (string, bool) {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" || dsn == ":memory:" {
-		return "", false
-	}
-	if strings.HasPrefix(dsn, "file:") {
-		u, err := url.Parse(dsn)
-		if err != nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "file") {
-			return "", false
-		}
-		path := strings.TrimSpace(u.Path)
-		if path == "" {
-			path = strings.TrimSpace(u.Opaque)
-		}
-		if path == "" || path == ":memory:" {
-			return "", false
-		}
-		return path, true
-	}
-	if strings.Contains(dsn, "://") {
-		return "", false
-	}
-	return dsn, true
 }
 
 func ensurePrivateSQLiteFile(path string) error {

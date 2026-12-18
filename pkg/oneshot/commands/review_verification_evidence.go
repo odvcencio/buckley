@@ -376,11 +376,12 @@ func (r VerificationReport) RecordCommands() []string {
 	var out []string
 	remaining := append([]string(nil), r.Unverified...)
 	for _, d := range r.Declared {
-		if len(d.Command) == 0 || len(matchFiles(remaining, d.Paths)) == 0 {
+		matched := matchFiles(remaining, d.Paths)
+		if len(d.Command) == 0 || len(matched) == 0 {
 			continue
 		}
 		out = append(out, recordCommand(d.Paths, d.Command))
-		remaining = subtract(remaining, matchFiles(remaining, d.Paths))
+		remaining = subtract(remaining, matched)
 	}
 	if len(remaining) > 0 {
 		dirs := map[string]bool{}

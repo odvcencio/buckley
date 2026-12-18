@@ -2,6 +2,8 @@ package builtin
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +22,7 @@ type swarmElasticConfig struct {
 	Cooldown           time.Duration
 	MinFreeMemMB       int
 	NowFn              func() time.Time
-	HostMemAvailMBFn   func() (int, bool)
+	ReadPressure       func() swarmPressure
 }
 
 // swarmElasticSnapshot is a point-in-time view of a swarmElasticScaler.
@@ -38,23 +40,23 @@ type swarmElasticSnapshot struct {
 // multiplicative decrease, repeated failures a single step down, and healthy
 // completions under ready-queue pressure a step up (after a cooldown).
 type swarmElasticScaler struct {
-	mu              sync.Mutex
-	enabled         bool
-	minLimit        int
-	maxLimit        int
-	limit           int
-	cooldown        time.Duration
-	minFreeMemMB    int
-	nowFn           func() time.Time
-	hostMemAvailFn  func() (int, bool)
-	hostMemCachedAt time.Time
-	hostMemAvailMB  int
-	hostMemAvailOK  bool
-	healthyStreak   int
-	failStreak      int
-	lastScaleAt     time.Time
-	scaleUpCount    int
-	scaleDownCount  int
+	mu             sync.Mutex
+	enabled        bool
+	minLimit       int
+	maxLimit       int
+	limit          int
+	cooldown       time.Duration
+	minFreeMemMB   int
+	nowFn          func() time.Time
+	readPressure   func() swarmPressure
+	sampledAt      time.Time
+	pressure       swarmPressure
+	cpuThrottled   bool
+	healthyStreak  int
+	failStreak     int
+	lastScaleAt    time.Time
+	scaleUpCount   int
+	scaleDownCount int
 }
 
 func swarmElasticClamp(v, lo, hi int) int {
@@ -82,9 +84,8 @@ func newSwarmElasticScaler(cfg swarmElasticConfig) *swarmElasticScaler {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	hostMemFn := cfg.HostMemAvailMBFn
-	if hostMemFn == nil {
-		hostMemFn = readHostMemAvailableMB
+	if cfg.ReadPressure == nil {
+		cfg.ReadPressure = readSwarmPressure
 	}
 	minFreeMemMB := cfg.MinFreeMemMB
 	if minFreeMemMB < 0 {
@@ -108,50 +109,115 @@ func newSwarmElasticScaler(cfg swarmElasticConfig) *swarmElasticScaler {
 	}
 
 	return &swarmElasticScaler{
-		enabled:        cfg.Enabled,
-		minLimit:       minLimit,
-		maxLimit:       maxLimit,
-		limit:          limit,
-		cooldown:       cooldown,
-		minFreeMemMB:   minFreeMemMB,
-		nowFn:          nowFn,
-		hostMemAvailFn: hostMemFn,
+		enabled:      cfg.Enabled,
+		minLimit:     minLimit,
+		maxLimit:     maxLimit,
+		limit:        limit,
+		cooldown:     cooldown,
+		minFreeMemMB: minFreeMemMB,
+		nowFn:        nowFn,
+		readPressure: cfg.ReadPressure,
 	}
 }
 
-func readHostMemAvailableMB() (int, bool) {
-	raw, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, false
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if !strings.HasPrefix(line, "MemAvailable:") {
-			continue
+type swarmPressure struct {
+	freeMB    int
+	memKnown  bool
+	cpus      int
+	throttled uint64
+}
+
+func parseHostMemAvailableMB(raw string) (int, bool) {
+	for line := range strings.SplitSeq(raw, "\n") {
+		if rest, ok := strings.CutPrefix(line, "MemAvailable:"); ok {
+			fields := strings.Fields(rest)
+			if len(fields) == 0 {
+				break
+			}
+			kb, err := strconv.Atoi(fields[0])
+			if err != nil || kb < 0 {
+				break
+			}
+			return kb / 1024, true
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			return 0, false
-		}
-		kb, err := strconv.Atoi(fields[1])
-		if err != nil || kb < 0 {
-			return 0, false
-		}
-		return kb / 1024, true
 	}
 	return 0, false
 }
 
-func (s *swarmElasticScaler) hostMemoryHeadroomLocked(now time.Time) (int, bool) {
-	if s.hostMemAvailFn == nil {
-		return 0, false
+func readSwarmPressure() swarmPressure {
+	p := swarmPressure{cpus: min(runtime.NumCPU(), runtime.GOMAXPROCS(0))}
+	if runtime.GOOS != "linux" {
+		return p
 	}
-	if s.hostMemCachedAt.IsZero() || now.Sub(s.hostMemCachedAt) >= time.Second {
-		mb, ok := s.hostMemAvailFn()
-		s.hostMemAvailMB = mb
-		s.hostMemAvailOK = ok
-		s.hostMemCachedAt = now
+	mem, _ := os.ReadFile("/proc/meminfo")
+	p.freeMB, p.memKnown = parseHostMemAvailableMB(string(mem))
+	groups, _ := os.ReadFile("/proc/self/cgroup")
+	for line := range strings.SplitSeq(string(groups), "\n") {
+		if group, ok := strings.CutPrefix(line, "0::/"); ok {
+			p.applyCgroup("/sys/fs/cgroup", group)
+			break
+		}
 	}
-	return s.hostMemAvailMB, s.hostMemAvailOK
+	return p
+}
+
+// A parent's cap can be tighter than the leaf's. memory.current includes
+// descendant processes, including builds started by verification tools.
+func (p *swarmPressure) applyCgroup(root, group string) {
+	root = filepath.Clean(root)
+	dir := filepath.Join(root, filepath.Clean("/"+group))
+	for {
+		read := func(name string) string {
+			b, _ := os.ReadFile(filepath.Join(dir, name))
+			return strings.TrimSpace(string(b))
+		}
+		if used, err := strconv.ParseInt(read("memory.current"), 10, 64); err == nil && used >= 0 {
+			for _, name := range []string{"memory.high", "memory.max"} {
+				bound, err := strconv.ParseInt(read(name), 10, 64)
+				if err != nil || bound < 0 {
+					continue
+				}
+				free := int(max(0, bound-used) >> 20)
+				if !p.memKnown || free < p.freeMB {
+					p.freeMB, p.memKnown = free, true
+				}
+			}
+		}
+		if parts := strings.Fields(read("cpu.max")); len(parts) == 2 {
+			quota, qerr := strconv.Atoi(parts[0])
+			period, perr := strconv.Atoi(parts[1])
+			if qerr == nil && perr == nil && quota > 0 && period > 0 {
+				p.cpus = min(p.cpus, max(1, quota/period))
+				for line := range strings.SplitSeq(read("cpu.stat"), "\n") {
+					if v, ok := strings.CutPrefix(line, "nr_throttled "); ok {
+						n, _ := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+						p.throttled += n
+						break
+					}
+				}
+			}
+		}
+		if dir == root {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+func verifierCPUShare(concurrency int) int {
+	return computeVerifyChildGOMAXPROCS(concurrency, readSwarmPressure().cpus)
+}
+
+func (s *swarmElasticScaler) updatePressureLocked(now time.Time) {
+	if !s.sampledAt.IsZero() && now.Sub(s.sampledAt) < time.Second {
+		return
+	}
+	next := s.readPressure()
+	// Hold recovery for a sample after the group is throttled. Existing
+	// workers may be waiting on network I/O and do not need to be canceled.
+	s.cpuThrottled = !s.sampledAt.IsZero() && next.throttled > s.pressure.throttled
+	s.pressure = next
+	s.sampledAt = now
 }
 
 func (s *swarmElasticScaler) now() time.Time {
@@ -163,31 +229,29 @@ func (s *swarmElasticScaler) now() time.Time {
 
 // EffectiveLimit returns the concurrency limit to use now. A disabled (or
 // nil) scaler always permits the configured maximum.
-func (s *swarmElasticScaler) EffectiveLimit(readyQueueDepth int) int {
+func (s *swarmElasticScaler) EffectiveLimit() int {
 	if s == nil {
 		return maxSwarmConcurrency
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.effectiveLimitLocked()
+}
+
+func (s *swarmElasticScaler) effectiveLimitLocked() int {
 	if !s.enabled {
 		return s.maxLimit
 	}
-	eff := s.limit
-	if s.minFreeMemMB > 0 {
-		if availMB, ok := s.hostMemoryHeadroomLocked(s.now()); ok {
-			if availMB < s.minFreeMemMB/2 {
-				return s.minLimit
-			}
-			if availMB < s.minFreeMemMB {
-				halved := s.limit / 2
-				if halved < s.minLimit {
-					halved = s.minLimit
-				}
-				return halved
-			}
+	s.updatePressureLocked(s.now())
+	if s.minFreeMemMB > 0 && s.pressure.memKnown {
+		if s.pressure.freeMB < s.minFreeMemMB/2 {
+			return s.minLimit
+		}
+		if s.pressure.freeMB < s.minFreeMemMB {
+			return max(s.minLimit, s.limit/2)
 		}
 	}
-	return eff
+	return s.limit
 }
 
 // RecordCompletion feeds a worker completion outcome into the scaler.
@@ -251,10 +315,9 @@ func (s *swarmElasticScaler) RecordCompletion(ok, rateLimited, timedOut bool, du
 	// Healthy completion: additive increase under queue pressure unless host memory is tight.
 	s.failStreak = 0
 	s.healthyStreak++
-	if s.minFreeMemMB > 0 {
-		if availMB, ok := s.hostMemoryHeadroomLocked(now); ok && availMB < s.minFreeMemMB {
-			return false, "", s.limit, ""
-		}
+	s.updatePressureLocked(now)
+	if s.cpuThrottled || (s.pressure.memKnown && s.pressure.freeMB < s.minFreeMemMB) {
+		return false, "", s.limit, ""
 	}
 	if now.Sub(s.lastScaleAt) >= s.cooldown &&
 		readyQueueDepth > 0 &&
@@ -288,7 +351,7 @@ func (s *swarmElasticScaler) Snapshot() swarmElasticSnapshot {
 		Enabled:        s.enabled,
 		MinLimit:       s.minLimit,
 		MaxLimit:       s.maxLimit,
-		ActiveLimit:    s.limit,
+		ActiveLimit:    s.effectiveLimitLocked(),
 		ScaleUpCount:   s.scaleUpCount,
 		ScaleDownCount: s.scaleDownCount,
 	}

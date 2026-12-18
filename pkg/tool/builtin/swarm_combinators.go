@@ -3,7 +3,6 @@ package builtin
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -80,32 +79,34 @@ func candidateCostUSD(run agentcoord.Run) float64 {
 // selectTournamentWinner deterministically chooses the best passing candidate:
 // smallest line diff -> fewest changed files -> lowest costUSD -> lowest durationMS -> lowest candidate index.
 func selectTournamentWinner(results []tournamentCandidateResult) (tournamentCandidateResult, bool) {
-	var passing []tournamentCandidateResult
-	for _, r := range results {
-		if r.passed {
-			passing = append(passing, r)
+	var winner tournamentCandidateResult
+	found := false
+	for _, candidate := range results {
+		if !candidate.passed {
+			continue
+		}
+		if !found || tournamentCandidateLess(candidate, winner) {
+			winner = candidate
+			found = true
 		}
 	}
-	if len(passing) == 0 {
-		return tournamentCandidateResult{}, false
+	return winner, found
+}
+
+func tournamentCandidateLess(a, b tournamentCandidateResult) bool {
+	if a.diffLines != b.diffLines {
+		return a.diffLines < b.diffLines
 	}
-	sort.SliceStable(passing, func(i, j int) bool {
-		a, b := passing[i], passing[j]
-		if a.diffLines != b.diffLines {
-			return a.diffLines < b.diffLines
-		}
-		if a.diffFiles != b.diffFiles {
-			return a.diffFiles < b.diffFiles
-		}
-		if a.costUSD != b.costUSD {
-			return a.costUSD < b.costUSD
-		}
-		if a.durationMS != b.durationMS {
-			return a.durationMS < b.durationMS
-		}
-		return a.idx < b.idx
-	})
-	return passing[0], true
+	if a.diffFiles != b.diffFiles {
+		return a.diffFiles < b.diffFiles
+	}
+	if a.costUSD != b.costUSD {
+		return a.costUSD < b.costUSD
+	}
+	if a.durationMS != b.durationMS {
+		return a.durationMS < b.durationMS
+	}
+	return a.idx < b.idx
 }
 
 func buildAdversarialTaskPrompts(w swarmWorker) (redTask, blueTask string) {
@@ -593,7 +594,7 @@ func reconcileAndVerifyAdversarial(
 			reconciler.DiscardWorker(blueRunID)
 			return 0, 0, fmt.Errorf("adversarial prepare combined session: %w", err)
 		}
-		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, vc, verificationWrapper, 2))
+		verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, vc, verificationWrapper, 2, verifierCPUShare(cap(verifySem))))
 		verr := func() error {
 			defer func() { _ = combinedSess.Close() }()
 			return verifyFn(ctx, combinedSess, overlay.StructuralDelta{})

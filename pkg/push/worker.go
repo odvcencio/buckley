@@ -236,35 +236,54 @@ func (w *Worker) sendToSubscriptions(ctx context.Context, subs []*storage.PushSu
 		sendFn = w.send
 	}
 
+	const maxConcurrentSends = 8
+	workerCount := min(len(subs), maxConcurrentSends)
+	jobs := make(chan *storage.PushSubscription)
 	var wg sync.WaitGroup
 	var failures int
 	var failureMu sync.Mutex
 
-	for _, sub := range subs {
+	for range workerCount {
 		wg.Add(1)
-		go func(sub *storage.PushSubscription) {
+		go func() {
 			defer wg.Done()
-
-			if err := sendFn(ctx, sub, payloadBytes); err != nil {
-				preview := sub.Endpoint
-				if len(preview) > 50 {
-					preview = preview[:50]
+			for sub := range jobs {
+				if ctx.Err() != nil {
+					return
 				}
-				log.Printf("[push] Failed to send to %s: %v", preview, err)
-				failureMu.Lock()
-				failures++
-				failureMu.Unlock()
+				if err := sendFn(ctx, sub, payloadBytes); err != nil {
+					preview := sub.Endpoint
+					if len(preview) > 50 {
+						preview = preview[:50]
+					}
+					log.Printf("[push] Failed to send to %s: %v", preview, err)
+					failureMu.Lock()
+					failures++
+					failureMu.Unlock()
 
-				// Remove invalid subscriptions
-				if isGone(err) {
-					w.store.DeletePushSubscriptionByEndpoint(sub.Endpoint)
+					// Remove invalid subscriptions
+					if isGone(err) {
+						w.store.DeletePushSubscriptionByEndpoint(sub.Endpoint)
+					}
 				}
 			}
-		}(sub)
+		}()
 	}
 
+sendLoop:
+	for _, sub := range subs {
+		select {
+		case <-ctx.Done():
+			break sendLoop
+		case jobs <- sub:
+		}
+	}
+	close(jobs)
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if failures == len(subs) {
 		return fmt.Errorf("all %d notifications failed", failures)
 	}

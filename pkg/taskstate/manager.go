@@ -17,6 +17,12 @@ type CheckpointLedger interface {
 	LatestTaskCheckpoint(ctx context.Context, taskID string) (runledger.TaskCheckpoint, error)
 }
 
+// BatchCheckpointLedger lets stores fetch task heads in one query. Absent
+// tasks have no checkpoint and are omitted from the callback.
+type BatchCheckpointLedger interface {
+	VisitLatestTaskCheckpoints(context.Context, []string, func(runledger.TaskCheckpoint) error) error
+}
+
 // ConditionalCheckpointLedger is the optional adapter boundary used by
 // durable wake/readmission. It appends only when the expected checkpoint is
 // still latest; applied=false is an ordinary compare-and-save conflict.
@@ -209,6 +215,35 @@ func (m *Manager) ResumeState(ctx context.Context, taskID string) (CheckpointSta
 	return state, err
 }
 
+// VisitResumeStates validates and normalizes task heads without retaining
+// checkpoint bodies for the whole queue. Only tasks with saved state are visited.
+func (m *Manager) VisitResumeStates(ctx context.Context, taskIDs []string, visit func(string, CheckpointState)) error {
+	if len(taskIDs) == 0 {
+		return nil
+	}
+	if batch, ok := m.ledger.(BatchCheckpointLedger); ok {
+		return batch.VisitLatestTaskCheckpoints(ctx, taskIDs, func(cp runledger.TaskCheckpoint) error {
+			state, err := decodeResumeState(cp)
+			if err != nil {
+				return fmt.Errorf("resume %s: %w", cp.TaskID, err)
+			}
+			visit(cp.TaskID, state)
+			return nil
+		})
+	}
+	for _, id := range taskIDs {
+		state, err := m.ResumeState(ctx, id)
+		if errors.Is(err, ErrNoCheckpoint) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("resume %s: %w", id, err)
+		}
+		visit(id, state)
+	}
+	return nil
+}
+
 func (m *Manager) readLatestCheckpoint(ctx context.Context, taskID string) (runledger.TaskCheckpoint, CheckpointState, error) {
 	cp, err := m.ledger.LatestTaskCheckpoint(ctx, taskID)
 	if errors.Is(err, runledger.ErrNotFound) {
@@ -217,14 +252,22 @@ func (m *Manager) readLatestCheckpoint(ctx context.Context, taskID string) (runl
 	if err != nil {
 		return runledger.TaskCheckpoint{}, CheckpointState{}, fmt.Errorf("taskstate: read latest checkpoint: %w", err)
 	}
+	state, err := decodeResumeState(cp)
+	if err != nil {
+		return runledger.TaskCheckpoint{}, CheckpointState{}, err
+	}
+	return cp, state, nil
+}
+
+func decodeResumeState(cp runledger.TaskCheckpoint) (CheckpointState, error) {
 	state, err := Unmarshal(cp.StateJSON)
 	if err != nil {
-		return runledger.TaskCheckpoint{}, CheckpointState{}, fmt.Errorf("taskstate: checkpoint %s: %w", cp.CheckpointID, err)
+		return CheckpointState{}, fmt.Errorf("taskstate: checkpoint %s: %w", cp.CheckpointID, err)
 	}
 	if state.Status != StatusCompleted {
 		state.CompletionEvidence = state.CompletionEvidence.NormalizeNonTerminal()
 	}
-	return cp, state, nil
+	return state, nil
 }
 
 // resumePrompt renders the compact model-facing resume block. Target per

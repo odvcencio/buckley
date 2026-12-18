@@ -251,15 +251,11 @@ func (t *GitStatusTool) ExecuteWithContext(parent context.Context, params map[st
 			data["next_offset"] = next
 		}
 		result := &Result{Success: true, Data: data}
-		raw, err := json.Marshal(result)
+		fits, err := gitPageFits(codec, result, budget)
 		if err != nil {
 			return nil, err
 		}
-		text, err := codec.MarshalString(result)
-		if err != nil {
-			return nil, err
-		}
-		if max(len(raw), len(text)) <= budget {
+		if fits {
 			if err := ctx.Err(); err != nil {
 				return &Result{Error: "git status canceled: " + err.Error()}, nil
 			}
@@ -284,4 +280,13 @@ func quoteStatusPath(path string) string {
 		return strconv.Quote(path)
 	}
 	return path
+}
+
+func gitPageFits(codec *toon.Codec, result *Result, budget int) (bool, error) {
+	raw, err := json.Marshal(result)
+	if err != nil || len(raw) > budget {
+		return false, err
+	}
+	text, err := codec.MarshalString(result)
+	return len(text) <= budget, err
 }

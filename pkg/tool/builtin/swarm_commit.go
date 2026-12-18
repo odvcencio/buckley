@@ -73,13 +73,7 @@ func buildWorkerCommitArgs(workDir, modelID, effort string, paths []string, push
 	if strings.TrimSpace(workDir) != "" {
 		args = append(args, "-C", workDir)
 	}
-	seen := make(map[string]bool, len(paths))
 	for _, p := range paths {
-		p = strings.TrimSpace(p)
-		if p == "" || seen[p] {
-			continue
-		}
-		seen[p] = true
 		args = append(args, "--paths", p)
 	}
 	return args
@@ -109,10 +103,6 @@ func changedWorkerGitPaths(ctx context.Context, workDir string, declaredResource
 	if len(candidates) == 0 || strings.TrimSpace(workDir) == "" {
 		return nil
 	}
-	checkCmd := exec.CommandContext(ctx, "git", "-C", workDir, "rev-parse", "--git-dir")
-	if err := checkCmd.Run(); err != nil {
-		return nil
-	}
 	args := []string{"-C", workDir, "status", "--porcelain", "-z", "--"}
 	for _, rel := range candidates {
 		args = append(args, filepath.FromSlash(rel))
@@ -132,7 +122,7 @@ func changedWorkerGitPaths(ctx context.Context, workDir string, declaredResource
 		statusCode := rec[:2]
 		pathPart := string(rec[3:])
 		// In `-z` porcelain mode, renames (`R`) or copies (`C`) are followed by an extra NUL-separated path entry.
-		if (statusCode[0] == 'R' || statusCode[0] == 'C') && i+1 < len(entries) {
+		if bytes.IndexAny(statusCode, "RC") >= 0 && i+1 < len(entries) {
 			i++
 		}
 		rel := filepath.ToSlash(strings.TrimSpace(pathPart))
@@ -165,6 +155,7 @@ func resolveBuckleyExecutable(configured string) string {
 	return "buckley"
 }
 
+// paths comes from changedWorkerGitPaths, already sorted and deduplicated.
 func runSwarmWorkerCommit(ctx context.Context, buckleyBin, workDir, modelID, effort string, paths []string, push bool) (string, string, error) {
 	if len(paths) == 0 {
 		return "", "", nil

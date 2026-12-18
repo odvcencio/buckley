@@ -209,6 +209,8 @@ func (t *SearchTextTool) Execute(params map[string]any) (*Result, error) {
 	}
 	textLimit := min(DefaultSearchRecordBytes, max(pageLimit/8, 1))
 	pageBytes, pageFull := 2, false
+	var encodedBytes searchEncodedBytes
+	encoder := json.NewEncoder(&encodedBytes)
 	pageError := ""
 	matchCount := 0
 	recordCount := 0
@@ -224,8 +226,13 @@ func (t *SearchTextTool) Execute(params map[string]any) (*Result, error) {
 		}
 		if recordCount >= offset && len(matches) < limit && !pageFull {
 			record := match.result(textLimit)
-			encoded, _ := json.Marshal(record)
-			additional := len(encoded)
+			encodedBytes = 0
+			if err := encoder.Encode(record); err != nil {
+				pageError = fmt.Sprintf("encode search record: %v", err)
+				pageFull = true
+				continue
+			}
+			additional := int(encodedBytes) - 1 // Encode writes one trailing newline.
 			if len(matches) > 0 {
 				additional++
 			}
@@ -315,6 +322,13 @@ func pagedSearchSummary(matches, records, start, end int) string {
 		return fmt.Sprintf("Found %d matches in %d records (no records at offset %d)", matches, records, start)
 	}
 	return fmt.Sprintf("Found %d matches in %d records (showing records %d-%d including context)", matches, records, start+1, end)
+}
+
+type searchEncodedBytes int
+
+func (n *searchEncodedBytes) Write(p []byte) (int, error) {
+	*n += searchEncodedBytes(len(p))
+	return len(p), nil
 }
 
 type cappedSearchBuffer struct {
@@ -439,14 +453,10 @@ func (t *SearchReplaceTool) Execute(params map[string]any) (*Result, error) {
 	var replaced string
 	var replacements int
 	if !useRegex && caseSensitive && (maxReplacements > 0 || !strings.Contains(replace, "$")) {
-		replacements = strings.Count(original, search)
-		if maxReplacements > 0 {
-			replacements = min(replacements, maxReplacements)
-		}
-		if err := t.checkReplacementGrowth(len(original), len(search), len(replace), replacements); err != nil {
+		replaced, replacements, err = t.replaceLiteral(original, search, replace, maxReplacements)
+		if err != nil {
 			return &Result{Success: false, Error: err.Error()}, nil
 		}
-		replaced = strings.Replace(original, search, replace, replacements)
 	} else {
 		pattern := search
 		if !useRegex {
@@ -520,6 +530,50 @@ func (t *SearchReplaceTool) Execute(params map[string]any) (*Result, error) {
 	}
 
 	return result, nil
+}
+
+func (t *SearchReplaceTool) replaceLiteral(original, search, replace string, limit int) (string, int, error) {
+	// Keep small capped searches on the stack. Unlimited and larger requests
+	// use strings.Replace so the number of matches cannot grow this buffer.
+	var offsets [64]int
+	small := limit > 0 && limit <= len(offsets)
+	count := 0
+	if small {
+		pos := 0
+		for count < limit {
+			at := strings.Index(original[pos:], search)
+			if at < 0 {
+				break
+			}
+			offsets[count] = pos + at
+			count++
+			pos += at + len(search)
+		}
+	} else {
+		count = strings.Count(original, search)
+		if limit > 0 {
+			count = min(count, limit)
+		}
+	}
+	if err := t.checkReplacementGrowth(len(original), len(search), len(replace), count); err != nil {
+		return "", 0, err
+	}
+	if !small {
+		return strings.Replace(original, search, replace, count), count, nil
+	}
+	if count == 0 || search == replace {
+		return original, count, nil
+	}
+	var b strings.Builder
+	b.Grow(len(original) + count*(len(replace)-len(search)))
+	pos := 0
+	for _, at := range offsets[:count] {
+		b.WriteString(original[pos:at])
+		b.WriteString(replace)
+		pos = at + len(search)
+	}
+	b.WriteString(original[pos:])
+	return b.String(), count, nil
 }
 
 func parseBool(value any, defaultVal bool) bool {

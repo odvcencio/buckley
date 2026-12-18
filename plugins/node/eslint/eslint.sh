@@ -1,48 +1,24 @@
 #!/bin/bash
-set -e
+set -eo pipefail
 
-# Read JSON from stdin
-INPUT=$(cat)
-
-# Parse params with defaults
-PATH_ARG=$(echo "$INPUT" | jq -r '.path // "."')
-FIX=$(echo "$INPUT" | jq -r '.fix // false')
-FORMAT=$(echo "$INPUT" | jq -r '.format // "stylish"')
-EXTS=$(echo "$INPUT" | jq -r '.ext // [] | join(",")')
-
-# Build command
-CMD="eslint"
-
-if [ "$FIX" = "true" ]; then
-    CMD="$CMD --fix"
-fi
-
-CMD="$CMD --format=$FORMAT"
-
-if [ -n "$EXTS" ]; then
-    CMD="$CMD --ext $EXTS"
-fi
-
-CMD="$CMD $PATH_ARG"
-
-# Run eslint and capture output
-OUTPUT=$(eval "$CMD" 2>&1)
-EXIT_CODE=$?
-
-# Determine success (exit code 0 = no issues)
-if [ $EXIT_CODE -eq 0 ]; then
-    SUCCESS=true
-else
-    SUCCESS=false
-fi
-
-# Return JSON
-cat <<EOF
-{
-  "success": $SUCCESS,
-  "data": {
-    "output": $(echo "$OUTPUT" | jq -Rs .),
-    "exit_code": $EXIT_CODE
-  }
+# Validate the entire request before emitting NUL-delimited arguments.
+jq -sje '
+  if length == 1 and (.[0] | type == "object") then .[0] else error("expected one JSON object") end |
+  (.ext // [] | join(",")) as $ext |
+  ["eslint",
+   (if .fix == true then "--fix" else empty end),
+   ("--format=" + (.format // "stylish")),
+   (if $ext != "" then "--ext", $ext else empty end),
+   (.path // ".")] |
+  if all(.[]; type == "string" and index("\u0000") == null)
+  then .[] | ., "\u0000" else error("invalid command argument") end
+' | {
+    cmd=()
+    while IFS= read -r -d '' arg; do cmd+=("$arg"); done
+    (( ${#cmd[@]} )) || exit 1
+    status=0
+    output=$("${cmd[@]}" 2>&1) || status=$?
+    printf '%s\n' "$output" | jq -Rs --argjson code "$status" \
+        '{success: ($code == 0), data: {output: ., exit_code: $code}}'
+    exit "$status"
 }
-EOF

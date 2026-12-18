@@ -111,25 +111,25 @@ func (t *WebSearchTool) ExecuteWithContext(parent context.Context, params map[st
 		if err != nil {
 			continue
 		}
-		valid := results[:0]
-		for _, hit := range results {
-			u, err := url.Parse(hit.URL)
-			if err != nil || len(hit.URL) > 4096 || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
-				continue
-			}
-			hit.Title = strings.ToValidUTF8(hit.Title[:min(len(hit.Title), 512)], "")
-			hit.Snippet = strings.ToValidUTF8(hit.Snippet[:min(len(hit.Snippet), 2048)], "")
-			valid = append(valid, hit)
-			if len(valid) == limit {
-				break
-			}
-		}
-		return &Result{Success: true, Data: map[string]any{"query": q, "provider": p.name, "results": valid, "count": len(valid)}}, nil
+		return &Result{Success: true, Data: map[string]any{"query": q, "provider": p.name, "results": results, "count": len(results)}}, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return &Result{Error: "web search providers unavailable"}, nil
+}
+
+func appendSearchResult(out []webSearchResult, hit webSearchResult) []webSearchResult {
+	if len(hit.URL) > 4096 {
+		return out
+	}
+	u, err := url.Parse(hit.URL)
+	if err != nil || u.Hostname() == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return out
+	}
+	hit.Title = strings.ToValidUTF8(hit.Title[:min(len(hit.Title), 512)], "")
+	hit.Snippet = strings.ToValidUTF8(hit.Snippet[:min(len(hit.Snippet), 2048)], "")
+	return append(out, hit)
 }
 
 func searchBrave(ctx context.Context, c *http.Client, key, q string, n int) ([]webSearchResult, error) {
@@ -149,9 +149,12 @@ func searchBrave(ctx context.Context, c *http.Client, key, q string, n int) ([]w
 	if err := fetchSearchJSON(c, req, &raw); err != nil {
 		return nil, err
 	}
-	out := []webSearchResult{}
+	out := make([]webSearchResult, 0, min(n, len(raw.Web.Results)))
 	for _, r := range raw.Web.Results {
-		out = append(out, webSearchResult{r.Title, r.Description, r.URL})
+		out = appendSearchResult(out, webSearchResult{r.Title, r.Description, r.URL})
+		if len(out) == n {
+			break
+		}
 	}
 	return out, nil
 }
@@ -170,9 +173,12 @@ func searchTavily(ctx context.Context, c *http.Client, key, q string, n int) ([]
 	if err := fetchSearchJSON(c, req, &raw); err != nil {
 		return nil, err
 	}
-	out := []webSearchResult{}
+	out := make([]webSearchResult, 0, min(n, len(raw.Results)))
 	for _, r := range raw.Results {
-		out = append(out, webSearchResult{r.Title, r.Content, r.URL})
+		out = appendSearchResult(out, webSearchResult{r.Title, r.Content, r.URL})
+		if len(out) == n {
+			break
+		}
 	}
 	return out, nil
 }
@@ -191,16 +197,16 @@ func searchDuckDuckGo(ctx context.Context, c *http.Client, q string, n int) ([]w
 	if err := fetchSearchJSON(c, req, &raw); err != nil {
 		return nil, err
 	}
-	out := []webSearchResult{}
+	out := make([]webSearchResult, 0, min(n, 1+len(raw.RelatedTopics)))
 	if raw.AbstractText != "" {
-		out = append(out, webSearchResult{raw.Heading, raw.AbstractText, raw.AbstractURL})
+		out = appendSearchResult(out, webSearchResult{raw.Heading, raw.AbstractText, raw.AbstractURL})
 	}
 	for _, r := range raw.RelatedTopics {
-		if r.FirstURL != "" {
-			out = append(out, webSearchResult{r.Text, r.Text, r.FirstURL})
-		}
-		if len(out) >= n {
+		if len(out) == n {
 			break
+		}
+		if r.FirstURL != "" {
+			out = appendSearchResult(out, webSearchResult{r.Text, r.Text, r.FirstURL})
 		}
 	}
 	return out, nil

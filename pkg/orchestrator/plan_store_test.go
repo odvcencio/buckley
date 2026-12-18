@@ -610,6 +610,7 @@ func TestFilePlanStore_ReadLog_TableDriven(t *testing.T) {
 
 func TestFilePlanStore_ReadLog_WithContent(t *testing.T) {
 	tempDir := t.TempDir()
+	t.Chdir(tempDir)
 	store := NewFilePlanStore(tempDir)
 
 	// Create a plan

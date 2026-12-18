@@ -6,6 +6,7 @@ import (
 	"go/format"
 	"go/parser"
 	"go/token"
+	"reflect"
 	"strings"
 )
 
@@ -38,7 +39,8 @@ func (t *StructuralEditTool) rewriteGoExpression(src, pattern, replacement strin
 			return true
 		}
 		bindings := map[string]ast.Expr{}
-		if matchStructuralExpr(p, expr, bindings) {
+		formatted := map[string]string{}
+		if matchStructuralExpr(p, expr, bindings, formatted) {
 			if match != nil {
 				ambiguous = true
 				return false
@@ -112,56 +114,66 @@ func (t *StructuralEditTool) rewriteGoExpression(src, pattern, replacement strin
 	return result, nil
 }
 
-func matchStructuralExpr(pattern, expr ast.Expr, captures map[string]ast.Expr) bool {
+func matchStructuralExpr(pattern, expr ast.Expr, captures map[string]ast.Expr, formatted map[string]string) bool {
 	switch p := pattern.(type) {
 	case *ast.Ident:
 		if strings.HasPrefix(p.Name, "__") {
 			if bound, exists := captures[p.Name]; exists {
-				return sameStructuralExpr(bound, expr)
+				return sameStructuralExpr(bound, expr, formatted[p.Name])
 			}
 			captures[p.Name] = expr
+			formatted[p.Name] = formatStructuralExpr(expr)
 			return true
 		}
 		e, ok := expr.(*ast.Ident)
 		return ok && p.Name == e.Name
 	case *ast.CallExpr:
 		e, ok := expr.(*ast.CallExpr)
-		if !ok || p.Ellipsis.IsValid() != e.Ellipsis.IsValid() || len(p.Args) != len(e.Args) || !matchStructuralExpr(p.Fun, e.Fun, captures) {
+		if !ok || p.Ellipsis.IsValid() != e.Ellipsis.IsValid() || len(p.Args) != len(e.Args) || !matchStructuralExpr(p.Fun, e.Fun, captures, formatted) {
 			return false
 		}
 		for i, a := range p.Args {
-			if !matchStructuralExpr(a, e.Args[i], captures) {
+			if !matchStructuralExpr(a, e.Args[i], captures, formatted) {
 				return false
 			}
 		}
 		return true
 	case *ast.SelectorExpr:
 		e, ok := expr.(*ast.SelectorExpr)
-		return ok && matchStructuralExpr(p.X, e.X, captures) && matchStructuralExpr(p.Sel, e.Sel, captures)
+		return ok && matchStructuralExpr(p.X, e.X, captures, formatted) && matchStructuralExpr(p.Sel, e.Sel, captures, formatted)
 	case *ast.BinaryExpr:
 		e, ok := expr.(*ast.BinaryExpr)
-		return ok && p.Op == e.Op && matchStructuralExpr(p.X, e.X, captures) && matchStructuralExpr(p.Y, e.Y, captures)
+		return ok && p.Op == e.Op && matchStructuralExpr(p.X, e.X, captures, formatted) && matchStructuralExpr(p.Y, e.Y, captures, formatted)
 	case *ast.UnaryExpr:
 		e, ok := expr.(*ast.UnaryExpr)
-		return ok && p.Op == e.Op && matchStructuralExpr(p.X, e.X, captures)
+		return ok && p.Op == e.Op && matchStructuralExpr(p.X, e.X, captures, formatted)
 	case *ast.IndexExpr:
 		e, ok := expr.(*ast.IndexExpr)
-		return ok && matchStructuralExpr(p.X, e.X, captures) && matchStructuralExpr(p.Index, e.Index, captures)
+		return ok && matchStructuralExpr(p.X, e.X, captures, formatted) && matchStructuralExpr(p.Index, e.Index, captures, formatted)
 	case *ast.ParenExpr:
 		e, ok := expr.(*ast.ParenExpr)
-		return ok && matchStructuralExpr(p.X, e.X, captures)
+		return ok && matchStructuralExpr(p.X, e.X, captures, formatted)
 	case *ast.StarExpr:
 		e, ok := expr.(*ast.StarExpr)
-		return ok && matchStructuralExpr(p.X, e.X, captures)
+		return ok && matchStructuralExpr(p.X, e.X, captures, formatted)
 	}
-	return sameStructuralExpr(pattern, expr)
+	return sameStructuralExpr(pattern, expr, "")
 }
 
-func sameStructuralExpr(left, right ast.Expr) bool {
-	if fmt.Sprintf("%T", left) != fmt.Sprintf("%T", right) {
+func sameStructuralExpr(left, right ast.Expr, leftFormatted string) bool {
+	if reflect.TypeOf(left) != reflect.TypeOf(right) {
 		return false
 	}
-	var a, b strings.Builder
-	fset := token.NewFileSet()
-	return format.Node(&a, fset, left) == nil && format.Node(&b, fset, right) == nil && a.String() == b.String()
+	if leftFormatted == "" {
+		leftFormatted = formatStructuralExpr(left)
+	}
+	return leftFormatted != "" && leftFormatted == formatStructuralExpr(right)
+}
+
+func formatStructuralExpr(expr ast.Expr) string {
+	var b strings.Builder
+	if format.Node(&b, token.NewFileSet(), expr) != nil {
+		return ""
+	}
+	return b.String()
 }

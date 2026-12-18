@@ -1,6 +1,7 @@
 package widgets
 
 import (
+	"slices"
 	"strings"
 
 	"m31labs.dev/buckley/pkg/ui/scrollback"
@@ -39,6 +40,7 @@ type ChatView struct {
 	highlightTimeoutMicros uint64
 	lastSource             string
 	lastContent            string
+	pendingMarkdown        strings.Builder
 	memoryBytes            int
 	mdCache                []mdCacheEntry
 	mdCacheBytes           int
@@ -78,6 +80,7 @@ func NewChatView() *ChatView {
 // SetMemoryBudget bounds rendered history, streaming tail, and markdown cache
 // within totalBudget bytes.
 func (c *ChatView) SetMemoryBudget(bytes int) {
+	c.flushMarkdown()
 	c.memoryBytes = bytes
 	cacheBudget := c.markdownCacheLimit()
 	tailBudget := max(0, bytes/16)
@@ -92,7 +95,7 @@ func (c *ChatView) RetainedBytes() int {
 	if c == nil {
 		return 0
 	}
-	total := len(c.lastContent) + c.mdCacheBytes
+	total := len(c.lastContent) + c.pendingMarkdown.Len() + c.mdCacheBytes
 	if c.buffer != nil {
 		total += c.buffer.CurrentBytes()
 	}
@@ -173,6 +176,7 @@ func (c *ChatView) boundedDisplayText(content string) string {
 
 // SetStyles configures the message styles.
 func (c *ChatView) SetStyles(user, assistant, system, tool, thinking backend.Style) {
+	c.flushMarkdown()
 	c.userStyle = user
 	c.assistantStyle = assistant
 	c.systemStyle = system
@@ -192,6 +196,7 @@ func (c *ChatView) SetUIStyles(scrollbar, thumb, selection, search backend.Style
 
 // SetMarkdownRenderer configures markdown rendering for the chat view.
 func (c *ChatView) SetMarkdownRenderer(renderer *markdown.Renderer, codeBlockBG backend.Style) {
+	c.flushMarkdown()
 	c.mdRenderer = renderer
 	c.codeBlockBG = codeBlockBG
 	c.clearMarkdownCache()
@@ -200,6 +205,7 @@ func (c *ChatView) SetMarkdownRenderer(renderer *markdown.Renderer, codeBlockBG 
 // SetCodeSyntaxStyles configures the theme-aware styles applied to Tree-sitter
 // captures inside fenced code blocks.
 func (c *ChatView) SetCodeSyntaxStyles(text, muted, accent, accentDim, success, warning, info, errorStyle backend.Style) {
+	c.flushMarkdown()
 	c.syntax = codeSyntaxStyles{
 		Default:   text,
 		Muted:     muted,
@@ -220,6 +226,7 @@ func (c *ChatView) OnScrollChange(fn func(top, total, viewHeight int)) {
 
 // AddMessage adds a message to the chat.
 func (c *ChatView) AddMessage(content, source string) {
+	c.flushMarkdown()
 	content = c.boundedDisplayText(content)
 	if source == "thinking" && strings.TrimSpace(content) == "" {
 		c.buffer.AppendAuxLine("  ◦ thinking...", scrollback.LineStyle{
@@ -238,19 +245,20 @@ func (c *ChatView) AddMessage(content, source string) {
 // AddTargetMessage appends a message with an identity for later updates.
 // The caller retains the source text for streaming updates.
 func (c *ChatView) AddTargetMessage(id uint64, content, source string) {
+	c.flushMarkdown()
 	c.lastSource, c.lastContent = "", ""
 	c.buffer.AppendTargetMessage(id, c.buildMessageLines(content, source))
 }
 
 // AddTargetMessageBefore inserts a target ahead of a surviving anchor.
 func (c *ChatView) AddTargetMessageBefore(id, beforeID uint64, content, source string) bool {
-	return c.buffer.InsertTargetMessageBefore(id, beforeID, c.buildMessageLines(content, source))
+	return c.currentBuffer().InsertTargetMessageBefore(id, beforeID, c.buildMessageLines(content, source))
 }
 
 // ReplaceTargetText updates an existing target without touching later messages.
 func (c *ChatView) ReplaceTargetText(id uint64, content string) bool {
 	// Source is carried by the surviving target lines, not by an unbounded map.
-	source, ok := c.buffer.TargetSource(id)
+	source, ok := c.currentBuffer().TargetSource(id)
 	if !ok {
 		return false
 	}
@@ -258,19 +266,41 @@ func (c *ChatView) ReplaceTargetText(id uint64, content string) bool {
 }
 
 // EndTarget retires the identity after streaming completes.
-func (c *ChatView) EndTarget(id uint64) { c.buffer.EndTarget(id) }
+func (c *ChatView) EndTarget(id uint64) { c.currentBuffer().EndTarget(id) }
 
 // AppendText appends text to the last message (for streaming).
 func (c *ChatView) AppendText(text string) {
 	if c.mdRenderer == nil || c.lastSource == "" {
 		c.buffer.AppendText(text)
+		c.notifyScroll()
 		return
 	}
+	if c.memoryBytes > 0 {
+		// One extra byte lets boundedDisplayText detect truncation at flush.
+		room := c.memoryBytes/16 + 1 - len(c.lastContent) - c.pendingMarkdown.Len()
+		text = text[:min(len(text), max(0, room))]
+	}
+	c.pendingMarkdown.WriteString(text)
+}
 
-	c.lastContent += text
-	c.lastContent = c.boundedDisplayText(c.lastContent)
-	lines := c.buildMessageLines(c.lastContent, c.lastSource)
-	c.buffer.ReplaceLastMessage(lines)
+// Multiple chunks can arrive between frames. Flush before reading or mutating
+// the transcript so each frame parses at most one accumulated update.
+func (c *ChatView) flushMarkdown() {
+	if c.pendingMarkdown.Len() == 0 {
+		return
+	}
+	c.lastContent += c.pendingMarkdown.String()
+	c.pendingMarkdown.Reset()
+	if c.memoryBytes > 0 && len(c.lastContent) > c.memoryBytes/16 {
+		c.lastContent = c.boundedDisplayText(c.lastContent)
+	}
+	c.buffer.ReplaceLastMessage(c.buildMessageLines(c.lastContent, c.lastSource))
+	c.notifyScroll()
+}
+
+func (c *ChatView) currentBuffer() *scrollback.Buffer {
+	c.flushMarkdown()
+	return c.buffer
 }
 
 // ReplaceText replaces the content of the last message while preserving its source.
@@ -279,6 +309,7 @@ func (c *ChatView) ReplaceText(content string) {
 		return
 	}
 	content = c.boundedDisplayText(content)
+	c.pendingMarkdown.Reset()
 	c.lastContent = content
 	c.buffer.ReplaceLastMessage(c.buildMessageLines(content, c.lastSource))
 }
@@ -456,7 +487,7 @@ func prependPrefix(existing, prefix []scrollback.Span) []scrollback.Span {
 
 // RemoveThinkingIndicator removes the thinking indicator if present.
 func (c *ChatView) RemoveThinkingIndicator() {
-	c.buffer.RemoveAuxLinesIfSource("thinking")
+	c.currentBuffer().RemoveAuxLinesIfSource("thinking")
 }
 
 // Clear clears all messages.
@@ -469,6 +500,7 @@ func (c *ChatView) Clear() {
 
 // ClearContent removes messages while retaining the bounded syntax parser cache.
 func (c *ChatView) ClearContent() {
+	c.pendingMarkdown.Reset()
 	c.buffer.Clear()
 	c.lastSource = ""
 	c.lastContent = ""
@@ -476,43 +508,43 @@ func (c *ChatView) ClearContent() {
 
 // ScrollUp scrolls up by n lines.
 func (c *ChatView) ScrollUp(n int) {
-	c.buffer.ScrollUp(n)
+	c.currentBuffer().ScrollUp(n)
 	c.notifyScroll()
 }
 
 // ScrollDown scrolls down by n lines.
 func (c *ChatView) ScrollDown(n int) {
-	c.buffer.ScrollDown(n)
+	c.currentBuffer().ScrollDown(n)
 	c.notifyScroll()
 }
 
 // PageUp scrolls up by one page.
 func (c *ChatView) PageUp() {
-	c.buffer.PageUp()
+	c.currentBuffer().PageUp()
 	c.notifyScroll()
 }
 
 // PageDown scrolls down by one page.
 func (c *ChatView) PageDown() {
-	c.buffer.PageDown()
+	c.currentBuffer().PageDown()
 	c.notifyScroll()
 }
 
 // ScrollToTop scrolls to the beginning.
 func (c *ChatView) ScrollToTop() {
-	c.buffer.ScrollToTop()
+	c.currentBuffer().ScrollToTop()
 	c.notifyScroll()
 }
 
 // ScrollToBottom scrolls to the end.
 func (c *ChatView) ScrollToBottom() {
-	c.buffer.ScrollToBottom()
+	c.currentBuffer().ScrollToBottom()
 	c.notifyScroll()
 }
 
 // ScrollPosition returns scroll position info.
 func (c *ChatView) ScrollPosition() (top, total, viewHeight int) {
-	return c.buffer.ScrollPosition()
+	return c.currentBuffer().ScrollPosition()
 }
 
 // PositionForPoint maps screen coordinates to a buffer position.
@@ -526,67 +558,67 @@ func (c *ChatView) PositionForPoint(x, y int) (line, col int, ok bool) {
 	}
 	row := y - bounds.Y
 	column := x - bounds.X
-	return c.buffer.PositionForView(row, column)
+	return c.currentBuffer().PositionForView(row, column)
 }
 
 // StartSelection begins text selection.
 func (c *ChatView) StartSelection(line, col int) {
-	c.buffer.StartSelection(line, col)
+	c.currentBuffer().StartSelection(line, col)
 }
 
 // UpdateSelection extends the selection.
 func (c *ChatView) UpdateSelection(line, col int) {
-	c.buffer.UpdateSelection(line, col)
+	c.currentBuffer().UpdateSelection(line, col)
 }
 
 // EndSelection finishes selection.
 func (c *ChatView) EndSelection() {
-	c.buffer.EndSelection()
+	c.currentBuffer().EndSelection()
 }
 
 // ClearSelection clears any active selection.
 func (c *ChatView) ClearSelection() {
-	c.buffer.ClearSelection()
+	c.currentBuffer().ClearSelection()
 }
 
 // HasSelection returns true if a selection exists.
 func (c *ChatView) HasSelection() bool {
-	return c.buffer.HasSelection()
+	return c.currentBuffer().HasSelection()
 }
 
 // SelectionText returns the selected text.
 func (c *ChatView) SelectionText() string {
-	return c.buffer.GetSelection()
+	return c.currentBuffer().GetSelection()
 }
 
 // Search highlights matching text.
 func (c *ChatView) Search(query string) {
-	c.buffer.Search(query)
+	c.currentBuffer().Search(query)
 }
 
 // NextMatch moves to the next search match.
 func (c *ChatView) NextMatch() {
-	c.buffer.NextMatch()
+	c.currentBuffer().NextMatch()
 }
 
 // PrevMatch moves to the previous search match.
 func (c *ChatView) PrevMatch() {
-	c.buffer.PrevMatch()
+	c.currentBuffer().PrevMatch()
 }
 
 // SearchMatches returns current and total matches.
 func (c *ChatView) SearchMatches() (current, total int) {
-	return c.buffer.SearchMatches()
+	return c.currentBuffer().SearchMatches()
 }
 
 // ClearSearch clears search highlighting.
 func (c *ChatView) ClearSearch() {
-	c.buffer.Search("")
+	c.currentBuffer().Search("")
 }
 
 // LatestCodeBlock returns the most recent code block content.
 func (c *ChatView) LatestCodeBlock() (language, code string, ok bool) {
-	return c.buffer.LatestCodeBlock()
+	return c.currentBuffer().LatestCodeBlock()
 }
 
 // Measure returns the preferred size.
@@ -614,7 +646,7 @@ func (c *ChatView) Render(ctx runtime.RenderContext) {
 
 	ctx.Buffer.Fill(bounds, ' ', backend.DefaultStyle())
 	viewport := chatViewport(bounds)
-	c.renderVisibleLines(ctx, c.buffer.GetVisibleLines(), viewport)
+	c.renderVisibleLines(ctx, c.currentBuffer().GetVisibleLines(), viewport)
 	c.renderScrollbar(ctx, viewport)
 }
 
@@ -647,7 +679,7 @@ func (c *ChatView) renderSelectedLine(ctx runtime.RenderContext, bounds runtime.
 
 func (c *ChatView) renderSpanLine(ctx runtime.RenderContext, bounds runtime.Rect, line scrollback.VisibleLine, y int) {
 	maxX := chatContentMaxX(bounds)
-	highlightSet := searchHighlightSet(line.SearchHighlights)
+	highlights := newHighlightCursor(line.SearchHighlights)
 
 	x := bounds.X
 	pos := 0
@@ -657,7 +689,7 @@ func (c *ChatView) renderSpanLine(ctx runtime.RenderContext, bounds runtime.Rect
 				break
 			}
 			style := span.Style
-			if highlightSet[pos] {
+			if highlights.at(pos) {
 				style = c.searchStyle
 			}
 			ctx.Buffer.Set(x, y, r, style)
@@ -700,12 +732,23 @@ func chatContentMaxX(bounds runtime.Rect) int {
 	return bounds.X + max(0, bounds.Width-1)
 }
 
-func searchHighlightSet(highlights []int) map[int]bool {
-	highlightSet := make(map[int]bool, len(highlights))
-	for _, idx := range highlights {
-		highlightSet[idx] = true
+// Both renderers visit rune positions in ascending order. Most sources
+// already supply sorted positions, so only unsorted input needs a copy.
+type highlightCursor []int
+
+func newHighlightCursor(indices []int) highlightCursor {
+	if !slices.IsSorted(indices) {
+		indices = slices.Clone(indices)
+		slices.Sort(indices)
 	}
-	return highlightSet
+	return indices
+}
+
+func (h *highlightCursor) at(pos int) bool {
+	for len(*h) > 0 && (*h)[0] < pos {
+		*h = (*h)[1:]
+	}
+	return len(*h) > 0 && (*h)[0] == pos
 }
 
 func renderChatText(buf *runtime.Buffer, x, y, maxX int, text string, style backend.Style) int {

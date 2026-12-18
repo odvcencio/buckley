@@ -116,41 +116,7 @@ func (s *Store) ListScratchpadEntries(ctx context.Context, limit int) ([]Scratch
 		ORDER BY created_at DESC
 	`
 	args := []any{}
-	if limit > 0 {
-		query += " LIMIT ?"
-		args = append(args, limit)
-	}
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	entries := []ScratchpadEntry{}
-	for rows.Next() {
-		var entry ScratchpadEntry
-		var summary sql.NullString
-		var metadata sql.NullString
-		var createdBy sql.NullString
-		if err := rows.Scan(
-			&entry.Key,
-			&entry.EntryType,
-			&entry.Raw,
-			&summary,
-			&metadata,
-			&createdBy,
-			&entry.CreatedAt,
-			&entry.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		entry.Summary = summary.String
-		entry.Metadata = metadata.String
-		entry.CreatedBy = createdBy.String
-		entries = append(entries, entry)
-	}
-	return entries, rows.Err()
+	return s.queryScratchpad(ctx, query, args, limit)
 }
 
 // ListScratchpadEntriesExcludingMetadataString returns entries ordered by
@@ -176,41 +142,7 @@ func (s *Store) ListScratchpadEntriesExcludingMetadataString(ctx context.Context
 		ORDER BY created_at DESC
 	`
 	args := []any{"$." + metadataKey, metadataValue}
-	if limit > 0 {
-		query += " LIMIT ?"
-		args = append(args, limit)
-	}
-
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	entries := []ScratchpadEntry{}
-	for rows.Next() {
-		var entry ScratchpadEntry
-		var summary sql.NullString
-		var metadata sql.NullString
-		var createdBy sql.NullString
-		if err := rows.Scan(
-			&entry.Key,
-			&entry.EntryType,
-			&entry.Raw,
-			&summary,
-			&metadata,
-			&createdBy,
-			&entry.CreatedAt,
-			&entry.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		entry.Summary = summary.String
-		entry.Metadata = metadata.String
-		entry.CreatedBy = createdBy.String
-		entries = append(entries, entry)
-	}
-	return entries, rows.Err()
+	return s.queryScratchpad(ctx, query, args, limit)
 }
 
 // ListScratchpadEntriesByType returns scratchpad entries filtered by type, ordered by creation time (descending).
@@ -229,6 +161,10 @@ func (s *Store) ListScratchpadEntriesByType(ctx context.Context, entryType strin
 		ORDER BY created_at DESC
 	`
 	args := []any{entryType}
+	return s.queryScratchpad(ctx, query, args, limit)
+}
+
+func (s *Store) queryScratchpad(ctx context.Context, query string, args []any, limit int) ([]ScratchpadEntry, error) {
 	if limit > 0 {
 		query += " LIMIT ?"
 		args = append(args, limit)
@@ -240,7 +176,7 @@ func (s *Store) ListScratchpadEntriesByType(ctx context.Context, entryType strin
 	}
 	defer rows.Close()
 
-	entries := []ScratchpadEntry{}
+	entries := make([]ScratchpadEntry, 0, min(64, max(0, limit)))
 	for rows.Next() {
 		var entry ScratchpadEntry
 		var summary sql.NullString

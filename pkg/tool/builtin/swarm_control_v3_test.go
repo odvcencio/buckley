@@ -65,7 +65,7 @@ func TestSubagentTool_SwarmControlV3_ScratchDiffGrantWait(t *testing.T) {
 		map[string]any{},
 		swarmDefaults{},
 		true, true, true, false,
-		0, "", "", 2,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 2},
 		false, false, "all", nil,
 		workers, nil,
 	)
@@ -199,7 +199,7 @@ func TestSwarmController_SharedExternalScratchAcrossSwarms(t *testing.T) {
 			"scratch_namespace": sharedNamespace,
 		},
 		swarmDefaults{}, false, false, false, false,
-		0, "", "", 1, false, false, "all", nil,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 1}, false, false, "all", nil,
 		[]swarmWorker{{index: 0, id: "scout", model: "m1", task: "recon pkg/eusocia"}},
 		nil,
 	)
@@ -234,7 +234,7 @@ func TestSwarmController_SharedExternalScratchAcrossSwarms(t *testing.T) {
 			"scratch_namespace": sharedNamespace,
 		},
 		swarmDefaults{}, false, false, false, false,
-		0, "", "", 1, false, false, "all", nil,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 1}, false, false, "all", nil,
 		[]swarmWorker{{index: 0, id: "planner", model: "m1", task: "plan eusocia wave for pkg/eusocia"}},
 		nil,
 	)

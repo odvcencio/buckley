@@ -439,6 +439,27 @@ func (c *Client) acquireFreeSlot(ctx context.Context, modelID string) (func(), e
 	}
 }
 
+// acquireRequestSlot admits a model request through free-model pacing,
+// the shared client limiter, and the final cooldown recheck. The returned
+// release callback owns any free-model semaphore permit until dispatch ends.
+func (c *Client) acquireRequestSlot(ctx context.Context, modelID string) (func(), error) {
+	releaseFree, err := c.acquireFreeSlot(ctx, modelID)
+	if err != nil {
+		return nil, fmt.Errorf("waiting for free-model pacing: %w", err)
+	}
+	if c.rateLimiter != nil {
+		if err := c.rateLimiter.Wait(ctx); err != nil {
+			releaseFree()
+			return nil, wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
+		}
+	}
+	if err := c.waitOutFreeCooldown(ctx, modelID); err != nil {
+		releaseFree()
+		return nil, fmt.Errorf("waiting for free-model pacing: %w", err)
+	}
+	return releaseFree, nil
+}
+
 // waitOutFreeCooldown blocks until the shared :free cooldown expires,
 // re-checking after every wakeup. Callers invoke it immediately before
 // upstream dispatch -- after the shared (paid) limiter wait -- so a 429
@@ -880,28 +901,11 @@ func (c *Client) ChatCompletion(ctx context.Context, req ChatRequest) (*ChatResp
 			c.setHeaders(httpReq)
 			httpReq.Header.Set("Content-Type", "application/json")
 
-			// Pace :free models before the shared limiter.
-			releaseAttempt, acquireErr := c.acquireFreeSlot(ctx, req.Model)
+			releaseAttempt, acquireErr := c.acquireRequestSlot(ctx, req.Model)
 			if acquireErr != nil {
-				return fmt.Errorf("waiting for free-model pacing: %w", acquireErr)
+				return acquireErr
 			}
 			releaseFree = releaseAttempt
-
-			// Wait for rate limiter
-			if c.rateLimiter != nil {
-				if err := c.rateLimiter.Wait(ctx); err != nil {
-					releaseFree()
-					return wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
-				}
-			}
-
-			// Re-check the shared :free cooldown after the paid
-			// limiter wait: a concurrent worker's 429 during that
-			// wait must still delay this dispatch.
-			if err := c.waitOutFreeCooldown(ctx, req.Model); err != nil {
-				releaseFree()
-				return fmt.Errorf("waiting for free-model pacing: %w", err)
-			}
 
 			resp, err := c.httpClient.Do(httpReq)
 			if err != nil {
@@ -1064,28 +1068,11 @@ func (c *Client) executeStreamRequest(ctx context.Context, req ChatRequest, chun
 		httpReq.Header.Set("Content-Type", "application/json")
 		httpReq.Header.Set("Accept", "text/event-stream")
 
-		// Pace :free models before the shared limiter.
-		releaseAttempt, acquireErr := c.acquireFreeSlot(ctx, req.Model)
+		releaseAttempt, acquireErr := c.acquireRequestSlot(ctx, req.Model)
 		if acquireErr != nil {
-			return fmt.Errorf("waiting for free-model pacing: %w", acquireErr)
+			return acquireErr
 		}
 		releaseFree = releaseAttempt
-
-		// Wait for rate limiter
-		if c.rateLimiter != nil {
-			if err := c.rateLimiter.Wait(ctx); err != nil {
-				releaseFree()
-				return wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
-			}
-		}
-
-		// Re-check the shared :free cooldown after the paid limiter
-		// wait: a concurrent worker's 429 during that wait must still
-		// delay this dispatch.
-		if err := c.waitOutFreeCooldown(ctx, req.Model); err != nil {
-			releaseFree()
-			return fmt.Errorf("waiting for free-model pacing: %w", err)
-		}
 
 		resp, err := c.httpClient.Do(httpReq)
 		if err != nil {

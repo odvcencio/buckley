@@ -334,11 +334,13 @@ func reasoningIsSplitPerToken(text string) bool {
 		return false
 	}
 
-	lines := strings.Split(text, "\n")
 	nonEmpty := 0
 	short := 0
 	indented := 0
-	for i, line := range lines {
+	lineCount := 0
+	for line := range strings.SplitSeq(text, "\n") {
+		i := lineCount
+		lineCount++
 		if line == "" {
 			continue
 		}
@@ -354,8 +356,8 @@ func reasoningIsSplitPerToken(text string) bool {
 		return false
 	}
 
-	empty := len(lines) - nonEmpty
-	return indented*100 >= nonEmpty*40 || empty*100 >= len(lines)*35
+	empty := lineCount - nonEmpty
+	return indented*100 >= nonEmpty*40 || empty*100 >= lineCount*35
 }
 
 // ReasoningDetails returns accumulated OpenRouter reasoning detail blocks.
@@ -411,13 +413,24 @@ const (
 	toolCallArgBegin     = "<|tool_call_argument_begin|>"
 )
 
-// toolCallTokens lists all special tokens to filter from streaming output
-var toolCallTokens = []string{
-	toolCallSectionBegin,
-	toolCallSectionEnd,
-	toolCallBegin,
-	toolCallEnd,
-	toolCallArgBegin,
+var toolCallRemover = strings.NewReplacer(
+	toolCallSectionBegin, "",
+	toolCallSectionEnd, "",
+	toolCallBegin, "",
+	toolCallEnd, "",
+	toolCallArgBegin, "",
+)
+
+func stripToolCallMarkers(s string) string {
+	clean := toolCallRemover.Replace(s)
+	if !strings.Contains(clean, "<|tool_") {
+		return clean
+	}
+	// A nested marker can join two fragments. Honor the original removal order.
+	for _, marker := range [...]string{toolCallSectionBegin, toolCallSectionEnd, toolCallBegin, toolCallEnd, toolCallArgBegin} {
+		s = strings.ReplaceAll(s, marker, "")
+	}
+	return s
 }
 
 // Patterns to match tool call related content
@@ -444,10 +457,8 @@ func FilterToolCallTokens(content string) string {
 	// First, remove full tool call IDs before removing tokens
 	result = toolCallIDPattern.ReplaceAllString(result, "")
 
-	// Remove all known tool call tokens
-	for _, token := range toolCallTokens {
-		result = strings.ReplaceAll(result, token, "")
-	}
+	// Remove all known tool call tokens in one pass.
+	result = stripToolCallMarkers(result)
 
 	// Remove partial token fragments that appear at chunk boundaries
 	result = partialTokenPattern.ReplaceAllString(result, "")

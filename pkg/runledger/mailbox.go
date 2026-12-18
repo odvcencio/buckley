@@ -364,14 +364,9 @@ func (s *SQLiteStore) claimOnce(ctx context.Context, request agentcoord.MailboxC
 	return claimed, nil
 }
 
-// Ack implements the fenced compare-and-swap terminal transition.
-func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequest) error {
-	if s == nil || s.db == nil {
-		return fmt.Errorf("runledger: mailbox store is unavailable")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+// prepareMailboxMutation normalizes and validates the shared fenced mutation
+// identity before either transition opens its transaction.
+func prepareMailboxMutation(request *agentcoord.MailboxAckRequest) error {
 	request.Owner = firstNonEmptyMailbox(request.Owner, request.LeaseOwner)
 	request.SessionID = strings.TrimSpace(request.SessionID)
 	request.RunID = strings.TrimSpace(request.RunID)
@@ -380,10 +375,21 @@ func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequ
 	if request.SessionID == "" || request.RunID == "" || request.MessageID == "" || request.Owner == "" || request.AttemptID == "" || request.LeaseGeneration <= 0 {
 		return fmt.Errorf("%w: session_id, run_id, message_id, owner, attempt_id, and positive lease_generation are required", ErrMailboxInvalid)
 	}
-	if err := validateMailboxIdentifiers(map[string]string{
+	return validateMailboxIdentifiers(map[string]string{
 		"session_id": request.SessionID, "run_id": request.RunID, "message_id": request.MessageID,
 		"owner": request.Owner, "attempt_id": request.AttemptID,
-	}); err != nil {
+	})
+}
+
+// Ack implements the fenced compare-and-swap terminal transition.
+func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequest) error {
+	if s == nil || s.db == nil {
+		return fmt.Errorf("runledger: mailbox store is unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := prepareMailboxMutation(&request); err != nil {
 		return err
 	}
 	row, tx, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)
@@ -424,18 +430,7 @@ func (s *SQLiteStore) Nack(ctx context.Context, request agentcoord.MailboxNackRe
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	request.Owner = firstNonEmptyMailbox(request.Owner, request.LeaseOwner)
-	request.SessionID = strings.TrimSpace(request.SessionID)
-	request.RunID = strings.TrimSpace(request.RunID)
-	request.MessageID = strings.TrimSpace(request.MessageID)
-	request.AttemptID = strings.TrimSpace(request.AttemptID)
-	if request.SessionID == "" || request.RunID == "" || request.MessageID == "" || request.Owner == "" || request.AttemptID == "" || request.LeaseGeneration <= 0 {
-		return fmt.Errorf("%w: session_id, run_id, message_id, owner, attempt_id, and positive lease_generation are required", ErrMailboxInvalid)
-	}
-	if err := validateMailboxIdentifiers(map[string]string{
-		"session_id": request.SessionID, "run_id": request.RunID, "message_id": request.MessageID,
-		"owner": request.Owner, "attempt_id": request.AttemptID,
-	}); err != nil {
+	if err := prepareMailboxMutation(&request.MailboxAckRequest); err != nil {
 		return err
 	}
 	row, tx, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)

@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -44,6 +45,20 @@ func (s *Store) SaveIPCEvent(event IPCEvent) error {
 
 // ListIPCEventsAfter returns ordered session events newer than an event ID.
 func (s *Store) ListIPCEventsAfter(sessionID, afterID string, limit int) ([]IPCEvent, error) {
+	return s.ListIPCEventPage(context.Background(), sessionID, afterID, "", limit)
+}
+
+// IPCEventHighWater fixes the upper ID for a reconnect without keeping a
+// database cursor open while the client receives earlier pages.
+func (s *Store) IPCEventHighWater(ctx context.Context, sessionID string) (string, error) {
+	var id string
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(event_id),'') FROM ipc_events WHERE session_id=?`, strings.TrimSpace(sessionID)).Scan(&id)
+	return id, err
+}
+
+// ListIPCEventPage returns a page in (afterID, throughID]. An empty upper
+// bound requests the latest available events.
+func (s *Store) ListIPCEventPage(ctx context.Context, sessionID, afterID, throughID string, limit int) ([]IPCEvent, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	afterID = strings.TrimSpace(afterID)
 	if sessionID == "" {
@@ -52,8 +67,14 @@ func (s *Store) ListIPCEventsAfter(sessionID, afterID string, limit int) ([]IPCE
 	if limit <= 0 || limit > maxStoredIPCEventsPerSession {
 		limit = maxStoredIPCEventsPerSession
 	}
-	rows, err := s.db.Query(`SELECT event_id, session_id, event_type, payload_json, created_at
-		FROM ipc_events WHERE session_id = ? AND event_id > ? ORDER BY event_id ASC LIMIT ?`, sessionID, afterID, limit)
+	query := `SELECT event_id, session_id, event_type, payload_json, created_at
+ FROM ipc_events WHERE session_id=? AND event_id>?`
+	args := []any{sessionID, afterID}
+	if throughID != "" {
+		query += " AND event_id<=?"
+		args = append(args, throughID)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY event_id ASC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		return nil, fmt.Errorf("list ipc events: %w", err)
 	}
@@ -66,7 +87,7 @@ func (s *Store) ListIPCEventsAfter(sessionID, afterID string, limit int) ([]IPCE
 		if err := rows.Scan(&event.ID, &event.SessionID, &event.Type, &payload, &event.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan ipc event: %w", err)
 		}
-		event.Payload = append(json.RawMessage(nil), payload...)
+		event.Payload = payload
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil {

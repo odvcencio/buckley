@@ -183,6 +183,12 @@ func (e *Executor) Cancel() {
 }
 
 func (e *Executor) Execute() error {
+	completed := make(map[string]bool, len(e.plan.Tasks))
+	for i := range e.plan.Tasks {
+		if e.plan.Tasks[i].Status == TaskCompleted {
+			completed[e.plan.Tasks[i].ID] = true
+		}
+	}
 	for i := range e.plan.Tasks {
 		task := &e.plan.Tasks[i]
 
@@ -199,7 +205,7 @@ func (e *Executor) Execute() error {
 		}
 
 		// Check dependencies
-		if !e.dependenciesMet(task) {
+		if !dependenciesMet(task, completed) {
 			return fmt.Errorf("task %s has unmet dependencies", task.ID)
 		}
 
@@ -212,6 +218,7 @@ func (e *Executor) Execute() error {
 		}
 
 		// Save progress
+		completed[task.ID] = true
 		if err := e.saveProgress(); err != nil {
 			return fmt.Errorf("failed to save progress: %w", err)
 		}
@@ -336,13 +343,8 @@ func (e *Executor) runVerificationPhase(task *Task) (*VerifyResult, error) {
 	verifyResult := &VerifyResult{}
 	if err := e.verifier.VerifyOutcomes(task, verifyResult); err != nil {
 		e.sendProgress("⚠️ Verification errors for %q: %v", task.Title, err)
-		if err := e.handleError(task, err); err != nil {
-			return verifyResult, err
-		}
-		// Self-heal succeeded; refresh verification results for downstream reporting.
-		verifyResult = &VerifyResult{}
-		if err := e.verifier.VerifyOutcomes(task, verifyResult); err != nil {
-			e.sendProgress("⚠️ Verification errors after self-heal for %q: %v", task.Title, err)
+		verifyResult, err = e.handleError(task, err)
+		if err != nil {
 			return verifyResult, err
 		}
 	}
@@ -617,12 +619,8 @@ func (e *Executor) review(task *Task, builderResult *BuilderResult) error {
 
 		verifyResult := &VerifyResult{}
 		if err := e.verifier.VerifyOutcomes(task, verifyResult); err != nil {
-			if err := e.handleError(task, err); err != nil {
-				return fmt.Errorf("verification failed after review fixes: %w", err)
-			}
-			// Self-heal succeeded; re-run verification to populate results.
-			verifyResult = &VerifyResult{}
-			if err := e.verifier.VerifyOutcomes(task, verifyResult); err != nil {
+			verifyResult, err = e.handleError(task, err)
+			if err != nil {
 				return fmt.Errorf("verification failed after review fixes: %w", err)
 			}
 		}
@@ -665,9 +663,9 @@ func (e *Executor) sendProgress(format string, args ...any) {
 	e.workflow.SendProgress(fmt.Sprintf(format, args...))
 }
 
-func (e *Executor) handleError(task *Task, err error) error {
+func (e *Executor) handleError(task *Task, err error) (*VerifyResult, error) {
 	if e.retryCount >= e.maxRetries {
-		return fmt.Errorf("max retries exceeded: %w", err)
+		return nil, fmt.Errorf("max retries exceeded: %w", err)
 	}
 
 	// Initialize retry context if this is the first retry
@@ -696,7 +694,7 @@ func (e *Executor) handleError(task *Task, err error) error {
 		if evalErr == nil && len(matched) > 0 {
 			if matched[0].Action == "Abort" {
 				reason, _ := matched[0].Params["reason"].(string)
-				return fmt.Errorf("arbiter retry abort (%s): %w", reason, err)
+				return nil, fmt.Errorf("arbiter retry abort (%s): %w", reason, err)
 			}
 			// Action == "Retry" — fall through to fix-and-retry below
 		}
@@ -706,21 +704,21 @@ func (e *Executor) handleError(task *Task, err error) error {
 	// Legacy fallback: check if we're stuck in a loop with the same error
 	if e.retryContext.Attempt > 1 && e.retryContext.PreviousError == currentError && !e.retryContext.Changed {
 		// Same error and no changes - we're in a dead-end loop
-		return fmt.Errorf("retry loop detected: same error '%s' repeated without progress after %d attempts", currentError, e.retryContext.Attempt)
+		return nil, fmt.Errorf("retry loop detected: same error '%s' repeated without progress after %d attempts", currentError, e.retryContext.Attempt)
 	}
 
 	// Analyze error and generate fix
 	fix, fixErr := e.analyzeAndFix(task, err)
 	if fixErr != nil {
-		return fmt.Errorf("failed to generate fix: %w", fixErr)
+		return nil, fmt.Errorf("failed to generate fix: %w", fixErr)
 	}
 
 	// Apply fix via builder agent for consistent logging
 	if e.builder == nil {
-		return fmt.Errorf("builder agent not initialized")
+		return nil, fmt.Errorf("builder agent not initialized")
 	}
 	if _, applyErr := e.builder.ApplyImplementation(task, fix, "self_heal"); applyErr != nil {
-		return fmt.Errorf("failed to apply fix: %w", applyErr)
+		return nil, fmt.Errorf("failed to apply fix: %w", applyErr)
 	}
 
 	// Check if any files actually changed
@@ -741,7 +739,7 @@ func (e *Executor) handleError(task *Task, err error) error {
 	// Success - reset retry state
 	e.retryCount = 0
 	e.retryContext = nil
-	return nil
+	return verifyResult, nil
 }
 
 func (e *Executor) analyzeAndFix(task *Task, err error) (string, error) {
@@ -908,17 +906,9 @@ func (e *Executor) recordReviewArtifact(result *ReviewResult, iteration int) {
 	}
 }
 
-func (e *Executor) dependenciesMet(task *Task) bool {
-	for _, depID := range task.Dependencies {
-		// Find dependency task
-		depMet := false
-		for _, t := range e.plan.Tasks {
-			if t.ID == depID && t.Status == TaskCompleted {
-				depMet = true
-				break
-			}
-		}
-		if !depMet {
+func dependenciesMet(task *Task, completed map[string]bool) bool {
+	for _, id := range task.Dependencies {
+		if !completed[id] {
 			return false
 		}
 	}

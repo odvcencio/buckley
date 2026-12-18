@@ -23,13 +23,13 @@ func swarmLine(t *testing.T, id, kind string, data string) string {
 func TestReadSwarmStream_Interruption(t *testing.T) {
 	id := "s1"
 	input := swarmLine(t, id, "worker", `{"index":0,"x":1}`) + "\n"
-	var got []json.RawMessage
-	out, err := readSwarmStream(strings.NewReader(input), id, func(m json.RawMessage) { got = append(got, m) })
+	var got []int
+	out, err := readSwarmStream(strings.NewReader(input), id, func(idx int) { got = append(got, idx) })
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if len(got) != 1 {
-		t.Fatalf("onWorker %d", len(got))
+	if len(got) != 1 || got[0] != 0 {
+		t.Fatalf("onWorker %v", got)
 	}
 	var env struct {
 		Success bool   `json:"success"`
@@ -52,7 +52,7 @@ func TestReadSwarmStream_WrongDigest(t *testing.T) {
 	rec := map[string]any{"v": 1, "id": id, "kind": "worker", "sha256": strings.Repeat("0", 64), "data": json.RawMessage(data)}
 	b, _ := json.Marshal(rec)
 	called := false
-	out, err := readSwarmStream(strings.NewReader(string(b)+"\n"), id, func(json.RawMessage) { called = true })
+	out, err := readSwarmStream(strings.NewReader(string(b)+"\n"), id, func(int) { called = true })
 	if err == nil || called {
 		t.Fatalf("err=%v called=%v", err, called)
 	}
@@ -66,9 +66,10 @@ func TestReadSwarmStream_Duplicate(t *testing.T) {
 	id := "s3"
 	line := swarmLine(t, id, "worker", `{"index":1,"v":"a"}`)
 	input := line + "\n" + line + "\n" + swarmLine(t, id, "final", `{"success":true,"error":"","data":{}}`) + "\n"
-	out, err := readSwarmStream(strings.NewReader(input), id, nil)
-	if err == nil {
-		t.Fatal("expected duplicate error")
+	var got []int
+	out, err := readSwarmStream(strings.NewReader(input), id, func(idx int) { got = append(got, idx) })
+	if err == nil || len(got) != 1 || got[0] != 1 {
+		t.Fatalf("duplicate err=%v, received=%v", err, got)
 	}
 	if !bytes.Contains(out, []byte(`"index":1`)) || !bytes.Contains(out, []byte("duplicate")) {
 		t.Fatalf("out=%s", out)

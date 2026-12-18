@@ -45,6 +45,8 @@ type Turn struct {
 	MinChars        int      `json:"min_chars,omitempty" yaml:"min_chars,omitempty"`
 	MaxChars        int      `json:"max_chars,omitempty" yaml:"max_chars,omitempty"`
 	MaxToolCalls    *int     `json:"max_tool_calls,omitempty" yaml:"max_tool_calls,omitempty"`
+
+	compiledWantRegex []*regexp.Regexp
 }
 
 type Result struct {
@@ -173,8 +175,8 @@ func LoadScenarioFile(path string) (Scenario, error) {
 	if file.MaxTokens < 0 {
 		return Scenario{}, fmt.Errorf("chat check scenario max_tokens cannot be negative")
 	}
-	for i, turn := range file.Turns {
-		if err := validateTurn(turn, i+1); err != nil {
+	for i := range file.Turns {
+		if err := validateTurn(&file.Turns[i], i+1); err != nil {
 			return Scenario{}, err
 		}
 	}
@@ -334,7 +336,7 @@ func stripScenarioFileSuffix(path string) string {
 	return strings.TrimSuffix(path, ".eval")
 }
 
-func validateTurn(turn Turn, index int) error {
+func validateTurn(turn *Turn, index int) error {
 	if strings.TrimSpace(turn.User) == "" {
 		return fmt.Errorf("chat check scenario turn %d user prompt is required", index)
 	}
@@ -347,14 +349,20 @@ func validateTurn(turn Turn, index int) error {
 	if turn.MaxToolCalls != nil && *turn.MaxToolCalls < 0 {
 		return fmt.Errorf("chat check scenario turn %d max_tool_calls cannot be negative", index)
 	}
-	for _, pattern := range turn.WantRegex {
+	if len(turn.WantRegex) == 0 {
+		return nil
+	}
+	turn.compiledWantRegex = make([]*regexp.Regexp, len(turn.WantRegex))
+	for i, pattern := range turn.WantRegex {
 		pattern = strings.TrimSpace(pattern)
 		if pattern == "" {
 			continue
 		}
-		if _, err := regexp.Compile(pattern); err != nil {
+		compiled, err := regexp.Compile(pattern)
+		if err != nil {
 			return fmt.Errorf("chat check scenario turn %d invalid want_regex %q: %w", index, pattern, err)
 		}
+		turn.compiledWantRegex[i] = compiled
 	}
 	return nil
 }
@@ -657,16 +665,23 @@ func notContainsCheck(index int, turn Turn, _ model.Message, text string, checks
 }
 
 func regexCheck(index int, turn Turn, _ model.Message, text string, checks *[]CheckResult) error {
-	for _, pattern := range turn.WantRegex {
+	for i, pattern := range turn.WantRegex {
 		pattern = strings.TrimSpace(pattern)
 		if pattern == "" {
 			continue
 		}
-		re, err := regexp.Compile(pattern)
-		if err != nil {
-			wrapped := fmt.Errorf("turn %d invalid response regex %q: %w", index, pattern, err)
-			*checks = append(*checks, CheckResult{Name: "regex", Passed: false, Message: wrapped.Error()})
-			return wrapped
+		var re *regexp.Regexp
+		if i < len(turn.compiledWantRegex) {
+			re = turn.compiledWantRegex[i]
+		}
+		if re == nil || re.String() != pattern {
+			var err error
+			re, err = regexp.Compile(pattern)
+			if err != nil {
+				wrapped := fmt.Errorf("turn %d invalid response regex %q: %w", index, pattern, err)
+				*checks = append(*checks, CheckResult{Name: "regex", Passed: false, Message: wrapped.Error()})
+				return wrapped
+			}
 		}
 		if !re.MatchString(text) {
 			*checks = append(*checks, CheckResult{Name: "regex", Passed: false, Message: fmt.Sprintf("did not match %q", pattern)})

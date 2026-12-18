@@ -297,17 +297,25 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 		}
 	}
 	agentID := fmt.Sprintf("rlm-%s", res.TaskID)
-	var root string
-	if d.graftClient != nil {
-		root = d.graftClient.WorkDir()
+	registry := d.registry
+	if registry.Count() == 0 {
+		// A task with no tools has no edits to guard. Pin the empty pool so a
+		// later registration cannot introduce uncoordinated tools on a retry.
+		registry = tool.NewEmptyRegistry()
+	} else {
+		var root string
+		if d.graftClient != nil {
+			root = d.graftClient.WorkDir()
+		}
+		coordCtx, closeCoord, err := registry.WithRunCoordination(ctx, root, agentID, "")
+		if err != nil {
+			res.Error = err.Error()
+			return res, err
+		}
+		defer closeCoord()
+		ctx = coordCtx
 	}
-	coordCtx, closeCoord, err := d.registry.WithRunCoordination(ctx, root, agentID, "")
-	if err != nil {
-		res.Error = err.Error()
-		return res, err
-	}
-	defer closeCoord()
-	taskCtx, cancelTask := d.taskExecutionContext(coordCtx)
+	taskCtx, cancelTask := d.taskExecutionContext(ctx)
 	defer cancelTask()
 	if maxIterations <= 0 {
 		maxIterations = task.MaxIterations
@@ -322,21 +330,23 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 	if d.engine != nil {
 		allowedTools = d.applyRolePermissions(toolTier, allowedTools)
 	}
-	agent, err := NewSubAgent(SubAgentConfig{
+	agentConfig := SubAgentConfig{
 		ID:            agentID,
 		Model:         modelID,
 		SystemPrompt:  task.SystemPrompt,
 		MaxIterations: maxIterations,
 		AllowedTools:  allowedTools,
 		ToolTier:      toolTier,
-	}, SubAgentDeps{
+	}
+	deps := SubAgentDeps{
 		Models:     d.models,
-		Registry:   d.registry,
+		Registry:   registry,
 		Scratchpad: d.scratchpad,
 		Conflicts:  d.conflicts,
 		Approver:   d.approver,
 		Engine:     d.engine,
-	})
+	}
+	agent, err := NewSubAgent(agentConfig, deps)
 	if err != nil {
 		res.Error = err.Error()
 		return res, err
@@ -374,9 +384,7 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 				res.InputTokens += execResult.InputTokens
 				res.OutputTokens += execResult.OutputTokens
 				res.Usage = transparency.AddTokenUsage(res.Usage, execResult.Usage)
-				res.ToolCalls = append(res.ToolCalls, cloneSubAgentToolCalls(execResult.ToolCalls)...)
-				res.ExecutionEvidence = append(res.ExecutionEvidence, cloneCommandExecutionEvidence(execResult.ExecutionEvidence)...)
-				res.ModelExecutions = append(res.ModelExecutions, cloneSubAgentModelExecutions(execResult.ModelExecutions)...)
+				res.appendAttemptEvidence(execResult.ToolCalls, execResult.ExecutionEvidence, execResult.ModelExecutions)
 			}
 			if execErr != nil {
 				res.Error = execErr.Error()
@@ -446,22 +454,8 @@ func (d *BatchDispatcher) executeTask(ctx context.Context, task SubTask, taskInd
 					if selErr == nil {
 						modelID = newModel
 						res.ModelUsed = modelID
-						// Rebuild agent with new model.
-						agent, err = NewSubAgent(SubAgentConfig{
-							ID:            agentID,
-							Model:         modelID,
-							SystemPrompt:  task.SystemPrompt,
-							MaxIterations: maxIterations,
-							AllowedTools:  allowedTools,
-							ToolTier:      toolTier,
-						}, SubAgentDeps{
-							Models:     d.models,
-							Registry:   d.registry,
-							Scratchpad: d.scratchpad,
-							Conflicts:  d.conflicts,
-							Approver:   d.approver,
-							Engine:     d.engine,
-						})
+						agentConfig.Model = modelID
+						agent, err = NewSubAgent(agentConfig, deps)
 						if err != nil {
 							res.Error = err.Error()
 							return res, err
@@ -544,9 +538,11 @@ func contextCancellationError(ctx context.Context) error {
 
 func cloneBatchResult(in BatchResult) BatchResult {
 	out := in
-	out.ToolCalls = cloneSubAgentToolCalls(in.ToolCalls)
-	out.ExecutionEvidence = cloneCommandExecutionEvidence(in.ExecutionEvidence)
-	out.ModelExecutions = cloneSubAgentModelExecutions(in.ModelExecutions)
+	// Preserve nil versus empty slices and force append to allocate new storage.
+	out.ToolCalls = in.ToolCalls[:0:0]
+	out.ExecutionEvidence = in.ExecutionEvidence[:0:0]
+	out.ModelExecutions = in.ModelExecutions[:0:0]
+	out.appendAttemptEvidence(in.ToolCalls, in.ExecutionEvidence, in.ModelExecutions)
 	out.Usage = transparency.CloneTokenUsage(in.Usage)
 	return out
 }
@@ -562,31 +558,21 @@ func cloneBatchResults(in []BatchResult) []BatchResult {
 	return out
 }
 
-func cloneSubAgentToolCalls(in []SubAgentToolCall) []SubAgentToolCall {
-	if in == nil {
-		return nil
+func (r *BatchResult) appendAttemptEvidence(calls []SubAgentToolCall, evidence []model.CommandExecutionEvidence, executions []model.ExecutionIdentity) {
+	firstCall := len(r.ToolCalls)
+	r.ToolCalls = append(r.ToolCalls, calls...)
+	for i := firstCall; i < len(r.ToolCalls); i++ {
+		r.ToolCalls[i].Data = cloneAnyMap(r.ToolCalls[i].Data)
 	}
-	out := make([]SubAgentToolCall, len(in))
-	for i, call := range in {
-		out[i] = call
-		out[i].Data = cloneAnyMap(call.Data)
-	}
-	return out
-}
-
-func cloneCommandExecutionEvidence(in []model.CommandExecutionEvidence) []model.CommandExecutionEvidence {
-	if in == nil {
-		return nil
-	}
-	out := make([]model.CommandExecutionEvidence, len(in))
-	for i, evidence := range in {
-		out[i] = evidence
-		if evidence.ExitCode != nil {
-			code := *evidence.ExitCode
-			out[i].ExitCode = &code
+	firstEvidence := len(r.ExecutionEvidence)
+	r.ExecutionEvidence = append(r.ExecutionEvidence, evidence...)
+	for i := firstEvidence; i < len(r.ExecutionEvidence); i++ {
+		if code := r.ExecutionEvidence[i].ExitCode; code != nil {
+			value := *code
+			r.ExecutionEvidence[i].ExitCode = &value
 		}
 	}
-	return out
+	r.ModelExecutions = append(r.ModelExecutions, executions...)
 }
 
 func cloneAnyMap(in map[string]any) map[string]any {

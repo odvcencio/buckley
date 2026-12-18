@@ -203,9 +203,7 @@ func (e *goalTurnEngine) RunTurn(ctx context.Context, task goalloop.TaskContext)
 	if err := e.enforceGoalModelPolicy(ctx, task, providerID); err != nil {
 		return goalloop.TurnOutcome{}, err
 	}
-	offerTools := e.mgr.OfferToolsForRoute(route)
-	toolsCatalogConfirmedUnavailable := e.mgr.ToolsCatalogConfirmedUnavailableForRoute(route)
-	if !offerTools && toolsCatalogConfirmedUnavailable {
+	if e.mgr.ToolsCatalogConfirmedUnavailableForRoute(route) {
 		summary := fmt.Sprintf("goal turn blocked before model dispatch: selected route %s does not advertise tool support", route.SelectedModel)
 		return goalloop.TurnOutcome{
 			Summary: summary,
@@ -233,8 +231,6 @@ func (e *goalTurnEngine) RunTurn(ctx context.Context, task goalloop.TaskContext)
 	}
 	tools := e.registry.ToOpenAIFunctionsGoverned(evaluator, "interactive", "coding", allowed, 0)
 	tools = append(tools, goalCompleteToolSchema(), goalBlockedToolSchema())
-	actionTools := e.registry.ToOpenAIFunctionsGoverned(evaluator, "interactive", "coding", goalActionToolNames(e.registry, allowed), 0)
-	actionTools = append(actionTools, goalCompleteToolSchema(), goalBlockedToolSchema())
 
 	governorConfig := goalLoopGovernorConfig(e.cfg, task.Phase)
 	governor := agentloop.New(governorConfig)
@@ -245,14 +241,10 @@ func (e *goalTurnEngine) RunTurn(ctx context.Context, task goalloop.TaskContext)
 		if err := e.enforceGoalModelPolicy(ctx, task, providerID); err != nil {
 			return model.ChatRequest{}, err
 		}
-		requestTools := tools
-		if governor.ActionRequired() {
-			requestTools = actionTools
-		}
 		req := model.ChatRequest{
 			Model:      modelID,
 			Messages:   append([]model.Message(nil), messages...),
-			Tools:      requestTools,
+			Tools:      tools,
 			ToolChoice: "auto",
 			SessionID:  task.RunID,
 		}
@@ -409,29 +401,6 @@ func goalLoopGovernorConfig(cfg *config.Config, phase string) agentloop.Config {
 	// No read-only ceiling: a goal turn may read as long as it needs. Exact
 	// repeat, cycle and outcome detection still stop a loop that goes nowhere.
 	return governorConfig
-}
-
-// goalActionToolNames retains governed modifying capabilities while the
-// convergence governor requires action. It does not choose an implementation;
-// it temporarily removes discovery and destructive escape hatches. Normal
-// capabilities return immediately after an observed change.
-func goalActionToolNames(registry *tool.Registry, allowed []string) []string {
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, name := range allowed {
-		allowedSet[name] = struct{}{}
-	}
-	names := make([]string, 0)
-	for _, registered := range registry.List() {
-		if len(allowedSet) > 0 {
-			if _, ok := allowedSet[registered.Name()]; !ok {
-				continue
-			}
-		}
-		if tool.GetMetadata(registered).Impact == tool.ImpactModifying {
-			names = append(names, registered.Name())
-		}
-	}
-	return names
 }
 
 func (e *goalTurnEngine) applyGoalModelRequest(contract goalloop.GoalModelRequest, route model.ModelRoute, req *model.ChatRequest) error {

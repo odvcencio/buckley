@@ -37,18 +37,13 @@ func (a *reviewHistoryAdapter) ListRecentReviews(ctx context.Context, limit int)
 	if err != nil {
 		return nil, err
 	}
+	counts, err := a.store.CountFindingsByReview(ctx, records)
+	if err != nil {
+		return nil, err
+	}
 	views := make([]gosxui.ReviewView, 0, len(records))
 	for _, rec := range records {
-		findings, err := a.store.ListFindings(ctx, reviewstate.FindingFilter{ReviewID: rec.ID})
-		if err != nil {
-			return nil, err
-		}
-		openCount := 0
-		for _, f := range findings {
-			if f.Status == reviewstate.FindingStatusOpen {
-				openCount++
-			}
-		}
+		count := counts[rec.ID]
 		views = append(views, gosxui.ReviewView{
 			ID:                 rec.ID,
 			Repository:         rec.Repository,
@@ -60,8 +55,8 @@ func (a *reviewHistoryAdapter) ListRecentReviews(ctx context.Context, limit int)
 			Verdict:            rec.Verdict,
 			Confidence:         rec.ConfidenceScore,
 			VerificationStatus: rec.VerificationStatus,
-			OpenFindings:       openCount,
-			TotalFindings:      len(findings),
+			OpenFindings:       count.Open,
+			TotalFindings:      count.Total,
 			Tokens:             rec.TokensUsed,
 			CostUSD:            rec.CostUSD,
 			DurationMS:         rec.DurationMS,

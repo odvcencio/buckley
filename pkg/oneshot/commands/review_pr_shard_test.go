@@ -98,9 +98,31 @@ func TestBuildPRShardPrompt_SecondaryReducesRepeatedContext(t *testing.T) {
 		},
 		Comments: []PRComment{{Author: "bob", Body: "SECRET_FEEDBACK"}},
 	}
-	shard := diffsignal.Shard{Files: []string{"a.go"}, Context: "diff"}
+	shards := diffsignal.ShardResult{Shards: []diffsignal.Shard{
+		{Files: []string{"a.go"}, Context: "first diff"},
+		{Files: []string{"b.go"}, Context: "second diff"},
+		{Files: []string{"c.go"}, Context: "third diff"},
+	}}
+	prompts := NewPRShardPrompts(ctx)
+	projected := prompts.ProjectCost(shards, 1)
+	tokens := 0
+	for i, shard := range shards.Shards {
+		got := prompts.Build(shard, i, 3, i == 0)
+		want := BuildPRShardPrompt(ctx, shard, i, 3, i == 0)
+		if got != want || !strings.Contains(got, shard.Context) {
+			t.Fatalf("shared context changed shard %d prompt", i)
+		}
+		tokens += reviewEstimateTokens(got)
+	}
+	if projected.EstimatedTotalTokens != tokens {
+		t.Fatalf("projected %d tokens, rendered %d", projected.EstimatedTotalTokens, tokens)
+	}
 
-	secondary := BuildPRShardPrompt(ctx, shard, 1, 2, false)
+	secondary := prompts.Build(shards.Shards[1], 1, 3, false)
+	const summary = "## CI Checks\n\n- Summary: 1 passing check(s) collapsed; 2 non-passing or unknown check(s) listed below.\n- fail-check: failure\n- unknown-check: unknown\n\n"
+	if !strings.Contains(secondary, summary) {
+		t.Fatalf("changed CI summary:\n%s", secondary)
+	}
 	if !containsAll(secondary, "GUIDELINES_VERBATIM", "2 non-passing or unknown", "fail-check", "unknown-check", "truncated for secondary shard") {
 		t.Fatalf("secondary prompt missing reduced-context markers:\n%s", secondary)
 	}
@@ -111,8 +133,10 @@ func TestBuildPRShardPrompt_SecondaryReducesRepeatedContext(t *testing.T) {
 		t.Fatal("secondary prompt is not valid UTF-8")
 	}
 
-	ctx2 := *ctx
-	primary := BuildPRShardPrompt(&ctx2, shard, 0, 2, true)
+	primary := prompts.Build(shards.Shards[0], 0, 3, true)
+	if !strings.Contains(primary, "## CI Checks\n\n- pass-check: success\n- fail-check: failure\n- unknown-check: \n\n") {
+		t.Fatalf("changed primary CI checks:\n%s", primary)
+	}
 	if !containsAll(primary, body, "pass-check", "SECRET_FEEDBACK", "GUIDELINES_VERBATIM") {
 		t.Fatal("primary prompt lost full context")
 	}

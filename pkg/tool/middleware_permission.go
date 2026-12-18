@@ -284,18 +284,17 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 			command = "gopls serve"
 		}
 		reqs := []policy.PermissionRequest{{Tool: toolName, Category: "shell", Arg: command, Posture: posture}}
-		paths := []string{extractPathArg(params)}
+		primary := extractPathArg(params)
+		paths := []string{primary}
 		category := policy.CategoryFileRead
 		if toolName == "language_server" && action == "rename" && params["apply"] == true {
 			category = policy.CategoryFileWrite
-			paths = append(paths, extractCommitTargetPaths(map[string]any{"paths": params["files"]})...)
+			paths = permissionTargetPaths(primary, params["files"])
 		}
-		seen := map[string]bool{}
 		for _, name := range paths {
-			if name == "" || seen[name] {
+			if name == "" {
 				continue
 			}
-			seen[name] = true
 			reqs = append(reqs, policy.PermissionRequest{Tool: toolName, Category: string(category), Arg: name, WorkspaceRelative: isWorkspaceRelative(name, workspaceRoot), Posture: posture})
 		}
 		return reqs
@@ -343,7 +342,7 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 		}
 		return reqs
 	case "commit_changes":
-		paths := extractCommitTargetPaths(params)
+		paths := permissionTargetPaths("", params["paths"])
 		if len(paths) == 0 {
 			return nil
 		}
@@ -373,16 +372,15 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 	}}
 }
 
-func extractCommitTargetPaths(params map[string]any) []string {
-	if params == nil {
-		return nil
-	}
-	raw, exists := params["paths"]
-	if !exists || raw == nil {
-		return nil
-	}
+// Preserve the primary path as supplied to the tool. Additional file-list
+// entries use the same whitespace trimming as commit paths.
+func permissionTargetPaths(primary string, raw any) []string {
 	var out []string
 	seen := make(map[string]bool)
+	if primary != "" {
+		seen[primary] = true
+		out = append(out, primary)
+	}
 	add := func(s string) {
 		s = strings.TrimSpace(s)
 		if s == "" || seen[s] {

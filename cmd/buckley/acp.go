@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -176,27 +177,16 @@ func runACPCommand(args []string) error {
 			if err != nil {
 				return "", err
 			}
-			data, err := os.ReadFile(confined)
-			if err != nil {
-				return "", err
-			}
-			content := string(data)
-
-			// Handle line ranges
 			if startLine > 0 || endLine > 0 {
-				lines := strings.Split(content, "\n")
-				if startLine < 1 {
-					startLine = 1
+				file, err := os.Open(confined)
+				if err != nil {
+					return "", err
 				}
-				if endLine < 1 || endLine > len(lines) {
-					endLine = len(lines)
-				}
-				if startLine > len(lines) {
-					return "", nil
-				}
-				content = strings.Join(lines[startLine-1:endLine], "\n")
+				defer file.Close()
+				return readACPLineRange(file, startLine, endLine)
 			}
-			return content, nil
+			data, err := os.ReadFile(confined)
+			return string(data), err
 		},
 		OnWriteFile: func(ctx context.Context, path string, content string) error {
 			logf("write file: %s (%d bytes)", path, len(content))
@@ -225,6 +215,32 @@ func runACPCommand(args []string) error {
 
 	// Serve on stdin/stdout
 	return agent.Serve(ctx, os.Stdin, os.Stdout)
+}
+
+// readACPLineRange treats only LF as a separator, preserving CR bytes and
+// the final empty line. ReadSlice bounds memory when skipping long lines.
+func readACPLineRange(r io.Reader, start, end int) (string, error) {
+	reader := bufio.NewReader(r)
+	var text strings.Builder
+	for line := 1; end < 1 || line <= end; {
+		part, err := reader.ReadSlice('\n')
+		if line >= start {
+			if line == end && err == nil {
+				part = part[:len(part)-1]
+			}
+			text.Write(part)
+		}
+		switch err {
+		case nil:
+			line++
+		case bufio.ErrBufferFull:
+		case io.EOF:
+			return text.String(), nil
+		default:
+			return "", err
+		}
+	}
+	return text.String(), nil
 }
 
 func confineACPWorkspacePath(root, path string) (string, error) {
@@ -1346,13 +1362,14 @@ func runACPLoopWithLimits(
 	if mailboxPresent {
 		defer childMailbox.Close()
 	}
+	offerTools, unavailable := mgr.ToolAvailabilityForRoute(route)
 	state := &acpLoopState{
 		allowHostTools:                   limits.allowHostTools,
 		allowShell:                       limits.allowShell,
 		bestEffortObservation:            limits.bestEffortObservation,
-		useTools:                         acpModelCanUseTools(registry, mgr, route),
+		useTools:                         registry != nil && (mgr == nil || offerTools),
 		route:                            route,
-		toolsCatalogConfirmedUnavailable: mgr.ToolsCatalogConfirmedUnavailableForRoute(route),
+		toolsCatalogConfirmedUnavailable: unavailable,
 		codeModeRecovery:                 &tool.CodeModeRecoveryState{},
 		childMailbox:                     childMailbox,
 	}
@@ -2669,10 +2686,6 @@ func newACPEvaluator(engine *rules.Engine) types.RuleEvaluator {
 	return rules.NewEngineAdapter(engine)
 }
 
-func acpModelCanUseTools(registry *tool.Registry, mgr *model.Manager, route model.ModelRoute) bool {
-	return registry != nil && (mgr == nil || mgr.OfferToolsForRoute(route))
-}
-
 // buildACPToolTurn builds one turn's tool list. hostTools[0] marks an
 // unrestricted host lane; hostTools[1] marks a run granted run_shell by
 // decideOneShotShell, which lifts only the default no-approver policy that
@@ -2689,11 +2702,14 @@ func buildACPToolTurn(registry *tool.Registry, skillState *skill.RuntimeState, e
 			registry.SetDiscoveredTools(turn.AllowedTools...)
 		}
 	}
-	if actionRequired && intent != agentloop.ReadOnlyIntent && registry != nil {
-		turn.AllowedTools = acpActionToolNames(registry, turn.AllowedTools, allowShell || (len(hostTools) > 0 && hostTools[0]))
+	filter := acpToolFilter{
+		actionOnly: actionRequired && intent != agentloop.ReadOnlyIntent,
+		fallback:   !permissionAvailable,
+		hostTools:  len(hostTools) > 0 && hostTools[0],
+		allowShell: allowShell,
 	}
-	if !permissionAvailable && registry != nil {
-		turn.AllowedTools = acpFallbackAllowedToolNames(registry, turn.AllowedTools, allowShell)
+	if registry != nil && (filter.actionOnly || filter.fallback) {
+		turn.AllowedTools = filter.names(registry, turn.AllowedTools)
 	}
 	if !useTools || registry == nil {
 		turn.UseTools = false
@@ -2708,52 +2724,41 @@ func buildACPToolTurn(registry *tool.Registry, skillState *skill.RuntimeState, e
 	return turn
 }
 
-// acpFallbackAllowedToolNames keeps a noninteractive request aligned with the
-// permission decision it will receive at dispatch time. Advertising a tool
-// that the fallback always denies wastes model turns and invites denial loops.
-func acpFallbackAllowedToolNames(registry *tool.Registry, allowed []string, allowShell ...bool) []string {
-	hasFilter := allowed != nil
-	allowedSet := make(map[string]struct{}, len(allowed))
-	for _, name := range allowed {
-		allowedSet[name] = struct{}{}
-	}
-	names := make([]string, 0, registry.Count())
-	for _, registered := range registry.List() {
-		name := registered.Name()
-		if hasFilter {
-			if _, ok := allowedSet[name]; !ok {
-				continue
-			}
-		}
-		if acpFallbackPermissionDecision(acpRiskLabel(tool.GetMetadata(registered).Impact)) || (name == "run_shell" && len(allowShell) > 0 && allowShell[0]) {
-			names = append(names, name)
-		}
-	}
-	return names
+type acpToolFilter struct {
+	actionOnly bool
+	fallback   bool
+	hostTools  bool
+	allowShell bool
 }
 
-// acpActionToolNames keeps state-changing tools plus the bounded control and
-// verification surfaces needed to finish honestly after discovery is parked.
-// It deliberately excludes general read/search and destructive escape hatches.
-func acpActionToolNames(registry *tool.Registry, allowed []string, hostTools bool) []string {
-	hasFilter := allowed != nil
+// names intersects action requirements and fallback permissions over one
+// snapshot. Only an explicit shell grant lifts the fallback shell denial.
+func (f acpToolFilter) names(registry *tool.Registry, allowed []string) []string {
+	if allowed != nil && len(allowed) == 0 {
+		return []string{}
+	}
 	allowedSet := make(map[string]struct{}, len(allowed))
 	for _, name := range allowed {
 		allowedSet[name] = struct{}{}
 	}
-	names := make([]string, 0)
-	for _, registered := range registry.List() {
+	tools := registry.List()
+	names := make([]string, 0, len(tools))
+	for _, registered := range tools {
 		name := registered.Name()
-		if hasFilter {
-			if _, ok := allowedSet[name]; !ok {
+		if _, ok := allowedSet[name]; allowed != nil && !ok {
+			continue
+		}
+		meta := tool.GetMetadata(registered)
+		if f.fallback && !acpFallbackPermissionDecision(acpRiskLabel(meta.Impact)) && !(name == "run_shell" && f.allowShell) {
+			continue
+		}
+		if f.actionOnly {
+			support := meta.Impact == tool.ImpactReadOnly && (meta.Verification || isACPActionSupportTool(name))
+			if meta.Impact != tool.ImpactModifying && !support && !((f.hostTools || f.allowShell) && isHostActionTool(name)) {
 				continue
 			}
 		}
-		metadata := tool.GetMetadata(registered)
-		verificationOrControl := metadata.Impact == tool.ImpactReadOnly && (metadata.Verification || isACPActionSupportTool(name))
-		if metadata.Impact == tool.ImpactModifying || verificationOrControl || (hostTools && isHostActionTool(name)) {
-			names = append(names, name)
-		}
+		names = append(names, name)
 	}
 	return names
 }

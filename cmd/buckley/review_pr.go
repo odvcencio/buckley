@@ -1124,16 +1124,17 @@ func runPRReviewSharded(
 	}
 
 	opts = opts.withSizeScaledBudget(countChangedLines(prCtx.Diff))
-	projection := commands.ProjectShardCostWithContext(shards, prCtx, opts.costPerMillionTokens)
+	prompts := commands.NewPRShardPrompts(prCtx)
 	if !quietMode {
+		projection := prompts.ProjectCost(shards, opts.costPerMillionTokens)
 		termOut.Dim("PR fan-out: %d shards, %d high-signal bytes across %d files, concurrency %d, ~%d estimated tokens",
 			projection.ShardCount, projection.HighSignalBytes, projection.HighSignalFiles, concurrency, projection.EstimatedTotalTokens)
 		if projection.EstimatedTotalCostUSD > 0 {
 			termOut.Dim("Estimated shard review cost: $%.4f", projection.EstimatedTotalCostUSD)
 		}
-	}
-	if !quietMode && opts.maxCostUSD > 0 && projection.EstimatedTotalCostUSD > opts.maxCostUSD {
-		termOut.Dim("The $%.4f review budget may leave some shards incomplete", opts.maxCostUSD)
+		if opts.maxCostUSD > 0 && projection.EstimatedTotalCostUSD > opts.maxCostUSD {
+			termOut.Dim("The $%.4f review budget may leave some shards incomplete", opts.maxCostUSD)
+		}
 	}
 
 	// Use the PR-wide plan for intake reporting and evaluate depth once.
@@ -1222,7 +1223,7 @@ func runPRReviewSharded(
 				return nil, fmt.Errorf("review cost budget exhausted before shard %d", index+1)
 			}
 		}
-		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files) + opts.annotations.Prompt(shard.Files)
+		prompt := appendPRReviewHistory(prompts.Build(shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files) + opts.annotations.Prompt(shard.Files)
 		if memBlock := buildBuckbotMemoryPromptBlock(shardCtx, opts.reviewMemory, prCtx.PR.Repository, shard.Files, 6); memBlock != "" {
 			prompt += "\n\n" + memBlock
 		}

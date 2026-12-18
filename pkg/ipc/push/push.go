@@ -138,6 +138,10 @@ func (s *Service) SendToSubscription(ctx context.Context, sub *Subscription, not
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 
+	return s.sendPayloadToSubscription(ctx, sub, payload)
+}
+
+func (s *Service) sendPayloadToSubscription(ctx context.Context, sub *Subscription, payload []byte) error {
 	wpSub := &webpush.Subscription{
 		Endpoint: sub.Endpoint,
 		Keys: webpush.Keys{
@@ -178,14 +182,7 @@ func (s *Service) SendToPrincipal(ctx context.Context, principal string, notific
 		return err
 	}
 
-	var lastErr error
-	for _, sub := range subs {
-		if err := s.SendToSubscription(ctx, sub, notification); err != nil {
-			lastErr = err
-		}
-	}
-
-	return lastErr
+	return s.sendBatch(ctx, subs, notification)
 }
 
 // Broadcast sends a notification to all subscriptions.
@@ -195,9 +192,21 @@ func (s *Service) Broadcast(ctx context.Context, notification *Notification) err
 		return err
 	}
 
+	return s.sendBatch(ctx, subs, notification)
+}
+
+func (s *Service) sendBatch(ctx context.Context, subs []*Subscription, notification *Notification) error {
+	if len(subs) == 0 {
+		return nil
+	}
+	payload, err := json.Marshal(notification)
+	if err != nil {
+		return fmt.Errorf("failed to marshal notification: %w", err)
+	}
+
 	var lastErr error
 	for _, sub := range subs {
-		if err := s.SendToSubscription(ctx, sub, notification); err != nil {
+		if err := s.sendPayloadToSubscription(ctx, sub, payload); err != nil {
 			lastErr = err
 		}
 	}

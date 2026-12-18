@@ -33,17 +33,16 @@ func NewInMemoryStore() *InMemoryStore {
 func (s *InMemoryStore) Append(ctx context.Context, streamID string, events []Event) error {
 	s.mu.Lock()
 
-	// Copy the events so subscriber callbacks use a stable slice after unlocking.
-	events = append([]Event(nil), events...)
-
-	// Add StreamID and Version to events
 	currentLen := len(s.streams[streamID])
-	for i := range events {
-		events[i].StreamID = streamID
-		events[i].Version = int64(currentLen + i + 1)
+	stream := s.streams[streamID]
+	s.streams[streamID] = append(stream, events...)
+	// Assign metadata on the newly appended segment, which is already copied
+	// into the stream's backing array and remains stable after unlocking.
+	segment := s.streams[streamID][currentLen:]
+	for i := range segment {
+		segment[i].StreamID = streamID
+		segment[i].Version = int64(currentLen + i + 1)
 	}
-
-	s.streams[streamID] = append(s.streams[streamID], events...)
 
 	// Notify subscribers
 	subscribers := append([]*inMemorySubscription{}, s.subscribers[streamID]...)
@@ -53,7 +52,7 @@ func (s *InMemoryStore) Append(ctx context.Context, streamID string, events []Ev
 
 	// Notify subscribers synchronously to ensure delivery before Append returns
 	for _, sub := range allSubscribers {
-		for _, event := range events {
+		for _, event := range segment {
 			// Call handler synchronously to ensure delivery
 			sub.handler(ctx, event)
 		}

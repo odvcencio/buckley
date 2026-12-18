@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -13,9 +14,10 @@ type canopyProjectGraphs struct {
 }
 
 type canopyGraphBatch struct {
-	report      canopyGraphReport
-	reverse     bool
-	edgesByNode map[string][]int
+	report       canopyGraphReport
+	reverse      bool
+	edgesByNode  map[string][]int
+	nodePosition map[string]int
 }
 
 func canopyProjectDepth(reverse bool) int {
@@ -62,21 +64,27 @@ func newCanopyGraphBatch(report canopyGraphReport, reverse bool) *canopyGraphBat
 	if len(report.Roots) == 0 {
 		return nil
 	}
-	nodes := make(map[string]bool, len(report.Nodes))
-	for _, node := range report.Nodes {
-		if node.ID == "" || nodes[node.ID] {
+	nodes := make(map[string]int, len(report.Nodes))
+	for i, node := range report.Nodes {
+		if node.ID == "" {
 			return nil
 		}
-		nodes[node.ID] = true
+		if _, exists := nodes[node.ID]; exists {
+			return nil
+		}
+		nodes[node.ID] = i
 	}
 	for _, root := range report.Roots {
-		if !nodes[root.ID] {
+		if _, exists := nodes[root.ID]; !exists {
 			return nil
 		}
 	}
-	batch := &canopyGraphBatch{report: report, reverse: reverse, edgesByNode: make(map[string][]int)}
+	batch := &canopyGraphBatch{report: report, reverse: reverse, edgesByNode: make(map[string][]int), nodePosition: nodes}
 	for i, edge := range report.Edges {
-		if !nodes[edge.Caller.ID] || !nodes[edge.Callee.ID] {
+		if _, exists := nodes[edge.Caller.ID]; !exists {
+			return nil
+		}
+		if _, exists := nodes[edge.Callee.ID]; !exists {
 			return nil
 		}
 		id := edge.Caller.ID
@@ -111,12 +119,13 @@ func (b *canopyGraphBatch) selectSeed(seed canopyProjectSeed) (canopyGraphReport
 	if len(frontier) != 1 {
 		return canopyGraphReport{}, false
 	}
-	edges := make(map[int]bool)
+
+	edgePositions := make(map[int]bool)
 	for depth := 0; depth < canopyProjectDepth(b.reverse) && len(frontier) > 0; depth++ {
 		var next []string
 		for _, id := range frontier {
 			for _, i := range b.edgesByNode[id] {
-				edges[i] = true
+				edgePositions[i] = true
 				edge := b.report.Edges[i]
 				nextID := edge.Callee.ID
 				if b.reverse {
@@ -130,15 +139,21 @@ func (b *canopyGraphBatch) selectSeed(seed canopyProjectSeed) (canopyGraphReport
 		}
 		frontier = next
 	}
-	for _, node := range b.report.Nodes {
-		if seen[node.ID] {
-			selected.Nodes = append(selected.Nodes, node)
-		}
+	positions := make([]int, 0, len(seen))
+	for id := range seen {
+		positions = append(positions, b.nodePosition[id])
 	}
-	for i, edge := range b.report.Edges {
-		if edges[i] {
-			selected.Edges = append(selected.Edges, edge)
-		}
+	sort.Ints(positions)
+	for _, position := range positions {
+		selected.Nodes = append(selected.Nodes, b.report.Nodes[position])
+	}
+	positions = positions[:0]
+	for position := range edgePositions {
+		positions = append(positions, position)
+	}
+	sort.Ints(positions)
+	for _, position := range positions {
+		selected.Edges = append(selected.Edges, b.report.Edges[position])
 	}
 	return selected, true
 }

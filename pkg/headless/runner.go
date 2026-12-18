@@ -1343,15 +1343,14 @@ func (r *Runner) buildRawChatRequestForRoute(route model.ModelRoute) model.ChatR
 		Route:     route,
 	}
 	req.Messages = r.conv.ToModelMessages()
-	if r.modelManager != nil && r.modelManager.ToolsCatalogConfirmedUnavailableForRoute(route) {
-		req.ToolsCatalogConfirmedUnavailable = true
-	}
-	if r.tools != nil && r.modelManager != nil && r.modelManager.OfferToolsForRoute(route) {
+	offerTools, unavailable := r.modelManager.ToolAvailabilityForRoute(route)
+	req.ToolsCatalogConfirmedUnavailable = unavailable
+	if r.tools != nil && r.modelManager != nil && offerTools {
 		req.Tools = r.tools.ToOpenAIFunctionsGoverned(r.evaluator, "interactive", "coding", nil, 0)
 		if len(req.Tools) > 0 {
 			req.ToolChoice = "auto"
 		}
-	} else if r.tools != nil && len(r.tools.List()) > 0 {
+	} else if r.tools.Count() > 0 {
 		req.Messages = append(req.Messages, model.Message{
 			Role:    "system",
 			Content: "No local tools are available in this request. Do not claim to have inspected, changed, or verified external state unless it is already present in the conversation.",
@@ -1539,11 +1538,35 @@ func (r *Runner) dispatchToolCallsForCommand(ctx context.Context, command *sessi
 			},
 		})
 
-		// Parse arguments
 		args, err := tool.DecodeArguments(tc.Function.Arguments)
+		var rejected agentloop.ToolOutcome
 		if err != nil {
-			message := "Tool execution failed: invalid JSON arguments: " + err.Error()
-			decision = "rejected"
+			rejected.Content = "Tool execution failed: invalid JSON arguments: " + err.Error()
+			rejected.EffectClass = "control"
+		} else if strings.EqualFold(tc.Function.Name, "run_shell") && args["interactive"] == true {
+			rejected.Content = "Tool execution denied: interactive shell sessions are not supported in headless mode"
+			rejected.Error = rejected.Content
+		} else {
+			if providerToolCallID != "" {
+				args[tool.ToolCallIDParam] = providerToolCallID
+			}
+			r.clampToolTimeoutArgs(tc.Function.Name, args)
+			if r.requiresApproval(tc.Function.Name, args) {
+				approved, err := r.waitForApproval(ctx, approvalID, providerToolCallID, tc.Function.Name, args)
+				if err != nil {
+					return outcomes, err
+				}
+				if approved {
+					decision = "approved"
+				} else {
+					decision = "rejected"
+					rejected.Content = "Tool execution rejected by user"
+					rejected.Error = rejected.Content
+				}
+			}
+		}
+		if rejected.Content != "" {
+			message := rejected.Content
 			r.emit(RunnerEvent{
 				Type:      EventToolCallComplete,
 				SessionID: r.sessionID,
@@ -1557,14 +1580,9 @@ func (r *Runner) dispatchToolCallsForCommand(ctx context.Context, command *sessi
 				},
 			})
 			if r.store != nil {
-				decidedBy := "system"
-				riskScore := 0
-				auditApprovalID, approvalDecision, score := r.approvalAuditMetadata(approvalID)
-				if approvalDecision != "" || score != 0 {
-					if approvalDecision != "" {
-						decidedBy = approvalDecision
-					}
-					riskScore = score
+				auditApprovalID, decidedBy, riskScore := r.approvalAuditMetadata(approvalID)
+				if decision == "auto" && decidedBy == "" {
+					decidedBy = "system"
 				}
 				if logErr := r.store.LogToolExecution(&storage.ToolAuditEntry{
 					SessionID:  r.sessionID,
@@ -1572,7 +1590,7 @@ func (r *Runner) dispatchToolCallsForCommand(ctx context.Context, command *sessi
 					ToolName:   tc.Function.Name,
 					ToolInput:  tc.Function.Arguments,
 					RiskScore:  riskScore,
-					Decision:   decision,
+					Decision:   "rejected",
 					DecidedBy:  decidedBy,
 					ExecutedAt: time.Now(),
 					DurationMs: 0,
@@ -1581,102 +1599,8 @@ func (r *Runner) dispatchToolCallsForCommand(ctx context.Context, command *sessi
 					r.emitError("failed to log tool execution", logErr)
 				}
 			}
-			outcomes = append(outcomes, agentloop.ToolOutcome{Content: message, Success: false, EffectClass: "control"})
+			outcomes = append(outcomes, rejected)
 			continue
-		}
-		if providerToolCallID != "" {
-			args[tool.ToolCallIDParam] = providerToolCallID
-		}
-
-		if strings.EqualFold(tc.Function.Name, "run_shell") {
-			if interactive, ok := args["interactive"].(bool); ok && interactive {
-				message := "Tool execution denied: interactive shell sessions are not supported in headless mode"
-				decision = "rejected"
-				r.emit(RunnerEvent{
-					Type:      EventToolCallComplete,
-					SessionID: r.sessionID,
-					Timestamp: time.Now(),
-					Data: map[string]any{
-						"toolCallId": providerToolCallID,
-						"approvalId": approvalID,
-						"toolName":   tc.Function.Name,
-						"success":    false,
-						"error":      message,
-					},
-				})
-				if r.store != nil {
-					decidedBy := "system"
-					riskScore := 0
-					auditApprovalID, approvalDecision, score := r.approvalAuditMetadata(approvalID)
-					if approvalDecision != "" || score != 0 {
-						if approvalDecision != "" {
-							decidedBy = approvalDecision
-						}
-						riskScore = score
-					}
-					if logErr := r.store.LogToolExecution(&storage.ToolAuditEntry{
-						SessionID:  r.sessionID,
-						ApprovalID: auditApprovalID,
-						ToolName:   tc.Function.Name,
-						ToolInput:  tc.Function.Arguments,
-						RiskScore:  riskScore,
-						Decision:   decision,
-						DecidedBy:  decidedBy,
-						ExecutedAt: time.Now(),
-						DurationMs: 0,
-						ToolOutput: message,
-					}); logErr != nil {
-						r.emitError("failed to log tool execution", logErr)
-					}
-				}
-				outcomes = append(outcomes, agentloop.ToolOutcome{Content: message, Success: false, Error: message})
-				continue
-			}
-		}
-		r.clampToolTimeoutArgs(tc.Function.Name, args)
-
-		// Check if tool requires approval
-		if r.requiresApproval(tc.Function.Name, args) {
-			approved, err := r.waitForApproval(ctx, approvalID, providerToolCallID, tc.Function.Name, args)
-			if err != nil {
-				return outcomes, err
-			}
-			if !approved {
-				message := "Tool execution rejected by user"
-				decision = "rejected"
-				r.emit(RunnerEvent{
-					Type:      EventToolCallComplete,
-					SessionID: r.sessionID,
-					Timestamp: time.Now(),
-					Data: map[string]any{
-						"toolCallId": providerToolCallID,
-						"approvalId": approvalID,
-						"toolName":   tc.Function.Name,
-						"success":    false,
-						"error":      message,
-					},
-				})
-				if r.store != nil {
-					auditApprovalID, decidedBy, riskScore := r.approvalAuditMetadata(approvalID)
-					if logErr := r.store.LogToolExecution(&storage.ToolAuditEntry{
-						SessionID:  r.sessionID,
-						ApprovalID: auditApprovalID,
-						ToolName:   tc.Function.Name,
-						ToolInput:  tc.Function.Arguments,
-						RiskScore:  riskScore,
-						Decision:   decision,
-						DecidedBy:  decidedBy,
-						ExecutedAt: time.Now(),
-						DurationMs: 0,
-						ToolOutput: message,
-					}); logErr != nil {
-						r.emitError("failed to log tool execution", logErr)
-					}
-				}
-				outcomes = append(outcomes, agentloop.ToolOutcome{Content: message, Success: false, Error: message})
-				continue
-			}
-			decision = "approved"
 		}
 		if err := r.requireDurableExecutionEnabled(ctx); err != nil {
 			return outcomes, err

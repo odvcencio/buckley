@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -39,15 +40,6 @@ type DeclBatchEdit struct {
 	Symbol      string `json:"symbol"`
 	Replacement string `json:"replacement"`
 	Delete      bool   `json:"delete,omitempty"`
-}
-
-type declTargetInfo struct {
-	rel      string
-	absRoot  string
-	sym      model.Symbol
-	lines    []string
-	hostPath string
-	writable bool
 }
 
 func parseDeclTarget(relPath, symbol string) (string, string, error) {
@@ -95,127 +87,35 @@ func declSymbolMatches(sym model.Symbol, name string) bool {
 	return last+"."+sym.Name == name || "*"+last+"."+sym.Name == name || last+"."+sym.Name == trimmedName
 }
 
-func findDeclSymbol(absRoot, rel, name string) (model.Symbol, error) {
-	builder := sharedIndexBuilder()
-	if builder == nil {
-		return model.Symbol{}, fmt.Errorf("overlay: declaration index unavailable for %s", rel)
+// Resolve against the current bytes so each operation observes earlier edits.
+func resolveDeclContent(rel, name string, content []byte) (model.Symbol, []string, error) {
+	parser, ok := sharedIndexBuilder().ParserForPath(rel)
+	if !ok || parser == nil {
+		return model.Symbol{}, nil, fmt.Errorf("overlay: declaration index unavailable for %s", rel)
 	}
-	idx, err := builder.BuildPaths(context.Background(), absRoot, []string{rel})
+	file, err := parser.Parse(rel, content)
 	if err != nil {
-		return model.Symbol{}, fmt.Errorf("overlay: index %s: %w", rel, err)
+		return model.Symbol{}, nil, fmt.Errorf("overlay: index %s: %w", rel, err)
 	}
-	if idx == nil {
-		return model.Symbol{}, fmt.Errorf("overlay: declaration index unavailable for %s", rel)
-	}
-	var matches []model.Symbol
-	for _, f := range idx.Files {
-		if cleanOverlayRel(f.Path) != rel {
-			continue
-		}
-		for _, sym := range f.Symbols {
-			if declSymbolMatches(sym, name) {
-				matches = append(matches, sym)
-			}
+	var sym model.Symbol
+	count := 0
+	for _, candidate := range file.Symbols {
+		if declSymbolMatches(candidate, name) {
+			sym = candidate
+			count++
 		}
 	}
-	if len(matches) == 0 {
-		return model.Symbol{}, fmt.Errorf("overlay: symbol %q not found in %s", name, rel)
+	if count == 0 {
+		return model.Symbol{}, nil, fmt.Errorf("overlay: symbol %q not found in %s", name, rel)
 	}
-	if len(matches) > 1 {
-		return model.Symbol{}, fmt.Errorf("overlay: symbol %q matches %d declarations in %s", name, len(matches), rel)
+	if count > 1 {
+		return model.Symbol{}, nil, fmt.Errorf("overlay: symbol %q matches %d declarations in %s", name, count, rel)
 	}
-	return matches[0], nil
-}
-
-func findDeclSymbolAtHost(hostPath, name string) (model.Symbol, error) {
-	builder := sharedIndexBuilder()
-	if builder == nil {
-		return model.Symbol{}, fmt.Errorf("overlay: declaration index unavailable for %s", filepath.Base(hostPath))
-	}
-	idx, err := builder.BuildPaths(context.Background(), filepath.Dir(hostPath), []string{filepath.Base(hostPath)})
-	if err != nil {
-		return model.Symbol{}, fmt.Errorf("overlay: index %s: %w", filepath.Base(hostPath), err)
-	}
-	if idx == nil {
-		return model.Symbol{}, fmt.Errorf("overlay: declaration index unavailable for %s", filepath.Base(hostPath))
-	}
-	var matches []model.Symbol
-	for _, f := range idx.Files {
-		if cleanOverlayRel(f.Path) != cleanOverlayRel(filepath.Base(hostPath)) {
-			continue
-		}
-		for _, sym := range f.Symbols {
-			if declSymbolMatches(sym, name) {
-				matches = append(matches, sym)
-			}
-		}
-	}
-	if len(matches) == 0 {
-		return model.Symbol{}, fmt.Errorf("overlay: symbol %q not found in %s", name, filepath.Base(hostPath))
-	}
-	if len(matches) > 1 {
-		return model.Symbol{}, fmt.Errorf("overlay: symbol %q matches %d declarations in %s", name, len(matches), filepath.Base(hostPath))
-	}
-	return matches[0], nil
-}
-
-func resolveDeclTarget(workDir string, sess *Session, relPath, symbol string) (declTargetInfo, error) {
-	if sess == nil {
-		info, err := resolveDecl(workDir, relPath, symbol)
-		if err != nil {
-			return declTargetInfo{}, err
-		}
-		info.hostPath = joinRel(info.absRoot, info.rel)
-		info.writable = true
-		return info, nil
-	}
-	rel, name, err := parseDeclTarget(relPath, symbol)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	hostPath, writable, err := sess.ResolveHostPath(rel)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	sym, err := findDeclSymbolAtHost(hostPath, name)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	content, err := os.ReadFile(hostPath)
-	if err != nil {
-		return declTargetInfo{}, fmt.Errorf("overlay: read %s: %w", rel, err)
-	}
-	text := strings.ReplaceAll(string(content), "\r\n", "\n")
-	lines := strings.Split(text, "\n")
+	lines := strings.Split(strings.ReplaceAll(string(content), "\r\n", "\n"), "\n")
 	if sym.StartLine < 1 || sym.EndLine < sym.StartLine || sym.EndLine > len(lines) {
-		return declTargetInfo{}, fmt.Errorf("overlay: symbol %q in %s has invalid span [%d-%d]", name, rel, sym.StartLine, sym.EndLine)
+		return model.Symbol{}, nil, fmt.Errorf("overlay: symbol %q in %s has invalid span [%d-%d]", name, rel, sym.StartLine, sym.EndLine)
 	}
-	return declTargetInfo{rel: rel, absRoot: sess.absRoot, sym: sym, lines: lines, hostPath: hostPath, writable: writable}, nil
-}
-
-func resolveDecl(workDir, relPath, symbol string) (declTargetInfo, error) {
-	rel, name, err := parseDeclTarget(relPath, symbol)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	absRoot, err := canonicalWorkDir(workDir)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	sym, err := findDeclSymbol(absRoot, rel, name)
-	if err != nil {
-		return declTargetInfo{}, err
-	}
-	content, err := os.ReadFile(joinRel(absRoot, rel))
-	if err != nil {
-		return declTargetInfo{}, fmt.Errorf("overlay: read %s: %w", rel, err)
-	}
-	text := strings.ReplaceAll(string(content), "\r\n", "\n")
-	lines := strings.Split(text, "\n")
-	if sym.StartLine < 1 || sym.EndLine < sym.StartLine || sym.EndLine > len(lines) {
-		return declTargetInfo{}, fmt.Errorf("overlay: symbol %q in %s has invalid span [%d-%d]", name, rel, sym.StartLine, sym.EndLine)
-	}
-	return declTargetInfo{rel: rel, absRoot: absRoot, sym: sym, lines: lines}, nil
+	return sym, lines, nil
 }
 
 // ReadDecl returns the exact 1-based inclusive span and verbatim text of a
@@ -237,26 +137,37 @@ func ReadDeclInSession(sess *Session, relPath, symbol string) (DeclSpan, error) 
 }
 
 func readDecl(workDir string, sess *Session, relPath, symbol string) (DeclSpan, error) {
-	info, err := resolveDeclTarget(workDir, sess, relPath, symbol)
+	rel, name, err := parseDeclTarget(relPath, symbol)
 	if err != nil {
 		return DeclSpan{}, err
 	}
-	text := strings.Join(info.lines[info.sym.StartLine-1:info.sym.EndLine], "\n")
-	return DeclSpan{
-		RelPath:   info.rel,
-		Symbol:    hydrateDisplayName(info.sym),
-		Kind:      info.sym.Kind,
-		StartLine: info.sym.StartLine,
-		EndLine:   info.sym.EndLine,
-		Text:      text,
-	}, nil
+	var path string
+	if sess != nil {
+		path, _, err = sess.ResolveHostPath(rel)
+	} else {
+		var root string
+		root, err = canonicalWorkDir(workDir)
+		path = joinRel(root, rel)
+	}
+	if err != nil {
+		return DeclSpan{}, err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return DeclSpan{}, fmt.Errorf("overlay: read %s: %w", rel, err)
+	}
+	sym, lines, err := resolveDeclContent(rel, name, content)
+	if err != nil {
+		return DeclSpan{}, err
+	}
+	return DeclSpan{RelPath: rel, Symbol: hydrateDisplayName(sym), Kind: sym.Kind, StartLine: sym.StartLine, EndLine: sym.EndLine, Text: strings.Join(lines[sym.StartLine-1:sym.EndLine], "\n")}, nil
 }
 
 // EditDecl replaces the single declaration matching symbol, preserving
 // surrounding lines and file permissions. It returns syntax diagnostics for
 // the updated content (empty when valid); diagnostics do not prevent the edit.
 func EditDecl(workDir, relPath, symbol, replacement string) (DeclEditResult, error) {
-	return editDecl(workDir, nil, relPath, symbol, replacement)
+	return editOneDecl(workDir, nil, DeclBatchEdit{RelPath: relPath, Symbol: symbol, Replacement: replacement})
 }
 
 // EditDeclInSession replaces the declaration read through the session
@@ -267,57 +178,21 @@ func EditDeclInSession(sess *Session, relPath, symbol, replacement string) (Decl
 	if sess == nil {
 		return EditDecl("", relPath, symbol, replacement)
 	}
-	return editDecl(sess.Root(), sess, relPath, symbol, replacement)
+	return editOneDecl(sess.Root(), sess, DeclBatchEdit{RelPath: relPath, Symbol: symbol, Replacement: replacement})
 }
 
-func editDecl(workDir string, sess *Session, relPath, symbol, replacement string) (DeclEditResult, error) {
-	if strings.TrimSpace(replacement) == "" {
-		return DeclEditResult{}, fmt.Errorf("overlay: empty replacement for declaration in %s", relPath)
-	}
-	info, err := resolveDeclTarget(workDir, sess, relPath, symbol)
+func editOneDecl(workDir string, sess *Session, edit DeclBatchEdit) (DeclEditResult, error) {
+	results, err := batchEditDecls(workDir, sess, []DeclBatchEdit{edit})
 	if err != nil {
 		return DeclEditResult{}, err
 	}
-	repl := strings.TrimLeft(strings.ReplaceAll(replacement, "\r\n", "\n"), "\n")
-	repl = strings.TrimRight(repl, "\n")
-	replLines := strings.Split(repl, "\n")
-	for i := range replLines {
-		replLines[i] = strings.TrimSuffix(replLines[i], "\r")
-	}
-
-	if sess != nil && !info.writable {
-		return DeclEditResult{}, fmt.Errorf("overlay: refusing write to read-only path %q outside claimed resources", info.rel)
-	}
-	fullPath := info.hostPath
-	if fullPath == "" {
-		fullPath = joinRel(info.absRoot, info.rel)
-	}
-	fileInfo, err := os.Stat(fullPath)
-	if err != nil {
-		return DeclEditResult{}, fmt.Errorf("overlay: stat %s: %w", info.rel, err)
-	}
-	newLines := make([]string, 0, len(info.lines)-(info.sym.EndLine-info.sym.StartLine)+len(replLines))
-	newLines = append(newLines, info.lines[:info.sym.StartLine-1]...)
-	newLines = append(newLines, replLines...)
-	newLines = append(newLines, info.lines[info.sym.EndLine:]...)
-	updated := strings.Join(newLines, "\n")
-	if err := os.WriteFile(fullPath, []byte(updated), fileInfo.Mode().Perm()); err != nil {
-		return DeclEditResult{}, fmt.Errorf("overlay: write %s: %w", info.rel, err)
-	}
-	return DeclEditResult{
-		RelPath:      info.rel,
-		Symbol:       hydrateDisplayName(info.sym),
-		OldStartLine: info.sym.StartLine,
-		OldEndLine:   info.sym.EndLine,
-		NewEndLine:   info.sym.StartLine + len(replLines) - 1,
-		Diagnostics:  SyntaxDiagnostics(info.rel, []byte(updated)),
-	}, nil
+	return results[0], nil
 }
 
 // DeleteDecl removes the single declaration matching symbol, collapsing a
 // redundant blank line at the cut boundary while preserving permissions.
 func DeleteDecl(workDir, relPath, symbol string) (DeclEditResult, error) {
-	return deleteDecl(workDir, nil, relPath, symbol)
+	return editOneDecl(workDir, nil, DeclBatchEdit{RelPath: relPath, Symbol: symbol, Delete: true})
 }
 
 // DeleteDeclInSession removes the declaration read through the session
@@ -328,51 +203,7 @@ func DeleteDeclInSession(sess *Session, relPath, symbol string) (DeclEditResult,
 	if sess == nil {
 		return DeleteDecl("", relPath, symbol)
 	}
-	return deleteDecl(sess.Root(), sess, relPath, symbol)
-}
-
-func deleteDecl(workDir string, sess *Session, relPath, symbol string) (DeclEditResult, error) {
-	info, err := resolveDeclTarget(workDir, sess, relPath, symbol)
-	if err != nil {
-		return DeclEditResult{}, err
-	}
-	if sess != nil && !info.writable {
-		return DeclEditResult{}, fmt.Errorf("overlay: refusing write to read-only path %q outside claimed resources", info.rel)
-	}
-	fullPath := info.hostPath
-	if fullPath == "" {
-		fullPath = joinRel(info.absRoot, info.rel)
-	}
-	fileInfo, err := os.Stat(fullPath)
-	if err != nil {
-		return DeclEditResult{}, fmt.Errorf("overlay: stat %s: %w", info.rel, err)
-	}
-	cutIdx := info.sym.StartLine - 1
-	newLines := make([]string, 0, len(info.lines)-(info.sym.EndLine-info.sym.StartLine+1))
-	newLines = append(newLines, info.lines[:cutIdx]...)
-	newLines = append(newLines, info.lines[info.sym.EndLine:]...)
-	if cutIdx > 0 && cutIdx < len(newLines) &&
-		strings.TrimSpace(newLines[cutIdx-1]) == "" &&
-		strings.TrimSpace(newLines[cutIdx]) == "" {
-		newLines = append(newLines[:cutIdx], newLines[cutIdx+1:]...)
-	}
-	updated := strings.Join(newLines, "\n")
-	if err := os.WriteFile(fullPath, []byte(updated), fileInfo.Mode().Perm()); err != nil {
-		return DeclEditResult{}, fmt.Errorf("overlay: write %s: %w", info.rel, err)
-	}
-	newEnd := info.sym.StartLine - 1
-	if newEnd < 0 {
-		newEnd = 0
-	}
-	return DeclEditResult{
-		RelPath:      info.rel,
-		Symbol:       hydrateDisplayName(info.sym),
-		OldStartLine: info.sym.StartLine,
-		OldEndLine:   info.sym.EndLine,
-		NewEndLine:   newEnd,
-		Deleted:      true,
-		Diagnostics:  SyntaxDiagnostics(info.rel, []byte(updated)),
-	}, nil
+	return editOneDecl(sess.Root(), sess, DeclBatchEdit{RelPath: relPath, Symbol: symbol, Delete: true})
 }
 
 // BatchEditDecls applies a sequence of declaration replacements/deletions
@@ -411,16 +242,18 @@ func batchEditDecls(workDir string, sess *Session, edits []DeclBatchEdit) ([]Dec
 	}
 
 	type fileSnapshot struct {
-		path string
-		data []byte
-		perm os.FileMode
+		path          string
+		data, current []byte
+		perm          os.FileMode
 	}
-	backups := map[string]fileSnapshot{}
+	backups := map[string]*fileSnapshot{}
+	var order []string
+	results := make([]DeclEditResult, len(edits))
 	for i, edit := range edits {
 		if !edit.Delete && strings.TrimSpace(edit.Replacement) == "" {
 			return nil, fmt.Errorf("overlay: batch edit[%d]: empty replacement for declaration in %s", i, edit.RelPath)
 		}
-		rel, _, err := parseDeclTarget(edit.RelPath, edit.Symbol)
+		rel, name, err := parseDeclTarget(edit.RelPath, edit.Symbol)
 		if err != nil {
 			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, err)
 		}
@@ -444,30 +277,45 @@ func batchEditDecls(workDir string, sess *Session, edits []DeclBatchEdit) ([]Dec
 			if err != nil {
 				return nil, fmt.Errorf("overlay: batch edit[%d]: read %s: %w", i, rel, err)
 			}
-			backups[rel] = fileSnapshot{path: fullPath, data: raw, perm: st.Mode().Perm()}
+			backups[rel] = &fileSnapshot{path: fullPath, data: raw, current: raw, perm: st.Mode().Perm()}
+			order = append(order, rel)
 		}
+		file := backups[rel]
+		sym, lines, err := resolveDeclContent(rel, name, file.current)
+		if err != nil {
+			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, err)
+		}
+		var replacement []string
+		if !edit.Delete {
+			repl := strings.Trim(strings.ReplaceAll(edit.Replacement, "\r\n", "\n"), "\n")
+			replacement = strings.Split(repl, "\n")
+			for j := range replacement {
+				replacement[j] = strings.TrimSuffix(replacement[j], "\r")
+			}
+		}
+		start, end := sym.StartLine-1, sym.EndLine
+		if edit.Delete && start > 0 && end < len(lines) && strings.TrimSpace(lines[start-1]) == "" && strings.TrimSpace(lines[end]) == "" {
+			end++
+		}
+		lines = slices.Replace(lines, start, end, replacement...)
+		file.current = []byte(strings.Join(lines, "\n"))
+		results[i] = DeclEditResult{RelPath: rel, Symbol: hydrateDisplayName(sym), OldStartLine: sym.StartLine, OldEndLine: sym.EndLine, NewEndLine: start + len(replacement), Deleted: edit.Delete, Diagnostics: SyntaxDiagnostics(rel, file.current)}
 	}
-
-	restoreAll := func() {
-		for _, snap := range backups {
-			_ = os.WriteFile(snap.path, snap.data, snap.perm)
+	for i, rel := range order {
+		file := backups[rel]
+		if bytes.Equal(file.data, file.current) {
+			continue
 		}
-	}
-
-	results := make([]DeclEditResult, 0, len(edits))
-	for i, edit := range edits {
-		var res DeclEditResult
-		var applyErr error
-		if edit.Delete {
-			res, applyErr = deleteDecl(absRoot, sess, edit.RelPath, edit.Symbol)
-		} else {
-			res, applyErr = editDecl(absRoot, sess, edit.RelPath, edit.Symbol, edit.Replacement)
+		if err := os.WriteFile(file.path, file.current, file.perm); err != nil {
+			// Include the failing write, which may already have truncated its file.
+			for _, prev := range order[:i+1] {
+				snap := backups[prev]
+				if !bytes.Equal(snap.data, snap.current) {
+					_ = os.WriteFile(snap.path, snap.data, snap.perm)
+				}
+			}
+			return nil, fmt.Errorf("overlay: write %s: %w", rel, err)
 		}
-		if applyErr != nil {
-			restoreAll()
-			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, applyErr)
-		}
-		results = append(results, res)
 	}
 	return results, nil
 }

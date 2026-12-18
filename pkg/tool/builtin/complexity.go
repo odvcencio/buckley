@@ -179,7 +179,11 @@ func (a *complexityAnalysis) record(fn complexityFunction) error {
 }
 
 func complexityLanguage(path string) (language, grammarFile string) {
-	switch strings.ToLower(filepath.Ext(path)) {
+	return complexityLanguageExtension(strings.ToLower(filepath.Ext(path)))
+}
+
+func complexityLanguageExtension(extension string) (language, grammarFile string) {
+	switch extension {
 	case ".go":
 		return "go", ""
 	case ".py":

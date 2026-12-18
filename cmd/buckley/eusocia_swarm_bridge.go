@@ -227,9 +227,11 @@ func newBuckleySwarmNodeHandler(workDir string, runner func(context.Context, str
 			summary = res.Error
 		}
 
+		workersRaw, workersPresent := data["workers"]
+		workerList, decoded := eusSwarmJSONAny(workersRaw)
 		evidenceRefs := eusSwarmEvidenceRefs(data)
 		if len(evidenceRefs) == 0 {
-			evidenceRefs = eusSwarmWorkerFieldRefs(data["workers"], "evidence_refs", "evidence")
+			evidenceRefs = eusSwarmWorkerFieldRefsDecoded(workerList, "evidence_refs", "evidence")
 		}
 
 		artifactStr := eusSwarmString(data, "artifact", "artifact_ref", "artifact_path", "artifactRef", "artifactPath")
@@ -239,14 +241,18 @@ func newBuckleySwarmNodeHandler(workDir string, runner func(context.Context, str
 		}
 
 		workersVal := eusocia.Value{Kind: eusocia.ValueList, List: []eusocia.Value{}}
-		if workersRaw, present := data["workers"]; present && workersRaw != nil {
-			workersVal = eusSwarmAnyToValue(workersRaw)
+		if workersPresent && workersRaw != nil {
+			if decoded {
+				workersVal = eusSwarmDecodedValue(workerList, workersRaw)
+			} else {
+				workersVal = eusSwarmAnyToValue(workersRaw)
+			}
 		}
 
 		changedVal := eusocia.Value{Kind: eusocia.ValueList, List: []eusocia.Value{}}
 		if changedRaw, present := data["changed_files"]; present && changedRaw != nil {
 			changedVal = eusSwarmAnyToValue(changedRaw)
-		} else if changedRefs := eusSwarmWorkerFieldRefs(data["workers"], "changed_files", "partial_files"); len(changedRefs) > 0 {
+		} else if changedRefs := eusSwarmWorkerFieldRefsDecoded(workerList, "changed_files", "partial_files"); len(changedRefs) > 0 {
 			list := make([]eusocia.Value, 0, len(changedRefs))
 			for _, ref := range changedRefs {
 				list = append(list, eusocia.Value{Kind: eusocia.ValueString, String: ref})
@@ -326,6 +332,10 @@ func eusSwarmWorkerFieldRefs(workers any, keys ...string) []string {
 	if !ok {
 		return nil
 	}
+	return eusSwarmWorkerFieldRefsDecoded(decoded, keys...)
+}
+
+func eusSwarmWorkerFieldRefsDecoded(decoded any, keys ...string) []string {
 	list, ok := decoded.([]any)
 	if !ok {
 		return nil
@@ -459,6 +469,10 @@ func eusSwarmAnyToValue(v any) eusocia.Value {
 	if !ok {
 		return eusocia.Value{Kind: eusocia.ValueString, String: fmt.Sprint(v)}
 	}
+	return eusSwarmDecodedValue(decoded, v)
+}
+
+func eusSwarmDecodedValue(decoded, v any) eusocia.Value {
 	val, err := jsonAnyToEusVal(decoded)
 	if err != nil {
 		return eusocia.Value{Kind: eusocia.ValueString, String: fmt.Sprint(v)}

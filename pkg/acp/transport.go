@@ -91,16 +91,14 @@ func (t *Transport) WriteMessage(msg interface{}) error {
 		return fmt.Errorf("marshal message: %w", err)
 	}
 
+	data = append(data, '\n')
 	t.writeMu.Lock()
 	defer t.writeMu.Unlock()
-
-	if _, err := t.writer.Write(data); err != nil {
+	if n, err := t.writer.Write(data); err != nil {
 		return fmt.Errorf("write message: %w", err)
+	} else if n != len(data) {
+		return fmt.Errorf("write message: %w", io.ErrShortWrite)
 	}
-	if _, err := t.writer.Write([]byte("\n")); err != nil {
-		return fmt.Errorf("write newline: %w", err)
-	}
-
 	return nil
 }
 

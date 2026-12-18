@@ -39,6 +39,10 @@ func NewRunner(opts ...RunnerOption) *Runner {
 	if p, err := exec.LookPath("graft"); err == nil {
 		binary = p
 	}
+	return newRunner(binary, opts...)
+}
+
+func newRunner(binary string, opts ...RunnerOption) *Runner {
 	r := &Runner{
 		binary:  binary,
 		timeout: 30 * time.Second,

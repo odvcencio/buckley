@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"m31labs.dev/buckley/internal/toolenv"
 )
 
 const containerStopGrace = 2 * time.Second
@@ -97,7 +99,8 @@ func runContainerCommandWithConfig(ctx context.Context, snap shellExecSnapshot, 
 	runCtx, forceCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer forceCancel()
 	args := []string{"compose", "-f", snap.composeFile, "exec", "-T"}
-	for _, pair := range envPairs(snap.env) {
+	overrides := envPairs(snap.env)
+	for _, pair := range overrides {
 		args = append(args, "-e", pair)
 	}
 	service := snap.containerService
@@ -107,7 +110,7 @@ func runContainerCommandWithConfig(ctx context.Context, snap shellExecSnapshot, 
 	args = append(args, service, "bash", "-c", containerSupervisor, "buckley-command", source, nonce)
 	command := exec.CommandContext(runCtx, "docker", args...)
 	command.Dir = snap.workDir
-	command.Env = mergeEnv(command.Env, snap.env)
+	command.Env = toolenv.Merge(command.Env, overrides)
 	configureCommandCancellation(command)
 	state := containerCommandState{}
 	admitted := false

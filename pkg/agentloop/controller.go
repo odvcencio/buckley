@@ -2448,12 +2448,6 @@ func (c *Controller) normalizeCostBoundedOutput(req model.ChatRequest, allowance
 	return normalized, nil
 }
 
-// conservativeRequestInputTokenBound treats every serialized UTF-8 byte as
-// one input token, then reserves provider framing tokens. This is deliberately
-// more conservative than EstimateRequestTokens' byte/4 planning estimate.
-// Catalog context is deliberately not a ceiling on this pricing bound: a stale
-// or understated catalog value must not make an accepted serialized request
-// look cheaper than its own bytes.
 // jsonByteCounter is a counting writer that discards the encoded bytes.
 // It lets conservativeRequestInputTokenBound measure the exact serialized
 // length of a request without retaining a throwaway json.Marshal buffer.
@@ -2464,12 +2458,31 @@ func (c *jsonByteCounter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// conservativeRequestInputTokenBound treats every serialized UTF-8 byte as
+// one input token, then reserves provider framing tokens. This is deliberately
+// more conservative than EstimateRequestTokens' byte/4 planning estimate.
+// Catalog context is deliberately not a ceiling on this pricing bound: a stale
+// or understated catalog value must not make an accepted serialized request
+// look cheaper than its own bytes.
 func conservativeRequestInputTokenBound(req model.ChatRequest) (int, error) {
+	bound, err := measureRequestInput(req)
+	return bound.tokens(), err
+}
+
+type requestInputBound struct {
+	serialized, fixedTokens, messageBytes int
+}
+
+func (b requestInputBound) tokens() int {
+	return max(b.serialized, b.fixedTokens+b.messageBytes/4)
+}
+
+func measureRequestInput(req model.ChatRequest) (requestInputBound, error) {
 	var count jsonByteCounter
 	enc := json.NewEncoder(&count)
 	enc.SetEscapeHTML(true)
 	if err := enc.Encode(req); err != nil {
-		return 0, err
+		return requestInputBound{}, err
 	}
 	// json.Encoder.Encode appends a trailing '\n' that json.Marshal does
 	// not produce; subtract it so encodedLen == len(json.Marshal(req)).
@@ -2478,9 +2491,14 @@ func conservativeRequestInputTokenBound(req model.ChatRequest) (int, error) {
 		encodedLen--
 	}
 	items := len(req.Messages) + len(req.Tools) + 1
-	bound := encodedLen + conservativeProviderFramingTokens + items*conservativeProviderFramingTokensPerItem
-	bound = max(bound, model.EstimateRequestTokens(req).Total)
-	return bound, nil
+	messages := req.Messages
+	req.Messages = nil
+	overhead := model.EstimateRequestTokens(req)
+	return requestInputBound{
+		serialized:   encodedLen + conservativeProviderFramingTokens + items*conservativeProviderFramingTokensPerItem,
+		fixedTokens:  overhead.Fixed + overhead.Tools,
+		messageBytes: model.EstimateMessagesBytes(messages),
+	}, nil
 }
 
 func requestContainsUnpricedImageContent(req model.ChatRequest) bool {
@@ -3923,7 +3941,7 @@ func (c *Controller) recordEventWithEvidence(ctx context.Context, eventType stri
 	payload = normalizedDurableEventPayload(payload)
 	timestamp := time.Now().UTC()
 	if c.cfg.LifecycleObserver != nil {
-		c.emitLifecycle(lifecycleEventFromLedger(c, eventType, timestamp, payload, evidenceIDs))
+		c.emitLifecycle(lifecycleEventFromLedger(eventType, timestamp, payload, evidenceIDs))
 	}
 	if c.cfg.RunLedger == nil {
 		return
@@ -3952,9 +3970,13 @@ func normalizedDurableEventPayload(payload map[string]any) map[string]any {
 	for key, value := range payload {
 		out[key] = value
 	}
+	var previous, normalized string
 	for _, key := range []string{"error", "stderr", "provider_error", "pricing_error", "reason"} {
 		if value, ok := out[key].(string); ok {
-			out[key] = modelstep.NormalizeErrorText(value)
+			if value == "" || value != previous {
+				previous, normalized = value, modelstep.NormalizeErrorText(value)
+			}
+			out[key] = normalized
 		}
 	}
 	return out
@@ -3984,17 +4006,11 @@ func (c *Controller) emitLifecycle(event LifecycleEvent) {
 	}()
 }
 
-func lifecycleEventFromLedger(c *Controller, eventType string, timestamp time.Time, payload map[string]any, evidenceIDs []string) LifecycleEvent {
+func lifecycleEventFromLedger(eventType string, timestamp time.Time, payload map[string]any, evidenceIDs []string) LifecycleEvent {
 	event := LifecycleEvent{
 		Type:        lifecycle.TypeForLedger(eventType),
 		Timestamp:   timestamp,
-		EvidenceIDs: append([]string(nil), evidenceIDs...),
-	}
-	if c != nil {
-		event.RunID = c.cfg.RunID
-		event.SessionID = c.cfg.SessionID
-		event.TaskID = c.cfg.TaskID
-		event.TurnID = c.cfg.TurnID
+		EvidenceIDs: evidenceIDs,
 	}
 	if payload == nil {
 		return event

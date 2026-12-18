@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"m31labs.dev/buckley/internal/commandoutput"
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/toolargs"
@@ -181,6 +183,8 @@ func (t *swarmVerifyTrain) dispatchBatch(tickets []*swarmVerifyTrainTicket) {
 		buckets[sig] = append(buckets[sig], tk)
 	}
 
+	var running sync.WaitGroup
+	occupied := make(map[string]bool)
 	for _, sig := range bucketOrder {
 		bucket := buckets[sig]
 		if len(bucket) < 2 {
@@ -212,8 +216,23 @@ func (t *swarmVerifyTrain) dispatchBatch(tickets []*swarmVerifyTrainTicket) {
 			}
 			continue
 		}
-		t.executeGroup(group)
+		if cap(t.verifySem) < 2 {
+			t.executeGroup(group)
+			continue
+		}
+		// Distinct command flags prevent merging, but disjoint overlays may
+		// run concurrently. Only executeGroup acquires a verification slot.
+		for path := range claimedPaths {
+			if occupied[path] {
+				running.Wait()
+				clear(occupied)
+				break
+			}
+		}
+		maps.Copy(occupied, claimedPaths)
+		running.Go(func() { t.executeGroup(group) })
 	}
+	running.Wait()
 }
 
 func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
@@ -322,20 +341,37 @@ func (t *swarmVerifyTrain) runCombined(ctx context.Context, cmdStr string, chang
 		defer os.RemoveAll(goTmpDir)
 		env = replaceEnvironmentValue(env, "GOTMPDIR", goTmpDir)
 	}
-	if t.verifyChildGOMAXPROCS > 0 && strings.TrimSpace(os.Getenv("GOMAXPROCS")) == "" {
+	if t.verifyChildGOMAXPROCS > 0 {
 		env = replaceEnvironmentValue(env, "GOMAXPROCS", strconv.Itoa(t.verifyChildGOMAXPROCS))
 	}
 	cmd.Env = env
 
-	outBytes, runErr := cmd.CombinedOutput()
+	return runCombinedVerification(ctx, cmd)
+}
+
+const combinedVerificationOutputLimit = 64 << 10
+
+// Both verification paths previously merged stdout and stderr. Giving os/exec
+// the same writer preserves that ordering and drains both pipes past the cap.
+func runCombinedVerification(ctx context.Context, cmd *exec.Cmd) (string, int, error) {
+	configureCommandCancellation(cmd)
+	capture := commandoutput.NewCapture(combinedVerificationOutputLimit)
+	cmd.Stdout, cmd.Stderr = capture, capture
+	runErr := cmd.Run()
+	output, _ := capture.Finish()
 	if runErr != nil {
+		// An unsuccessful root can mask ErrWaitDelay from inherited pipes.
+		_ = cmd.Cancel()
+		if ctx.Err() != nil {
+			runErr = errors.Join(ctx.Err(), runErr)
+		}
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
-			return string(outBytes), exitErr.ExitCode(), nil
+			return output, exitErr.ExitCode(), runErr
 		}
-		return string(outBytes), -1, runErr
+		return output, -1, runErr
 	}
-	return string(outBytes), 0, nil
+	return output, 0, nil
 }
 
 var goTestValueFlags = map[string]bool{

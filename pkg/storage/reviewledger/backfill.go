@@ -49,7 +49,7 @@ func (l *Ledger) Backfill(ctx context.Context, evidenceRoot, database, recordsDi
 	for range 8 {
 		wg.Go(func() {
 			for item := range jobs {
-				if err := l.UploadBlob(ctx, item.hash, item.body); err != nil {
+				if err := l.uploadVerifiedBlob(ctx, item.hash, item.body); err != nil {
 					fail(err)
 					return
 				}

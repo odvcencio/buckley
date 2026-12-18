@@ -61,7 +61,7 @@ func (l *Loader) Load() (*ProjectContext, error) {
 		SourcePath: canonicalContextPath(agentsPath),
 	}
 
-	return l.parseContent(string(content), ctx)
+	return l.parseContent(ctx.RawContent, ctx)
 }
 
 func canonicalContextPath(path string) string {

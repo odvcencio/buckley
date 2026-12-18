@@ -106,6 +106,9 @@ func TestSwarmV3_HighConcurrencyTwelveWorkers(t *testing.T) {
 	var inFlight atomic.Int32
 	var maxSeen atomic.Int32
 	gate := make(chan struct{})
+	var closeGate sync.Once
+	deadlineCtx, cancelDeadline := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelDeadline()
 
 	mgr := subagent.NewManager(builtinSubagentRunnerFunc(func(ctx context.Context, _ subagent.Request, _ func(int)) (string, error) {
 		cur := inFlight.Add(1)
@@ -116,15 +119,11 @@ func TestSwarmV3_HighConcurrencyTwelveWorkers(t *testing.T) {
 			}
 		}
 		if cur >= 10 {
-			select {
-			case <-gate:
-			default:
-				close(gate)
-			}
+			closeGate.Do(func() { close(gate) })
 		}
 		select {
 		case <-gate:
-		case <-time.After(3 * time.Second):
+		case <-deadlineCtx.Done():
 		case <-ctx.Done():
 			inFlight.Add(-1)
 			return "", ctx.Err()
@@ -259,7 +258,7 @@ func TestSwarmV3_InitiativePromotionHelperAndActions(t *testing.T) {
 	ctrl, err := newSwarmController(
 		"sw_init", workDir, ctrlDir, nil, batch, ctx, cancel, nil,
 		map[string]any{}, swarmDefaults{}, true, true, true, false,
-		0, "", "", 2, false, false, "all", nil,
+		0, "", "", swarmElasticConfig{MaxConcurrency: 2}, false, false, "all", nil,
 		[]swarmWorker{
 			{index: 0, id: "wa", initiative: "init-alpha", resources: []string{"a.txt"}},
 			{index: 1, id: "wb", initiative: "init-beta", resources: []string{"b.txt"}},
@@ -382,7 +381,7 @@ func TestSwarmV3_ResumesPartialOverlayOnRetry(t *testing.T) {
 	ctrl, err := newSwarmController(
 		"sw-partial", workDir, shortControlDirForTest(t), nil, &swarmOverlayBatch{launches: map[string]swarmWorkerLaunch{}},
 		context.Background(), func() {}, nil, map[string]any{}, swarmDefaults{},
-		true, true, true, false, 1, "", overlay.ModeOverlay, 1, false, false, "completed", nil,
+		true, true, true, false, 1, "", overlay.ModeOverlay, swarmElasticConfig{MaxConcurrency: 1}, false, false, "completed", nil,
 		[]swarmWorker{{index: 0, id: "w0", task: "finish target", resources: []string{"target.txt"}}},
 		[][]int{{}},
 	)

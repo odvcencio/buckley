@@ -510,7 +510,6 @@ type swarmController struct {
 	defaultMaxRetries    int
 	defaultFallbackModel string
 	topIsolation         string
-	concurrency          int
 	maxRetriesCap        int
 	autoCommitDefault    bool
 	commitPush           bool
@@ -584,7 +583,7 @@ func newSwarmController(
 	hydrateDefault, handoffDefault, overlayEnabled, economy bool,
 	defaultMaxRetries int,
 	defaultFallbackModel, topIsolation string,
-	concurrency int,
+	elastic swarmElasticConfig,
 	autoCommitDefault, commitPush bool,
 	commitPolicy string,
 	pauseAfter map[string]bool,
@@ -645,7 +644,7 @@ func newSwarmController(
 		defaultMaxRetries:    defaultMaxRetries,
 		defaultFallbackModel: defaultFallbackModel,
 		topIsolation:         topIsolation,
-		concurrency:          concurrency,
+		scaler:               newSwarmElasticScaler(elastic),
 		autoCommitDefault:    autoCommitDefault,
 		commitPush:           commitPush,
 		commitPolicy:         commitPolicy,
@@ -684,30 +683,15 @@ func newSwarmController(
 			ctrl.scratchNS = strings.TrimSpace(ns)
 		}
 	}
-	if pool, perr := parseSwarmModelPool(rawParams); perr == nil {
-		if minConc, elasticEnabled, perr2 := parseSwarmElasticParams(rawParams, concurrency, len(workers), len(pool)); perr2 == nil {
-			minFreeMemMB, _ := parseSwarmMinFreeMemMB(rawParams, elasticEnabled)
-			ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{
-				Enabled:            elasticEnabled,
-				MinConcurrency:     minConc,
-				MaxConcurrency:     concurrency,
-				InitialConcurrency: concurrency,
-				Cooldown:           5 * time.Second,
-				MinFreeMemMB:       minFreeMemMB,
-			})
-		}
-	}
-	if ctrl.scaler == nil {
-		ctrl.scaler = newSwarmElasticScaler(swarmElasticConfig{MaxConcurrency: concurrency, InitialConcurrency: concurrency})
-	}
-
 	ctrl.initScratchStore(false)
 	if controlDir != "" {
 		if err := ctrl.startSocketServer(); err != nil {
 			ctrl.closeScratchStore()
 			return nil, err
 		}
+		ctrl.mu.Lock()
 		ctrl.writeStateSnapshotLocked()
+		ctrl.mu.Unlock()
 	}
 	return ctrl, nil
 }
@@ -957,6 +941,7 @@ func (c *swarmController) snapshotLocked() SwarmStateSnapshot {
 		snap := c.scaler.Snapshot()
 		out.ElasticScaling = snap.Enabled
 		out.MinConcurrency = snap.MinLimit
+		out.MaxConcurrency = snap.MaxLimit
 		out.ActiveConcurrencyLimit = snap.ActiveLimit
 		out.ScaleUpCount = snap.ScaleUpCount
 		out.ScaleDownCount = snap.ScaleDownCount

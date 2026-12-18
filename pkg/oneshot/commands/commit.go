@@ -49,26 +49,33 @@ func (cr CommitResult) Format() string {
 	cr.Action = commitmsg.NormalizeAction(cr.Action)
 	cr.Scope = strings.TrimSpace(cr.Scope)
 	cr.Subject = strings.TrimSpace(cr.Subject)
-	msg := cr.Header() + "\n\n"
+	var msg strings.Builder
+	msg.WriteString(cr.Header())
+	msg.WriteString("\n\n")
 	for _, bullet := range cr.Body {
 		bullet = commitmsg.NormalizeBullet(bullet)
 		if bullet == "" {
 			continue
 		}
-		msg += "- " + commitmsg.NeutralizeCloseDirectives(bullet) + "\n"
+		msg.WriteString("- ")
+		msg.WriteString(commitmsg.NeutralizeCloseDirectives(bullet))
+		msg.WriteByte('\n')
 	}
 	if cr.Breaking {
-		msg += "\nBREAKING CHANGE: " + breakingDescription(cr.BreakingReason, cr.Subject, cr.Body) + "\n"
+		msg.WriteString("\nBREAKING CHANGE: ")
+		msg.WriteString(breakingDescription(cr.BreakingReason, cr.Subject, cr.Body))
+		msg.WriteByte('\n')
 	}
 	if len(cr.Issues) > 0 {
-		msg += "\n"
+		msg.WriteByte('\n')
 		for _, issue := range cr.Issues {
 			if line := commitmsg.IssueRefLine(issue); line != "" {
-				msg += line + "\n"
+				msg.WriteString(line)
+				msg.WriteByte('\n')
 			}
 		}
 	}
-	return msg
+	return msg.String()
 }
 
 func breakingDescription(reason, subject string, body []string) string {

@@ -257,7 +257,8 @@ func (c *Coordinator) Spawn(ctx context.Context, spec agentcoord.AgentTaskSpec) 
 	if err := c.requireDependencies(ctx, spec.Dependencies); err != nil {
 		return agentcoord.AgentRun{}, err
 	}
-	if strings.TrimSpace(spec.RunID) == "" {
+	generatedRun := spec.RunID == ""
+	if generatedRun {
 		spec.RunID = "run_" + ulid.Make().String()
 	}
 	if strings.TrimSpace(spec.ID) == "" {
@@ -296,7 +297,7 @@ func (c *Coordinator) Spawn(ctx context.Context, spec agentcoord.AgentTaskSpec) 
 	if err != nil {
 		return agentcoord.AgentRun{}, err
 	}
-	durableRun, _, err := c.contracts.EnsureRunContract(ctx, runledger.AgentRun{
+	durableRun, created, err := c.contracts.EnsureRunContract(ctx, runledger.AgentRun{
 		RunID:       spec.RunID,
 		SessionID:   sessionID,
 		ParentRunID: spec.ParentRunID,
@@ -326,7 +327,8 @@ func (c *Coordinator) Spawn(ctx context.Context, spec agentcoord.AgentTaskSpec) 
 	}
 	c.addEvidence(logicalSpec.RunID, taskEvidence...)
 
-	lease, owned, err := c.ensureSpawnAttachment(ctx, spec)
+	fresh := created && generatedRun && spec.AttemptID == "" && spec.LeaseGeneration == 0
+	lease, owned, err := c.ensureSpawnAttachment(ctx, spec, fresh)
 	if err != nil {
 		return agentcoord.AgentRun{}, err
 	}
@@ -448,18 +450,22 @@ func (c *Coordinator) persistTaskContract(ctx context.Context, spec agentcoord.A
 	return logical, []string{obj.ID}, digest, nil
 }
 
-func (c *Coordinator) ensureSpawnAttachment(ctx context.Context, spec agentcoord.AgentTaskSpec) (agentcoord.AttachmentLease, bool, error) {
+func (c *Coordinator) ensureSpawnAttachment(ctx context.Context, spec agentcoord.AgentTaskSpec, fresh bool) (agentcoord.AttachmentLease, bool, error) {
 	leaseDuration, err := validateCanonicalAttachmentLease(c.attachmentLease)
 	if err != nil {
 		return agentcoord.AttachmentLease{}, false, err
 	}
 	sessionID := firstNonEmpty(spec.SessionID, spec.ParentSessionID)
-	current, err := c.attachments.Current(ctx, sessionID, spec.RunID)
-	if err == nil {
-		return current, c.ownsAttempt(current), nil
-	}
-	if !errors.Is(err, runledger.ErrAttachmentNotFound) && !errors.Is(err, runledger.ErrAttachmentExpired) {
-		return agentcoord.AttachmentLease{}, false, fmt.Errorf("inspect durable subagent attachment: %w", err)
+	// Attach elects the owner atomically. A new generated identity needs a
+	// lookup only if a concurrent admission won the election.
+	if !fresh {
+		current, err := c.attachments.Current(ctx, sessionID, spec.RunID)
+		if err == nil {
+			return current, c.ownsAttempt(current), nil
+		}
+		if !errors.Is(err, runledger.ErrAttachmentNotFound) && !errors.Is(err, runledger.ErrAttachmentExpired) {
+			return agentcoord.AttachmentLease{}, false, fmt.Errorf("inspect durable subagent attachment: %w", err)
+		}
 	}
 	attemptID := strings.TrimSpace(spec.AttemptID)
 	if attemptID == "" {

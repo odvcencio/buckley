@@ -11,10 +11,11 @@ import (
 	"strings"
 )
 
-func readSwarmStream(r io.Reader, id string, onWorker func(json.RawMessage)) ([]byte, error) {
+func readSwarmStream(r io.Reader, id string, onWorker func(int)) ([]byte, error) {
 	return readSwarmStreamLimit(r, id, onWorker, maxTailnetStdout)
 }
-func readSwarmStreamLimit(r io.Reader, id string, onWorker func(json.RawMessage), limit int) ([]byte, error) {
+
+func readSwarmStreamLimit(r io.Reader, id string, onWorker func(int), limit int) ([]byte, error) {
 	if r == nil {
 		err := errors.New("swarm stream: nil reader")
 		return swarmPartial(nil, err), err
@@ -60,10 +61,9 @@ func readSwarmStreamLimit(r io.Reader, id string, onWorker func(json.RawMessage)
 			if total > limit {
 				return fail(errors.New("swarm stream: worker data exceeds limit"))
 			}
-			raw := rec.Data
-			workers = append(workers, raw)
+			workers = append(workers, rec.Data)
 			if onWorker != nil {
-				onWorker(append(json.RawMessage(nil), raw...))
+				onWorker(idx)
 			}
 		case "final":
 			var manifest struct {

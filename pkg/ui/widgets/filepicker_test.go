@@ -202,7 +202,11 @@ func TestFilePickerWidget_RenderMatch_UsesRuneColumns(t *testing.T) {
 	w := NewFilePickerWidget(fp)
 	buf := runtime.NewBuffer(12, 1)
 
-	w.renderMatch(buf, 0, 0, "a模型", []int{1, 2}, w.textStyle, false)
+	highlights := []int{2, 1, 2}
+	w.renderMatch(buf, 0, 0, "a模型", highlights, w.textStyle, false)
+	if !slices.Equal(highlights, []int{2, 1, 2}) {
+		t.Fatal("render changed the caller's highlights")
+	}
 
 	assertCellRune(t, buf, 0, 0, 'a')
 	assertCellRune(t, buf, 1, 0, '模')
@@ -212,6 +216,10 @@ func TestFilePickerWidget_RenderMatch_UsesRuneColumns(t *testing.T) {
 	}
 	if buf.Get(2, 0).Style != w.highlightStyle {
 		t.Fatal("expected second unicode rune to use highlight style")
+	}
+	w.renderMatch(buf, 0, 0, "a模型", highlights, w.selectedStyle, true)
+	if buf.Get(1, 0).Style != w.selectedStyle || buf.Get(2, 0).Style != w.selectedStyle {
+		t.Fatal("selected row should ignore highlights")
 	}
 }
 
@@ -401,5 +409,23 @@ func TestFormatFileCount(t *testing.T) {
 		if got != tc.expected {
 			t.Errorf("formatFileCount(%d) = %q, want %q", tc.input, got, tc.expected)
 		}
+	}
+}
+
+func BenchmarkFilePickerWidget_Highlights(b *testing.B) {
+	w := NewFilePickerWidget(filepicker.NewFilePicker("."))
+	buf := runtime.NewBuffer(80, 1)
+	path := "pkg/ui/widgets/filepicker.go"
+	dense := make([]int, len(path))
+	for i := range dense {
+		dense[i] = i
+	}
+	for name, highlights := range map[string][]int{"none": nil, "sparse": {2, 10}, "dense": dense} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				w.renderMatch(buf, 0, 0, path, highlights, w.textStyle, false)
+			}
+		})
 	}
 }

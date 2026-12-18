@@ -494,32 +494,29 @@ func selectTools(requestTools, defaults, preferred []string, limit int) []string
 	if limit <= 0 || len(tools) == 0 {
 		return nil
 	}
-	capacity := limit
-	if len(tools) < capacity {
-		capacity = len(tools)
+	limit = min(limit, len(tools))
+	if len(preferred) == 0 {
+		return tools[:limit:limit]
 	}
-	selected := make([]string, 0, capacity)
-	appendAvailable := func(tool string) bool {
-		index := sort.SearchStrings(tools, tool)
-		if index >= len(tools) || tools[index] != tool {
-			return false
-		}
-		for _, selectedTool := range selected {
-			if selectedTool == tool {
-				return false
-			}
-		}
-		selected = append(selected, tool)
-		return len(selected) == limit
-	}
+	selected := make([]string, 0, limit)
+	used := make([]bool, len(tools))
 	for _, tool := range preferred {
-		if appendAvailable(tool) {
+		index := sort.SearchStrings(tools, tool)
+		if index == len(tools) || tools[index] != tool || used[index] {
+			continue
+		}
+		used[index] = true
+		selected = append(selected, tool)
+		if len(selected) == limit {
 			return selected
 		}
 	}
-	for _, tool := range tools {
-		if appendAvailable(tool) {
-			return selected
+	for i, tool := range tools {
+		if !used[i] {
+			selected = append(selected, tool)
+			if len(selected) == limit {
+				break
+			}
 		}
 	}
 	return selected

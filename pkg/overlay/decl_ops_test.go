@@ -297,3 +297,24 @@ func TestDeclInSession_EditsShadowWithoutTouchingLiveDisk(t *testing.T) {
 		t.Fatal("expected unclaimed BatchEditDeclsInSession to fail")
 	}
 }
+
+func TestBatchEditDecls_ResolvesRenamedAndEarlierSymbols(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "order.go")
+	initial := "package sample\nfunc First() {}\nfunc Last() {}\n"
+	if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+	results, err := BatchEditDecls(dir, []DeclBatchEdit{
+		{RelPath: "order.go", Symbol: "Last", Replacement: "func Renamed() {\n println(1)\n}"},
+		{RelPath: "order.go", Symbol: "First", Replacement: "func First() { println(2) }"},
+		{RelPath: "order.go", Symbol: "Renamed", Delete: true},
+	})
+	if err != nil || len(results) != 3 || results[1].OldStartLine != 2 || results[2].OldEndLine != 5 {
+		t.Fatalf("edits: %+v, error: %v", results, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "package sample\nfunc First() { println(2) }\n" {
+		t.Fatalf("file: %q, error: %v", raw, err)
+	}
+}

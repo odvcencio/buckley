@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -108,6 +109,54 @@ func (s *Store) CreateSessionUnpublished(session *Session) error {
 	return err
 }
 
+// ForkSession copies a session's observed message prefix into a new active session.
+// Recheck workspace and owner inside the transaction before copying any content.
+func (s *Store) ForkSession(ctx context.Context, sourceID string, count int, target *Session) error {
+	if count < 0 {
+		return fmt.Errorf("fork session: negative message count")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("fork session: begin: %w", err)
+	}
+	defer tx.Rollback()
+	now := time.Now()
+	result, err := tx.ExecContext(ctx, `
+ INSERT INTO sessions (session_id,principal,project_path,git_repo,git_branch,model,created_at,last_active,status)
+ SELECT ?,principal,project_path,?,?,?,?,?,?
+ FROM sessions WHERE session_id=? AND COALESCE(principal,'')=? AND project_path=? AND message_count>=?`,
+		target.ID, target.GitRepo, target.GitBranch, target.Model, sqliteTimestamp(target.CreatedAt), sqliteTimestamp(now),
+		SessionStatusActive, sourceID, target.Principal, target.ProjectPath, count)
+	if err != nil {
+		return fmt.Errorf("fork session: insert: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("fork session: source unavailable or changed")
+	}
+	const cols = `role,content,content_json,content_type,tool_calls,tool_call_id,name,reasoning,reasoning_details,embedding,timestamp,tokens,is_summary,is_truncated`
+	result, err = tx.ExecContext(ctx, `INSERT INTO messages (session_id,`+cols+`)
+ SELECT ?,`+cols+` FROM messages WHERE session_id=? ORDER BY id LIMIT ?`, target.ID, sourceID, count)
+	if err != nil {
+		return fmt.Errorf("fork session: copy messages: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != int64(count) {
+		return fmt.Errorf("fork session: source changed during copy")
+	}
+	var tokens int
+	if err := tx.QueryRowContext(ctx, `UPDATE sessions SET message_count=?,
+ total_tokens=(SELECT COALESCE(SUM(tokens),0) FROM messages WHERE session_id=?)
+ WHERE session_id=? RETURNING total_tokens`, count, target.ID, target.ID).Scan(&tokens); err != nil {
+		return fmt.Errorf("fork session: update statistics: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("fork session: commit: %w", err)
+	}
+	target.MessageCount, target.TotalTokens = count, tokens
+	target.Status, target.LastActive = SessionStatusActive, now
+	s.PublishSessionCreated(target)
+	return nil
+}
+
 // PublishSessionCreated notifies observers after an unpublished session has
 // completed its caller-controlled activation boundary.
 func (s *Store) PublishSessionCreated(session *Session) {
@@ -200,12 +249,14 @@ func (s *Store) EnsureSession(sessionID string) error {
 	return s.CreateSession(session)
 }
 
+const sessionListQuery = `SELECT session_id, principal, project_path, git_repo, git_branch, model, created_at, last_active,
+		       message_count, total_tokens, total_cost, status, completed_at
+		FROM sessions`
+
 // ListSessions returns all sessions ordered by last active time.
 func (s *Store) ListSessions(limit int) ([]Session, error) {
 	query := `
-		SELECT session_id, principal, project_path, git_repo, git_branch, model, created_at, last_active,
-		       message_count, total_tokens, total_cost, status, completed_at
-		FROM sessions
+		` + sessionListQuery + `
 		ORDER BY last_active DESC
 		LIMIT ?
 	`
@@ -215,42 +266,7 @@ func (s *Store) ListSessions(limit int) ([]Session, error) {
 	}
 	defer rows.Close()
 
-	sessions := []Session{}
-	for rows.Next() {
-		var session Session
-		var principal sql.NullString
-		var gitRepo, gitBranch, modelID sql.NullString
-		var completed sql.NullTime
-		if err := rows.Scan(
-			&session.ID,
-			&principal,
-			&session.ProjectPath,
-			&gitRepo,
-			&gitBranch,
-			&modelID,
-			&session.CreatedAt,
-			&session.LastActive,
-			&session.MessageCount,
-			&session.TotalTokens,
-			&session.TotalCost,
-			&session.Status,
-			&completed,
-		); err != nil {
-			return nil, err
-		}
-		if completed.Valid {
-			session.CompletedAt = &completed.Time
-		}
-		if principal.Valid {
-			session.Principal = principal.String
-		}
-		session.GitRepo = gitRepo.String
-		session.GitBranch = gitBranch.String
-		session.Model = modelID.String
-		sessions = append(sessions, session)
-	}
-
-	return sessions, rows.Err()
+	return scanSessions(rows, []Session{})
 }
 
 // ListSessionsByRepo returns all sessions tied to a specific git repository/project path.
@@ -260,9 +276,7 @@ func (s *Store) ListSessionsByRepo(repoPath string) ([]Session, error) {
 		return []Session{}, nil
 	}
 	query := `
-		SELECT session_id, principal, project_path, git_repo, git_branch, model, created_at, last_active,
-		       message_count, total_tokens, total_cost, status, completed_at
-		FROM sessions
+		` + sessionListQuery + `
 		WHERE git_repo = ? OR project_path = ?
 		ORDER BY last_active DESC
 	`
@@ -272,7 +286,10 @@ func (s *Store) ListSessionsByRepo(repoPath string) ([]Session, error) {
 	}
 	defer rows.Close()
 
-	var sessions []Session
+	return scanSessions(rows, nil)
+}
+
+func scanSessions(rows *sql.Rows, sessions []Session) ([]Session, error) {
 	for rows.Next() {
 		var session Session
 		var principal sql.NullString

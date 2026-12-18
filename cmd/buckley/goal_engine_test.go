@@ -1150,33 +1150,36 @@ func TestGoalTurnAllowedTools(t *testing.T) {
 	}
 }
 
-func TestGoalActionToolNames_RemovesDiscoveryWithoutChoosingMutation(t *testing.T) {
-	registry := tool.NewEmptyRegistry()
-	for _, candidate := range []*goalStateTestTool{
-		{name: "exec_program", metadata: tool.ToolMetadata{Impact: tool.ImpactReadOnly}},
-		{name: "read_file", metadata: tool.ToolMetadata{Impact: tool.ImpactReadOnly}},
-		{name: "run_shell", metadata: tool.ToolMetadata{Impact: tool.ImpactDestructive}},
-		{name: "edit_file", metadata: tool.ToolMetadata{Impact: tool.ImpactModifying}},
-		{name: "write_file", metadata: tool.ToolMetadata{Impact: tool.ImpactModifying}},
-		{name: "commit_changes", metadata: tool.ToolMetadata{Impact: tool.ImpactModifying}},
-	} {
-		registry.Register(candidate)
-	}
+type goalSchemaCounter struct {
+	goalStateTestTool
+	builds int
+}
 
-	got := goalActionToolNames(registry, codeModeTools)
-	gotSet := make(map[string]bool, len(got))
-	for _, name := range got {
-		gotSet[name] = true
-	}
-	for _, want := range []string{"edit_file", "write_file", "commit_changes"} {
-		if !gotSet[want] {
-			t.Fatalf("action tools %v missing %s", got, want)
-		}
-	}
-	for _, forbidden := range []string{"exec_program", "read_file", "run_shell"} {
-		if gotSet[forbidden] {
-			t.Fatalf("action tools %v retain discovery tool %s", got, forbidden)
-		}
+func (t *goalSchemaCounter) Parameters() builtin.ParameterSchema {
+	t.builds++
+	return t.goalStateTestTool.Parameters()
+}
+
+func TestGoalTurnEngine_BuildsOneSchemaPool(t *testing.T) {
+	for _, phase := range []string{goalloop.PhaseExecute, goalloop.PhaseVerify} {
+		t.Run(phase, func(t *testing.T) {
+			engine, _ := newGoalEngineUnderTest(t, []string{goalEngineTextResponse})
+			counter := &goalSchemaCounter{goalStateTestTool: goalStateTestTool{
+				name: "run_tests", metadata: tool.ToolMetadata{Impact: tool.ImpactModifying},
+			}}
+			engine.registry.Register(counter)
+			_, err := engine.RunTurn(context.Background(), goalloop.TaskContext{
+				RunID: "run-1", TaskID: "task-1", Phase: phase,
+				Goal: goalloop.Goal{Statement: "verify changes"},
+				Spec: goalloop.TaskSpec{Title: "verify changes"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if counter.builds != 1 {
+				t.Fatalf("schema builds = %d, want 1", counter.builds)
+			}
+		})
 	}
 }
 

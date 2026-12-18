@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/bundle"
@@ -37,22 +38,30 @@ type compiledRuleSegment struct {
 }
 
 // Decode per engine so VM pools and IR indexes remain independent.
+var compiledDefaultsOnce sync.Once
+var compiledDefaultsJSON []byte
+var compiledDefaultsErr error
+
 func loadCompiledDefaults() (map[string]compiledRuleDomain, error) {
-	data, err := defaultRules.ReadFile(compiledRulesPath)
-	if err != nil {
-		return nil, err
-	}
-	reader, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	data, err = io.ReadAll(reader)
-	if err != nil {
-		return nil, err
+	compiledDefaultsOnce.Do(func() {
+		data, err := defaultRules.ReadFile(compiledRulesPath)
+		if err != nil {
+			compiledDefaultsErr = err
+			return
+		}
+		reader, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			compiledDefaultsErr = err
+			return
+		}
+		defer reader.Close()
+		compiledDefaultsJSON, compiledDefaultsErr = io.ReadAll(reader)
+	})
+	if compiledDefaultsErr != nil {
+		return nil, compiledDefaultsErr
 	}
 	var archive compiledRuleArchive
-	if err := json.Unmarshal(data, &archive); err != nil {
+	if err := json.Unmarshal(compiledDefaultsJSON, &archive); err != nil {
 		return nil, err
 	}
 	if archive.Version != compiledRulesVersion {

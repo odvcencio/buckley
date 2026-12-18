@@ -533,17 +533,39 @@ func TestSwarmInProc_PromptCacheAndZeroSpool(t *testing.T) {
 	}
 }
 
+func TestSwarmInProc_RejectOverlappingClaims(t *testing.T) {
+	workDir := t.TempDir()
+	initTestGoModule(t, workDir)
+	st := newTestSwarmSubagentTool(t, workDir, nil)
+	t.Cleanup(func() { _ = st.Close() })
+	workers := make([]any, 2)
+	for i := range workers {
+		workers[i] = map[string]any{
+			"id": fmt.Sprintf("worker%d", i), "model": "mock/bench", "role": "entity_editor",
+			"resources":    []any{"pkg/a/a.go::decl:function_declaration::Alpha:0"},
+			"initial_task": "Inspect Alpha",
+		}
+	}
+	res, err := st.Execute(map[string]any{"action": "swarm", "execution_mode": "inproc", "isolation": "overlay", "workers": workers})
+	if err != nil || res.Success || !strings.Contains(res.Error, "BUC1102") {
+		t.Fatalf("overlap should fail before launch, got %v, %v", res, err)
+	}
+}
+
 func BenchmarkSwarmInProc(b *testing.B) {
-	for _, nWorkers := range []int{1, 8, 16} {
-		b.Run(func() string {
-			return map[int]string{1: "Workers_1", 8: "Workers_8", 16: "Workers_16"}[nWorkers]
-		}(), func(b *testing.B) {
+	for _, nWorkers := range []int{1, 8, 16, 32, 64} {
+		b.Run(fmt.Sprintf("Workers_%d", nWorkers), func(b *testing.B) {
 			workDir := b.TempDir()
 			initTestGoModule(b, workDir)
 
+			var inFlight, peak atomic.Int32
 			factory := func(modelID string) agentloop.ModelCaller {
 				return &scriptedInProcCaller{
 					onCall: func(_ context.Context, _ int, _ model.ChatRequest) (*model.ChatResponse, error) {
+						n := inFlight.Add(1)
+						defer inFlight.Add(-1)
+						for prev := peak.Load(); n > prev && !peak.CompareAndSwap(prev, n); prev = peak.Load() {
+						}
 						return inProcFinalResponse("ok-"+modelID, 50, 10), nil
 					},
 				}
@@ -561,10 +583,10 @@ func BenchmarkSwarmInProc(b *testing.B) {
 				workers := make([]any, nWorkers)
 				for w := 0; w < nWorkers; w++ {
 					workers[w] = map[string]any{
-						"id":                 func(k int) string { return "w" + string(rune('a'+k%26)) }(w),
+						"id":                 fmt.Sprintf("worker%d", w),
 						"model":              "mock/bench",
-						"role":               "entity_editor",
-						"resources":          []any{"pkg/a/a.go::decl:function_declaration::Alpha:0"},
+						"role":               "worker",
+						"allowed_tools":      []any{"read_file"},
 						"max_model_requests": 4,
 						"initial_task":       "Inspect Alpha",
 					}
@@ -572,13 +594,14 @@ func BenchmarkSwarmInProc(b *testing.B) {
 				res, err := st.Execute(map[string]any{
 					"action":          "swarm",
 					"execution_mode":  "inproc",
-					"overlay":         false,
+					"isolation":       "none",
 					"max_concurrency": nWorkers,
 					"workers":         workers,
 				})
 				_ = st.Close()
+				_ = st.evidence.(*evidence.SQLiteStore).Close()
 				if err != nil || !res.Success {
-					b.Fatalf("bench swarm failed: err=%v res=%#v", err, res)
+					b.Fatalf("bench swarm failed: err=%v res=%.1200v", err, res)
 				}
 			}
 			b.StopTimer()
@@ -589,7 +612,8 @@ func BenchmarkSwarmInProc(b *testing.B) {
 			if delta < 0 {
 				delta = 0
 			}
-			b.ReportMetric(float64(delta)/float64(nWorkers)/1024.0, "heap_KB/worker")
+			b.ReportMetric(float64(peak.Load()), "peak_calls")
+			b.ReportMetric(float64(delta)/float64(nWorkers*b.N)/1024.0, "heap_KB/worker")
 		})
 	}
 }
@@ -1148,7 +1172,8 @@ func TestComputeVerifyChildGOMAXPROCS(t *testing.T) {
 		{1, 20, 0},
 		{2, 20, 10},
 		{4, 20, 5},
-		{64, 20, 2},
+		{64, 20, 1},
+		{3, 6, 2},
 		{4, 0, 0},
 	}
 	for _, tc := range cases {
@@ -1273,5 +1298,106 @@ func TestSwarmOverlayBatch_CargoTargetPoolReusesSlotsAndCleansUp(t *testing.T) {
 	batch.cleanupVerifyTmpDirs()
 	if _, serr := os.Stat(cargoDir1); !os.IsNotExist(serr) {
 		t.Fatalf("expected cleanupVerifyTmpDirs to remove %q, stat err=%v", cargoDir1, serr)
+	}
+}
+
+func TestInProcToolNames_ShareOnlyImmutableNames(t *testing.T) {
+	t.Setenv("GOMAXPROCS", "6")
+	t.Setenv("BUCKLEY_OVERLAY_BACKEND", "snapshot_dir")
+	batch := &swarmOverlayBatch{verifyChildGOMAXPROCS: 2}
+	t.Cleanup(batch.cleanupVerifyTmpDirs)
+	request := subagent.Request{AllowedTools: []string{" read_file ", "edit_file", "read_file", ""}, VerificationCommand: "go test ."}
+	var edits [2]*EditFileTool
+	var verifies [2]*WorkspaceVerificationTool
+	for i := range edits {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "file.go"), []byte("package main"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		sess, err := overlay.PrepareSession(dir, []string{"file.go"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = sess.Close() })
+		guard := newInProcScopeGuard(dir, []string{"file.go"}, sess)
+		env := map[string]string{"WORKER": fmt.Sprint(i)}
+		if i == 1 {
+			env["GOMAXPROCS"] = "1"
+		}
+		tools, _, cleanup, err := buildInProcTools(dir, sess, guard, request, batch, env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cleanup)
+		edits[i] = tools["edit_file"].(*EditFileTool)
+		verifies[i] = tools["run_verification"].(*WorkspaceVerificationTool)
+		if edits[i].workDir != dir || edits[i].Guard != guard || edits[i].overlaySession != sess || len(tools) != 3 {
+			t.Fatalf("worker %d got another worker's scope or tools", i)
+		}
+	}
+	if len(batch.toolNameSets) != 1 || edits[0] == edits[1] || verifies[0] == verifies[1] {
+		t.Fatal("cache shared instances or missed identical names")
+	}
+	for i, tool := range verifies {
+		if tool.env["WORKER"] != fmt.Sprint(i) || tool.env["GOMAXPROCS"] != fmt.Sprint(2-i) {
+			t.Fatalf("worker %d env=%v", i, tool.env)
+		}
+	}
+	request.AllowedTools[0] = "run_verification"
+	if got := strings.Join(batch.inProcToolNames(request, map[string]string{"BUCKLEY_VERIFY_MODE": "batch", "BUCKLEY_ON_SCOPE_FAULT": "escalate"}), ","); got != "edit_file,escalate,read_file" {
+		t.Fatalf("batch escalation names = %s", got)
+	}
+	if batch.toolNameSets[0].allowed[0] != " read_file " {
+		t.Fatal("cache key aliased caller input")
+	}
+	if got := batch.inProcToolNames(subagent.Request{AllowedTools: []string{}}, nil); len(got) != 0 {
+		t.Fatalf("empty allowlist inherited tools %v", got)
+	}
+}
+
+func TestDiffCheckpointFolder_ExactPromptAndEmptyChanges(t *testing.T) {
+	for _, forced := range []bool{false, true} {
+		f := &diffCheckpointFolder{turnWindow: 1}
+		conv := conversation.New("test")
+		conv.AddSystemMessage("prefix")
+		conv.AddUserMessage("noise")
+		f.RecordCoordinatorNote("note", "keep")
+		if f.MaybeFold(conv, nil, 1) {
+			t.Fatal("folded without changes or diagnostic")
+		}
+		reason, diag := "", ""
+		if forced {
+			reason = "forced by coordinator\n"
+			if !f.ForceFold(conv, nil, 1, "  forced by coordinator  ") {
+				t.Fatal("did not force fold")
+			}
+		} else {
+			diag = "\nLatest failing check/diagnostic:\nfailed\n"
+			f.lastFailureDiag = "failed"
+			if !f.MaybeFold(conv, nil, 1) {
+				t.Fatal("did not fold diagnostic")
+			}
+		}
+		want := "[DIFF CHECKPOINT #1]\nPrevious intermediate tool chatter was folded. The system prompt and original task above remain authoritative.\n" + reason + "\nCurrent overlay changes: (none yet)\n" + diag + "\nCoordinator updates / granted scope:\n- note: keep\n\nContinue cleanly from this checkpoint toward completing and verifying the task."
+		if len(conv.Messages) != 2 || conv.Messages[0].Content != "prefix" || conv.Messages[1].Content != want {
+			t.Fatalf("forced=%v prompt=%+v", forced, conv.Messages)
+		}
+	}
+}
+
+func TestSwarmHandoff_SnapshotAndByteLimits(t *testing.T) {
+	rec := swarmRecord{State: "completed", Answer: " first\nsecond  ", CommitSHA: "1234567890", Overlay: &overlay.OverlayReceipt{PromotedFiles: []string{"a.go", "b.go"}}}
+	h := snapshotHandoff(&swarmWorker{id: "scout", role: "reader"}, &rec)
+	rec.Overlay.PromotedFiles[0] = "other.go"
+	got := buildUpstreamHandoffBlock([]swarmHandoff{h, {index: 7, state: "done", summary: "fallback"}})
+	want := "## Upstream Worker Handoffs\n- **scout** (reader, completed) — changed: a.go, b.go [commit 12345678]\n  first\n  second\n- **#7** (worker, done)\n  fallback"
+	if got != want || buildUpstreamHandoffBlock(nil) != "" {
+		t.Fatalf("handoff=%q", got)
+	}
+	body := strings.Repeat("x", maxUpstreamHandoffPerWorker)
+	h.answer = body + "extra"
+	got = buildUpstreamHandoffBlock([]swarmHandoff{h, h, h})
+	if strings.Count(got, body+"... [truncated]") != 2 || strings.Count(got, "**scout**") != 2 || !strings.HasSuffix(got, "- ... [remaining handoffs truncated]") || len(got) > maxUpstreamHandoffBytes {
+		t.Fatalf("invalid handoff truncation (%d bytes)", len(got))
 	}
 }

@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"m31labs.dev/buckley/internal/sqlitepath"
 	_ "modernc.org/sqlite"
 )
 
@@ -25,6 +25,12 @@ type observerSubscription struct {
 	observer Observer
 	ch       chan Event
 	done     chan struct{}
+
+	// Only invalidations survive overflow, never raw event payloads.
+	resync   func(string)
+	wake     chan struct{}
+	missedMu sync.Mutex
+	missed   map[string]struct{}
 }
 
 // Store manages SQLite database operations
@@ -47,7 +53,7 @@ var ErrStoreClosed = errors.New("storage: closed")
 
 // New creates a new Store backed by SQLite at the given path, initializing WAL mode, foreign keys, and all required tables.
 func New(dbPath string) (*Store, error) {
-	filePath, onDisk := sqliteFilePathFromDSN(dbPath)
+	filePath, onDisk := sqlitepath.FromDSN(dbPath)
 	if onDisk {
 		// Ensure parent directory exists for on-disk databases. (SQLite state can
 		// include sensitive prompts/artifacts; default to private permissions.)
@@ -96,31 +102,6 @@ func New(dbPath string) (*Store, error) {
 	}
 
 	return &Store{db: db}, nil
-}
-
-func sqliteFilePathFromDSN(dsn string) (string, bool) {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" || dsn == ":memory:" {
-		return "", false
-	}
-	if strings.HasPrefix(dsn, "file:") {
-		u, err := url.Parse(dsn)
-		if err != nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "file") {
-			return "", false
-		}
-		path := strings.TrimSpace(u.Path)
-		if path == "" {
-			path = strings.TrimSpace(u.Opaque)
-		}
-		if path == "" || path == ":memory:" {
-			return "", false
-		}
-		return path, true
-	}
-	if strings.Contains(dsn, "://") {
-		return "", false
-	}
-	return dsn, true
 }
 
 func ensurePrivateSQLiteFile(path string) error {
@@ -172,6 +153,12 @@ func (s *Store) DB() *sql.DB {
 // AddObserver registers a new observer that will receive storage events in FIFO
 // order on a dedicated bounded worker goroutine.
 func (s *Store) AddObserver(observer Observer) {
+	s.AddObserverWithResync(observer, nil)
+}
+
+// AddObserverWithResync also schedules a session refresh on the same worker
+// when a committed change could not be queued. Repeated drops coalesce by ID.
+func (s *Store) AddObserverWithResync(observer Observer, resync func(string)) {
 	if observer == nil {
 		return
 	}
@@ -184,6 +171,10 @@ func (s *Store) AddObserver(observer Observer) {
 		observer: observer,
 		ch:       make(chan Event, defaultObserverBufferSize),
 		done:     make(chan struct{}),
+	}
+	if resync != nil {
+		sub.resync = resync
+		sub.wake = make(chan struct{}, 1)
 	}
 	s.observers = append(s.observers, sub)
 	s.observerMu.Unlock()
@@ -198,6 +189,14 @@ func runObserverWorker(sub *observerSubscription) {
 			return
 		case event := <-sub.ch:
 			sub.observer.HandleStorageEvent(event)
+		case <-sub.wake:
+			sub.missedMu.Lock()
+			missed := sub.missed
+			sub.missed = nil
+			sub.missedMu.Unlock()
+			for id := range missed {
+				sub.resync(id)
+			}
 		}
 	}
 }
@@ -224,6 +223,19 @@ func (s *Store) notify(event Event) {
 		case sub.ch <- event:
 		default:
 			s.droppedObserverEvents.Add(1)
+			// Message creation is always followed by the committed session update.
+			if sub.resync != nil && event.SessionID != "" && event.Type != EventMessageCreated {
+				sub.missedMu.Lock()
+				if sub.missed == nil {
+					sub.missed = make(map[string]struct{})
+				}
+				sub.missed[event.SessionID] = struct{}{}
+				sub.missedMu.Unlock()
+				select {
+				case sub.wake <- struct{}{}:
+				default:
+				}
+			}
 		}
 	}
 }

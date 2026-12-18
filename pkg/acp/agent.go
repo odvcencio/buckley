@@ -163,9 +163,13 @@ func (a *Agent) Serve(ctx context.Context, reader io.Reader, writer io.Writer) e
 		// to the waiting SendRequest caller instead of treating it as an
 		// unrecognized method call.
 		if IsResponseMessage(msg) {
-			var resp Response
+			var resp struct {
+				Response
+				Result json.RawMessage `json:"result"`
+			}
 			if err := json.Unmarshal(msg, &resp); err == nil {
-				a.transport.dispatchResponse(&resp)
+				resp.Response.Result = resp.Result
+				a.transport.dispatchResponse(&resp.Response)
 			}
 			continue
 		}
@@ -550,12 +554,8 @@ func (a *Agent) RequestClientPermission(ctx context.Context, sessionID string, t
 	if resp.Error != nil {
 		return nil, fmt.Errorf("session/request_permission error %d: %s", resp.Error.Code, resp.Error.Message)
 	}
-	data, err := json.Marshal(resp.Result)
-	if err != nil {
-		return nil, fmt.Errorf("marshal permission result: %w", err)
-	}
 	var result RequestPermissionResult
-	if err := json.Unmarshal(data, &result); err != nil {
+	if err := resp.decodeResult(&result); err != nil {
 		return nil, fmt.Errorf("parse permission result: %w", err)
 	}
 	return &result.Outcome, nil

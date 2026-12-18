@@ -1702,3 +1702,23 @@ func TestACPCompletionContractTaskIntent_ReadOnly(t *testing.T) {
 		t.Errorf("TaskIntent = %q, want %q", contract.TaskIntent, agentloop.ReadOnlyIntent)
 	}
 }
+
+func TestDispatchSubcommand_InfoAliases(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, aliases := range [][]string{{"help", "-h", "--help"}, {"version", "-v", "--version"}} {
+		var first string
+		for _, alias := range aliases {
+			out := captureStdout(t, func() {
+				if handled, code := dispatchSubcommand([]string{alias}); !handled || code != 0 {
+					t.Fatalf("%q returned handled=%t code=%d", alias, handled, code)
+				}
+			})
+			if first == "" {
+				first = out
+			}
+			if out == "" || out != first {
+				t.Fatalf("unexpected output for %q", alias)
+			}
+		}
+	}
+}

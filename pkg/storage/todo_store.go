@@ -67,24 +67,21 @@ func (s *Store) CreateTodo(todo *Todo) error {
 	return nil
 }
 
+const todoColumns = `id, session_id, content, active_form, status, order_index, parent_id,
+		       created_at, updated_at, completed_at, COALESCE(error_message, ''), COALESCE(metadata, '')`
+
 // UpdateTodoStatus updates the status of a TODO
 func (s *Store) UpdateTodoStatus(id int64, status string, errorMessage string) error {
 	now := time.Now()
 	query := `
 		UPDATE todos
 		SET status = ?, updated_at = ?, error_message = ?, completed_at = ?
-		WHERE id = ?
-	`
+		WHERE id = ? RETURNING ` + todoColumns
 	var completedAt *time.Time
 	if status == "completed" || status == "failed" {
 		completedAt = &now
 	}
-	_, err := s.db.Exec(query, status, now, errorMessage, completedAt, id)
-	if err != nil {
-		return err
-	}
-
-	todo, err := s.GetTodoByID(id)
+	todo, err := scanTodo(s.db.QueryRow(query, status, now, errorMessage, completedAt, id))
 	if err != nil {
 		return err
 	}
@@ -99,8 +96,7 @@ func (s *Store) UpdateTodoStatus(id int64, status string, errorMessage string) e
 // GetTodos retrieves all TODOs for a session ordered by order_index
 func (s *Store) GetTodos(sessionID string) ([]Todo, error) {
 	query := `
-		SELECT id, session_id, content, active_form, status, order_index, parent_id,
-		       created_at, updated_at, completed_at, COALESCE(error_message, ''), COALESCE(metadata, '')
+		SELECT ` + todoColumns + `
 		FROM todos
 		WHERE session_id = ?
 		ORDER BY order_index ASC
@@ -113,24 +109,11 @@ func (s *Store) GetTodos(sessionID string) ([]Todo, error) {
 
 	todos := make([]Todo, 0)
 	for rows.Next() {
-		var todo Todo
-		if err := rows.Scan(
-			&todo.ID,
-			&todo.SessionID,
-			&todo.Content,
-			&todo.ActiveForm,
-			&todo.Status,
-			&todo.OrderIndex,
-			&todo.ParentID,
-			&todo.CreatedAt,
-			&todo.UpdatedAt,
-			&todo.CompletedAt,
-			&todo.ErrorMessage,
-			&todo.Metadata,
-		); err != nil {
+		todo, err := scanTodo(rows)
+		if err != nil {
 			return nil, err
 		}
-		todos = append(todos, todo)
+		todos = append(todos, *todo)
 	}
 
 	return todos, rows.Err()
@@ -139,13 +122,16 @@ func (s *Store) GetTodos(sessionID string) ([]Todo, error) {
 // GetTodoByID returns a single TODO item by ID.
 func (s *Store) GetTodoByID(id int64) (*Todo, error) {
 	query := `
-		SELECT id, session_id, content, active_form, status, order_index, parent_id,
-		       created_at, updated_at, completed_at, COALESCE(error_message, ''), COALESCE(metadata, '')
+		SELECT ` + todoColumns + `
 		FROM todos
 		WHERE id = ?
 	`
+	return scanTodo(s.db.QueryRow(query, id))
+}
+
+func scanTodo(row rowScanner) (*Todo, error) {
 	var todo Todo
-	err := s.db.QueryRow(query, id).Scan(
+	err := row.Scan(
 		&todo.ID,
 		&todo.SessionID,
 		&todo.Content,
@@ -171,35 +157,13 @@ func (s *Store) GetTodoByID(id int64) (*Todo, error) {
 // GetActiveTodo returns the currently in_progress TODO
 func (s *Store) GetActiveTodo(sessionID string) (*Todo, error) {
 	query := `
-		SELECT id, session_id, content, active_form, status, order_index, parent_id,
-		       created_at, updated_at, completed_at, COALESCE(error_message, ''), COALESCE(metadata, '')
+		SELECT ` + todoColumns + `
 		FROM todos
 		WHERE session_id = ? AND status = 'in_progress'
 		ORDER BY order_index ASC
 		LIMIT 1
 	`
-	var todo Todo
-	err := s.db.QueryRow(query, sessionID).Scan(
-		&todo.ID,
-		&todo.SessionID,
-		&todo.Content,
-		&todo.ActiveForm,
-		&todo.Status,
-		&todo.OrderIndex,
-		&todo.ParentID,
-		&todo.CreatedAt,
-		&todo.UpdatedAt,
-		&todo.CompletedAt,
-		&todo.ErrorMessage,
-		&todo.Metadata,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return &todo, nil
+	return scanTodo(s.db.QueryRow(query, sessionID))
 }
 
 // DeleteTodos deletes all TODOs for a session

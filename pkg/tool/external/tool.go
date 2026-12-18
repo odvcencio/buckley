@@ -5,13 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"os/exec"
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
+	"m31labs.dev/buckley/internal/toolenv"
 	"m31labs.dev/buckley/pkg/tool/builtin"
 )
 
@@ -24,7 +23,7 @@ type ExternalTool struct {
 	manifest       *ToolManifest
 	executable     string
 	workDir        string
-	env            map[string]string
+	env            []string
 	maxExecTime    time.Duration
 	maxOutputBytes int
 }
@@ -49,7 +48,7 @@ func (et *ExternalTool) SetEnv(env map[string]string) {
 	if et == nil {
 		return
 	}
-	et.env = sanitizeEnvMap(env)
+	et.env = externalEnvPairs(env)
 }
 
 func (et *ExternalTool) SetMaxExecTimeSeconds(seconds int32) {
@@ -261,7 +260,7 @@ func (et *ExternalTool) ExecuteWithContext(ctx context.Context, params map[strin
 	if et.workDir != "" {
 		cmd.Dir = et.workDir
 	}
-	cmd.Env = mergeEnv(cmd.Env, et.env)
+	cmd.Env = toolenv.Merge(cmd.Env, et.env)
 	cmd.Stdin = bytes.NewReader(input)
 
 	maxBytes := et.outputByteLimit()
@@ -322,60 +321,24 @@ func (et *ExternalTool) ExecuteWithContext(ctx context.Context, params map[strin
 	return &result, nil
 }
 
-func sanitizeEnvMap(env map[string]string) map[string]string {
-	if len(env) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(env))
-	for k, v := range env {
-		key := strings.TrimSpace(k)
-		if !isValidEnvKey(key) {
-			continue
-		}
-		out[key] = v
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-func isValidEnvKey(key string) bool {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return false
-	}
-	for i, r := range key {
-		if i == 0 {
-			if !(r == '_' || unicode.IsLetter(r)) {
-				return false
-			}
-			continue
-		}
-		if !(r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			return false
-		}
-	}
-	return true
-}
-
+// Hook processes receive raw overrides independently of ExternalTool.SetEnv.
 func mergeEnv(base []string, overrides map[string]string) []string {
-	overrides = sanitizeEnvMap(overrides)
-	if len(overrides) == 0 {
-		return base
-	}
-	if base == nil {
-		base = os.Environ()
-	}
+	return toolenv.Merge(base, externalEnvPairs(overrides))
+}
 
+func externalEnvPairs(env map[string]string) []string {
+	overrides := toolenv.Sanitize(env)
+	if len(overrides) == 0 {
+		return nil
+	}
 	keys := make([]string, 0, len(overrides))
 	for k := range overrides {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
-	for _, k := range keys {
-		base = append(base, fmt.Sprintf("%s=%s", k, overrides[k]))
+	for i, k := range keys {
+		keys[i] = k + "=" + overrides[k]
 	}
-	return base
+	return keys
 }

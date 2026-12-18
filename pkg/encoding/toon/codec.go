@@ -88,7 +88,7 @@ func SanitizeOutput(text string) string {
 	}
 
 	lines := strings.Split(text, "\n")
-	var result []string
+	result := lines[:0]
 	inToonBlock := false
 
 	for _, line := range lines {
@@ -112,17 +112,15 @@ func SanitizeOutput(text string) string {
 		}
 
 		if !inToonBlock {
+			// One empty line between retained rows produces two newlines.
+			if line == "" && len(result) > 0 && result[len(result)-1] == "" {
+				continue
+			}
 			result = append(result, line)
 		}
 	}
 
-	// Clean up multiple consecutive empty lines
-	output := strings.Join(result, "\n")
-	for strings.Contains(output, "\n\n\n") {
-		output = strings.ReplaceAll(output, "\n\n\n", "\n\n")
-	}
-
-	return strings.TrimSpace(output)
+	return strings.TrimSpace(strings.Join(result, "\n"))
 }
 
 // FormatForDisplay converts TOON-encoded data to human-readable format.

@@ -499,44 +499,52 @@ func taskWorkflowWithApproval(ctx *workflow.WorkflowContext, turnActivity string
 			return total, nil
 		}
 
-		if err := ctx.CallActivity(ActivityRecordApprovalWait,
-			workflow.WithActivityInput(durability.ApprovalWait{
-				RunID:              start.RunID,
-				TaskID:             start.TaskID,
-				WorkflowInstanceID: ctx.ID(),
-				Reason:             round.Decision,
-			}),
-		).Await(nil); err != nil {
-			return total, fmt.Errorf("record approval wait: %w", err)
+		approved, err := waitForTaskApproval(ctx, start, round)
+		if err != nil {
+			return total, err
 		}
-
-		var decision durability.ApprovalDecision
-		waitErr := ctx.WaitForExternalEvent(durability.ApprovalEventName, time.Duration(start.ApprovalWaitMS)*time.Millisecond).Await(&decision)
-		resolution := durability.ApprovalResolution{
-			RunID:              start.RunID,
-			TaskID:             start.TaskID,
-			WorkflowInstanceID: ctx.ID(),
-			Reason:             decision.Reason,
-		}
-		switch {
-		case waitErr != nil:
-			resolution.Outcome = durability.ApprovalTimedOut
-		case decision.Approved:
-			resolution.Outcome = durability.ApprovalApproved
-		default:
-			resolution.Outcome = durability.ApprovalDenied
-		}
-		if err := ctx.CallActivity(ActivityResolveApproval,
-			workflow.WithActivityInput(resolution),
-		).Await(nil); err != nil {
-			return total, fmt.Errorf("resolve approval: %w", err)
-		}
-		if resolution.Outcome != durability.ApprovalApproved {
+		if !approved {
 			return total, nil
 		}
 		// Approved: loop. driveTaskTurns re-seeds from the unparked
 		// checkpoint, opening a new generation.
 	}
+}
+
+func waitForTaskApproval(ctx *workflow.WorkflowContext, start taskStart, round durability.TaskOutcome) (bool, error) {
+	if err := ctx.CallActivity(ActivityRecordApprovalWait,
+		workflow.WithActivityInput(durability.ApprovalWait{
+			RunID:              start.RunID,
+			TaskID:             start.TaskID,
+			WorkflowInstanceID: ctx.ID(),
+			Reason:             round.Decision,
+		}),
+	).Await(nil); err != nil {
+		return false, fmt.Errorf("record approval wait: %w", err)
+	}
+
+	var decision durability.ApprovalDecision
+	waitErr := ctx.WaitForExternalEvent(durability.ApprovalEventName, time.Duration(start.ApprovalWaitMS)*time.Millisecond).Await(&decision)
+	resolution := durability.ApprovalResolution{
+		RunID:              start.RunID,
+		TaskID:             start.TaskID,
+		WorkflowInstanceID: ctx.ID(),
+		Reason:             decision.Reason,
+	}
+	switch {
+	case waitErr != nil:
+		resolution.Outcome = durability.ApprovalTimedOut
+	case decision.Approved:
+		resolution.Outcome = durability.ApprovalApproved
+	default:
+		resolution.Outcome = durability.ApprovalDenied
+	}
+	if err := ctx.CallActivity(ActivityResolveApproval,
+		workflow.WithActivityInput(resolution),
+	).Await(nil); err != nil {
+		return false, fmt.Errorf("resolve approval: %w", err)
+	}
+	return resolution.Outcome == durability.ApprovalApproved, nil
 }
 
 // taskWorkflowWithApprovalV4 carries the V3 approval contract forward while
@@ -569,39 +577,11 @@ func taskWorkflowWithApprovalV4(ctx *workflow.WorkflowContext) (any, error) {
 			return total, nil
 		}
 
-		if err := ctx.CallActivity(ActivityRecordApprovalWait,
-			workflow.WithActivityInput(durability.ApprovalWait{
-				RunID:              start.RunID,
-				TaskID:             start.TaskID,
-				WorkflowInstanceID: ctx.ID(),
-				Reason:             round.Decision,
-			}),
-		).Await(nil); err != nil {
-			return total, fmt.Errorf("record approval wait: %w", err)
+		approved, err := waitForTaskApproval(ctx, start, round)
+		if err != nil {
+			return total, err
 		}
-
-		var decision durability.ApprovalDecision
-		waitErr := ctx.WaitForExternalEvent(durability.ApprovalEventName, time.Duration(start.ApprovalWaitMS)*time.Millisecond).Await(&decision)
-		resolution := durability.ApprovalResolution{
-			RunID:              start.RunID,
-			TaskID:             start.TaskID,
-			WorkflowInstanceID: ctx.ID(),
-			Reason:             decision.Reason,
-		}
-		switch {
-		case waitErr != nil:
-			resolution.Outcome = durability.ApprovalTimedOut
-		case decision.Approved:
-			resolution.Outcome = durability.ApprovalApproved
-		default:
-			resolution.Outcome = durability.ApprovalDenied
-		}
-		if err := ctx.CallActivity(ActivityResolveApproval,
-			workflow.WithActivityInput(resolution),
-		).Await(nil); err != nil {
-			return total, fmt.Errorf("resolve approval: %w", err)
-		}
-		if resolution.Outcome != durability.ApprovalApproved {
+		if !approved {
 			return total, nil
 		}
 	}

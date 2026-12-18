@@ -5,13 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"m31labs.dev/buckley/internal/sqlitepath"
 	_ "modernc.org/sqlite"
 )
 
@@ -23,7 +23,7 @@ type SQLiteEventStore struct {
 
 // NewSQLiteEventStore creates a new SQLite-backed event store
 func NewSQLiteEventStore(dbPath string) (*SQLiteEventStore, error) {
-	if filePath, onDisk := sqliteFilePathFromDSN(dbPath); onDisk {
+	if filePath, onDisk := sqlitepath.FromDSN(dbPath); onDisk {
 		if dir := filepath.Dir(filePath); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("failed to create database directory: %w", err)
@@ -71,31 +71,6 @@ func NewSQLiteEventStore(dbPath string) (*SQLiteEventStore, error) {
 	}
 
 	return store, nil
-}
-
-func sqliteFilePathFromDSN(dsn string) (string, bool) {
-	dsn = strings.TrimSpace(dsn)
-	if dsn == "" || dsn == ":memory:" {
-		return "", false
-	}
-	if strings.HasPrefix(dsn, "file:") {
-		u, err := url.Parse(dsn)
-		if err != nil || !strings.EqualFold(strings.TrimSpace(u.Scheme), "file") {
-			return "", false
-		}
-		path := strings.TrimSpace(u.Path)
-		if path == "" {
-			path = strings.TrimSpace(u.Opaque)
-		}
-		if path == "" || path == ":memory:" {
-			return "", false
-		}
-		return path, true
-	}
-	if strings.Contains(dsn, "://") {
-		return "", false
-	}
-	return dsn, true
 }
 
 func ensurePrivateSQLiteFile(path string) error {

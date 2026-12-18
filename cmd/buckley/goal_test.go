@@ -698,3 +698,93 @@ func TestGoalBackendForAntigravityAndAgyAlias(t *testing.T) {
 		t.Fatalf("Command() with BUCKLEY_AGY_COMMAND = %q, want /opt/bin/agy", ext.Command())
 	}
 }
+
+func TestRunGoalList_FiltersBeforeLimit(t *testing.T) {
+	t.Setenv(envBuckleyDataDir, t.TempDir())
+	stores, cleanup, err := openGoalStores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	for i := range 16 {
+		backend := "unrelated"
+		if i == 1 || i == 13 || i == 15 {
+			backend = "goalloop"
+		}
+		_, err := stores.ledger.StartRun(t.Context(), runledger.AgentRun{
+			RunID: fmt.Sprintf("run-%02d", i), SessionID: "session", Backend: backend, StartedAt: time.Unix(int64(100+i), 0),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := captureStdout(t, func() { err = runGoalList([]string{"--limit", "2"}) })
+	if err != nil || strings.Count(out, "run-") != 2 || !strings.HasPrefix(out, "run-01 ") || !strings.Contains(out, "\nrun-13 ") {
+		t.Fatalf("listed %q, %v", out, err)
+	}
+	for _, limit := range []string{"0", "-1"} {
+		if err := runGoalList([]string{"--limit", limit}); err == nil {
+			t.Errorf("accepted limit %s", limit)
+		}
+	}
+}
+
+func TestPrintGoalStatus_UsesRootCheckpoint(t *testing.T) {
+	t.Setenv(envBuckleyDataDir, t.TempDir())
+	stores, cleanup, err := openGoalStores()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cleanup)
+	parent := ""
+	for _, id := range []string{"root", "child", "grandchild"} {
+		_, err := stores.ledger.StartRun(t.Context(), runledger.AgentRun{RunID: id, SessionID: "s", ParentRunID: parent})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stores.ledger.Append(t.Context(), runledger.Event{
+			Type: runledger.EventTaskCreated, RunID: id, TaskID: id + "-task", Payload: map[string]any{"title": id + " title"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		parent = id
+	}
+	_, err = stores.checkpoints.Save(t.Context(), taskstate.SaveInput{
+		SessionID: "s", RunID: "root", Reason: taskstate.TriggerTestStateChange,
+		State: taskstate.CheckpointState{
+			Schema: taskstate.SchemaVersion, TaskID: "root-task", Status: taskstate.StatusInProgress,
+			CompletionEvidence: taskstate.CompletionEvidenceState{Version: 1},
+			Checks:             []taskstate.VerificationEntry{{Check: "unit tests", Status: taskstate.VerificationPending}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() { err = printGoalStatus(t.Context(), stores, "root") })
+	if err != nil || !strings.Contains(out, "[in_progress] root title (root-task) — verification debt 1") || strings.Contains(out, "child") {
+		t.Fatalf("status %q, %v", out, err)
+	}
+}
+
+func TestWaitingGoalApprovals_NewWaitAfterResolution(t *testing.T) {
+	ledger := newGoalTestLedger(t)
+	run, err := ledger.StartRun(t.Context(), runledger.AgentRun{SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []struct{ kind, instance string }{
+		{runledger.EventDurableApprovalWaiting, "old"},
+		{runledger.EventDurableApprovalResolved, "old"},
+		{runledger.EventControllerDecision, "ignored"},
+		{runledger.EventDurableApprovalWaiting, "new"},
+		{runledger.EventDurableApprovalResolved, "old"},
+	} {
+		_, err := ledger.Append(t.Context(), runledger.Event{RunID: run.RunID, TaskID: "task", Type: e.kind, Payload: map[string]any{"workflow_instance_id": e.instance}})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := waitingGoalApprovals(t.Context(), ledger, run.RunID); err != nil || got["task"] != "new" {
+		t.Fatalf("approvals %v, %v", got, err)
+	}
+}

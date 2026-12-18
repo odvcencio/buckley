@@ -294,28 +294,43 @@ func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (plan
 	var unitWaves [][]int
 	placed := make([]bool, len(units))
 	placedCount := 0
-	for placedCount < len(units) {
-		var wave []int
-		for _, u := range unitOrder {
-			if !placed[u] && indegree[u] == 0 {
-				wave = append(wave, u)
-			}
+	ready := make([]int, 0, len(units))
+	for _, u := range unitOrder {
+		if indegree[u] == 0 {
+			ready = append(ready, u)
 		}
+	}
+	for placedCount < len(units) {
+		wave := ready
 		if len(wave) == 0 {
+			// Preserve the deterministic fallback for any residual cycle.
 			for _, u := range unitOrder {
 				if !placed[u] {
 					wave = append(wave, u)
 				}
 			}
 		}
+		unitWaves = append(unitWaves, wave)
+		nextReady := make([]int, 0)
 		for _, u := range wave {
 			placed[u] = true
 			placedCount++
 			for v := range compOut[u] {
+				if placed[v] {
+					continue
+				}
 				indegree[v]--
+				if indegree[v] == 0 {
+					nextReady = append(nextReady, v)
+				}
 			}
 		}
-		unitWaves = append(unitWaves, wave)
+		if len(nextReady) > 1 {
+			slices.SortFunc(nextReady, func(a, b int) int {
+				return strings.Compare(units[a].dirs[0], units[b].dirs[0])
+			})
+		}
+		ready = nextReady
 	}
 	return planTopology{
 		absRoot:   absRoot,

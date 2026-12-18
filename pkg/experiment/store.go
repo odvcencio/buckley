@@ -204,17 +204,21 @@ func (s *Store) UpdateExperimentStatus(id string, status ExperimentStatus, compl
 	return err
 }
 
+type rowScanner interface {
+	Scan(...any) error
+}
+
+const experimentSelect = `SELECT id, name, description, hypothesis, task_prompt, task_context,
+	task_working_dir, task_timeout_ms, status, created_at, completed_at
+	FROM experiments`
+
 // ListExperiments returns recent experiments, optionally filtered by status.
 func (s *Store) ListExperiments(limit int, status ExperimentStatus) ([]Experiment, error) {
 	if s == nil || s.db == nil {
 		return nil, ErrStoreUnavailable
 	}
 
-	query := `
-		SELECT id, name, description, hypothesis, task_prompt, task_context,
-		       task_working_dir, task_timeout_ms, status, created_at, completed_at
-		FROM experiments
-	`
+	query := experimentSelect
 	var args []any
 	if status != "" {
 		query += " WHERE status = ?"
@@ -235,39 +239,8 @@ func (s *Store) ListExperiments(limit int, status ExperimentStatus) ([]Experimen
 	var experiments []Experiment
 	for rows.Next() {
 		var exp Experiment
-		var desc sql.NullString
-		var hypo sql.NullString
-		var ctx sql.NullString
-		var workdir sql.NullString
-		var timeout sql.NullInt64
-		var statusStr string
-		var completed sql.NullTime
-
-		if err := rows.Scan(
-			&exp.ID,
-			&exp.Name,
-			&desc,
-			&hypo,
-			&exp.Task.Prompt,
-			&ctx,
-			&workdir,
-			&timeout,
-			&statusStr,
-			&exp.CreatedAt,
-			&completed,
-		); err != nil {
+		if err := scanExperiment(rows, &exp); err != nil {
 			return nil, err
-		}
-		exp.Description = desc.String
-		exp.Hypothesis = hypo.String
-		exp.Task.WorkingDir = workdir.String
-		exp.Task.Timeout = durationFromMillis(timeout)
-		exp.Status = ExperimentStatus(statusStr)
-		if completed.Valid {
-			exp.CompletedAt = &completed.Time
-		}
-		if err := unmarshalJSON(ctx.String, &exp.Task.Context); err != nil {
-			return nil, fmt.Errorf("decode task context: %w", err)
 		}
 		experiments = append(experiments, exp)
 	}
@@ -284,65 +257,7 @@ func (s *Store) GetExperiment(id string) (*Experiment, error) {
 		return nil, errors.New("experiment id is required")
 	}
 
-	row := s.db.QueryRow(`
-		SELECT id, name, description, hypothesis, task_prompt, task_context,
-		       task_working_dir, task_timeout_ms, status, created_at, completed_at
-		FROM experiments WHERE id = ?
-	`, id)
-
-	var exp Experiment
-	var desc sql.NullString
-	var hypo sql.NullString
-	var ctx sql.NullString
-	var workdir sql.NullString
-	var timeout sql.NullInt64
-	var statusStr string
-	var completed sql.NullTime
-
-	if err := row.Scan(
-		&exp.ID,
-		&exp.Name,
-		&desc,
-		&hypo,
-		&exp.Task.Prompt,
-		&ctx,
-		&workdir,
-		&timeout,
-		&statusStr,
-		&exp.CreatedAt,
-		&completed,
-	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
-	}
-
-	exp.Description = desc.String
-	exp.Hypothesis = hypo.String
-	exp.Task.WorkingDir = workdir.String
-	exp.Task.Timeout = durationFromMillis(timeout)
-	exp.Status = ExperimentStatus(statusStr)
-	if completed.Valid {
-		exp.CompletedAt = &completed.Time
-	}
-	if err := unmarshalJSON(ctx.String, &exp.Task.Context); err != nil {
-		return nil, fmt.Errorf("decode task context: %w", err)
-	}
-
-	variants, err := s.listVariants(id)
-	if err != nil {
-		return nil, err
-	}
-	exp.Variants = variants
-
-	criteria, err := s.listCriteria(id)
-	if err != nil {
-		return nil, err
-	}
-	exp.Criteria = criteria
-
-	return &exp, nil
+	return s.loadExperiment(s.db.QueryRow(experimentSelect+" WHERE id = ?", id))
 }
 
 // FindExperimentByName loads the most recent experiment with the given name.
@@ -355,53 +270,16 @@ func (s *Store) FindExperimentByName(name string) (*Experiment, error) {
 		return nil, errors.New("experiment name is required")
 	}
 
-	row := s.db.QueryRow(`
-		SELECT id, name, description, hypothesis, task_prompt, task_context,
-		       task_working_dir, task_timeout_ms, status, created_at, completed_at
-		FROM experiments
-		WHERE name = ?
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, name)
+	return s.loadExperiment(s.db.QueryRow(experimentSelect+" WHERE name = ? ORDER BY created_at DESC LIMIT 1", name))
+}
 
+func (s *Store) loadExperiment(row *sql.Row) (*Experiment, error) {
 	var exp Experiment
-	var desc sql.NullString
-	var hypo sql.NullString
-	var ctx sql.NullString
-	var workdir sql.NullString
-	var timeout sql.NullInt64
-	var statusStr string
-	var completed sql.NullTime
-
-	if err := row.Scan(
-		&exp.ID,
-		&exp.Name,
-		&desc,
-		&hypo,
-		&exp.Task.Prompt,
-		&ctx,
-		&workdir,
-		&timeout,
-		&statusStr,
-		&exp.CreatedAt,
-		&completed,
-	); err != nil {
+	if err := scanExperiment(row, &exp); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
-	}
-
-	exp.Description = desc.String
-	exp.Hypothesis = hypo.String
-	exp.Task.WorkingDir = workdir.String
-	exp.Task.Timeout = durationFromMillis(timeout)
-	exp.Status = ExperimentStatus(statusStr)
-	if completed.Valid {
-		exp.CompletedAt = &completed.Time
-	}
-	if err := unmarshalJSON(ctx.String, &exp.Task.Context); err != nil {
-		return nil, fmt.Errorf("decode task context: %w", err)
 	}
 
 	variants, err := s.listVariants(exp.ID)
@@ -417,6 +295,45 @@ func (s *Store) FindExperimentByName(name string) (*Experiment, error) {
 	exp.Criteria = criteria
 
 	return &exp, nil
+}
+
+func scanExperiment(row rowScanner, exp *Experiment) error {
+	var desc sql.NullString
+	var hypo sql.NullString
+	var ctx sql.NullString
+	var workdir sql.NullString
+	var timeout sql.NullInt64
+	var statusStr string
+	var completed sql.NullTime
+
+	if err := row.Scan(
+		&exp.ID,
+		&exp.Name,
+		&desc,
+		&hypo,
+		&exp.Task.Prompt,
+		&ctx,
+		&workdir,
+		&timeout,
+		&statusStr,
+		&exp.CreatedAt,
+		&completed,
+	); err != nil {
+		return err
+	}
+
+	exp.Description = desc.String
+	exp.Hypothesis = hypo.String
+	exp.Task.WorkingDir = workdir.String
+	exp.Task.Timeout = durationFromMillis(timeout)
+	exp.Status = ExperimentStatus(statusStr)
+	if completed.Valid {
+		exp.CompletedAt = &completed.Time
+	}
+	if err := unmarshalJSON(ctx.String, &exp.Task.Context); err != nil {
+		return fmt.Errorf("decode task context: %w", err)
+	}
+	return nil
 }
 
 // SaveRun inserts or updates a run record.
@@ -568,6 +485,12 @@ func (s *Store) SaveRun(run *Run) error {
 	return nil
 }
 
+const runColumns = `variant_id, session_id, branch, status, output, files_changed, error,
+	duration_ms, prompt_tokens, completion_tokens, total_cost,
+	usage_json, cost_unknown,
+	tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
+	started_at, completed_at, input_manifest_json, model_executions_json`
+
 // ListRuns returns runs for an experiment.
 func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 	if s == nil || s.db == nil {
@@ -577,16 +500,8 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 		return nil, errors.New("experiment id is required")
 	}
 
-	rows, err := s.db.Query(`
-		SELECT id, variant_id, session_id, branch, status, output, files_changed, error,
-		       duration_ms, prompt_tokens, completion_tokens, total_cost,
-		       usage_json, cost_unknown,
-		       tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
-		       started_at, completed_at, input_manifest_json, model_executions_json
-		FROM experiment_runs
-		WHERE experiment_id = ?
-		ORDER BY started_at
-	`, experimentID)
+	rows, err := s.db.Query(`SELECT id, `+runColumns+`
+		FROM experiment_runs WHERE experiment_id = ? ORDER BY started_at`, experimentID)
 	if err != nil {
 		return nil, err
 	}
@@ -594,103 +509,9 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 
 	var runs []Run
 	for rows.Next() {
-		var run Run
-		var sessionID sql.NullString
-		var statusStr string
-		var output sql.NullString
-		var filesChanged sql.NullString
-		var errStr sql.NullString
-		var duration sql.NullInt64
-		var promptTokens sql.NullInt64
-		var completionTokens sql.NullInt64
-		var totalCost sql.NullFloat64
-		var usageJSON sql.NullString
-		var costUnknown sql.NullInt64
-		var toolCalls sql.NullInt64
-		var toolSuccesses sql.NullInt64
-		var toolFailures sql.NullInt64
-		var formatsJSON string
-		var filesModified sql.NullInt64
-		var linesChanged sql.NullInt64
-		var completed sql.NullTime
-		var inputManifest sql.NullString
-		var modelExecutions sql.NullString
-
-		if err := rows.Scan(
-			&run.ID,
-			&run.VariantID,
-			&sessionID,
-			&run.Branch,
-			&statusStr,
-			&output,
-			&filesChanged,
-			&errStr,
-			&duration,
-			&promptTokens,
-			&completionTokens,
-			&totalCost,
-			&usageJSON,
-			&costUnknown,
-			&toolCalls,
-			&toolSuccesses,
-			&toolFailures,
-			&run.Metrics.EditAttempts,
-			&run.Metrics.EditFailures,
-			&formatsJSON,
-			&filesModified,
-			&linesChanged,
-			&run.StartedAt,
-			&completed,
-			&inputManifest,
-			&modelExecutions,
-		); err != nil {
+		run := Run{ExperimentID: experimentID}
+		if err := scanRun(rows, &run, &run.ID); err != nil {
 			return nil, err
-		}
-		run.ExperimentID = experimentID
-		run.SessionID = sessionID.String
-		run.Status = RunStatus(statusStr)
-		run.Output = output.String
-		if errStr.Valid {
-			value := errStr.String
-			run.Error = &value
-		}
-		run.Metrics.DurationMs = duration.Int64
-		run.Metrics.PromptTokens = int(promptTokens.Int64)
-		run.Metrics.CompletionTokens = int(completionTokens.Int64)
-		run.Metrics.TotalCost = totalCost.Float64
-		if usageJSON.Valid {
-			usage, err := unmarshalRunUsage(usageJSON.String)
-			if err != nil {
-				return nil, fmt.Errorf("decode run usage evidence for %s: %w", run.ID, err)
-			}
-			run.Metrics.Usage = usage
-		}
-		run.Metrics.CostUnknown = costUnknown.Valid && costUnknown.Int64 != 0
-		run.Metrics.ToolCalls = int(toolCalls.Int64)
-		run.Metrics.ToolSuccesses = int(toolSuccesses.Int64)
-		run.Metrics.ToolFailures = int(toolFailures.Int64)
-		if err := unmarshalJSON(formatsJSON, &run.Metrics.EditFormats); err != nil {
-			return nil, fmt.Errorf("decode edit metrics: %w", err)
-		}
-		run.Metrics.FilesModified = int(filesModified.Int64)
-		run.Metrics.LinesChanged = int(linesChanged.Int64)
-		if completed.Valid {
-			run.CompletedAt = &completed.Time
-		}
-		if err := unmarshalJSON(filesChanged.String, &run.Files); err != nil {
-			return nil, fmt.Errorf("decode files: %w", err)
-		}
-		manifest, err := unmarshalRunInputManifest(inputManifest.String)
-		if err != nil {
-			return nil, fmt.Errorf("decode run input manifest for %s: %w", run.ID, err)
-		}
-		run.InputManifest = manifest
-		if modelExecutions.Valid {
-			identities, err := unmarshalModelExecutions(modelExecutions.String)
-			if err != nil {
-				return nil, fmt.Errorf("decode run model executions for %s: %w", run.ID, err)
-			}
-			run.ModelExecutions = identities
 		}
 		runs = append(runs, run)
 	}
@@ -706,16 +527,19 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 		return nil, errors.New("run id is required")
 	}
 
-	row := s.db.QueryRow(`
-		SELECT experiment_id, variant_id, session_id, branch, status, output, files_changed, error,
-		       duration_ms, prompt_tokens, completion_tokens, total_cost,
-		       usage_json, cost_unknown,
-		       tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
-		       started_at, completed_at, input_manifest_json, model_executions_json
-		FROM experiment_runs WHERE id = ?
-	`, runID)
+	row := s.db.QueryRow("SELECT experiment_id, "+runColumns+" FROM experiment_runs WHERE id = ?", runID)
+	run := Run{ID: runID}
+	if err := scanRun(row, &run, &run.ExperimentID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &run, nil
+}
 
-	var run Run
+// Each query supplies one ID and selects the other as its first column.
+func scanRun(row rowScanner, run *Run, firstID *string) error {
 	var sessionID sql.NullString
 	var statusStr string
 	var output sql.NullString
@@ -738,7 +562,7 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 	var modelExecutions sql.NullString
 
 	if err := row.Scan(
-		&run.ExperimentID,
+		firstID,
 		&run.VariantID,
 		&sessionID,
 		&run.Branch,
@@ -765,13 +589,9 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 		&inputManifest,
 		&modelExecutions,
 	); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return nil, err
+		return err
 	}
 
-	run.ID = runID
 	run.SessionID = sessionID.String
 	run.Status = RunStatus(statusStr)
 	run.Output = output.String
@@ -786,7 +606,7 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 	if usageJSON.Valid {
 		usage, err := unmarshalRunUsage(usageJSON.String)
 		if err != nil {
-			return nil, fmt.Errorf("decode run usage evidence for %s: %w", run.ID, err)
+			return fmt.Errorf("decode run usage evidence for %s: %w", run.ID, err)
 		}
 		run.Metrics.Usage = usage
 	}
@@ -795,7 +615,7 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 	run.Metrics.ToolSuccesses = int(toolSuccesses.Int64)
 	run.Metrics.ToolFailures = int(toolFailures.Int64)
 	if err := unmarshalJSON(formatsJSON, &run.Metrics.EditFormats); err != nil {
-		return nil, fmt.Errorf("decode edit metrics: %w", err)
+		return fmt.Errorf("decode edit metrics: %w", err)
 	}
 	run.Metrics.FilesModified = int(filesModified.Int64)
 	run.Metrics.LinesChanged = int(linesChanged.Int64)
@@ -803,22 +623,21 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 		run.CompletedAt = &completed.Time
 	}
 	if err := unmarshalJSON(filesChanged.String, &run.Files); err != nil {
-		return nil, fmt.Errorf("decode files: %w", err)
+		return fmt.Errorf("decode files: %w", err)
 	}
 	manifest, err := unmarshalRunInputManifest(inputManifest.String)
 	if err != nil {
-		return nil, fmt.Errorf("decode run input manifest for %s: %w", run.ID, err)
+		return fmt.Errorf("decode run input manifest for %s: %w", run.ID, err)
 	}
 	run.InputManifest = manifest
 	if modelExecutions.Valid {
 		identities, err := unmarshalModelExecutions(modelExecutions.String)
 		if err != nil {
-			return nil, fmt.Errorf("decode run model executions for %s: %w", run.ID, err)
+			return fmt.Errorf("decode run model executions for %s: %w", run.ID, err)
 		}
 		run.ModelExecutions = identities
 	}
-
-	return &run, nil
+	return nil
 }
 
 // ReplaceEvaluations overwrites evaluations for a run.

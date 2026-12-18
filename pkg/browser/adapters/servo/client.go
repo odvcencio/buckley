@@ -90,10 +90,11 @@ func writeEnvelope(conn net.Conn, env *browserdpb.Envelope) error {
 	}
 	lenBuf := make([]byte, 4)
 	binary.BigEndian.PutUint32(lenBuf, uint32(len(data)))
-	if _, err := conn.Write(lenBuf); err != nil {
-		return err
+	frame := net.Buffers{lenBuf, data}
+	n, err := frame.WriteTo(conn)
+	if err == nil && n != int64(len(lenBuf)+len(data)) {
+		return io.ErrShortWrite
 	}
-	_, err = conn.Write(data)
 	return err
 }
 

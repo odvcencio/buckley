@@ -31,8 +31,9 @@ type RunState struct {
 	EventCount   int
 }
 
-// MaterializeRun deterministically rebuilds a RunState from events, which
-// MUST already be ordered by Sequence within the run (the order
+const maxSequenceGapExpansion = 65536
+
+// MaterializeRun rebuilds state from events ordered by Sequence within the run (the order
 // Store.ListEvents guarantees). Rather than silently tolerate a corrupt
 // ordering, MaterializeRun fails closed and returns an error while leaving
 // the caller free to keep the raw events it already has (section 14.5:
@@ -51,6 +52,9 @@ func MaterializeRun(runID string, events []Event) (RunState, error) {
 			expectedMin = 1
 		} else if ev.Sequence <= lastSeq {
 			return state, fmt.Errorf("runledger: events out of order at index %d: sequence %d did not increase past %d", i, ev.Sequence, lastSeq)
+		}
+		if ev.Sequence-expectedMin > int64(maxSequenceGapExpansion-len(state.SequenceGaps)) {
+			return state, fmt.Errorf("runledger: sequence gaps exceed expansion limit %d", maxSequenceGapExpansion)
 		}
 		for gap := expectedMin; gap < ev.Sequence; gap++ {
 			state.SequenceGaps = append(state.SequenceGaps, gap)

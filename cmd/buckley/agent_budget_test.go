@@ -41,14 +41,16 @@ func TestAgentRun_ExplicitShellOptInIsNarrow(t *testing.T) {
 	registry := tool.NewEmptyRegistry()
 	registry.Register(&builtin.ShellCommandTool{})
 	registry.Register(&builtin.DynamicCodeTool{})
-	if slices.Contains(acpFallbackAllowedToolNames(registry, nil), "run_shell") {
+	filter := acpToolFilter{fallback: true}
+	if slices.Contains(filter.names(registry, nil), "run_shell") {
 		t.Fatal("offered shell without explicit opt-in")
 	}
-	names := acpFallbackAllowedToolNames(registry, nil, true)
+	filter.allowShell = true
+	names := filter.names(registry, nil)
 	if !slices.Contains(names, "run_shell") || slices.Contains(names, "run_code") {
 		t.Fatalf("opt-in broadened unrelated tools: %v", names)
 	}
-	if len(acpFallbackAllowedToolNames(registry, []string{}, true)) != 0 {
+	if len(filter.names(registry, []string{})) != 0 {
 		t.Fatal("opt-in escaped an explicit empty tool filter")
 	}
 }
