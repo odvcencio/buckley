@@ -30,6 +30,7 @@ type ProgramTool struct {
 	sessionID    string
 	fwAvailable  bool
 	capabilities []string
+	sessions     programSessions
 }
 
 // NewProgramTool constructs an audited, evidence-backed exec_program tool.
@@ -150,6 +151,7 @@ func (t *ProgramTool) Description() string {
 		"Sandbox: no network, read-only system, no workspace mount (the audited caps client is the only window), writes confined to scratch, standard library only. " +
 		fmt.Sprintf("Scratch and /tmp share a %d MiB file-data limit; compiler /tmp has %d MiB. ", execmode.DefaultRuntimeScratchBytes>>20, execmode.DefaultCompilerTempBytes>>20) +
 		"On a compile error or a caps error, fix the program and call this tool again in THIS turn; do not end the turn to retry. " +
+		"For Go, set session to a name such as counts. The next call in that session can read the previous successful stdout using io.ReadAll(os.Stdin). Each call gets a fresh sandbox. " +
 		dialect + "Pass reuse=<evidence-id> to re-run a previous program verbatim with no new source.\n\n" +
 		execmode.CapsAPICard
 }
@@ -171,6 +173,8 @@ func (t *ProgramTool) Parameters() builtin.ParameterSchema {
 				Description: "Source dialect",
 				Enum:        languages,
 			},
+			"session":       {Type: "string", Description: "Go only. A name of 1–64 letters, digits, _ or -. Up to 8 names per tool. Stores successful stdout (up to 128 KiB) for 30 minutes."},
+			"reset_session": {Type: "boolean", Description: "Use empty stdin for this named session. Omit source and reuse to discard the previous output immediately."},
 			"reuse": {
 				Type:        "string",
 				Description: "Evidence ID of a previously executed program to re-run verbatim; omit source when set",
@@ -220,14 +224,42 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 	if len(source) > execmode.MaxSourceBytes {
 		return &builtin.Result{Success: false, Error: fmt.Sprintf("exec_program: source exceeds %d bytes", execmode.MaxSourceBytes)}, nil
 	}
-	if strings.TrimSpace(source) == "" {
-		return &builtin.Result{Success: false, Error: "exec_program: source (or reuse) is required"}, nil
-	}
 	if language == "" {
 		language = "go"
 	}
 	if language != "go" && language != "fw" {
 		return &builtin.Result{Success: false, Error: fmt.Sprintf("exec_program: unsupported language %q", language)}, nil
+	}
+
+	name, _ := params["session"].(string)
+	if _, given := params["session"]; given && !sessionNamePattern.MatchString(name) {
+		return &builtin.Result{Error: "exec_program: session must contain 1–64 ASCII letters, digits, _ or -"}, nil
+	}
+	reset, valid := params["reset_session"].(bool)
+	if _, given := params["reset_session"]; given && (!valid || (reset && name == "")) {
+		return &builtin.Result{Error: "exec_program: reset_session requires a boolean and a session name"}, nil
+	}
+	if name != "" && language != "go" {
+		return &builtin.Result{Error: "exec_program: named sessions require Go"}, nil
+	}
+	if strings.TrimSpace(source) == "" {
+		if reset && params["source"] == nil && params["code"] == nil && params["reuse"] == nil {
+			return t.resetSession(ctx, name)
+		}
+		return &builtin.Result{Success: false, Error: "exec_program: source (or reuse) is required"}, nil
+	}
+	var session programSession
+	var input, inputID string
+	if name != "" {
+		var err error
+		session, err = t.sessions.acquire(name, time.Now())
+		if err != nil {
+			return &builtin.Result{Error: "exec_program: " + err.Error()}, nil
+		}
+		defer func() { t.sessions.release(name, session) }()
+		if !reset {
+			input, inputID = session.stdout, session.outputID
+		}
 	}
 
 	mediaType := "text/x-go"
@@ -249,7 +281,7 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 		return nil, fmt.Errorf("exec_program: store program evidence: %w", err)
 	}
 
-	startedEvent, err := t.ledger.Append(ctx, runledger.Event{
+	startEvent := runledger.Event{
 		Type:        "exec_program.started",
 		SessionID:   t.sessionID,
 		RunID:       t.runID,
@@ -258,7 +290,19 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 			"language":         language,
 			"program_evidence": program.ID,
 		},
-	})
+	}
+	linkSession := func(event *runledger.Event) {
+		if name != "" {
+			event.Payload["session"] = name
+			event.Payload["reset_session"] = reset
+			if inputID != "" {
+				event.Payload["input_evidence"] = inputID
+				event.EvidenceIDs = append(event.EvidenceIDs, inputID)
+			}
+		}
+	}
+	linkSession(&startEvent)
+	startedEvent, err := t.ledger.Append(ctx, startEvent)
 	if err != nil {
 		return nil, fmt.Errorf("exec_program: append started event: %w", err)
 	}
@@ -269,7 +313,7 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 	if language == "fw" {
 		result, err = t.runner.RunFW(ctx, source)
 	} else {
-		result, err = t.runner.Run(ctx, source)
+		result, err = t.runner.RunWithInput(ctx, source, input)
 	}
 
 	// Execution has ended: record its outcome even when the caller stopped it.
@@ -317,7 +361,7 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 		}
 		message += truncatedMsg
 	}
-	if _, finishErr := t.ledger.Append(finalCtx, runledger.Event{
+	finishEvent := runledger.Event{
 		Type:        "exec_program.finished",
 		SessionID:   t.sessionID,
 		RunID:       t.runID,
@@ -334,8 +378,19 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 			"stdout_truncated": result.StdoutTruncated,
 			"stderr_truncated": result.StderrTruncated,
 		},
-	}); finishErr != nil {
+	}
+	linkSession(&finishEvent)
+	if _, finishErr := t.ledger.Append(finalCtx, finishEvent); finishErr != nil {
 		return nil, errors.Join(err, fmt.Errorf("exec_program: append finished event: %w", finishErr))
+	}
+	if name != "" {
+		data["session"] = name
+		if inputID != "" {
+			data["input_evidence"] = inputID
+		}
+		if message == "" {
+			session = programSession{stdout: result.Stdout, outputID: output.ID, expires: time.Now().Add(programSessionTTL)}
+		}
 	}
 	return &builtin.Result{Success: message == "", Error: message, Data: data}, nil
 }

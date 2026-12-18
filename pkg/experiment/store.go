@@ -452,6 +452,10 @@ func (s *Store) SaveRun(run *Run) error {
 	if err != nil {
 		return err
 	}
+	formatsJSON, err := marshalJSON(run.Metrics.EditFormats)
+	if err != nil {
+		return fmt.Errorf("encode edit metrics: %w", err)
+	}
 	usageJSON, err := marshalRunUsage(run.Metrics.Usage)
 	if err != nil {
 		return fmt.Errorf("marshal run usage evidence: %w", err)
@@ -467,9 +471,9 @@ func (s *Store) SaveRun(run *Run) error {
 			output, files_changed, error,
 			duration_ms, prompt_tokens, completion_tokens, total_cost,
 			usage_json, cost_unknown,
-			tool_calls, tool_successes, tool_failures, files_modified, lines_changed,
+			tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
 			started_at, completed_at, input_manifest_json, model_executions_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			session_id = excluded.session_id,
 			branch = excluded.branch,
@@ -486,6 +490,9 @@ func (s *Store) SaveRun(run *Run) error {
 			tool_calls = excluded.tool_calls,
 			tool_successes = excluded.tool_successes,
 			tool_failures = excluded.tool_failures,
+			edit_attempts = excluded.edit_attempts,
+			edit_failures = excluded.edit_failures,
+			edit_formats_json = excluded.edit_formats_json,
 			files_modified = excluded.files_modified,
 			lines_changed = excluded.lines_changed,
 			started_at = excluded.started_at,
@@ -538,6 +545,9 @@ func (s *Store) SaveRun(run *Run) error {
 		nullIfZeroInt(run.Metrics.ToolCalls),
 		nullIfZeroInt(run.Metrics.ToolSuccesses),
 		nullIfZeroInt(run.Metrics.ToolFailures),
+		run.Metrics.EditAttempts,
+		run.Metrics.EditFailures,
+		formatsJSON,
 		nullIfZeroInt(run.Metrics.FilesModified),
 		nullIfZeroInt(run.Metrics.LinesChanged),
 		run.StartedAt,
@@ -571,7 +581,7 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 		SELECT id, variant_id, session_id, branch, status, output, files_changed, error,
 		       duration_ms, prompt_tokens, completion_tokens, total_cost,
 		       usage_json, cost_unknown,
-		       tool_calls, tool_successes, tool_failures, files_modified, lines_changed,
+		       tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
 		       started_at, completed_at, input_manifest_json, model_executions_json
 		FROM experiment_runs
 		WHERE experiment_id = ?
@@ -599,6 +609,7 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 		var toolCalls sql.NullInt64
 		var toolSuccesses sql.NullInt64
 		var toolFailures sql.NullInt64
+		var formatsJSON string
 		var filesModified sql.NullInt64
 		var linesChanged sql.NullInt64
 		var completed sql.NullTime
@@ -623,6 +634,9 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 			&toolCalls,
 			&toolSuccesses,
 			&toolFailures,
+			&run.Metrics.EditAttempts,
+			&run.Metrics.EditFailures,
+			&formatsJSON,
 			&filesModified,
 			&linesChanged,
 			&run.StartedAt,
@@ -655,6 +669,9 @@ func (s *Store) ListRuns(experimentID string) ([]Run, error) {
 		run.Metrics.ToolCalls = int(toolCalls.Int64)
 		run.Metrics.ToolSuccesses = int(toolSuccesses.Int64)
 		run.Metrics.ToolFailures = int(toolFailures.Int64)
+		if err := unmarshalJSON(formatsJSON, &run.Metrics.EditFormats); err != nil {
+			return nil, fmt.Errorf("decode edit metrics: %w", err)
+		}
 		run.Metrics.FilesModified = int(filesModified.Int64)
 		run.Metrics.LinesChanged = int(linesChanged.Int64)
 		if completed.Valid {
@@ -693,7 +710,7 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 		SELECT experiment_id, variant_id, session_id, branch, status, output, files_changed, error,
 		       duration_ms, prompt_tokens, completion_tokens, total_cost,
 		       usage_json, cost_unknown,
-		       tool_calls, tool_successes, tool_failures, files_modified, lines_changed,
+		       tool_calls, tool_successes, tool_failures, edit_attempts, edit_failures, edit_formats_json, files_modified, lines_changed,
 		       started_at, completed_at, input_manifest_json, model_executions_json
 		FROM experiment_runs WHERE id = ?
 	`, runID)
@@ -713,6 +730,7 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 	var toolCalls sql.NullInt64
 	var toolSuccesses sql.NullInt64
 	var toolFailures sql.NullInt64
+	var formatsJSON string
 	var filesModified sql.NullInt64
 	var linesChanged sql.NullInt64
 	var completed sql.NullTime
@@ -737,6 +755,9 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 		&toolCalls,
 		&toolSuccesses,
 		&toolFailures,
+		&run.Metrics.EditAttempts,
+		&run.Metrics.EditFailures,
+		&formatsJSON,
 		&filesModified,
 		&linesChanged,
 		&run.StartedAt,
@@ -773,6 +794,9 @@ func (s *Store) GetRun(runID string) (*Run, error) {
 	run.Metrics.ToolCalls = int(toolCalls.Int64)
 	run.Metrics.ToolSuccesses = int(toolSuccesses.Int64)
 	run.Metrics.ToolFailures = int(toolFailures.Int64)
+	if err := unmarshalJSON(formatsJSON, &run.Metrics.EditFormats); err != nil {
+		return nil, fmt.Errorf("decode edit metrics: %w", err)
+	}
 	run.Metrics.FilesModified = int(filesModified.Int64)
 	run.Metrics.LinesChanged = int(linesChanged.Int64)
 	if completed.Valid {

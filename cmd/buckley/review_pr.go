@@ -38,6 +38,7 @@ const (
 )
 
 type reviewPRCommandOptions struct {
+	annotations          diffsignal.Annotations
 	verbose              bool
 	showCost             bool
 	post                 bool
@@ -73,6 +74,8 @@ type reviewPRCommandOptions struct {
 
 func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) {
 	fs := flag.NewFlagSet("review-pr", flag.ContinueOnError)
+	var annotations diffsignal.Annotations
+	fs.Var(&annotations, "annotate", "attach a question to an added line as path:line:note (repeatable)")
 	verbose := fs.Bool("verbose", false, "show full context and reasoning")
 	showCost := fs.Bool("cost", true, "show token/cost breakdown")
 	post := fs.Bool("post", false, "post the completed review to GitHub (default: dry run)")
@@ -181,6 +184,7 @@ func parseReviewPRCommandOptions(args []string) (reviewPRCommandOptions, error) 
 		return reviewPRCommandOptions{}, reviewPRUsageError()
 	}
 	return reviewPRCommandOptions{
+		annotations:          annotations,
 		verbose:              *verbose,
 		showCost:             *showCost,
 		post:                 *post,
@@ -407,6 +411,7 @@ func runReviewPRCommand(args []string) (returnErr error) {
 		forceShards:                opts.forceShards,
 		concurrency:                opts.concurrency,
 		depth:                      opts.depth,
+		annotations:                opts.annotations,
 		forgeKind:                  opts.forgeKind,
 		forgeAPIURL:                opts.forgeAPIURL,
 		decisionsGate:              reviewDepthGateConfig{forceFullDepth: opts.fullDepth},
@@ -561,6 +566,7 @@ func postCompletedPRReview(ctx context.Context, prInfo *commands.PRInfo, reviewT
 const defaultShardConcurrency = 4
 
 type automatedReviewOptions struct {
+	annotations                diffsignal.Annotations
 	reviewHistory              *reviewstate.Store
 	reviewMemory               *embeddings.ReviewMemory
 	forgeKind                  forge.Kind
@@ -892,6 +898,10 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		spinner.StopWithError(err.Error())
 		return nil, nil, fmt.Errorf("assemble PR context: %w", err)
 	}
+	if err := opts.annotations.Validate(prCtx.RawDiff); err != nil {
+		spinner.StopWithError(err.Error())
+		return nil, prCtx.PR, err
+	}
 	// Resolve verification evidence before any model call. A required policy
 	// with missing or failing evidence stops here and costs no tokens.
 	verification, verifyErr := opts.resolveVerificationReport(ctx, verificationTarget{
@@ -973,7 +983,7 @@ func runPRReviewWithOptions(ctx context.Context, prRef string, framework *onesho
 		}
 	}
 	spinner.SetMessage(fmt.Sprintf("Running %s %s review with %s reasoning...", reviewDepthLabel(opts.depth), opts.sizeClass, opts.reasoningEffort))
-	userPrompt := appendPRReviewHistory(commands.BuildPRPrompt(prCtx), opts.reviewHistoryScope, prCtx.Files)
+	userPrompt := appendPRReviewHistory(commands.BuildPRPrompt(prCtx), opts.reviewHistoryScope, prCtx.Files) + opts.annotations.Prompt(nil)
 	if memBlock := buildBuckbotMemoryPromptBlock(ctx, opts.reviewMemory, prCtx.PR.Repository, prCtx.Files, 6); memBlock != "" {
 		userPrompt += "\n\n" + memBlock
 	}
@@ -1212,7 +1222,7 @@ func runPRReviewSharded(
 				return nil, fmt.Errorf("review cost budget exhausted before shard %d", index+1)
 			}
 		}
-		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files)
+		prompt := appendPRReviewHistory(commands.BuildPRShardPrompt(prCtx, shard, index, len(shards.Shards), primary), opts.reviewHistoryScope, shard.Files) + opts.annotations.Prompt(shard.Files)
 		if memBlock := buildBuckbotMemoryPromptBlock(shardCtx, opts.reviewMemory, prCtx.PR.Repository, shard.Files, 6); memBlock != "" {
 			prompt += "\n\n" + memBlock
 		}

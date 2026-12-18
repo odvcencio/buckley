@@ -60,9 +60,12 @@ const (
 // genuinely differ in how they store history and dispatch tools:
 // RequestBuilder, ToolDispatcher, HistorySink.
 type Controller struct {
-	cfg    ControllerConfig
-	runMu  sync.Mutex
-	totals controllerTotals
+	interventionRetried bool
+	advised             bool
+	failedBatches       int
+	cfg                 ControllerConfig
+	runMu               sync.Mutex
+	totals              controllerTotals
 	// interruptedToolRoundErr latches a tool-round interruption after at least
 	// one model-requested tool outcome may be incomplete or observer handling
 	// failed. It prevents a same-controller continuation from asking the model
@@ -532,6 +535,8 @@ type DurableStepJournal interface {
 
 // ControllerConfig wires one Controller instance.
 type ControllerConfig struct {
+	Intervention *ToolIntervention
+	Advisor      TurnAdvisor
 	// OnStop reports the original intervention before final synthesis starts.
 	OnStop func(Termination)
 	// Governor is consulted at the start of every round (BeginRound) and
@@ -984,6 +989,18 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 		if len(msg.ToolCalls) > 0 && !roundResultAllowsToolDispatch(roundResult, msg.ToolCalls) {
 			return c.rejectUnofferedToolCalls(ctx, result, msg, roundResult)
 		}
+		if note := c.cfg.Intervention.check(msg.ToolCalls); note != "" {
+			c.recordDecision(ctx, "tool_intervention", note)
+			if c.interventionRetried || c.cfg.History == nil || !c.hasModelRequestCapacity(result) {
+				result.FinishReason = FinishReasonLoopGuard
+				result.Termination = Termination{Kind: FinishReasonLoopGuard, Reason: note}
+				result.CompletionStatus = CompletionIncomplete
+				return result, result.RequireConclusive()
+			}
+			c.interventionRetried = true
+			c.cfg.History.Append(model.Message{Role: "user", Content: "The proposed tool batch was skipped before execution. " + note})
+			continue
+		}
 		if len(msg.ToolCalls) == 0 {
 			text, candidateErr := validateTerminalCandidate(choice)
 			if candidateErr != nil {
@@ -1178,6 +1195,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 		result.Progress = progress.Snapshot()
 		if toolErr != nil {
 			return result, c.markToolRoundInterrupted(result, toolErr)
+		}
+		if !stopDecision.Stop {
+			c.adviseAfterFailure(ctx, msg.ToolCalls, toolRound.outcomes)
 		}
 		if !stopDecision.Stop && c.cfg.StopOnUnavailableVerification && contractEnabled && contract.MaxVerificationUnavailable > 0 && result.Progress.VerificationUnavailableStreak >= contract.MaxVerificationUnavailable {
 			var contractErr *CompletionContractError
@@ -3180,6 +3200,9 @@ func (c *Controller) callAndRecordModelStep(ctx context.Context, req model.ChatR
 	if c.cfg.StreamSink != nil {
 		trackedSink = &trackingStreamSink{inner: c.cfg.StreamSink}
 		dispatchSink = trackedSink
+	}
+	if c.cfg.Intervention != nil {
+		dispatchSink = interventionStream{guard: c.cfg.Intervention, next: dispatchSink}
 	}
 	call := ModelDispatchCall{
 		Request: req, UseContinuation: useContinuation,

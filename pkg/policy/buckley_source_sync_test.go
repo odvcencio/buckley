@@ -49,6 +49,7 @@ var buckleyDispatchers = map[string]struct{ file, fn, tag string }{
 	"":              {"main.go", "dispatchSubcommand", "args[0]"},
 	"goal":          {"goal.go", "runGoalCommand", "args[0]"},
 	"remote":        {"remote.go", "runRemoteCommand", "args[0]"},
+	"remote share":  {"remote_share.go", "runRemoteShare", "args[0]"},
 	"remote tokens": {"remote.go", "runRemoteTokens", "sub"},
 }
 
@@ -59,6 +60,7 @@ var buckleyDispatchers = map[string]struct{ file, fn, tag string }{
 var buckleyOtherSubcommands = map[string][]string{
 	"goal":          {"preflight", "start", "status", "list", "report", "run", "audit", "replay", "worker"},
 	"remote":        {"attach", "sessions", "console"},
+	"remote share":  {"view", "send"},
 	"remote tokens": {"list"},
 }
 

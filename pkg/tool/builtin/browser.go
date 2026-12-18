@@ -1,7 +1,9 @@
 package builtin
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,7 +20,7 @@ func (t *HeadlessBrowseTool) Name() string {
 }
 
 func (t *HeadlessBrowseTool) Description() string {
-	return "Fetch a web page and extract its text content. Supports CSS selectors to narrow results."
+	return "Extract text from a web page or PDF (requires pdftotext). Supports CSS selectors to narrow results."
 }
 
 func (t *HeadlessBrowseTool) Parameters() ParameterSchema {
@@ -44,6 +46,12 @@ func (t *HeadlessBrowseTool) Parameters() ParameterSchema {
 }
 
 func (t *HeadlessBrowseTool) Execute(params map[string]any) (*Result, error) {
+	return t.ExecuteWithContext(context.Background(), params)
+}
+
+func (t *HeadlessBrowseTool) ExecuteWithContext(parent context.Context, params map[string]any) (*Result, error) {
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
+	defer cancel()
 	rawURL, ok := params["url"].(string)
 	if !ok || strings.TrimSpace(rawURL) == "" {
 		return &Result{Success: false, Error: "url parameter must be a non-empty string"}, nil
@@ -64,7 +72,7 @@ func (t *HeadlessBrowseTool) Execute(params map[string]any) (*Result, error) {
 		Timeout: 15 * time.Second,
 	}
 
-	req, err := http.NewRequest("GET", parsed.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", parsed.String(), nil)
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("failed to build request: %v", err)}, nil
 	}
@@ -80,7 +88,19 @@ func (t *HeadlessBrowseTool) Execute(params map[string]any) (*Result, error) {
 		return &Result{Success: false, Error: fmt.Sprintf("received status code %d", resp.StatusCode)}, nil
 	}
 
-	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/pdf") || strings.HasSuffix(strings.ToLower(parsed.Path), ".pdf") {
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxPDFBytes+1))
+		if readErr != nil {
+			return &Result{Success: false, Error: "failed to read PDF"}, nil
+		}
+		text, extractErr := extractPDFText(ctx, data, maxLength)
+		if extractErr != nil {
+			return &Result{Success: false, Error: extractErr.Error()}, nil
+		}
+		return &Result{Success: true, Data: map[string]any{"url": parsed.String(), "text": text, "status_code": resp.StatusCode}}, nil
+	}
+
+	doc, err := goquery.NewDocumentFromReader(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return &Result{Success: false, Error: fmt.Sprintf("failed to parse HTML: %v", err)}, nil
 	}

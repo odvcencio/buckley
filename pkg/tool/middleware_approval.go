@@ -35,6 +35,11 @@ func (r *Registry) approvalMiddleware() Middleware {
 			}
 
 			switch strings.TrimSpace(ctx.ToolName) {
+			case "structural_edit", "language_server":
+				if apply, _ := ctx.Params["apply"].(bool); !apply {
+					return next(ctx)
+				}
+				fallthrough
 			case "write_file", "edit_file", "insert_text", "delete_lines",
 				"search_replace", "patch_file", "rename_symbol", "extract_function":
 				return r.executeWithMissionWrite(execCtx, ctx.Tool, ctx.Params, func(params map[string]any) (*builtin.Result, error) {
@@ -42,7 +47,7 @@ func (r *Registry) approvalMiddleware() Middleware {
 					return next(ctx)
 				})
 			case "apply_patch":
-				return r.executeWithMissionPatch(execCtx, ctx.Params, func(params map[string]any) (*builtin.Result, error) {
+				return r.executeWithMissionPatch(execCtx, ctx.Tool, ctx.Params, func(params map[string]any) (*builtin.Result, error) {
 					ctx.Params = params
 					return next(ctx)
 				})
@@ -75,19 +80,13 @@ func (r *Registry) approvalMiddleware() Middleware {
 // to the coarser approval mechanisms already in the chain (mission control,
 // or a caller-registered permission middleware with posture-aware parking).
 func (r *Registry) checkBuiltinPermissionDefaults(ctx *ExecutionContext) (*builtin.Result, bool) {
-	req, ok := derivePermissionRequest(ctx.ToolName, ctx.Params, "", "")
-	if !ok {
-		return nil, false
+	for _, req := range derivePermissionRequests(ctx.ToolName, ctx.Params, "", "") {
+		req.AllowAgentHarness = r.AllowAgentHarness()
+		if dec := policy.EvaluateBuiltinDefaultsGo(req); dec.Matched && dec.Action == policy.PermissionDeny {
+			return &builtin.Result{Error: fmt.Sprintf("permission denied: %s %q matches a built-in default deny rule", ctx.ToolName, req.Arg)}, true
+		}
 	}
-	req.AllowAgentHarness = r.AllowAgentHarness()
-	dec := policy.EvaluateBuiltinDefaultsGo(req)
-	if !dec.Matched || dec.Action != policy.PermissionDeny {
-		return nil, false
-	}
-	return &builtin.Result{
-		Success: false,
-		Error:   fmt.Sprintf("permission denied: %s %q matches a built-in default deny rule", ctx.ToolName, req.Arg),
-	}, true
+	return nil, false
 }
 
 // executeWithMissionShell gates shell commands through mission control approval.

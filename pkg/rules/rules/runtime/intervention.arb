@@ -1,0 +1,27 @@
+outcome ToolGuidance {
+    action: string
+    message: string
+}
+
+strategy before_dispatch returns ToolGuidance {
+    when {
+        tool.name in ["edit_file", "write_file", "structural_edit", "edit_decl"]
+        and tool.has_path == false
+    } then RequireEditTarget {
+        action: "retry",
+        message: "Supply a workspace-relative path for each edit. Read the target first if the path is uncertain.",
+    }
+
+    when {
+        tool.name == "apply_patch"
+        and tool.has_patch == false
+    } then RequirePatch {
+        action: "retry",
+        message: "Supply the complete patch in the patch field. Read current lines before preparing a new diff.",
+    }
+
+    else Proceed {
+        action: "allow",
+        message: "",
+    }
+}

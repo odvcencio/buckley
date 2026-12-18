@@ -37,11 +37,16 @@ type experimentExecutor struct {
 }
 
 type runMetrics struct {
+	editFormats      map[string]EditFormatMetrics
+	lastFailedFormat string
+	lastFailedTarget string
 	promptTokens     int
 	completionTokens int
 	toolCalls        int
 	toolSuccesses    int
 	toolFailures     int
+	editAttempts     int
+	editFailures     int
 	totalCost        float64
 	usage            transparency.TokenUsage
 	usageEvidence    bool
@@ -108,9 +113,12 @@ func (e *experimentExecutor) Execute(ctx context.Context, task *parallel.AgentTa
 		"tool_calls":        conversation.metrics.toolCalls,
 		"tool_successes":    conversation.metrics.toolSuccesses,
 		"tool_failures":     conversation.metrics.toolFailures,
+		"edit_attempts":     conversation.metrics.editAttempts,
+		"edit_failures":     conversation.metrics.editFailures,
 		"files_modified":    len(conversation.files),
 		"lines_changed":     diffStats.Insertions + diffStats.Deletions,
 	}
+	writeEditMetrics(result.Metrics, conversation.metrics.editFormats)
 	result.TotalCost = conversation.metrics.totalCost
 	if conversation.metrics.usageEvidence {
 		usage := transparency.CloneTokenUsage(conversation.metrics.usage)
@@ -324,6 +332,7 @@ func (e *experimentExecutor) runConversation(ctx context.Context, modelID string
 				execution.payload = fmt.Sprintf("Error: %v", err)
 			}
 			success := err == nil && execution.success
+			metrics.observeEdit(tc, success)
 			if success {
 				metrics.toolSuccesses++
 			} else {

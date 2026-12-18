@@ -81,6 +81,9 @@ func setupTestDB(t *testing.T) *sql.DB {
 		tool_calls INTEGER,
 		tool_successes INTEGER,
 		tool_failures INTEGER,
+		edit_attempts INTEGER NOT NULL DEFAULT 0,
+		edit_failures INTEGER NOT NULL DEFAULT 0,
+		edit_formats_json TEXT NOT NULL DEFAULT '',
 		files_modified INTEGER,
 		lines_changed INTEGER,
 		started_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -418,6 +421,9 @@ func TestStore_SaveRun(t *testing.T) {
 					PromptTokens:     100,
 					CompletionTokens: 200,
 					TotalCost:        0.01,
+					EditAttempts:     3,
+					EditFailures:     1,
+					EditFormats:      map[string]EditFormatMetrics{"exact": {Attempts: 3, Failures: 1, Retries: 1, Recoveries: 1}},
 				},
 			},
 			false,
@@ -432,6 +438,12 @@ func TestStore_SaveRun(t *testing.T) {
 			}
 			if !tt.wantErr && tt.run != nil && tt.run.ID == "" {
 				t.Error("SaveRun() did not generate ID")
+			}
+			if tt.run != nil && tt.run.Metrics.EditAttempts > 0 {
+				stored, err := store.GetRun(tt.run.ID)
+				if err != nil || stored.Metrics.EditAttempts != 3 || stored.Metrics.EditFailures != 1 || stored.Metrics.EditFormats["exact"].Recoveries != 1 {
+					t.Fatalf("saved edit metrics: %v %v", stored, err)
+				}
 			}
 		})
 	}

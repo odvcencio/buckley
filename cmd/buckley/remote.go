@@ -33,12 +33,14 @@ import (
 
 func runRemoteCommand(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: buckley remote <attach|sessions|tokens|login|console> [flags]")
+		return fmt.Errorf("usage: buckley remote <attach|sessions|share|tokens|login|console> [flags]")
 	}
 
 	switch args[0] {
 	case "attach":
 		return runRemoteAttach(args[1:])
+	case "share":
+		return runRemoteShare(args[1:])
 	case "sessions":
 		return runRemoteSessions(args[1:])
 	case "tokens":

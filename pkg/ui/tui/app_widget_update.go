@@ -48,6 +48,12 @@ func (a *WidgetApp) update(msg Message) bool {
 		a.showModelPicker(m.Items, m.Action)
 		return true
 	case SetActivitiesMsg:
+		if m.SessionID != "" && (m.SessionID != a.presentationSession || m.Epoch != a.presentationEpoch.Load()) {
+			return false
+		}
+		if m.Reveal {
+			a.SetActivityPanelVisible(true)
+		}
 		a.applySetActivities(m.Records)
 		return true
 	case SessionNavMsg:

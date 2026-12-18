@@ -242,6 +242,9 @@ func (c *Controller) handleSubagentCommand(args []string) {
 		c.mu.Lock()
 		sess.subagentListCursor, _ = result.Data["next_cursor"].(string)
 		c.mu.Unlock()
+		if runs, ok := result.Data["runs"].([]agentcoord.Run); ok {
+			c.inspectAgentPage(sess, command.params, runs)
+		}
 	}
 	message, ok := formatSubagentCommandResult(command.action, result)
 	if !ok {

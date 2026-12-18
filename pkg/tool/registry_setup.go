@@ -44,6 +44,11 @@ func (r *Registry) registerBuiltins(cfg registryOptions) {
 	// Governed commit through Buckley's own commit runtime (no shell, no push)
 	register(&builtin.CommitChangesTool{})
 	register(&builtin.HeadlessBrowseTool{})
+	register(&builtin.WebSearchTool{})
+	register(&builtin.ResourceReadTool{Provider: builtin.WorkspaceResources{Lookup: func(name string) any {
+		tool, _ := r.Get(name)
+		return tool
+	}}})
 	register(&builtin.BrowserStartTool{})
 	register(&builtin.BrowserNavigateTool{})
 	register(&builtin.BrowserObserveTool{})
@@ -84,6 +89,9 @@ func (r *Registry) registerBuiltins(cfg registryOptions) {
 
 	// Register built-in refactoring tools
 	register(&builtin.RenameSymbolTool{})
+	register(&builtin.LanguageServerTool{})
+	register(&builtin.StructuralEditTool{})
+	register(&builtin.DebugTool{})
 	register(&builtin.ExtractFunctionTool{})
 
 	// Register built-in code quality tools
@@ -142,13 +150,18 @@ func (r *Registry) applyDefaultKinds() {
 func defaultToolKinds() map[string]string {
 	return map[string]string{
 		// File read tools
-		"read_file":      "read",
-		"list_directory": "read",
-		"find_files":     "search",
-		"file_exists":    "read",
-		"search_text":    "search",
-		"excel":          "read",
-		"lookup_context": "read",
+		"read_file":       "read",
+		"read_resource":   "read",
+		"web_search":      "fetch",
+		"language_server": "edit",
+		"structural_edit": "edit",
+		"debug":           "execute",
+		"list_directory":  "read",
+		"find_files":      "search",
+		"file_exists":     "read",
+		"search_text":     "search",
+		"excel":           "read",
+		"lookup_context":  "read",
 
 		// File edit tools
 		"write_file":     "edit",

@@ -126,6 +126,8 @@ func runACPCommand(args []string) error {
 	defer closeACPSessions()
 
 	agent = acp.NewAgent("Buckley", version, acp.AgentHandlers{
+		History:        &acpHistory{store: store, cwd: cwd},
+		SupportsImages: acpHasVisionModel(cfg, mgr),
 		OnSessionModes: func(ctx context.Context, session *acp.AgentSession) (*acp.SessionModeState, error) {
 			return buildACPModelModes(cfg, mgr), nil
 		},
@@ -225,65 +227,8 @@ func runACPCommand(args []string) error {
 	return agent.Serve(ctx, os.Stdin, os.Stdout)
 }
 
-// confineACPWorkspacePath resolves path (relative paths against root)
-// and rejects it unless the resolved location stays inside root.
-// Existing components are resolved with filepath.EvalSymlinks one
-// component at a time -- so a symlink inside the workspace pointing
-// outside, a ".." that climbs out, or an absolute path elsewhere are
-// all rejected -- while not-yet-existing trailing components (the
-// common write-to-a-new-file case) are appended lexically under the
-// resolved existing parent.
 func confineACPWorkspacePath(root, path string) (string, error) {
-	if strings.TrimSpace(path) == "" {
-		return "", fmt.Errorf("acp file path is empty")
-	}
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return "", fmt.Errorf("resolve workspace root: %w", err)
-	}
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return "", fmt.Errorf("resolve workspace root: %w", err)
-	}
-
-	// Walk components from the filesystem root (absolute path) or the
-	// resolved workspace root (relative path), resolving each existing
-	// component as we go. Handling ".." against the already-resolved
-	// prefix gives correct OS semantics through symlinks, unlike a
-	// lexical Clean of the whole path first.
-	cur := resolvedRoot
-	candidate := path
-	if filepath.IsAbs(candidate) {
-		cur = string(filepath.Separator)
-	}
-	for _, comp := range strings.Split(candidate, string(filepath.Separator)) {
-		switch comp {
-		case "", ".":
-			continue
-		case "..":
-			cur = filepath.Dir(cur)
-			continue
-		}
-		next := filepath.Join(cur, comp)
-		if _, err := os.Lstat(next); err == nil {
-			resolved, err := filepath.EvalSymlinks(next)
-			if err != nil {
-				return "", fmt.Errorf("resolve path %q: %w", path, err)
-			}
-			cur = resolved
-		} else {
-			cur = next
-		}
-	}
-
-	rel, err := filepath.Rel(resolvedRoot, cur)
-	if err != nil {
-		return "", fmt.Errorf("path %q escapes workspace root %q", path, root)
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes workspace root %q", path, root)
-	}
-	return cur, nil
+	return acp.ConfineWorkspacePath(root, path)
 }
 
 func makePromptHandler(
@@ -299,22 +244,61 @@ func makePromptHandler(
 	sessions := make(map[string]*acpSessionState)
 	var sessionsMu sync.Mutex
 
-	handler = func(ctx context.Context, session *acp.AgentSession, content []acp.ContentBlock, stream acp.StreamFunc) (*acp.PromptResult, error) {
+	handler = func(ctx context.Context, session *acp.AgentSession, content []acp.ContentBlock, stream acp.StreamFunc) (result *acp.PromptResult, promptErr error) {
 		prompt := extractACPPrompt(content)
-		if strings.TrimSpace(prompt) == "" {
+		parts, err := acpPromptParts(content)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(prompt) == "" && len(parts) == 0 {
 			return nil, fmt.Errorf("empty prompt")
 		}
 		logf("prompt: %s", truncate(prompt, 100))
 
 		state := getACPSessionState(ctx, &sessionsMu, sessions, session, projectContext, cfg, defaultWorkDir, logf)
+		if state == nil {
+			return nil, fmt.Errorf("could not start ACP session tools")
+		}
 		state.mu.Lock()
 		defer state.mu.Unlock()
 
-		state.conv.AddUserMessage(prompt)
-		if store != nil {
-			if err := state.conv.SaveMessage(store, state.conv.Messages[len(state.conv.Messages)-1]); err != nil {
-				logf("save user message warning: %v", err)
+		var agent *acp.Agent
+		if agentRef != nil {
+			agent = *agentRef
+		}
+		if !state.editorConfigured && agent != nil {
+			configureACPEditor(state.registry, agent, session.ID)
+			state.editorConfigured = true
+		}
+		if err := state.restore(store, session); err != nil {
+			return nil, err
+		}
+		modelOverride := resolveACPModelOverride(cfg, mgr, session.Mode)
+		if len(parts) > 0 {
+			modelID, err := resolveACPExecutionModel(cfg, mgr, state.engine, modelOverride)
+			if err != nil || mgr == nil || !mgr.SupportsVision(modelID) {
+				return nil, errors.New("selected model does not accept images")
 			}
+		}
+		state.conv.AddUserMessage(prompt)
+		user := &state.conv.Messages[len(state.conv.Messages)-1]
+		if len(parts) > 0 {
+			user.Content = parts
+		}
+		if store != nil {
+			if err := state.conv.SaveMessage(store, *user); err != nil {
+				state.conv.TokenCount -= user.Tokens
+				state.conv.Messages = state.conv.Messages[:len(state.conv.Messages)-1]
+				return nil, fmt.Errorf("save ACP prompt: %w", err)
+			}
+			start := len(state.conv.Messages)
+			defer func() {
+				if promptErr == nil {
+					if err := saveACPReply(store, state.conv, start); err != nil {
+						result, promptErr = nil, fmt.Errorf("save ACP reply: %w", err)
+					}
+				}
+			}()
 		}
 
 		if handled, responseText := handleACPUserSkillCommand(prompt, state); handled {
@@ -325,12 +309,6 @@ func makePromptHandler(
 			return &acp.PromptResult{StopReason: "end_turn"}, nil
 		}
 
-		var agent *acp.Agent
-		if agentRef != nil {
-			agent = *agentRef
-		}
-
-		modelOverride := resolveACPModelOverride(cfg, mgr, session.Mode)
 		// S6: create_skill (reachable as a tool call inside runACPLoop) is
 		// the only thing that changes the set of available commands
 		// mid-session; a before/after count catches it without threading
@@ -416,6 +394,8 @@ func shouldStreamACPIncompleteDraft(text string, err error) bool {
 
 type acpSessionState struct {
 	mu                      sync.Mutex
+	historyLoaded           bool
+	editorConfigured        bool
 	conv                    *conversation.Conversation
 	registry                *tool.Registry
 	skills                  *skill.Registry

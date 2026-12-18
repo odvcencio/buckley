@@ -21,7 +21,7 @@ func (t *RenameSymbolTool) Name() string {
 }
 
 func (t *RenameSymbolTool) Description() string {
-	return "Rename a symbol throughout the codebase with word-boundary matching and bounded file reads and replacements. Reports modified files, replacement count, and file failures including partial results. Dry runs validate the same budgets without writing. Narrow path/file_pattern if file discovery exceeds its budget."
+	return "Replace text using word-boundary matching, including unrelated symbols, strings and comments. Use language_server action=rename for semantic Go renames. Reports modified files, replacement count, and file failures including partial results. Dry runs validate the same budgets without writing. Narrow path/file_pattern if file discovery exceeds its budget."
 }
 
 func (t *RenameSymbolTool) Parameters() ParameterSchema {

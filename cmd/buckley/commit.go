@@ -61,6 +61,10 @@ type commitRunner interface {
 }
 
 type commitCommandOptions struct {
+	split          bool
+	splitPlan      string
+	splitApply     bool
+	approvedDigest string
 	dryRun         bool
 	yes            bool
 	push           bool
@@ -140,6 +144,9 @@ func (r *frameworkCommitRunner) Run(ctx context.Context) (*commitRunResult, erro
 
 func parseCommitCommandOptions(args []string) (commitCommandOptions, error) {
 	fs := flag.NewFlagSet("commit", flag.ContinueOnError)
+	split := fs.Bool("split", false, "preview ordered groups of staged paths as JSON")
+	splitPlan := fs.String("split-plan", "", "read an edited split JSON plan for the current index")
+	splitApply := fs.Bool("split-apply", false, "commit a reviewed --split-plan with --yes, pushing only after every group succeeds")
 	dryRun := fs.Bool("dry-run", false, "print the generated commit message without committing")
 	yes := fs.Bool("yes", false, "skip confirmation prompts and run git commit")
 	pushFlag := fs.Bool("push", true, "push current branch after committing")
@@ -201,6 +208,7 @@ func parseCommitCommandOptions(args []string) (commitCommandOptions, error) {
 	}
 
 	opts := commitCommandOptions{
+		split: *split, splitPlan: *splitPlan, splitApply: *splitApply,
 		dryRun:         *dryRun,
 		yes:            *yes,
 		push:           *pushFlag,
@@ -240,6 +248,9 @@ func runCommitCommand(args []string) error {
 		}
 	}
 
+	if opts.split || opts.splitPlan != "" || opts.splitApply {
+		return runSplitCommit(opts)
+	}
 	if opts.squashBase != "" {
 		return runSquashCommand(opts)
 	}
@@ -259,6 +270,10 @@ func runCommitCommand(args []string) error {
 		return errRebaseInProgress
 	}
 
+	return commitStagedGroup(opts, state)
+}
+
+func commitStagedGroup(opts commitCommandOptions, state repoOpState) error {
 	if err := prepareCommitIndex(opts); err != nil {
 		return err
 	}
@@ -269,6 +284,9 @@ func runCommitCommand(args []string) error {
 		return fmt.Errorf("capture staged change identity: %w", err)
 	}
 
+	if opts.approvedDigest != "" && opts.approvedDigest != metadata.Digest {
+		return fmt.Errorf("staged group changed since approval")
+	}
 	def := commitDefinition(opts.paths)
 	if state.Kind == opMergeSquash {
 		def = squashMsgCommitDefinition{CommitDefinition: commands.CommitDefinition{}, squashMsg: readGitDirFile(state.GitDir, "SQUASH_MSG")}
@@ -441,7 +459,7 @@ func prepareCommitIndex(opts commitCommandOptions) error {
 	}
 
 	filesToStage := opts.filesToStage
-	if len(filesToStage) == 0 && len(opts.paths) > 0 {
+	if len(filesToStage) == 0 && len(opts.paths) > 0 && opts.approvedDigest == "" {
 		// --paths names the files to scope the commit to; stage them too
 		// (H9), matching the positional `-- <files>` behavior instead of
 		// requiring a separate `git add` first. Positional args, when

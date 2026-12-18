@@ -189,14 +189,32 @@ func cloneApprovalValue(value any) any {
 	}
 }
 
-func (r *Registry) executeWithMissionPatch(ctx context.Context, params map[string]any, execFn func(map[string]any) (*builtin.Result, error)) (*builtin.Result, error) {
+func (r *Registry) executeWithMissionPatch(ctx context.Context, tool Tool, params map[string]any, execFn func(map[string]any) (*builtin.Result, error)) (*builtin.Result, error) {
+	params = cloneApprovalParams(params)
 	rawPatch, ok := params["patch"].(string)
 	if !ok || strings.TrimSpace(rawPatch) == "" {
 		return &builtin.Result{Success: false, Error: "patch parameter must be a non-empty string"}, nil
 	}
 
 	target := derivePatchTarget(rawPatch)
-	changeID, err := r.recordPendingChange(target, rawPatch, "apply_patch")
+	r.mu.RLock()
+	container, compose, workDir := r.containerExecute, r.containerCompose, r.containerWorkDir
+	r.mu.RUnlock()
+	diff := rawPatch
+	var validate func() error
+	if strings.HasPrefix(rawPatch, "*** Begin Patch") && !container {
+		patch, ok := tool.(*builtin.PatchFileTool)
+		if !ok {
+			return &builtin.Result{Error: "cannot preview Begin Patch for this tool"}, nil
+		}
+		preview, err := patch.PreviewBeginPatch(ctx, params)
+		if err != nil || !preview.Success {
+			return preview, err
+		}
+		validate = preview.ValidateApproval
+		diff = preview.DiffPreview.UnifiedDiff
+	}
+	changeID, err := r.recordPendingChange(target, diff, "apply_patch")
 	if err != nil {
 		return &builtin.Result{Success: false, Error: fmt.Sprintf("failed to create pending change: %v", err)}, nil
 	}
@@ -209,6 +227,17 @@ func (r *Registry) executeWithMissionPatch(ctx context.Context, params map[strin
 		return &builtin.Result{Success: false, Error: fmt.Sprintf("change %s %s by %s", change.ID, change.Status, change.ReviewedBy)}, nil
 	}
 
+	r.mu.RLock()
+	backendChanged := container != r.containerExecute || compose != r.containerCompose || workDir != r.containerWorkDir
+	r.mu.RUnlock()
+	if backendChanged {
+		return &builtin.Result{Error: "execution backend changed since approval; retry"}, nil
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return &builtin.Result{Error: err.Error()}, nil
+		}
+	}
 	return execFn(params)
 }
 
@@ -284,6 +313,12 @@ func (r *Registry) awaitDecision(parentCtx context.Context, changeID string) (*m
 }
 
 func derivePatchTarget(rawPatch string) string {
+	if strings.HasPrefix(rawPatch, "*** Begin Patch") {
+		if paths, err := builtin.BeginPatchPaths(rawPatch); err == nil {
+			return paths[0]
+		}
+		return "apply_patch"
+	}
 	lines := strings.Split(rawPatch, "\n")
 	for _, line := range lines {
 		if strings.HasPrefix(line, "+++ ") || strings.HasPrefix(line, "--- ") {

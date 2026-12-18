@@ -263,6 +263,42 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 	toolName = strings.TrimSpace(toolName)
 
 	switch toolName {
+	case "read_resource":
+		raw, _ := params["uri"].(string)
+		uri, err := builtin.ParseResourceURI(raw)
+		if err != nil {
+			return nil
+		}
+		category := policy.CategoryFileRead
+		if uri.Scheme == "pr" || uri.Scheme == "hypha" {
+			category = policy.CategoryNetwork
+		}
+		return []policy.PermissionRequest{{Tool: toolName, Category: string(category), Arg: uri.String(), Posture: posture, WorkspaceRelative: category == policy.CategoryFileRead}}
+	case "web_search":
+		query, _ := params["query"].(string)
+		return []policy.PermissionRequest{{Tool: toolName, Category: string(policy.CategoryNetwork), Arg: query, Posture: posture}}
+	case "debug", "language_server":
+		action, _ := params["action"].(string)
+		command := "dlv " + action
+		if toolName == "language_server" {
+			command = "gopls serve"
+		}
+		reqs := []policy.PermissionRequest{{Tool: toolName, Category: "shell", Arg: command, Posture: posture}}
+		paths := []string{extractPathArg(params)}
+		category := policy.CategoryFileRead
+		if toolName == "language_server" && action == "rename" && params["apply"] == true {
+			category = policy.CategoryFileWrite
+			paths = append(paths, extractCommitTargetPaths(map[string]any{"paths": params["files"]})...)
+		}
+		seen := map[string]bool{}
+		for _, name := range paths {
+			if name == "" || seen[name] {
+				continue
+			}
+			seen[name] = true
+			reqs = append(reqs, policy.PermissionRequest{Tool: toolName, Category: string(category), Arg: name, WorkspaceRelative: isWorkspaceRelative(name, workspaceRoot), Posture: posture})
+		}
+		return reqs
 	case "run_shell":
 		rawCmd, _ := params["command"].(string)
 		cmd := strings.TrimSpace(rawCmd)
@@ -379,6 +415,10 @@ func extractPatchTargetPaths(params map[string]any) []string {
 	rawPatch, ok := params["patch"].(string)
 	if !ok || strings.TrimSpace(rawPatch) == "" {
 		return nil
+	}
+	if strings.HasPrefix(rawPatch, "*** Begin Patch") {
+		paths, _ := builtin.BeginPatchPaths(rawPatch)
+		return paths
 	}
 	rawPaths := parseUnifiedPatchHeaderPaths(rawPatch)
 	if len(rawPaths) == 0 {

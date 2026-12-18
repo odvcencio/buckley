@@ -263,6 +263,30 @@ var migrations = []SQLiteMigration{
 		_, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_summary ON messages(session_id, id) WHERE is_summary = 1`)
 		return err
 	}},
+	{31, "experiment_run_edit_metrics", ensureExperimentEditMetrics},
+}
+
+func ensureExperimentEditMetrics(db MigrationDB) error {
+	if !tableExists(db, "experiment_runs") {
+		return nil
+	}
+	for _, column := range []struct{ name, definition string }{
+		{"edit_attempts", "INTEGER NOT NULL DEFAULT 0"},
+		{"edit_failures", "INTEGER NOT NULL DEFAULT 0"},
+		{"edit_formats_json", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		name := column.name
+		var count int
+		if err := db.QueryRow("SELECT count(*) FROM pragma_table_info('experiment_runs') WHERE name=?", name).Scan(&count); err != nil {
+			return fmt.Errorf("inspect experiment metrics: %w", err)
+		}
+		if count == 0 {
+			if _, err := db.Exec("ALTER TABLE experiment_runs ADD COLUMN " + name + " " + column.definition); err != nil {
+				return fmt.Errorf("add experiment_runs.%s: %w", name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // sqliteTimestampLayout keeps every fractional second at nine digits.

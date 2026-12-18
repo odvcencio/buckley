@@ -14,6 +14,7 @@ import (
 
 	"m31labs.dev/buckley/pkg/agentloop"
 	"m31labs.dev/buckley/pkg/config"
+	"m31labs.dev/buckley/pkg/diffsignal"
 	"m31labs.dev/buckley/pkg/execmode"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/modelprofile"
@@ -28,6 +29,7 @@ import (
 )
 
 type reviewCommandOptions struct {
+	annotations         diffsignal.Annotations
 	projectMode         bool
 	scope               string
 	baseBranch          string
@@ -128,6 +130,8 @@ func registerReviewTokenBudgetFlag(fs *flag.FlagSet, target *config.TokenBudget)
 
 func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
+	var annotations diffsignal.Annotations
+	fs.Var(&annotations, "annotate", "attach a question to an added line as path:line:note (repeatable)")
 	projectMode := fs.Bool("project", false, "review the entire project instead of branch diff")
 	scope := fs.String("scope", commands.ReviewScopeWorktree, "review scope: worktree, branch, or changes")
 	baseBranch := fs.String("base", "", "base branch to compare against (default: auto-detect main/master)")
@@ -218,7 +222,11 @@ func parseReviewCommandOptions(args []string) (reviewCommandOptions, error) {
 		return reviewCommandOptions{}, err
 	}
 
+	if *projectMode && len(annotations) > 0 {
+		return reviewCommandOptions{}, fmt.Errorf("--annotate requires a diff review")
+	}
 	opts := reviewCommandOptions{
+		annotations:         annotations,
 		projectMode:         *projectMode,
 		scope:               *scope,
 		baseBranch:          *baseBranch,
@@ -368,6 +376,7 @@ func runReviewCommand(args []string) (returnErr error) {
 		maxCostUSD:            explicitBudgetUSD,
 		clearCostBudget:       opts.noBudget,
 		depth:                 opts.depth,
+		annotations:           opts.annotations,
 	})
 	if !opts.projectMode {
 		if err := runtime.preflightApprovalCritic(policy); err != nil {
@@ -938,6 +947,12 @@ func runBranchReviewWithPolicy(ctx context.Context, opts reviewCommandOptions, f
 			result.reviewRef = branchCtx.Branch
 		}
 	}()
+	if len(reviewPolicy.annotations) > 0 {
+		if err := reviewPolicy.annotations.Validate(branchCtx.Diff + "\n" + branchCtx.Unstaged); err != nil {
+			spinner.StopWithError(err.Error())
+			return nil, err
+		}
+	}
 	if snapshot == nil || snapshot.Commit() != branchCtx.HeadCommit {
 		err := fmt.Errorf("branch review context does not match the captured immutable HEAD")
 		spinner.StopWithError(err.Error())
@@ -973,7 +988,7 @@ func runBranchReviewWithPolicy(ctx context.Context, opts reviewCommandOptions, f
 	changedFiles := reviewChangedFilePaths(branchCtx.Files)
 	reviewPolicy = reviewPolicy.withVerificationTargetBudget(changedFiles)
 	spinner.SetMessage(fmt.Sprintf("Running %s %s review with %s reasoning...", reviewDepthLabel(reviewPolicy.depth), reviewPolicy.sizeClass, reviewPolicy.reasoningEffort))
-	userPrompt := withVerificationPrompt(appendReviewExecutionPlan(commands.BuildBranchPrompt(branchCtx), reviewPolicy), reviewPolicy.verification)
+	userPrompt := withVerificationPrompt(appendReviewExecutionPlan(commands.BuildBranchPrompt(branchCtx)+reviewPolicy.annotations.Prompt(nil), reviewPolicy), reviewPolicy.verification)
 	reviewDef := commands.ReviewBranchDef{
 		SuppliedEvidenceOnly: !reviewPolicy.executeVerification,
 		Verification:         reviewPolicy.verification,

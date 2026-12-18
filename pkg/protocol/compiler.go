@@ -82,6 +82,7 @@ type Protocol struct {
 	ModelID       string                    `json:"model_id"`
 	ProfileClass  ModelClass                `json:"profile_class"`
 	VisibleTools  []string                  `json:"visible_tools,omitempty"`
+	EditFormat    string                    `json:"edit_format,omitempty"`
 	Stages        []Stage                   `json:"stages"`
 	Output        artifactv1.OutputContract `json:"output"`
 	Receipt       Receipt                   `json:"receipt"`
@@ -225,6 +226,9 @@ func (c *Compiler) Compile(request TaskRequest, profile BehaviorProfile) (Protoc
 		Stages:        stages,
 		Output:        output,
 		Receipt:       receipt,
+	}
+	if protocol.Mode == ModeDynamic && editFormatHint(profile.Capabilities.EditFormat, tools) != "" {
+		protocol.EditFormat = profile.Capabilities.EditFormat
 	}
 	protocol.ProtocolID, err = protocolID(protocol)
 	if err != nil {

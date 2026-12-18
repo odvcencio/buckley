@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 )
 
 type toolLoopState struct {
+	intervention   *agentloop.ToolIntervention
 	sessionID      string
 	useTools       bool
 	totalUsage     model.Usage
@@ -359,7 +361,12 @@ func (c *Controller) newToolLoopController(sess *SessionState, modelID string, s
 		}
 	})
 
+	if os.Getenv("BUCKLEY_INTERVENTIONS") == "1" && c.evaluator != nil {
+		state.intervention = &agentloop.ToolIntervention{Rules: c.evaluator}
+	}
 	return agentloop.NewController(agentloop.ControllerConfig{
+		Intervention:                  state.intervention,
+		Advisor:                       c.turnAdvisor(sess),
 		Governor:                      state.governor,
 		Progress:                      newInteractiveProgressController(c.cfg),
 		FinalizeOnStop:                true,
@@ -764,6 +771,9 @@ func (c *Controller) callToolLoopModel(ctx context.Context, req model.ChatReques
 		accumulator.Add(chunk)
 		for _, choice := range chunk.Choices {
 			receivedChoice = true
+			if state != nil {
+				state.intervention.Observe(choice.Delta.ToolCalls)
+			}
 			c.appendReasoningProgress(state, sess, choice.Delta)
 			c.appendTextProgress(state, sess, choice.Delta.Content)
 			if choice.FinishReason != nil {

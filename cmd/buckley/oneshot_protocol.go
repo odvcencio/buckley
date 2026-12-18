@@ -82,6 +82,17 @@ func minPositiveLimit(values ...int) int {
 	return minimum
 }
 
+func oneShotEditInstruction(compiled *protocol.Protocol, toolFilter []string) string {
+	if compiled == nil {
+		return ""
+	}
+	visible := *compiled
+	if toolFilter != nil {
+		visible.VisibleTools = intersectAgentRunTools(visible.VisibleTools, toolFilter)
+	}
+	return visible.EditHint()
+}
+
 func oneShotProtocolExecutionContract(compiled *protocol.Protocol) string {
 	if compiled == nil || compiled.Mode != protocol.ModeDynamic {
 		return ""
@@ -216,6 +227,7 @@ func protocolProfileFromConfig(modelID string, mgr *model.Manager, source config
 			Reasoning:            source.Reasoning,
 			ReasoningEfforts:     append([]string(nil), source.ReasoningEfforts...),
 			CodeMode:             source.CodeMode,
+			EditFormat:           source.EditFormat,
 			ContextWindowTokens:  source.ContextWindowTokens,
 			SafeVisibleToolCount: source.SafeVisibleToolCount,
 		},

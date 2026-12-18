@@ -160,6 +160,14 @@ func (r *Reporter) ComparisonMarkdown(exp *Experiment) (string, error) {
 		fmt.Fprintf(&b, "- **Cost:** %s\n", formatCostEvidence(v.CostEvidence, v.Metrics))
 		fmt.Fprintf(&b, "- **Tool calls:** %d (%d success, %d failed)\n",
 			v.Metrics.ToolCalls, v.Metrics.ToolSuccesses, v.Metrics.ToolFailures)
+		if v.Metrics.EditAttempts > 0 {
+			fmt.Fprintf(&b, "- %d edit attempts, %d failed\n", v.Metrics.EditAttempts, v.Metrics.EditFailures)
+			for _, format := range editFormats {
+				if m, ok := v.Metrics.EditFormats[format]; ok {
+					fmt.Fprintf(&b, "  - %s — %d accepted on the first try, %d retries, %d recovered\n", format, m.Attempts-m.Failures-m.Recoveries, m.Retries, m.Recoveries)
+				}
+			}
+		}
 		fmt.Fprintf(&b, "- **Files modified:** %d (%d lines)\n",
 			v.Metrics.FilesModified, v.Metrics.LinesChanged)
 

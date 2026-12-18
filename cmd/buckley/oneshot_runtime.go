@@ -601,6 +601,9 @@ func executeOneShot(prompt string, cfg *config.Config, mgr *model.Manager, store
 	if instruction := oneShotProtocolExecutionContract(adaptiveProtocol); instruction != "" {
 		systemPrompt += "\n\n" + instruction
 	}
+	if instruction := oneShotEditInstruction(adaptiveProtocol, toolFilter); instruction != "" {
+		systemPrompt += "\n\n" + instruction
+	}
 	if instruction := oneShotTaskIntentInstruction(limits.TaskIntent); instruction != "" {
 		systemPrompt += "\n\n" + instruction
 	}

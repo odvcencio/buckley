@@ -138,6 +138,11 @@ func ModelCalibrations(exp *Experiment, runs []Run, evaluations map[string][]Cri
 			toolSucceeded := run.Metrics.ToolFailures == 0 && run.Metrics.ToolSuccesses > 0
 			observation.ToolSucceeded = &toolSucceeded
 		}
+		// A tool accepting an edit alone does not establish fidelity.
+		if run.Metrics.EditAttempts > 0 && (run.Metrics.EditFailures > 0 || evidence.verificationObserved) {
+			faithful := run.Metrics.EditFailures == 0 && evidence.verificationPassed
+			observation.EditFaithful = &faithful
+		}
 		if evidence.verificationObserved {
 			observation.VerificationPassed = &evidence.verificationPassed
 		}

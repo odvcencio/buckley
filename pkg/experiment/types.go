@@ -119,6 +119,7 @@ type RunManifestCriterion struct {
 
 // RunMetrics captures measurable outcomes.
 type RunMetrics struct {
+	EditFormats      map[string]EditFormatMetrics `json:"EditFormats,omitempty"`
 	DurationMs       int64
 	PromptTokens     int
 	CompletionTokens int
@@ -128,6 +129,8 @@ type RunMetrics struct {
 	ToolCalls        int
 	ToolSuccesses    int
 	ToolFailures     int
+	EditAttempts     int `json:"EditAttempts,omitempty"`
+	EditFailures     int `json:"EditFailures,omitempty"`
 	FilesModified    int
 	LinesChanged     int
 }

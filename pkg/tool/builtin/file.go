@@ -22,6 +22,7 @@ type ReadFileTool struct {
 	workDirAware
 	sourceScope         *agentcoord.SourceScope
 	outsideWorkDirReads bool
+	editorRead          func(context.Context, string) (string, error)
 }
 
 // SetOutsideWorkDirReads enables host reads for an explicitly unrestricted
@@ -132,7 +133,7 @@ func (t *ReadFileTool) Name() string {
 }
 
 func (t *ReadFileTool) Description() string {
-	return "Read file contents in bounded, 1-indexed line pages. Use anchor to start at a unique literal matching line in a known file. Pages stop at the line or byte budget; use next_start_line from the result to continue. The content field is serialized file text: decode string escapes once before editing. Wrapper fields and optional line-number prefixes are not file bytes."
+	return "Read file contents in bounded, 1-indexed line pages. Use anchor to start at a unique literal matching line in a known file. Pages stop at the line or byte budget; use next_start_line from the result to continue. The content field is serialized file text: decode string escapes once before editing. Use page.snapshot with edit_file to replace an inclusive line range. Wrapper fields and optional line-number prefixes are not file bytes."
 }
 
 func (t *ReadFileTool) Parameters() ParameterSchema {
@@ -165,6 +166,10 @@ func (t *ReadFileTool) Parameters() ParameterSchema {
 }
 
 func (t *ReadFileTool) Execute(params map[string]any) (*Result, error) {
+	return t.ExecuteWithContext(context.Background(), params)
+}
+
+func (t *ReadFileTool) ExecuteWithContext(ctx context.Context, params map[string]any) (*Result, error) {
 	path, ok := params["path"].(string)
 	if !ok {
 		return &Result{
@@ -194,7 +199,7 @@ func (t *ReadFileTool) Execute(params map[string]any) (*Result, error) {
 	if snapshotLimit <= 0 {
 		snapshotLimit = defaultReadFileSnapshotBytes
 	}
-	contentStr, size, exceeded, err := readFileSnapshot(absPath, snapshotLimit)
+	contentStr, size, exceeded, err := t.readSnapshot(ctx, absPath, snapshotLimit)
 	if err != nil {
 		kind := "file_access"
 		if os.IsNotExist(err) {
@@ -335,6 +340,9 @@ func (t *ReadFileTool) Execute(params map[string]any) (*Result, error) {
 	if hasMore {
 		page["next_start_line"] = endLine + 1
 	}
+	if selected == nil {
+		page["snapshot"] = FileSnapshotTag(contentStr)
+	}
 	shouldAbridge := selected != nil || explicitPage || hasMore || numbered
 
 	result := &Result{
@@ -452,7 +460,10 @@ func readFilePage(params map[string]any, totalLines int) (startLine, endLine int
 }
 
 // WriteFileTool writes content to a file
-type WriteFileTool struct{ workDirAware }
+type WriteFileTool struct {
+	workDirAware
+	editorWrite func(context.Context, string, string) error
+}
 
 func (t *WriteFileTool) Name() string {
 	return "write_file"
@@ -480,6 +491,10 @@ func (t *WriteFileTool) Parameters() ParameterSchema {
 }
 
 func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
+	return t.ExecuteWithContext(context.Background(), params)
+}
+
+func (t *WriteFileTool) ExecuteWithContext(ctx context.Context, params map[string]any) (*Result, error) {
 	path, ok := params["path"].(string)
 	if !ok {
 		return &Result{
@@ -533,15 +548,6 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		}
 	}
 
-	// Create parent directory if it doesn't exist
-	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return &Result{
-			Success: false,
-			Error:   fmt.Sprintf("failed to create directory: %v", err),
-		}, nil
-	}
-
 	// Check existence independently of readability so an existing file that
 	// is writable but not readable is still reported as modified. Treat any
 	// stat error other than not-exist as existing/unknown; do not silently
@@ -551,7 +557,7 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 		fileExists = false
 	}
 
-	if err := writeMutationFile(absPath, content, 0644); err != nil {
+	if err := t.writeContent(ctx, absPath, content); err != nil {
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to write file: %v", err),
@@ -595,13 +601,14 @@ func (t *WriteFileTool) Execute(params map[string]any) (*Result, error) {
 type PatchFileTool struct{ workDirAware }
 
 const DefaultPatchOutputBytes = 4 << 10
+const maxPatchBytes = 10 << 20
 
 func (t *PatchFileTool) Name() string {
 	return "apply_patch"
 }
 
 func (t *PatchFileTool) Description() string {
-	return "Apply a standard unified diff with ---/+++ file headers and counted @@ hunks. The *** Begin Patch format is not supported. Keep patches small and read current lines before editing. Command diagnostics are bounded; truncated output reports its full byte count."
+	return "Apply a standard unified diff with ---/+++ file headers and counted @@ hunks. Or use *** Begin Patch with Add, Update, Delete File and Move to directives. Keep patches small and read current lines before editing. Command diagnostics are bounded; truncated output reports its full byte count."
 }
 
 func (t *PatchFileTool) Parameters() ParameterSchema {
@@ -610,7 +617,7 @@ func (t *PatchFileTool) Parameters() ParameterSchema {
 		Properties: map[string]PropertySchema{
 			"patch": {
 				Type:        "string",
-				Description: "Standard unified diff, for example:\n--- path/to/file\n+++ path/to/file\n@@ -1 +1 @@\n-old line\n+new line\nUse --- /dev/null when adding a file, and count every line in each hunk. For a/ and b/ path prefixes, set strip to 1.",
+				Description: "Use *** Begin Patch\n*** Update File: path/to/file\n@@\n-old line\n+new line\n*** End Patch with exact, unique context and no strip. Or use a standard unified diff, for example:\n--- path/to/file\n+++ path/to/file\n@@ -1 +1 @@\n-old line\n+new line\nUse --- /dev/null when adding a file, and count every line in each hunk. For a/ and b/ path prefixes, set strip to 1.",
 			},
 			"strip": {
 				Type:        "integer",
@@ -634,7 +641,6 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 		}, nil
 	}
 
-	const maxPatchBytes = 10 * 1024 * 1024 // 10MB
 	if len(rawPatch) > maxPatchBytes {
 		return &Result{
 			Success: false,
@@ -642,6 +648,14 @@ func (t *PatchFileTool) ExecuteWithContext(parent context.Context, params map[st
 		}, nil
 	}
 
+	if strings.HasPrefix(rawPatch, "*** Begin Patch") {
+		if strip, ok := params["strip"]; ok && strip != 0 && strip != float64(0) && strip != "0" {
+			return &Result{Error: "Begin Patch paths require strip=0"}, nil
+		}
+		ctx, cancel := t.execContextWithParent(parent)
+		defer cancel()
+		return t.applyBeginPatch(ctx, rawPatch)
+	}
 	files, err := parseUnifiedPatch(rawPatch, t.maxFileSizeBytes > 0)
 	if err != nil {
 		return &Result{Success: false, Error: err.Error()}, nil

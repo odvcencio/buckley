@@ -101,6 +101,7 @@ var factContractSpecs = []factContractSpec{
 		field("workspace.state_changed", "bool"),
 		field("turn.blocker_present", "bool"),
 	)},
+	{domain: "runtime/intervention", purpose: "pre-dispatch guidance for proposed edits", fields: fields(field("tool.name", "string"), field("tool.has_path", "bool"), field("tool.has_patch", "bool"), field("tool.argument_bytes", "number"))},
 	{domain: "runtime/conditions", purpose: "runtime condition handling", facts: ConditionFacts{}},
 	{domain: "autonomous/modes", purpose: "autonomous mode resolution", facts: ModeFacts{}},
 	{domain: "autonomous/sessions", purpose: "autonomous task intake routing", facts: TaskIntakeFacts{}},

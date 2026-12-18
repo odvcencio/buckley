@@ -17,8 +17,9 @@ type Agent struct {
 	transport *Transport
 
 	// Session management
-	sessions   map[string]*AgentSession
-	sessionsMu sync.RWMutex
+	sessions           map[string]*AgentSession
+	sessionsMu         sync.RWMutex
+	clientCapabilities ClientCapabilities
 
 	// Callbacks for Buckley integration
 	handlers        AgentHandlers
@@ -35,6 +36,8 @@ type Agent struct {
 
 // AgentSession represents an active conversation session.
 type AgentSession struct {
+	mu               sync.Mutex
+	MessageCount     int
 	ID               string
 	CreatedAt        time.Time
 	WorkingDirectory string
@@ -55,6 +58,9 @@ type AgentSession struct {
 
 // AgentHandlers are callbacks that connect ACP to Buckley's internals.
 type AgentHandlers struct {
+	History        SessionHistory
+	SupportsImages bool
+
 	// OnPrompt is called when the user sends a prompt.
 	// It should stream responses back using the StreamFunc.
 	OnPrompt func(ctx context.Context, session *AgentSession, content []ContentBlock, stream StreamFunc) (*PromptResult, error)
@@ -186,7 +192,9 @@ func (a *Agent) handleRequest(ctx context.Context, req *Request) {
 		a.handleInitialize(ctx, req)
 	case "session/new":
 		a.handleSessionNew(ctx, req)
-	case "session/load":
+	case "session/list":
+		a.handleSessionList(ctx, req)
+	case "session/load", "session/fork", "session/resume":
 		a.handleSessionLoad(ctx, req)
 	case "session/prompt":
 		a.handleSessionPrompt(ctx, req)
@@ -215,12 +223,22 @@ func (a *Agent) handleRequest(ctx context.Context, req *Request) {
 
 // handleInitialize handles the initialize request.
 func (a *Agent) handleInitialize(ctx context.Context, req *Request) {
-	_, err := ParseParams[InitializeParams](req)
+	params, err := ParseParams[InitializeParams](req)
 	if err != nil {
 		_ = a.transport.SendError(req.ID, ErrCodeInvalidParams, "Invalid params", err.Error())
 		return
 	}
 
+	a.sessionsMu.Lock()
+	a.clientCapabilities = ClientCapabilities{}
+	if params.ClientCapabilities != nil {
+		a.clientCapabilities = *params.ClientCapabilities
+	}
+	a.sessionsMu.Unlock()
+	var history SessionCapabilities
+	if a.handlers.History != nil {
+		history = SessionCapabilities{List: &struct{}{}, Resume: &struct{}{}, Fork: &struct{}{}}
+	}
 	title := a.name
 	result := InitializeResult{
 		ProtocolVersion: ProtocolVersion,
@@ -230,7 +248,7 @@ func (a *Agent) handleInitialize(ctx context.Context, req *Request) {
 			Title:   &title,
 		},
 		AgentCapabilities: AgentCapabilities{
-			LoadSession: false,
+			LoadSession: a.handlers.History != nil,
 			McpCapabilities: McpCapabilities{
 				HTTP: false,
 				SSE:  false,
@@ -241,9 +259,9 @@ func (a *Agent) handleInitialize(ctx context.Context, req *Request) {
 				// handles the "resource" content block variant, so embedded
 				// context is genuinely supported (S4).
 				EmbeddedContext: true,
-				Image:           false,
+				Image:           a.handlers.SupportsImages,
 			},
-			SessionCapabilities: SessionCapabilities{},
+			SessionCapabilities: history,
 		},
 	}
 
@@ -266,49 +284,7 @@ func (a *Agent) handleSessionNew(ctx context.Context, req *Request) {
 		McpServers:       params.McpServers,
 	}
 
-	a.sessionsMu.Lock()
-	a.sessions[session.ID] = session
-	a.sessionsMu.Unlock()
-
-	var modes *SessionModeState
-	if a.handlers.OnSessionModes != nil {
-		if state, err := a.handlers.OnSessionModes(ctx, session); err == nil {
-			modes = state
-		}
-	}
-	if modes != nil {
-		session.Modes = modes
-		if modes.CurrentModeID != "" {
-			session.Mode = modes.CurrentModeID
-		}
-	}
-
-	var configOptions []SessionConfigOption
-	if a.handlers.OnSessionConfigOptions != nil {
-		if options, err := a.handlers.OnSessionConfigOptions(ctx, session); err == nil {
-			configOptions = options
-		}
-	}
-	if len(configOptions) > 0 {
-		a.sessionsMu.Lock()
-		session.ConfigOptions = configOptions
-		a.sessionsMu.Unlock()
-	}
-
-	_ = a.transport.SendResponse(req.ID, NewSessionResult{SessionID: session.ID, Modes: modes, ConfigOptions: configOptions})
-
-	// S6: available_commands_update has no equivalent field on
-	// NewSessionResult (unlike modes/configOptions) -- the ACP schema only
-	// ever delivers it as a session/update notification, so it must be
-	// sent separately, after the response.
-	if a.handlers.OnSessionCommands != nil {
-		if commands, err := a.handlers.OnSessionCommands(ctx, session); err == nil && len(commands) > 0 {
-			_ = a.transport.SendNotification("session/update", SessionUpdateNotification{
-				SessionID: session.ID,
-				Update:    NewAvailableCommandsUpdate(commands),
-			})
-		}
-	}
+	a.createSession(ctx, req, session, "")
 }
 
 // handleSessionLoad loads an existing session.
@@ -319,6 +295,14 @@ func (a *Agent) handleSessionLoad(ctx context.Context, req *Request) {
 		return
 	}
 
+	if a.handlers.History != nil {
+		a.restoreSession(ctx, req, *params)
+		return
+	}
+	if req.Method != "session/load" {
+		_ = a.transport.SendError(req.ID, ErrCodeMethodNotFound, "Method not found", req.Method)
+		return
+	}
 	a.sessionsMu.RLock()
 	session, exists := a.sessions[params.SessionID]
 	a.sessionsMu.RUnlock()
@@ -328,6 +312,8 @@ func (a *Agent) handleSessionLoad(ctx context.Context, req *Request) {
 		return
 	}
 
+	session.mu.Lock()
+	defer session.mu.Unlock()
 	_ = a.transport.SendResponse(req.ID, LoadSessionResult{Modes: session.Modes, ConfigOptions: session.ConfigOptions})
 }
 
@@ -348,19 +334,27 @@ func (a *Agent) handleSessionPrompt(ctx context.Context, req *Request) {
 		return
 	}
 
+	if a.handlers.OnPrompt == nil {
+		_ = a.transport.SendError(req.ID, ErrCodeInternal, "No prompt handler configured", nil)
+		return
+	}
+	if ctx.Err() == context.Canceled {
+		_ = a.transport.SendResponse(req.ID, PromptResult{StopReason: "cancelled"})
+		return
+	}
+
 	// Create cancellable context for this prompt
 	promptCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	a.activePromptsMu.Lock()
+	if _, busy := a.activePrompts[params.SessionID]; busy {
+		a.activePromptsMu.Unlock()
+		_ = a.transport.SendError(req.ID, ErrCodeInvalidRequest, "Session already has a prompt", nil)
+		return
+	}
 	a.activePrompts[params.SessionID] = cancel
 	a.activePromptsMu.Unlock()
-
-	defer func() {
-		a.activePromptsMu.Lock()
-		delete(a.activePrompts, params.SessionID)
-		a.activePromptsMu.Unlock()
-	}()
 
 	// Stream function to send updates
 	streamFunc := func(update SessionUpdate) error {
@@ -370,13 +364,12 @@ func (a *Agent) handleSessionPrompt(ctx context.Context, req *Request) {
 		})
 	}
 
-	// Call the handler
-	if a.handlers.OnPrompt == nil {
-		_ = a.transport.SendError(req.ID, ErrCodeInternal, "No prompt handler configured", nil)
-		return
-	}
-
+	session.mu.Lock()
 	result, err := a.handlers.OnPrompt(promptCtx, session, params.Prompt, streamFunc)
+	session.mu.Unlock()
+	a.activePromptsMu.Lock()
+	delete(a.activePrompts, params.SessionID)
+	a.activePromptsMu.Unlock()
 	if err != nil {
 		if promptCtx.Err() == context.Canceled {
 			_ = a.transport.SendResponse(req.ID, PromptResult{StopReason: "cancelled"})
@@ -397,42 +390,48 @@ func (a *Agent) handleSessionSetMode(ctx context.Context, req *Request) {
 		return
 	}
 
-	a.sessionsMu.Lock()
+	a.sessionsMu.RLock()
 	session, exists := a.sessions[params.SessionID]
-	if exists {
-		if session.Modes != nil && len(session.Modes.AvailableModes) > 0 {
-			valid := false
-			for _, mode := range session.Modes.AvailableModes {
-				if mode.ID == params.ModeID {
-					valid = true
-					break
-				}
-			}
-			if !valid {
-				a.sessionsMu.Unlock()
-				_ = a.transport.SendError(req.ID, ErrCodeInvalidParams, "Unknown mode", params.ModeID)
-				return
-			}
-		}
-		session.Mode = params.ModeID
-		if session.Modes != nil {
-			session.Modes.CurrentModeID = params.ModeID
-		}
-	}
-	a.sessionsMu.Unlock()
-
+	a.sessionsMu.RUnlock()
 	if !exists {
 		_ = a.transport.SendError(req.ID, ErrCodeSessionNotFound, "Session not found", params.SessionID)
 		return
 	}
-
-	_ = a.transport.SendResponse(req.ID, SetModeResult{})
-	if exists {
-		_ = a.transport.SendNotification("session/update", SessionUpdateNotification{
-			SessionID: params.SessionID,
-			Update:    NewCurrentModeUpdate(params.ModeID),
-		})
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.Modes != nil && len(session.Modes.AvailableModes) > 0 {
+		valid := false
+		for _, mode := range session.Modes.AvailableModes {
+			if mode.ID == params.ModeID {
+				valid = true
+				break
+			}
+		}
+		if !valid {
+			_ = a.transport.SendError(req.ID, ErrCodeInvalidParams, "Unknown mode", params.ModeID)
+			return
+		}
 	}
+	if a.handlers.History != nil {
+		if err := a.handlers.History.SetMode(session.ID, params.ModeID); err != nil {
+			_ = a.transport.SendError(req.ID, ErrCodeInternal, "Unable to save mode", nil)
+			return
+		}
+	}
+	session.Mode = params.ModeID
+	if session.Modes != nil {
+		session.Modes.CurrentModeID = params.ModeID
+	}
+	if fn := a.handlers.OnSessionConfigOptions; fn != nil {
+		if options, err := fn(ctx, session); err == nil {
+			session.ConfigOptions = options
+		}
+	}
+	_ = a.transport.SendResponse(req.ID, SetModeResult{})
+	_ = a.transport.SendNotification("session/update", SessionUpdateNotification{
+		SessionID: params.SessionID,
+		Update:    NewCurrentModeUpdate(params.ModeID),
+	})
 }
 
 // handleSessionSetConfigOption applies a session/set_config_option change
@@ -467,15 +466,28 @@ func (a *Agent) handleSessionSetConfigOption(ctx context.Context, req *Request) 
 		return
 	}
 
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	before := session.Mode
 	options, err := a.handlers.OnSetConfigOption(ctx, session, params.ConfigID, value)
 	if err != nil {
 		_ = a.transport.SendError(req.ID, ErrCodeInvalidParams, "Set config option failed", nil)
 		return
 	}
 
-	a.sessionsMu.Lock()
+	if session.Mode != before {
+		if history := a.handlers.History; history != nil {
+			if err := history.SetMode(session.ID, session.Mode); err != nil {
+				session.Mode = before
+				_ = a.transport.SendError(req.ID, ErrCodeInternal, "Unable to save mode", nil)
+				return
+			}
+		}
+		if session.Modes != nil {
+			session.Modes.CurrentModeID = session.Mode
+		}
+	}
 	session.ConfigOptions = options
-	a.sessionsMu.Unlock()
 
 	_ = a.transport.SendResponse(req.ID, SetConfigOptionResult{ConfigOptions: options})
 	_ = a.transport.SendNotification("session/update", SessionUpdateNotification{

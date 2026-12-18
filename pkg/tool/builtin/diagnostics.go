@@ -20,9 +20,8 @@ import (
 )
 
 const (
-	// postEditDiagnosticsEnv disables the post-edit diagnostics loop when
-	// set to "off". Config plumbing for this gate is out of scope; the env
-	// var is the foundation until pkg/config grows a proper setting.
+	// Set to "off" to skip probes, "syntax" for syntax checks only,
+	// or "gopls" for Go language server diagnostics before build fallback.
 	postEditDiagnosticsEnv = "BUCKLEY_EDIT_DIAGNOSTICS"
 
 	postEditDiagnosticsTimeout  = 10 * time.Second
@@ -76,8 +75,14 @@ func postEditDiagnostics(parent context.Context, absPath string) string {
 		return syntaxDiagnosticsForGoFile(absPath)
 	}
 	packageDir := filepath.Dir(absPath)
-	if findGoModDir(packageDir) == "" {
+	root := findGoModDir(packageDir)
+	if root == "" {
 		return syntaxDiagnosticsForGoFile(absPath)
+	}
+	if mode == "gopls" {
+		if text, ok := goDocumentDiagnostics(parent, root, absPath); ok {
+			return text
+		}
 	}
 	if _, err := exec.LookPath("go"); err != nil {
 		return ""

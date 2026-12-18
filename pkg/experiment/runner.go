@@ -447,6 +447,7 @@ func (r *Runner) persistResult(ctx context.Context, exp *Experiment, result *par
 	}
 
 	metrics := RunMetrics{
+		EditFormats:      readEditMetrics(result.Metrics),
 		DurationMs:       result.Duration.Milliseconds(),
 		PromptTokens:     metricValue(result.Metrics, "prompt_tokens"),
 		CompletionTokens: metricValue(result.Metrics, "completion_tokens"),
@@ -456,6 +457,8 @@ func (r *Runner) persistResult(ctx context.Context, exp *Experiment, result *par
 		ToolCalls:        metricValue(result.Metrics, "tool_calls"),
 		ToolSuccesses:    metricValue(result.Metrics, "tool_successes"),
 		ToolFailures:     metricValue(result.Metrics, "tool_failures"),
+		EditAttempts:     metricValue(result.Metrics, "edit_attempts"),
+		EditFailures:     metricValue(result.Metrics, "edit_failures"),
 		FilesModified:    metricValue(result.Metrics, "files_modified"),
 		LinesChanged:     metricValue(result.Metrics, "lines_changed"),
 	}

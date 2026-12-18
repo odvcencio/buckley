@@ -93,6 +93,14 @@ func (r *Registry) coordinatedTool(ctx context.Context, t Tool) Tool {
 		c := *tt
 		c.SetEditGuard(w)
 		return &c
+	case *builtin.StructuralEditTool:
+		c := *tt
+		c.SetEditGuard(w)
+		return &c
+	case *builtin.LanguageServerTool:
+		c := *tt
+		c.SetEditGuard(w)
+		return &c
 	case *builtin.PatchFileTool:
 		c := *tt
 		c.SetEditGuard(w)

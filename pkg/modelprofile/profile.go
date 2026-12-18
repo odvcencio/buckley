@@ -34,6 +34,7 @@ type Capabilities struct {
 	Reasoning            bool     `json:"reasoning"`
 	ReasoningEfforts     []string `json:"reasoning_efforts,omitempty"`
 	CodeMode             bool     `json:"code_mode"`
+	EditFormat           string   `json:"edit_format,omitempty"`
 	ContextWindowTokens  int      `json:"context_window_tokens,omitempty"`
 	SafeVisibleToolCount int      `json:"safe_visible_tool_count,omitempty"`
 }
@@ -114,6 +115,7 @@ func (p Profile) Normalize() Profile {
 	p.Class = Class(strings.ToLower(strings.TrimSpace(string(p.Class))))
 	p.MeasuredAt = p.MeasuredAt.UTC().Round(0)
 	p.Capabilities.ReasoningEfforts = normalizeReasoningEfforts(p.Capabilities.ReasoningEfforts)
+	p.Capabilities.EditFormat = strings.ToLower(strings.TrimSpace(p.Capabilities.EditFormat))
 	p.Review = NormalizeReviewBehavior(p.Review)
 	return p
 }
@@ -137,6 +139,11 @@ func (p Profile) Validate() error {
 	}
 	if p.Class != "" && p.Class != ClassWeak && p.Class != ClassBalanced && p.Class != ClassFrontier {
 		return fmt.Errorf("profile class must be weak, balanced, or frontier")
+	}
+	switch p.Capabilities.EditFormat {
+	case "", "exact", "unified", "begin_patch", "tagged", "tolerant", "declaration":
+	default:
+		return fmt.Errorf("profile edit_format %q is unsupported", p.Capabilities.EditFormat)
 	}
 	seenReasoningEfforts := make(map[string]struct{}, len(p.Capabilities.ReasoningEfforts))
 	for _, effort := range p.Capabilities.ReasoningEfforts {

@@ -100,6 +100,7 @@ type ModelBehaviorProfileConfig struct {
 	Reasoning                   bool                        `yaml:"reasoning"`
 	ReasoningEfforts            []string                    `yaml:"reasoning_efforts"`
 	CodeMode                    bool                        `yaml:"code_mode"`
+	EditFormat                  string                      `yaml:"edit_format,omitempty"`
 	ContextWindowTokens         int                         `yaml:"context_window_tokens"`
 	SafeVisibleToolCount        int                         `yaml:"safe_visible_tool_count"`
 	ToolReliability             float64                     `yaml:"tool_reliability"`

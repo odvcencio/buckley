@@ -50,6 +50,7 @@ type Controller struct {
 	// construct a Controller directly falls back to context.Background().
 	shutdownCtx    context.Context
 	shutdownCancel context.CancelFunc
+	stopInspection context.CancelFunc
 
 	// App is the TUI application
 	app *WidgetApp
@@ -134,6 +135,9 @@ type SessionState struct {
 
 	DisableToolsNextTurn bool
 	subagentListCursor   string
+	advisorModel         string
+	asideRunning         bool
+	reviewNotes          diffsignal.Annotations
 	pendingConsultations []string
 
 	// continuation lazily holds this session's provider continuation cursor
@@ -712,6 +716,18 @@ func (c *Controller) handleCommand(text string) {
 		commandEnd = len(trimmed)
 	}
 	command := strings.ToLower(trimmed[:commandEnd])
+	if command == "/advisor" {
+		c.setAdvisor(strings.TrimSpace(trimmed[commandEnd:]))
+		return
+	}
+	if command == "/btw" {
+		c.handleAside(strings.TrimSpace(trimmed[commandEnd:]))
+		return
+	}
+	if command == "/annotate" {
+		c.handleAnnotation(strings.TrimSpace(trimmed[commandEnd:]))
+		return
+	}
 	if command == "/agent" || command == "/agents" {
 		c.handleSubagentCommand(subagentCommandArgs(trimmed[commandEnd:]))
 		return
@@ -846,6 +862,8 @@ func (c *Controller) handleCommand(text string) {
 - /plans — List saved plans
 - /config — Show active Buckley config summary
 - /review — Review current git diff
+- /annotate path:line:note — Flag an added line for /review
+- /btw question — Ask a side question without changing the session
 - /commit — Generate commit message for staged changes
 - /help — Show this help
 - /quit, /exit — Exit Buckley
@@ -1803,6 +1821,13 @@ Focus on:
 
 Be specific with file:line references. Flag critical issues first.`, "```diff\n"+shaped+"\n```")
 
+	if sess := c.currentSessionState(); sess != nil && len(sess.reviewNotes) > 0 {
+		if err := sess.reviewNotes.Validate(shaped); err != nil {
+			c.app.AddMessage(err.Error()+". Clear stale notes with /annotate clear.", "system")
+			return
+		}
+		prompt += sess.reviewNotes.Prompt(nil)
+	}
 	c.startSessionPrompt("/review", prompt)
 }
 

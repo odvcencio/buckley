@@ -112,7 +112,16 @@ func (r *Runner) Isolation() string { return r.isolation }
 // Run refuses to execute when that sandbox is unavailable unless the
 // caller passed WithoutIsolation, which downgrades the surface to
 // shell-equivalent risk and is for library and test use only.
-func (r *Runner) Run(ctx context.Context, source string) (result Result, retErr error) {
+func (r *Runner) Run(ctx context.Context, source string) (Result, error) {
+	return r.RunWithInput(ctx, source, "")
+}
+
+// RunWithInput supplies at most one bounded prior stdout as standard input.
+// It starts the same fresh broker and sandbox as a stateless run.
+func (r *Runner) RunWithInput(ctx context.Context, source, input string) (result Result, retErr error) {
+	if len(input) > maxOutputBytes {
+		return Result{}, fmt.Errorf("execmode: input exceeds %d bytes", maxOutputBytes)
+	}
 	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
 	if err := runCtx.Err(); err != nil {
@@ -172,6 +181,9 @@ func (r *Runner) Run(ctx context.Context, source string) (result Result, retErr 
 	default:
 		return Result{}, fmt.Errorf("execmode: OS isolation unavailable (install bubblewrap); refusing to run unsandboxed without an explicit WithoutIsolation opt-in")
 	}
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
 	cmd.Dir = scratch
 	// Scrubbed environment: nothing from Buckley's process leaks in.
 	// GOCACHE is a shared, content-addressed warm cache — a cold cache
@@ -202,8 +214,8 @@ func (r *Runner) Run(ctx context.Context, source string) (result Result, retErr 
 	started := time.Now()
 	err = cmd.Run()
 	result = Result{
-		Stdout:          stdout.String(),
-		Stderr:          stderr.String(),
+		Stdout:          strings.ReplaceAll(stdout.String(), broker.Token(), "[redacted broker token]"),
+		Stderr:          strings.ReplaceAll(stderr.String(), broker.Token(), "[redacted broker token]"),
 		Duration:        time.Since(started),
 		StdoutTruncated: stdoutW.truncated,
 		StderrTruncated: stderrW.truncated,

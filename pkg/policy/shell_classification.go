@@ -44,6 +44,9 @@ var buckleyStateCommands = [][]string{
 	{"goal", "approve"},
 	// Stores remote credentials after a browser approval.
 	{"remote", "login"},
+	// Session invitations grant or revoke access to another user's conversation.
+	{"remote", "share", "create"},
+	{"remote", "share", "revoke"},
 	// Mint and revoke API tokens.
 	{"remote", "tokens", "create"},
 	{"remote", "tokens", "revoke"},

@@ -115,6 +115,7 @@ type Config struct {
 
 // Server hosts a JSON/HTTP + WebSocket API for external UIs.
 type Server struct {
+	shares              sessionShares
 	cfg                 Config
 	appConfig           *config.Config
 	store               *storage.Store
@@ -291,6 +292,7 @@ func (s *Server) Start(ctx context.Context) error {
 	api.Get("/sessions/{sessionID}/skills", s.handleSessionSkills)
 	s.setupSessionExecRoutes(api)
 	api.Post("/sessions/{sessionID}/tokens", s.handleSessionToken)
+	s.setupShareRoutes(api)
 	api.Get("/files", s.handleListFiles)
 	api.Get("/metrics/cost", s.handleCostMetrics)
 	api.Get("/plans", s.handleListPlans)
@@ -1438,7 +1440,11 @@ func (s *Server) handleSessionCommand(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, fmt.Errorf("invalid session token"))
 		return
 	}
-	if !s.commandLimiter.Allow(sessionID) {
+	s.submitSessionCommand(w, r, payload)
+}
+
+func (s *Server) submitSessionCommand(w http.ResponseWriter, r *http.Request, payload command.SessionCommand) {
+	if !s.commandLimiter.Allow(payload.SessionID) {
 		respondError(w, http.StatusTooManyRequests, fmt.Errorf("rate limit exceeded"))
 		return
 	}

@@ -205,7 +205,10 @@ func (ModelPickerMsg) isMessage() {}
 // forwards it through Post so the widget tree is only mutated on the UI
 // goroutine, never from the telemetry forwarding goroutine directly.
 type SetActivitiesMsg struct {
-	Records []widgets.ActivityRecord
+	SessionID string
+	Epoch     uint64
+	Reveal    bool
+	Records   []widgets.ActivityRecord
 }
 
 func (SetActivitiesMsg) isMessage() {}

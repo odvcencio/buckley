@@ -109,8 +109,12 @@ type PromptCapabilities struct {
 	Image           bool `json:"image,omitempty"`
 }
 
-// SessionCapabilities is currently empty in the ACP schema.
-type SessionCapabilities struct{}
+// SessionCapabilities advertises the optional session methods the host provides.
+type SessionCapabilities struct {
+	List   *struct{} `json:"list,omitempty"`
+	Resume *struct{} `json:"resume,omitempty"`
+	Fork   *struct{} `json:"fork,omitempty"`
+}
 
 // AuthMethod is a placeholder for ACP auth method definitions.
 // The current Buckley ACP integration does not advertise auth methods.

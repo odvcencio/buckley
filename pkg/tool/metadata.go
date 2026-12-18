@@ -109,6 +109,11 @@ func GetMetadata(t Tool) ToolMetadata {
 // below. run_code, for example, executes arbitrary Python/JS/Go/Bash and
 // must carry the same category and impact as run_shell.
 var toolMetadataOverrides = map[string]ToolMetadata{
+	"read_resource":   {Category: CategoryCodebase, Impact: ImpactReadOnly, Cost: CostFree, Intent: "Reading {uri}", Summary: "Resource read"},
+	"web_search":      {Category: CategoryBrowser, Impact: ImpactReadOnly, Cost: CostExpensive, Intent: "Searching the web for {query}", Summary: "Found {count} results"},
+	"debug":           {Category: CategoryShell, Impact: ImpactDestructive, Cost: CostFree, Intent: "Debugging Go program", Summary: "Debugger request finished"},
+	"structural_edit": {Category: CategoryRefactoring, Impact: ImpactModifying, Cost: CostFree, Intent: "Editing syntax in {path}", Summary: "Structural edit finished"},
+	"language_server": {Category: CategoryRefactoring, Impact: ImpactModifying, Cost: CostFree, Intent: "Querying Go language server", Summary: "Language server request finished"},
 	// commit_changes is a git-category operation that modifies the repository
 	// and is expensive because Buckley's governed commit runtime calls the
 	// configured default commit model. The name gives inferMetadata's

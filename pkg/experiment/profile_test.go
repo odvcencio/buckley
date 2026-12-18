@@ -21,14 +21,19 @@ func TestModelCalibrations_GroupsTerminalRunsWithoutContent(t *testing.T) {
 		Criteria: []SuccessCriterion{{ID: 1, Name: "tests", Type: CriterionTestPass}},
 	}
 	runs := []Run{
-		{ID: "run-1", VariantID: "v1", Status: RunCompleted, Output: "secret output", Files: []string{"secret.go"}, StartedAt: now, CompletedAt: &later, Metrics: RunMetrics{DurationMs: 100, PromptTokens: 80, CompletionTokens: 20, TotalCost: 0.01, ToolCalls: 2, ToolSuccesses: 2}},
-		{ID: "run-2", VariantID: "v1", Status: RunFailed, StartedAt: now, Metrics: RunMetrics{DurationMs: 200, PromptTokens: 100, CompletionTokens: 10, TotalCost: 0.02, ToolCalls: 1, ToolFailures: 1}},
+		{ID: "run-1", VariantID: "v1", Status: RunCompleted, Output: "secret output", Files: []string{"secret.go"}, StartedAt: now, CompletedAt: &later, Metrics: RunMetrics{DurationMs: 100, PromptTokens: 80, CompletionTokens: 20, TotalCost: 0.01, ToolCalls: 2, ToolSuccesses: 2, EditAttempts: 1}},
+		{ID: "run-2", VariantID: "v1", Status: RunFailed, StartedAt: now, Metrics: RunMetrics{DurationMs: 200, PromptTokens: 100, CompletionTokens: 10, TotalCost: 0.02, ToolCalls: 1, ToolFailures: 1, EditAttempts: 1, EditFailures: 1}},
 		{ID: "run-3", VariantID: "v2", Status: RunRunning, StartedAt: now},
 	}
 	evaluations := map[string][]CriterionEvaluation{"run-1": {{RunID: "run-1", CriterionID: 1, Passed: true}}}
 	got := ModelCalibrations(exp, runs, evaluations)
 	if len(got) != 1 || got[0].ModelID != "cheap/model" || len(got[0].Observations) != 2 || !got[0].MeasuredAt.Equal(later) {
 		t.Fatalf("calibrations = %+v", got)
+	}
+	for i, obs := range got[0].Observations {
+		if obs.EditFaithful == nil || *obs.EditFaithful != (i == 0) {
+			t.Fatalf("incorrect edit fidelity at %d: %+v", i, obs)
+		}
 	}
 	if !got[0].Observations[0].Succeeded || got[0].Observations[1].Succeeded {
 		t.Fatalf("success observations = %+v", got[0].Observations)

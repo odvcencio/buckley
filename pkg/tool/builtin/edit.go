@@ -31,7 +31,7 @@ func (t *EditFileTool) Name() string {
 }
 
 func (t *EditFileTool) Description() string {
-	return "Replace exact text in one file. Use old_string/new_string for one replacement, or edits for several sequential replacements in one call. Read current text first; all matches must succeed before any write. Completed edits return bounded diff evidence; oversized patches are omitted with hashes, byte counts and an explicit flag. Use read_file for current source. Approval previews retain the complete proposed patch."
+	return "Replace exact text in one file. Use old_string/new_string for one replacement, or edits for several sequential replacements in one call. Alternatively replace start_line through end_line with new_string and page.snapshot from read_file, or use whitespace_tolerant for a unique whole-line match. Read current text first. All matches must succeed before any write. Completed edits return bounded diff evidence; oversized patches are omitted with hashes, byte counts and an explicit flag. Use read_file for current source. Approval previews retain the complete proposed patch."
 }
 
 func (t *EditFileTool) Parameters() ParameterSchema {
@@ -57,9 +57,13 @@ func (t *EditFileTool) Parameters() ParameterSchema {
 				Type:        "string",
 				Description: "Path to the file to edit",
 			},
-			"old_string":  replacement["old_string"],
-			"new_string":  replacement["new_string"],
-			"replace_all": replacement["replace_all"],
+			"old_string":          replacement["old_string"],
+			"new_string":          replacement["new_string"],
+			"replace_all":         replacement["replace_all"],
+			"snapshot":            {Type: "string", Description: "The page.snapshot tag returned by read_file. Required with a line range."},
+			"start_line":          {Type: "integer", Description: "First line to replace (1-based, inclusive). Requires end_line, snapshot and new_string."},
+			"end_line":            {Type: "integer", Description: "Last line to replace (inclusive). Use an empty new_string to delete lines."},
+			"whitespace_tolerant": {Type: "boolean", Description: "Match a unique block of whole lines ignoring leading and trailing spaces and tabs. Preserve source indentation."},
 			"edits": {
 				Type:        "array",
 				Description: "Non-empty list applied in order to one file, with no write if any edit fails. Use instead of top-level old_string, new_string and replace_all.",
@@ -81,6 +85,9 @@ func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
 
 	edits := []any{params}
 	if raw, batch := params["edits"]; batch {
+		if hasEditVariant(params) {
+			return &Result{Error: "snapshot, line and whitespace options require a single edit"}, nil
+		}
 		var err *Result
 		edits, err = mergeTopLevelEdit(params, raw)
 		if err != nil {
@@ -119,6 +126,18 @@ func (t *EditFileTool) applyFileEdits(oldContent string, edits []any) (string, i
 		edit, ok := raw.(map[string]any)
 		if !ok {
 			return "", 0, &Result{Success: false, Error: fmt.Sprintf("edit %d must be a replacement object", i+1)}
+		}
+		if hasEditVariant(edit) {
+			if len(edits) != 1 {
+				return "", 0, &Result{Error: "snapshot, line and whitespace options require a single edit"}
+			}
+			updated, handled, err := t.applyEditVariant(newContent, edit)
+			if err != nil {
+				return "", 0, &Result{Error: err.Error()}
+			}
+			if handled {
+				return updated, 1, nil
+			}
 		}
 		oldString, ok := edit["old_string"].(string)
 		if !ok {
