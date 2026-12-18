@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -210,6 +211,14 @@ func injectCombinedGoTestParallelism(cmdStr string, p int) string {
 	return fmt.Sprintf("go test -p %d %s", p, strings.TrimSpace(strings.TrimPrefix(trimmed, "go test ")))
 }
 
+// Keep the original verifier diagnostic intact for worker feedback while
+// exposing both the classification and the command error to the reconciler.
+type unavailableVerification struct{ error }
+
+func (e unavailableVerification) Unwrap() []error {
+	return []error{overlay.ErrVerificationUnavailable, e.error}
+}
+
 func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string, stagedCount, childProcs int) func(context.Context, *overlay.Session, overlay.StructuralDelta) error {
 	return func(vCtx context.Context, combined *overlay.Session, delta overlay.StructuralDelta) error {
 		var verifyBin string
@@ -335,8 +344,15 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 					}
 				}
 			}
-			if out, _, err := runCombinedVerification(vCtx, cmd); err != nil {
-				return fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(out))
+			if out, status, err := runCombinedVerification(vCtx, cmd); err != nil {
+				failure := fmt.Errorf("combined verification failed: %w: %s", err, strings.TrimSpace(out))
+				// A direct signal or launch error has no exit status. Shells
+				// report a killed child as 128+signal and timeout uses 124.
+				if status < 0 || status == 124 || status == 126 || status == 127 ||
+					(status > 128 && status <= 128+64) || errors.Is(err, context.DeadlineExceeded) {
+					return unavailableVerification{failure}
+				}
+				return failure
 			}
 		}
 		return nil

@@ -426,6 +426,64 @@ func TestSwarmInProc_CompletionContractBlocksUnverifiedEdit(t *testing.T) {
 	}
 }
 
+func TestSwarmInProc_WriteAttempts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		oldTexts []string
+		wantErr  bool
+		wantFile string
+	}{
+		{"standard failure", "standard", []string{"missing"}, true, "before"},
+		{"batch failure", "batch", []string{"missing"}, true, "before"},
+		{"no write needed", "standard", nil, false, "before"},
+		{"successful retry", "batch", []string{"missing", "before"}, false, "after"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			path := filepath.Join(workDir, "target.txt")
+			if err := os.WriteFile(path, []byte("before"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runner := &buckleySubagentRunner{
+				workDir: workDir,
+				modelCallerFactory: func(string) agentloop.ModelCaller {
+					return &scriptedInProcCaller{onCall: func(_ context.Context, i int, _ model.ChatRequest) (*model.ChatResponse, error) {
+						if i >= len(tc.oldTexts) {
+							return inProcFinalResponse("done", 10, 5), nil
+						}
+						return inProcToolCallResponse(fmt.Sprintf("edit%d", i), "edit_file", map[string]any{
+							"path": "target.txt", "old_string": tc.oldTexts[i], "new_string": "after",
+						}, "tool_calls", 10, 5), nil
+					}}
+				},
+			}
+			req := subagent.Request{
+				ID: "run-write", ParentSessionID: "sess-write", Model: "mock/write",
+				Task:            "Update target.txt if needed",
+				AllowedTools:    []string{"edit_file", "run_verification"},
+				WorkspaceClaims: []string{"target.txt"},
+				Budget:          agentcoord.Budget{MaxModelRequests: 5},
+			}
+			env := map[string]string{"BUCKLEY_VERIFY_MODE": tc.mode}
+			out, err := runner.runInProcess(context.Background(), req, subagent.ChildContractFromRequest(req), workDir, nil, nil, nil, nil, env, nil, nil)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "edit_file") || !strings.Contains(err.Error(), "old_string not found") {
+					t.Fatalf("expected edit failure with original error, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if out.Preview != "done" {
+				t.Fatalf("expected captured answer, got %q", out.Preview)
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != tc.wantFile {
+				t.Fatalf("target.txt = %q, %v, want %q", got, err, tc.wantFile)
+			}
+		})
+	}
+}
+
 func TestInProcScopeGuard_EnforcesClaimedPaths(t *testing.T) {
 	workDir := t.TempDir()
 	initTestGoModule(t, workDir)

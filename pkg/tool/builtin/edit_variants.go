@@ -2,6 +2,7 @@ package builtin
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 )
@@ -12,29 +13,36 @@ func FileSnapshotTag(content string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func hasEditVariant(edit map[string]any) bool {
-	for _, k := range []string{"start_line", "end_line", "snapshot", "whitespace_tolerant"} {
-		if _, ok := edit[k]; ok {
+// Strict tool schemas can fill unused options with zero values. A real
+// range still requires both positive endpoints and a matching snapshot.
+func editUsesRange(edit map[string]any) bool {
+	for _, key := range []string{"start_line", "end_line"} {
+		switch edit[key] {
+		case nil, 0, int64(0), float32(0), float64(0), json.Number("0"):
+		default:
 			return true
 		}
 	}
 	return false
 }
 
+func hasEditVariant(edit map[string]any) bool {
+	tag, tolerant := edit["snapshot"], edit["whitespace_tolerant"]
+	return (tag != nil && tag != "") || (tolerant != nil && tolerant != false) || editUsesRange(edit)
+}
+
 func (t *EditFileTool) applyEditVariant(source string, edit map[string]any) (string, bool, error) {
-	_, hasStart := edit["start_line"]
-	_, hasEnd := edit["end_line"]
-	_, hasTag := edit["snapshot"]
-	if hasTag || hasStart || hasEnd {
+	lineRange := editUsesRange(edit)
+	if tag := edit["snapshot"]; (tag != nil && tag != "") || lineRange {
 		if edit["snapshot"] != FileSnapshotTag(source) {
 			return "", false, fmt.Errorf("snapshot is missing or stale. Reread the file and use page.snapshot")
 		}
 	}
 	tolerant, typed := edit["whitespace_tolerant"].(bool)
-	if _, exists := edit["whitespace_tolerant"]; exists && !typed {
+	if edit["whitespace_tolerant"] != nil && !typed {
 		return "", false, fmt.Errorf("whitespace_tolerant must be a boolean")
 	}
-	if !hasStart && !hasEnd && !tolerant {
+	if !lineRange && !tolerant {
 		return "", false, nil
 	}
 	replacement, ok := edit["new_string"].(string)
@@ -45,8 +53,8 @@ func (t *EditFileTool) applyEditVariant(source string, edit map[string]any) (str
 		return "", false, mutationBudgetError(t.mutationFileLimit())
 	}
 	var start, end int
-	if hasStart || hasEnd {
-		if _, hasOld := edit["old_string"]; hasOld || tolerant {
+	if lineRange {
+		if old := edit["old_string"]; (old != nil && old != "") || tolerant {
 			return "", false, fmt.Errorf("line edits cannot also match old_string or use whitespace_tolerant")
 		}
 		first, err := positiveIntParameter("start_line", edit["start_line"])

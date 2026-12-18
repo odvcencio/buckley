@@ -1024,7 +1024,7 @@ func (c *swarmController) writeResumeSnapshot(groupErr string) {
 	for i := range c.workers {
 		if c.succeeded[i] {
 			completedRecs = append(completedRecs, c.records[i])
-			if c.records[i].RunID != "" {
+			if !c.records[i].Promoted && c.records[i].RunID != "" {
 				completedIDs = append(completedIDs, c.records[i].RunID)
 			}
 		} else {

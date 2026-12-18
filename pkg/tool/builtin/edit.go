@@ -84,8 +84,8 @@ func (t *EditFileTool) Execute(params map[string]any) (*Result, error) {
 	}
 
 	edits := []any{params}
-	if raw, batch := params["edits"]; batch {
-		if hasEditVariant(params) {
+	if raw := params["edits"]; raw != nil {
+		if list, ok := raw.([]any); ok && len(list) > 0 && hasEditVariant(params) {
 			return &Result{Error: "snapshot, line and whitespace options require a single edit"}, nil
 		}
 		var err *Result
@@ -654,7 +654,7 @@ func mergeTopLevelEdit(params map[string]any, raw any) ([]any, *Result) {
 	edits, ok := raw.([]any)
 	if !ok || len(edits) == 0 {
 		// An empty edits array with a complete top-level edit is a plain single edit.
-		if list, isList := raw.([]any); isList && len(list) == 0 && hasTopLevelString(params) {
+		if ok && (hasTopLevelString(params) || editUsesRange(params)) {
 			return []any{params}, nil
 		}
 		return nil, &Result{Success: false, Error: "edits must be a non-empty array of replacement objects. " + editsRetryHint}

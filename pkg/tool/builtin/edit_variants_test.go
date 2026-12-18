@@ -70,3 +70,35 @@ func TestEditFileTool_TolerantEdit(t *testing.T) {
 		})
 	}
 }
+
+func TestEditFileTool_ProviderPlaceholders(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		want   string
+	}{
+		{"batch", map[string]any{"edits": []any{edit("original", "cedar")}}, "cedar"},
+		{"exact", map[string]any{"old_string": "original", "new_string": "cedar"}, "cedar"},
+		{"line", map[string]any{"snapshot": FileSnapshotTag("original"), "start_line": 1, "end_line": 1, "new_string": "cedar"}, "cedar"},
+		{"whitespace", map[string]any{"old_string": " original ", "new_string": "cedar", "whitespace_tolerant": true}, "cedar"},
+		{"stale", map[string]any{"old_string": "original", "new_string": "cedar", "snapshot": "stale"}, "original"},
+		{"mixed", map[string]any{"edits": []any{edit("original", "cedar")}, "start_line": 1}, "original"},
+		{"invalid", map[string]any{"old_string": "original", "new_string": "cedar", "end_line": "0"}, "original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, got := runMixedEdit(t, "original", func(path string) map[string]any {
+				params := map[string]any{
+					"path": path, "edits": []any{}, "old_string": "", "new_string": "", "replace_all": false,
+					"snapshot": "", "start_line": float64(0), "end_line": float64(0), "whitespace_tolerant": false,
+				}
+				for key, v := range tc.fields {
+					params[key] = v
+				}
+				return params
+			})
+			if result.Success != (tc.want != "original") || got != tc.want {
+				t.Fatalf("result=%+v file=%q want %q", result, got, tc.want)
+			}
+		})
+	}
+}

@@ -1846,7 +1846,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
-	bisectOnVerifyFailure := false
+	bisectOnVerifyFailure := commitPolicy == "completed" && !(autoRepair && maxRepairAttempts > 0) && !promoteByInitiative
 	if v, present := params["bisect_on_verify_failure"]; present {
 		b, ok := v.(bool)
 		if !ok {
@@ -2063,7 +2063,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if err := GetDelegationGuard().CheckAndRecordSwarm(len(workers), DelegationCheckOptions{SkipSameToolCooldown: userInitiated}); err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, time.Duration(groupTimeout)*time.Second)
+	// Operator abort must also stop verification during the post-worker grace period.
+	operatorCtx, abort := context.WithCancel(ctx)
+	defer abort()
+	waitCtx, cancel := context.WithTimeout(operatorCtx, time.Duration(groupTimeout)*time.Second)
 	defer cancel()
 	if send != nil {
 		return dispatchPeerWorkers(waitCtx, params, workers, concurrency, peers, send, allowWrites), nil
@@ -2112,7 +2115,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	}
 	ctrl, err := newSwarmController(
 		swarmID, workDir, controlDir,
-		coordinator, batch, waitCtx, cancel, progressWriter,
+		coordinator, batch, waitCtx, abort, progressWriter,
 		params, defaults,
 		hydrateDefault, handoffDefault, overlayEnabled, economy,
 		defaultMaxRetries, defaultFallbackModel, topIsolation, swarmElasticConfig{
@@ -3105,86 +3108,74 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	)
 	commitCtx := waitCtx
 	var cancelCommit context.CancelFunc
-	if ctx.Err() == nil {
+	if operatorCtx.Err() == nil {
 		needFreshCommitCtx := waitCtx.Err() != nil
 		if dl, ok := waitCtx.Deadline(); ok && time.Until(dl) < 30*time.Second {
 			needFreshCommitCtx = true
 		}
 		if needFreshCommitCtx {
-			commitCtx, cancelCommit = context.WithTimeout(ctx, 2*time.Minute)
+			commitCtx, cancelCommit = context.WithTimeout(operatorCtx, 2*time.Minute)
 			defer cancelCommit()
 		}
 	}
 
-	if batch != nil && batch.reconciler != nil {
+	if batch != nil && batch.reconciler != nil && (groupErr == "" || commitPolicy == "completed") {
 		stagedCount := batch.reconciler.StagedWorkerCount()
-		if stagedCount > 0 && groupErr == "" {
-			baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, stagedCount, batch.verifyChildGOMAXPROCS)
+		var allowed map[string]bool
+		if groupErr != "" {
+			allowed = make(map[string]bool)
+			eligible := 0
+			for i, worker := range finalWorkers {
+				if finalRecords[i].RunID != "" && workerIsWritable(worker, economy) {
+					allowed[finalRecords[i].RunID] = finalSucceeded[i]
+					if finalSucceeded[i] {
+						eligible++
+					}
+				}
+			}
+			stagedCount = min(stagedCount, eligible)
+		}
+		if stagedCount > 0 {
+			command := batch.resolvedCombinedVerifyCommand(defaults.verificationCommand)
+			baseVerifyFn := buildCombinedVerifyFn(workDir, command, verificationWrapper, stagedCount, batch.verifyChildGOMAXPROCS)
 			baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
 			verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
-			var (
-				receiptVal overlay.OverlayReceipt
-				commitErr  error
-			)
-			if bisectOnVerifyFailure {
-				br, berr := batch.reconciler.CommitWithBisect(commitCtx, verifyFn)
+			var receiptVal overlay.OverlayReceipt
+			var commitErr error
+			switch {
+			case bisectOnVerifyFailure:
+				br, err := batch.reconciler.CommitSelectedWithBisect(commitCtx, allowed, verifyFn)
 				bisectRes = &br
-				receiptVal = br.Receipt
-				commitErr = berr
-				if len(br.CulpritWorkers) > 0 {
-					culpritSet := make(map[string]bool, len(br.CulpritWorkers))
-					for _, cid := range br.CulpritWorkers {
-						culpritSet[cid] = true
+				receiptVal, commitErr = br.Receipt, err
+				if message := ctrl.recordVerificationOutcome(br, finalSucceeded); message != "" {
+					if commitErr == nil {
+						commitErr = br.VerificationError
 					}
-					ctrl.mu.Lock()
-					for idx := range ctrl.records {
-						if culpritSet[ctrl.records[idx].RunID] {
-							ctrl.records[idx].Promoted = false
-							if ctrl.records[idx].Error == "" {
-								ctrl.records[idx].Error = "excluded by commit bisect"
-							}
-						}
+					if commitErr != nil {
+						commitErr = fmt.Errorf("%s: %w", message, commitErr)
+					} else {
+						commitErr = fmt.Errorf("%s", message)
 					}
-					ctrl.mu.Unlock()
-					ctrl.emitEvent("overlay.bisected", "", -1, "", fmt.Sprintf("excluded culprits: %s", strings.Join(br.CulpritWorkers, ", ")), map[string]any{"culprit_workers": br.CulpritWorkers, "committed_workers": br.CommittedWorkers})
 				}
-			} else {
+			case allowed != nil:
+				receiptVal, commitErr = batch.reconciler.CommitSelected(commitCtx, allowed, verifyFn)
+			default:
 				receiptVal, commitErr = batch.reconciler.CommitBatch(commitCtx, verifyFn)
-				if commitErr != nil && autoRepair && maxRepairAttempts > 0 {
-					var repairErr error
-					var repairRunID string
-					receiptVal, repairRunID, repairRec, repairErr = runCombinedOverlayAutoRepair(
+				if commitErr != nil && autoRepair && maxRepairAttempts > 0 && commitCtx.Err() == nil {
+					receiptVal, _, repairRec, commitErr = runCombinedOverlayAutoRepair(
 						commitCtx, t, coordinator, batch, ctrl, workDir, repairModel,
-						batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, maxRepairAttempts,
-						receiptVal, commitErr,
+						command, verificationWrapper, maxRepairAttempts, receiptVal, commitErr,
 					)
-					_ = repairRunID
-					commitErr = repairErr
 				}
 			}
 			if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
 				batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
 			}
 			if commitErr != nil {
-				groupErr = fmt.Sprintf("overlay reconcile failed: %v", commitErr)
-			}
-		} else if stagedCount > 0 && groupErr != "" && commitPolicy == "completed" {
-			allowed := make(map[string]bool)
-			for i := range finalWorkers {
-				if finalSucceeded[i] && finalRecords[i].RunID != "" && workerIsWritable(finalWorkers[i], economy) {
-					allowed[finalRecords[i].RunID] = true
-				}
-			}
-			if len(allowed) > 0 {
-				baseVerifyFn := buildCombinedVerifyFn(workDir, batch.resolvedCombinedVerifyCommand(defaults.verificationCommand), verificationWrapper, len(allowed), batch.verifyChildGOMAXPROCS)
-				baseVerifyFn = wrapVerifyWithQualityGates(baseVerifyFn, qualityGates, &qualityGateMu, &qualityGateResults, &gatesEvaluatedInVerify)
-				verifyFn := wrapVerifyFnWithSemaphore(verifySem, baseVerifyFn)
-				receiptVal, selErr := batch.reconciler.CommitSelected(commitCtx, allowed, verifyFn)
-				if receiptVal.Backend != "" || len(receiptVal.PromotedFiles) > 0 || len(receiptVal.MergedFiles) > 0 || len(receiptVal.ConflictFiles) > 0 || receiptVal.Patch != "" {
-					batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
-				}
-				if selErr != nil {
-					groupErr = fmt.Sprintf("%s; partial commit failed: %v", groupErr, selErr)
+				if groupErr != "" {
+					groupErr = fmt.Sprintf("%s; partial commit failed: %v", groupErr, commitErr)
+				} else {
+					groupErr = fmt.Sprintf("overlay reconcile failed: %v", commitErr)
 				}
 			}
 		}
@@ -3212,7 +3203,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			if len(changedPaths) == 0 {
 				continue
 			}
-			sha, _, cerr := runSwarmWorkerCommit(waitCtx, t.command, workDir, item.model, item.effort, changedPaths, commitPush)
+			sha, _, cerr := runSwarmWorkerCommit(commitCtx, t.command, workDir, item.model, item.effort, changedPaths, commitPush)
 			ctrl.mu.Lock()
 			if item.workerIdx >= 0 && item.workerIdx < len(ctrl.records) {
 				if cerr != nil {
@@ -3294,8 +3285,11 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if len(finalSnap.Faults) > 0 {
 		res.Data["faults"] = finalSnap.Faults
 	}
-	if bisectRes != nil && bisectRes.Bisected {
-		res.Data["bisected"] = true
+	if bisectRes != nil && (len(bisectRes.CulpritWorkers) > 0 || len(bisectRes.BlockedWorkers) > 0) {
+		res.Data["bisected"] = bisectRes.Bisected
+		if len(bisectRes.BlockedWorkers) > 0 {
+			res.Data["blocked_workers"] = bisectRes.BlockedWorkers
+		}
 		if len(bisectRes.CulpritWorkers) > 0 {
 			res.Data["culprit_workers"] = bisectRes.CulpritWorkers
 		}
@@ -3309,6 +3303,44 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	return res, nil
+}
+
+func (c *swarmController) recordVerificationOutcome(br overlay.BisectResult, succeeded []bool) string {
+	committed := make(map[string]bool, len(br.CommittedWorkers))
+	for _, id := range br.CommittedWorkers {
+		committed[id] = true
+	}
+	excluded := make(map[string]string, len(br.CulpritWorkers)+len(br.BlockedWorkers))
+	for _, id := range br.CulpritWorkers {
+		excluded[id] = "excluded by combined verification"
+	}
+	for _, id := range br.BlockedWorkers {
+		excluded[id] = "dependency excluded from combined verification"
+	}
+	c.mu.Lock()
+	for i := range c.records {
+		rec := &c.records[i]
+		if reason, ok := excluded[rec.RunID]; ok {
+			rec.State, rec.Error, rec.Promoted = string(agentcoord.RunFailed), reason, false
+			if rec.Overlay != nil {
+				receipt := *rec.Overlay
+				receipt.PromotedFiles = nil
+				rec.Overlay = &receipt
+			}
+			c.succeeded[i], c.failed[i], succeeded[i] = false, true, false
+		} else if committed[rec.RunID] {
+			rec.Promoted = true
+		}
+	}
+	c.mu.Unlock()
+	if len(excluded) == 0 {
+		return ""
+	}
+	msg := "excluded workers: " + strings.Join(slices.Concat(br.CulpritWorkers, br.BlockedWorkers), ", ")
+	c.emitEvent("overlay.bisected", "", -1, "", msg, map[string]any{
+		"culprit_workers": br.CulpritWorkers, "blocked_workers": br.BlockedWorkers, "committed_workers": br.CommittedWorkers,
+	})
+	return msg
 }
 
 func errString(err error) string {

@@ -1509,6 +1509,12 @@ parent session.
 - **Recon / read-only (`profile = "recon"`, `isolation = "none"`)**: `max_concurrency = 32..64`, `min_concurrency = 8..12` (tested up to `64/64` in `9.25s`, `250 MB` RSS, `14%` CPU).
 - **Write / verify overlays (`profile = "implementer"`, `isolation = "overlay"`)**: `max_concurrency = 8..16`, `min_concurrency = 4`, `verify_mode = "standard"`, `verification_command = "auto"` (rides the 250ms verification train + `::decl:` entity scoping), `max_verify_concurrency = 3`, `commit_policy = "completed"`, `max_tool_calls = 20`. Use explicit file paths in `resources` when workers create new files. Reserve `verify_mode = "batch"` for tightly constrained mechanical waves with `commit_policy = "completed"`.
 
+With `commit_policy = "completed"`, if final verification fails, Buckley isolates the failing changes and verifies the remaining workers together before promoting them.
+It withholds excluded workers and their dependents, reports partial failure, and keeps them available for retry.
+Set `bisect_on_verify_failure = false` to keep the batch together.
+With the default `"all"` policy, active auto-repair, or promotion by initiative, isolation requires an explicit `bisect_on_verify_failure = true`.
+The `--no-auto-commit` flag controls Git commits separately.
+
 ##### Live control subcommands
 
 Attach to or steer a running swarm via `buckley agent swarm <subcommand> [flags]`:

@@ -1004,6 +1004,7 @@ type inProcStallTracker struct {
 	consecutiveSameFailVerify int
 	lastFailVerifyKey         string
 	mutatingEdits             int
+	lastWriteFailure          string
 	turnsSinceMutation        int
 }
 
@@ -1022,9 +1023,15 @@ func (t *inProcStallTracker) RecordToolOutcome(toolName string, outcome agentloo
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if isMutatingInProcTool(toolName) && outcome.Success {
-		t.mutatingEdits++
-		t.turnsSinceMutation = 0
+	if isMutatingInProcTool(toolName) {
+		if outcome.Success {
+			t.mutatingEdits++
+			t.turnsSinceMutation = 0
+		} else {
+			detail := firstNonEmptyStr(outcome.Error, outcome.Stderr, outcome.Content, "tool reported failure")
+			t.lastWriteFailure = fmt.Sprintf("%s: %.512s", toolName, detail)
+		}
+		return
 	}
 	if toolName != "run_verification" {
 		return
@@ -1045,6 +1052,15 @@ func (t *inProcStallTracker) RecordToolOutcome(toolName string, outcome agentloo
 		t.lastFailVerifyKey = key
 		t.consecutiveSameFailVerify = 1
 	}
+}
+
+func (t *inProcStallTracker) checkWrites() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.mutatingEdits == 0 && t.lastWriteFailure != "" {
+		return fmt.Errorf("inproc worker incomplete: all write attempts failed, last failure from %s", t.lastWriteFailure)
+	}
+	return nil
 }
 
 func (t *inProcStallTracker) ShouldEscalate(isReadOnlyProfile bool) bool {
@@ -1462,6 +1478,9 @@ func (r *buckleySubagentRunner) runInProcess(
 			}
 			return capture, fmt.Errorf("inproc worker incomplete: %w", cErr)
 		}
+	}
+	if !isReadOnlyProfile {
+		return capture, stallTracker.checkWrites()
 	}
 	return capture, nil
 }
