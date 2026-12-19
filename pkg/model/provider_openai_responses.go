@@ -506,6 +506,8 @@ func translateOpenAIResponse(response *openAIResponsesResponse) (*ChatResponse, 
 		}
 	}
 
+	toolCalls = expandOpenAIParallelToolCalls(toolCalls)
+
 	finishReason := "stop"
 	if len(toolCalls) > 0 {
 		finishReason = "tool_calls"

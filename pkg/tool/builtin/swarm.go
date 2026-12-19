@@ -29,12 +29,16 @@ import (
 )
 
 const (
-	defaultSwarmTimeoutSeconds = 120
+	defaultSwarmTimeoutSeconds = 1800
 	maxSwarmTimeoutSeconds     = 3600
 	maxSwarmWorkers            = 256
 	defaultSwarmConcurrency    = 4
 	maxSwarmConcurrency        = 64
 )
+
+func swarmWorkerTimeoutError(timeoutSeconds int) error {
+	return fmt.Errorf("swarm worker timed out after %d seconds; to raise the limit, set `timeout` on the swarm or worker in the .eus file, or set `timeout_seconds` in swarm JSON: %w", timeoutSeconds, context.DeadlineExceeded)
+}
 
 type swarmWorker struct {
 	index                int

@@ -366,6 +366,9 @@ const (
 	// explicit prevents an unpriceable provider default from defeating a child
 	// budget; 8K matches Buckley's existing review-agent completion allowance.
 	fallbackCostBoundedOutputTokens = 8192
+	// highEffortCostBoundedOutputTokens gives high-reasoning requests extra
+	// room for an answer after spending more of their allowance on reasoning.
+	highEffortCostBoundedOutputTokens = 32768
 	// Provider framing is not present in ChatRequest's JSON. The byte-based
 	// input bound below adds a fixed and per-item reserve for role separators,
 	// tool wrappers, and provider control tokens. Catalog context can constrain
@@ -1453,6 +1456,8 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 
 	var correctionCause error
 	var lastFailureCause error
+	var longestTruncatedChoice model.Choice
+	var longestTruncatedText string
 	finalizationOrdinal := 0
 	transportRetries := 0
 	for attempt := 1; attempt <= maxFinalizationAttempts; attempt++ {
@@ -1555,6 +1560,13 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			choice := response.Choices[0]
 			message := choice.Message
 			if isTruncatedFinishReason(choice.FinishReason) {
+				if text, err := model.ExtractTextContent(choice.Message.Content); err == nil {
+					text = strings.TrimSpace(text)
+					if len(text) > len(longestTruncatedText) {
+						longestTruncatedText = text
+						longestTruncatedChoice = choice
+					}
+				}
 				preserveTruncatedPublicPrefix(result, choice)
 			}
 			if len(message.ToolCalls) > 0 {
@@ -1615,6 +1627,9 @@ func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, ro
 			finalizationOrdinal++
 			continue
 		}
+	}
+	if longestTruncatedText != "" {
+		preserveTruncatedPublicPrefix(result, longestTruncatedChoice)
 	}
 	return c.failFinalization(ctx, result, fmt.Errorf("invalid final synthesis: %w", finalizationRetryCause(correctionCause, lastFailureCause)))
 }
@@ -2277,14 +2292,14 @@ func (c *Controller) reserveModelRequest(req model.ChatRequest, spentUSD float64
 	requestedOutput := explicitRequestOutputAllowance(req)
 	usedFallback := requestedOutput <= 0
 	if usedFallback {
-		requestedOutput = fallbackCostBoundedOutputTokens
+		requestedOutput = costBoundedOutputFallback(req)
 	}
 	requested, err := c.priceCostBoundedCandidate(req, requestedOutput)
 	if err != nil {
 		return req, modelCostReservation{}, err
 	}
 	if usedFallback {
-		contextAllowance := defaultCostBoundedOutputAllowance(requested.inputTokens, requested.contextWindow)
+		contextAllowance := defaultCostBoundedOutputAllowance(requested.inputTokens, requested.contextWindow, requestedOutput)
 		if contextAllowance != requestedOutput {
 			requestedOutput = contextAllowance
 			requested, err = c.priceCostBoundedCandidate(req, requestedOutput)
@@ -2686,11 +2701,21 @@ func isImageContentType(value string) bool {
 	}
 }
 
+func costBoundedOutputFallback(req model.ChatRequest) int {
+	if req.Reasoning != nil {
+		switch strings.ToLower(strings.TrimSpace(req.Reasoning.Effort)) {
+		case "high", "xhigh", "max":
+			return highEffortCostBoundedOutputTokens
+		}
+	}
+	return fallbackCostBoundedOutputTokens
+}
+
 func requestOutputAllowance(req model.ChatRequest, inputTokens, contextWindow int) int {
 	if allowance := explicitRequestOutputAllowance(req); allowance > 0 {
 		return allowance
 	}
-	return defaultCostBoundedOutputAllowance(inputTokens, contextWindow)
+	return defaultCostBoundedOutputAllowance(inputTokens, contextWindow, costBoundedOutputFallback(req))
 }
 
 func explicitRequestOutputAllowance(req model.ChatRequest) int {
@@ -2705,7 +2730,7 @@ func explicitRequestOutputAllowance(req model.ChatRequest) int {
 // effort drops to low.
 const lowEffortOutputTokens = 4096
 
-func defaultCostBoundedOutputAllowance(inputTokens, contextWindow int) int {
+func defaultCostBoundedOutputAllowance(inputTokens, contextWindow, fallback int) int {
 	if contextWindow > 0 {
 		// Use the context-derived remainder when it is useful, but never turn
 		// an input pricing upper bound that saturates the context window into a
@@ -2714,10 +2739,10 @@ func defaultCostBoundedOutputAllowance(inputTokens, contextWindow int) int {
 		// provider adapters with different wire semantics normalize it through
 		// ControllerConfig.NormalizeCostBoundedRequest.
 		if remaining := contextWindow - inputTokens; remaining > 0 {
-			return min(fallbackCostBoundedOutputTokens, remaining)
+			return min(fallback, remaining)
 		}
 	}
-	return fallbackCostBoundedOutputTokens
+	return fallback
 }
 
 func applyRequestOutputAllowance(req model.ChatRequest, allowance int) model.ChatRequest {
@@ -2926,6 +2951,12 @@ func (c *Controller) executePreparedModelRoundWithOrdinal(ctx context.Context, r
 	if err != nil {
 		c.failStep(ctx, step, err)
 		return nil, err
+	}
+	// Lower the effort only after both reservations, so the summary keeps the
+	// output allowance of the worker's own effort. "low" is never longer than
+	// the effort it replaces, so both reservations still hold.
+	if stepKind == "finalize" {
+		req = withLowReasoningEffort(req)
 	}
 	if c.cfg.RequestBudget != nil && req.RetryMode == model.RequestRetryDefault {
 		req.RetryMode = model.RequestRetryAccounted

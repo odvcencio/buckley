@@ -41,7 +41,7 @@ type WorkerProfile struct {
 var reconReadTools = []string{
 	"read_file", "read_decl", "search_text", "find_files", "list_directory",
 	"code_outline", "find_symbol", "code_refs", "code_callgraph", "code_impact",
-	"get_function_signature", "scratch_put", "scratch_query", "repo_recall", "request_scope",
+	"get_function_signature", "git_log", "git_blame", "git_status", "scratch_put", "scratch_query", "repo_recall", "request_scope",
 }
 
 var implementerTools = []string{
@@ -152,7 +152,7 @@ var canonicalWorkerProfiles = []WorkerProfile{
 		Category:          "review",
 		Description:       "Read-only code review gate inspecting upstream overlay diffs against claimed files and emitting an explicit verdict.",
 		WriteScope:        ProfileWriteNone,
-		AllowedTools:      []string{"read_file", "read_decl", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "code_refs", "scratch_query", "repo_recall"},
+		AllowedTools:      []string{"read_file", "read_decl", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "code_refs", "git_log", "git_blame", "git_status", "scratch_query", "repo_recall"},
 		DefaultGate:       true,
 		DefaultEffort:     "medium",
 		ReceiveReviewDiff: true,

@@ -71,6 +71,9 @@ var inProcSupportedTools = map[string]bool{
 	"eusocia_check":          true,
 	"run_verification":       true,
 	"spawn_worker":           true,
+	"git_log":                true,
+	"git_blame":              true,
+	"git_status":             true,
 }
 
 var defaultInProcImplementerTools = []string{
@@ -866,6 +869,12 @@ func instantiateInProcTool(name string) inProcTool {
 		return &eusociaCheckTool{}
 	case "run_verification":
 		return NewWorkspaceVerificationTool(&ShellCommandTool{})
+	case "git_log":
+		return &GitLogTool{}
+	case "git_blame":
+		return &GitBlameTool{}
+	case "git_status":
+		return &GitStatusTool{}
 	case "spawn_worker":
 		return newSpawnWorkerTool()
 	default:
@@ -1474,6 +1483,9 @@ func (r *buckleySubagentRunner) runInProcess(
 	if res != nil {
 		if cErr := res.RequireConclusive(); cErr != nil {
 			if errors.Is(cErr, context.Canceled) || errors.Is(cErr, context.DeadlineExceeded) {
+				if errors.Is(cErr, context.DeadlineExceeded) {
+					return capture, swarmWorkerTimeoutError(maxElapsed)
+				}
 				return capture, cErr
 			}
 			return capture, fmt.Errorf("inproc worker incomplete: %w", cErr)
@@ -1604,8 +1616,14 @@ func formatInProcToolOutput(res *Result, execErr error) string {
 	}
 	const maxBytes = 24 * 1024
 	payload := map[string]any{"success": res.Success}
-	if len(res.Data) > 0 {
-		payload["data"] = res.Data
+	data := res.Data
+	if res.ShouldAbridge && len(res.DisplayData) > 0 {
+		// Tools such as read_file keep the full content in Data for non-model
+		// callers and put the page the model asked for in DisplayData.
+		data = res.DisplayData
+	}
+	if len(data) > 0 {
+		payload["data"] = data
 	}
 	if res.Error != "" {
 		payload["error"] = res.Error
@@ -1635,6 +1653,10 @@ const (
 	maxDiffCheckpointBytes      = 16 * 1024
 	maxFoldDiagBytes            = 2 * 1024
 	maxFoldCoordinatorNotes     = 8
+	// minContextFoldBytes is the history size, about 64,000 tokens, below
+	// which MaybeFold never folds: folding a small conversation makes the
+	// worker re-read what it just read.
+	minContextFoldBytes = 256 * 1024
 )
 
 type diffCheckpointFolder struct {
@@ -1749,6 +1771,17 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
 	f.mu.Unlock()
 	if !byTools && !byTurns {
+		return false
+	}
+
+	historyBytes := 0
+	for _, msg := range conv.Messages[basePrefixLen:] {
+		historyBytes += len(conversation.GetContentAsString(msg.Content))
+		for _, call := range msg.ToolCalls {
+			historyBytes += len(call.Function.Arguments)
+		}
+	}
+	if historyBytes < minContextFoldBytes {
 		return false
 	}
 
