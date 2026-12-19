@@ -492,6 +492,9 @@ func (p *OpenAICompatibleProvider) invoke(ctx context.Context, req ChatRequest) 
 	if err := json.Unmarshal(data, &chatResp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
+	for i := range chatResp.Choices {
+		chatResp.Choices[i].Message.ToolCalls = expandOpenAIParallelToolCalls(chatResp.Choices[i].Message.ToolCalls)
+	}
 	for _, choice := range chatResp.Choices {
 		if choice.Message.ReasoningContent {
 			p.observeSupportedParameter(req.Model, "reasoning_content")
