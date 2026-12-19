@@ -1604,8 +1604,14 @@ func formatInProcToolOutput(res *Result, execErr error) string {
 	}
 	const maxBytes = 24 * 1024
 	payload := map[string]any{"success": res.Success}
-	if len(res.Data) > 0 {
-		payload["data"] = res.Data
+	data := res.Data
+	if res.ShouldAbridge && len(res.DisplayData) > 0 {
+		// Tools such as read_file keep the full content in Data for non-model
+		// callers and put the page the model asked for in DisplayData.
+		data = res.DisplayData
+	}
+	if len(data) > 0 {
+		payload["data"] = data
 	}
 	if res.Error != "" {
 		payload["error"] = res.Error
