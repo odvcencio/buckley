@@ -1644,6 +1644,10 @@ const (
 	maxDiffCheckpointBytes      = 16 * 1024
 	maxFoldDiagBytes            = 2 * 1024
 	maxFoldCoordinatorNotes     = 8
+	// minContextFoldBytes is the history size, about 64,000 tokens, below
+	// which MaybeFold never folds: folding a small conversation makes the
+	// worker re-read what it just read.
+	minContextFoldBytes = 256 * 1024
 )
 
 type diffCheckpointFolder struct {
@@ -1758,6 +1762,17 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
 	f.mu.Unlock()
 	if !byTools && !byTurns {
+		return false
+	}
+
+	historyBytes := 0
+	for _, msg := range conv.Messages[basePrefixLen:] {
+		historyBytes += len(conversation.GetContentAsString(msg.Content))
+		for _, call := range msg.ToolCalls {
+			historyBytes += len(call.Function.Arguments)
+		}
+	}
+	if historyBytes < minContextFoldBytes {
 		return false
 	}
 

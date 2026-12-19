@@ -729,7 +729,7 @@ func TestDiffCheckpointFolder_PreservesPrefixAndState(t *testing.T) {
 		t.Fatal("should not fold before tool threshold")
 	}
 
-	conv.AddUserMessage("intermediate noise")
+	conv.AddUserMessage(strings.Repeat("x", 300*1024))
 	folder.RecordToolOutcome("run_verification", agentloop.ToolOutcome{
 		VerificationObserved: true,
 		VerificationPassed:   false,
@@ -757,7 +757,7 @@ func TestDiffCheckpointFolder_PreservesPrefixAndState(t *testing.T) {
 	}
 
 	// Passing verification clears stale diagnostic on next fold.
-	conv.AddUserMessage("more turns")
+	conv.AddUserMessage(strings.Repeat("x", 300*1024))
 	folder.RecordToolOutcome("run_verification", agentloop.ToolOutcome{
 		VerificationObserved: true,
 		VerificationPassed:   true,
@@ -1431,6 +1431,7 @@ func TestDiffCheckpointFolder_ExactPromptAndEmptyChanges(t *testing.T) {
 			}
 		} else {
 			diag = "\nLatest failing check/diagnostic:\nfailed\n"
+			conv.AddUserMessage(strings.Repeat("x", 300*1024))
 			f.lastFailureDiag = "failed"
 			if !f.MaybeFold(conv, nil, 1) {
 				t.Fatal("did not fold diagnostic")
