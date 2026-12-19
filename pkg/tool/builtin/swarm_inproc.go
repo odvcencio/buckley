@@ -1474,6 +1474,9 @@ func (r *buckleySubagentRunner) runInProcess(
 	if res != nil {
 		if cErr := res.RequireConclusive(); cErr != nil {
 			if errors.Is(cErr, context.Canceled) || errors.Is(cErr, context.DeadlineExceeded) {
+				if errors.Is(cErr, context.DeadlineExceeded) {
+					return capture, swarmWorkerTimeoutError(maxElapsed)
+				}
 				return capture, cErr
 			}
 			return capture, fmt.Errorf("inproc worker incomplete: %w", cErr)
