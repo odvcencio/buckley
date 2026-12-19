@@ -94,11 +94,14 @@ func decodeJSONZstd(compressed []byte, dst any) error {
 	return json.Unmarshal(raw, dst)
 }
 
-func truncateSwarmSnapshotText(s string, maxBytes int) string {
+func truncateSwarmSnapshotText(s string, maxBytes int, workerID string) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	const marker = "\n... [truncated in state snapshot]"
+	marker := "\n... [truncated in state snapshot]"
+	if workerID != "" {
+		marker = "\n... [truncated in state snapshot; full answer in answers/" + workerID + ".txt]"
+	}
 	cut := maxBytes - len(marker)
 	if cut < 0 {
 		cut = 0
@@ -116,8 +119,12 @@ func compactSwarmStateForDisk(snap SwarmStateSnapshot) SwarmStateSnapshot {
 	workers := make([]swarmRecord, len(snap.Workers))
 	copy(workers, snap.Workers)
 	for i := range workers {
-		ans := truncateSwarmSnapshotText(workers[i].Answer, swarmStateAnswerMaxBytes)
-		sum := truncateSwarmSnapshotText(workers[i].Summary, swarmStateAnswerMaxBytes)
+		workerID := ""
+		if swarmWorkerIDRegexp.MatchString(workers[i].ID) && workers[i].ID != "." && workers[i].ID != ".." {
+			workerID = workers[i].ID
+		}
+		ans := truncateSwarmSnapshotText(workers[i].Answer, swarmStateAnswerMaxBytes, workerID)
+		sum := truncateSwarmSnapshotText(workers[i].Summary, swarmStateAnswerMaxBytes, "")
 		if sum == ans {
 			sum = ""
 		}

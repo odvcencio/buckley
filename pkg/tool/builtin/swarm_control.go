@@ -202,6 +202,16 @@ func ReadSwarmStateFile(path string) (SwarmStateSnapshot, error) {
 	if err := json.Unmarshal(data, &snap); err != nil {
 		return SwarmStateSnapshot{}, err
 	}
+	for i := range snap.Workers {
+		workerID := snap.Workers[i].ID
+		if !strings.Contains(snap.Workers[i].Answer, "truncated in state snapshot") || !swarmWorkerIDRegexp.MatchString(workerID) || workerID == "." || workerID == ".." {
+			continue
+		}
+		answer, err := os.ReadFile(filepath.Join(filepath.Dir(path), "answers", workerID+".txt"))
+		if err == nil {
+			snap.Workers[i].Answer = string(answer)
+		}
+	}
 	restoreSwarmStateFromDisk(&snap)
 	return snap, nil
 }
@@ -483,6 +493,7 @@ type swarmController struct {
 	pendingSnapshot   *SwarmStateSnapshot
 	snapshotDirty     bool
 	eventsFile        *os.File
+	writtenAnswers    map[string]int
 
 	swarmID    string
 	workDir    string
@@ -1001,6 +1012,43 @@ func (c *swarmController) writeSnapshot(snap SwarmStateSnapshot) {
 func (c *swarmController) writeSnapshotLocked(snap SwarmStateSnapshot) {
 	if strings.TrimSpace(c.controlDir) == "" {
 		return
+	}
+	answersDir := filepath.Join(c.controlDir, "answers")
+	for _, worker := range snap.Workers {
+		if len(worker.Answer) <= swarmStateAnswerMaxBytes || !swarmWorkerIDRegexp.MatchString(worker.ID) || worker.ID == "." || worker.ID == ".." {
+			continue
+		}
+		if c.writtenAnswers != nil && c.writtenAnswers[worker.ID] == len(worker.Answer) {
+			continue
+		}
+		if err := os.MkdirAll(answersDir, 0o700); err != nil {
+			continue
+		}
+		tmp, err := os.CreateTemp(answersDir, ".answer-*.tmp")
+		if err != nil {
+			continue
+		}
+		name := tmp.Name()
+		ok := false
+		if tmp.Chmod(0o600) == nil {
+			_, err = tmp.WriteString(worker.Answer)
+			if err == nil {
+				err = tmp.Close()
+			} else {
+				_ = tmp.Close()
+			}
+			if err == nil && os.Rename(name, filepath.Join(answersDir, worker.ID+".txt")) == nil {
+				ok = true
+			}
+		}
+		if !ok {
+			_ = os.Remove(name)
+			continue
+		}
+		if c.writtenAnswers == nil {
+			c.writtenAnswers = make(map[string]int)
+		}
+		c.writtenAnswers[worker.ID] = len(worker.Answer)
 	}
 	data, err := json.Marshal(compactSwarmStateForDisk(snap))
 	if err != nil {
