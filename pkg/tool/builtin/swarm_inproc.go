@@ -71,6 +71,9 @@ var inProcSupportedTools = map[string]bool{
 	"eusocia_check":          true,
 	"run_verification":       true,
 	"spawn_worker":           true,
+	"git_log":                true,
+	"git_blame":              true,
+	"git_status":             true,
 }
 
 var defaultInProcImplementerTools = []string{
@@ -866,6 +869,12 @@ func instantiateInProcTool(name string) inProcTool {
 		return &eusociaCheckTool{}
 	case "run_verification":
 		return NewWorkspaceVerificationTool(&ShellCommandTool{})
+	case "git_log":
+		return &GitLogTool{}
+	case "git_blame":
+		return &GitBlameTool{}
+	case "git_status":
+		return &GitStatusTool{}
 	case "spawn_worker":
 		return newSpawnWorkerTool()
 	default:
