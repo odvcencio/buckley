@@ -979,6 +979,28 @@ func TestCompileEUSLoopAndExprHardening(t *testing.T) {
 	}
 }
 
+func TestSwarmLowerer_AddWorkerDeduplicatesSourceIDs(t *testing.T) {
+	l := &swarmLowerer{
+		byNodeID:  make(map[string][]*collectedWorker),
+		nodeKinds: make(map[string]string),
+		usedIDs:   make(map[string]bool),
+	}
+	ids := []string{"source", "node", "", "source", "node", "sentinel"}
+	before := append([]string(nil), ids...)
+	worker := l.addWorker(eusocia.Node{ID: "node"}, map[string]any{"id": "oak"}, ids[:5]...)
+	if !reflect.DeepEqual(ids, before) {
+		t.Fatalf("registration mutated the source array: %q", ids)
+	}
+	if len(l.workers) != 1 || len(l.byNodeID) != 2 {
+		t.Fatalf("registered %d workers under %d IDs", len(l.workers), len(l.byNodeID))
+	}
+	for _, id := range []string{"source", "node"} {
+		if got := l.byNodeID[id]; len(got) != 1 || got[0] != worker {
+			t.Fatalf("expected one registration under %q, got %v", id, got)
+		}
+	}
+}
+
 func TestCompileEUSPreservesExplicitPauseBeforeFalse(t *testing.T) {
 	src := `
 swarm "s" {

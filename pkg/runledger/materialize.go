@@ -150,10 +150,11 @@ func LoadGoalTree(ctx context.Context, store Store, rootRunID string) (*RunNode,
 	runs := []AgentRun{root}
 	eventsByRun := make(map[string][]Event)
 	visited := map[string]bool{rootRunID: true}
-	frontier := []string{rootRunID}
-	for len(frontier) > 0 {
-		runID := frontier[0]
-		frontier = frontier[1:]
+	for cursor := 0; cursor < len(runs); cursor++ {
+		runID := rootRunID
+		if cursor > 0 {
+			runID = runs[cursor].RunID
+		}
 
 		events, err := store.ListEvents(ctx, EventQuery{RunID: runID})
 		if err != nil {
@@ -171,7 +172,6 @@ func LoadGoalTree(ctx context.Context, store Store, rootRunID string) (*RunNode,
 			}
 			visited[child.RunID] = true
 			runs = append(runs, child)
-			frontier = append(frontier, child.RunID)
 		}
 	}
 	return MaterializeGoalTree(rootRunID, runs, eventsByRun)

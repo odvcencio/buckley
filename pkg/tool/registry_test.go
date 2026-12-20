@@ -64,8 +64,12 @@ func TestRegistry_ToOpenAIFunctionsFilteredDistinguishesNilAndEmpty(t *testing.T
 	if got := r.ToOpenAIFunctionsFiltered(nil); len(got) != 2 {
 		t.Fatalf("nil filter returned %d functions, want 2", len(got))
 	}
-	if got := r.ToOpenAIFunctionsFiltered([]string{}); len(got) != 0 {
-		t.Fatalf("empty filter returned %d functions, want 0", len(got))
+	if got := r.ToOpenAIFunctionsFiltered([]string{}); got == nil || len(got) != 0 {
+		t.Fatalf("explicitly empty filter returned %#v", got)
+	}
+	got := r.ToOpenAIFunctionsFiltered([]string{" write_file ", "write_file", "READ_FILE"})
+	if len(got) != 1 || got[0]["function"].(map[string]any)["name"] != "write_file" {
+		t.Fatalf("unexpected functions after trimming and deduplication: %#v", got)
 	}
 }
 

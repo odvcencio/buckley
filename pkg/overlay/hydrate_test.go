@@ -396,3 +396,23 @@ func TestSuggestVerificationCommand_RustPythonAndTypeScript(t *testing.T) {
 		}
 	})
 }
+
+func TestHydrateContext_SiblingLimitPreservesPriority(t *testing.T) {
+	dir := t.TempDir()
+	writeHydrateTestFile(t, dir, "go.mod", "module example.com/limited\n\ngo 1.22\n")
+	writeHydrateTestFile(t, dir, "target.go", "package sample\nfunc Target() { Mentioned(); Referenced() }\n")
+	writeHydrateTestFile(t, dir, "siblings.go", "package sample\nfunc Exported() {}\nfunc Referenced() {}\nfunc Mentioned() {}\n")
+	out, err := HydrateContext(dir, []string{"target.go"}, nil, HydrateOptions{MaxSiblingSymbols: 2, TaskHint: "Update Mentioned"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, ok := strings.Cut(out, "Same-package sibling symbols:\n")
+	if !ok {
+		t.Fatalf("missing sibling symbols in %s", out)
+	}
+	section, _, _ = strings.Cut(section, "\n\n")
+	first, second := strings.Index(section, "Mentioned"), strings.Index(section, "Referenced")
+	if first < 0 || second <= first || strings.Contains(section, "Exported") || strings.Count(section, "siblings.go:") != 2 {
+		t.Fatalf("expected task and referenced symbols once each, in order: %s", section)
+	}
+}

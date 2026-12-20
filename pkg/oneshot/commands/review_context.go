@@ -449,7 +449,9 @@ func AssembleProjectContext(opts ProjectContextOptions) (*ProjectContext, *trans
 	}
 
 	tree := buildTrackedTree(trackedFiles, opts.MaxTreeDepth)
-	ctx.TrackedFiles = append([]string(nil), trackedFiles...)
+	if len(trackedFiles) > 0 {
+		ctx.TrackedFiles = trackedFiles
+	}
 	if tree != "" {
 		ctx.Tree = tree
 		audit.Add("directory tree", reviewEstimateTokens(tree))

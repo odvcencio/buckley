@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -916,6 +917,30 @@ func TestReadLogTail(t *testing.T) {
 				t.Errorf("readLogTail() last entry = %s, want %s", entries[len(entries)-1], tc.wantLast)
 			}
 		})
+	}
+}
+
+func TestReadLogTail_TrimBeforeLimiting(t *testing.T) {
+	padding := strings.Repeat("\u2003\n", 17<<10)
+	long := strings.Repeat("界", 22<<10)
+	path := filepath.Join(t.TempDir(), "steps.log")
+	for _, tc := range []struct {
+		text  string
+		limit int
+		want  []string
+	}{
+		{padding + "first\n  last" + padding, 1, []string{"  last"}},
+		{"first\n" + long, 1, []string{long}},
+		{"  first\n\n  last\n", 0, []string{"first", "", "  last"}},
+		{"  first\n\n  last\n", -1, []string{"first", "", "  last"}},
+	} {
+		if err := os.WriteFile(path, []byte(tc.text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readLogTail(path, tc.limit)
+		if err != nil || !slices.Equal(got, tc.want) {
+			t.Fatalf("incorrect tail for %d bytes with limit %d: got %d lines, want %d, err=%v", len(tc.text), tc.limit, len(got), len(tc.want), err)
+		}
 	}
 }
 

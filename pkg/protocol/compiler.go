@@ -453,7 +453,6 @@ func normalizeRequest(request TaskRequest) (TaskRequest, error) {
 	if request.BudgetUtilization < 0 || request.BudgetUtilization > 1 || request.LatencyBudgetMS < 0 {
 		return TaskRequest{}, fmt.Errorf("protocol task budget values are invalid")
 	}
-	request.CandidateTools = normalizedTools(request.CandidateTools)
 	return request, nil
 }
 
@@ -486,11 +485,10 @@ func protocolFacts(request TaskRequest, profile BehaviorProfile, class ModelClas
 }
 
 func selectTools(requestTools, defaults, preferred []string, limit int) []string {
-	tools := requestTools
+	tools := normalizedTools(requestTools)
 	if len(tools) == 0 {
-		tools = defaults
+		tools = normalizedTools(defaults)
 	}
-	tools = normalizedTools(tools)
 	if limit <= 0 || len(tools) == 0 {
 		return nil
 	}

@@ -224,6 +224,25 @@ func TestCompiler_ReasoningEffortCapabilityOrderDoesNotChangeReceipt(t *testing.
 	}
 }
 
+func TestSelectTools_BlankCandidatesUseIndependentDefaults(t *testing.T) {
+	defaults := []string{"alpha", "read_file", "zeta"}
+	blank := []string{" ", "\t"}
+	got := selectTools(blank, defaults, nil, 2)
+	if !reflect.DeepEqual(got, []string{"alpha", "read_file"}) {
+		t.Fatalf("blank candidates selected %v", got)
+	}
+	got[0] = "changed"
+	if defaults[0] != "alpha" {
+		t.Fatal("mutating the selected tools changed defaults")
+	}
+	for _, candidates := range [][]string{nil, blank, {" zeta ", "alpha", "read_file", "alpha"}} {
+		got := selectTools(candidates, defaults, []string{"read_file", "read_file"}, 2)
+		if !reflect.DeepEqual(got, []string{"read_file", "alpha"}) {
+			t.Fatalf("candidates %q selected %v", candidates, got)
+		}
+	}
+}
+
 func TestSelectTools_PolicyOrderSkipsMissingAndFillsDeterministically(t *testing.T) {
 	got := selectTools(
 		[]string{"zeta", "run_tests", "read_file", "apply_patch", "alpha"},

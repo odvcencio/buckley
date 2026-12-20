@@ -224,3 +224,22 @@ func TestGitDetector_CacheExpiresAfterTTL(t *testing.T) {
 		t.Fatalf("expired DetermineSessionID() = %q, want %q", got, "ttl-repo-release")
 	}
 }
+
+func TestGetGitInfo_UsesOneMetadataSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	det := newGitDetector()
+	runner := NewMockgitCommandRunner(gomock.NewController(t))
+	runner.EXPECT().Run(gomock.Any(), dir, "rev-parse", "--show-toplevel").Return([]byte(dir), nil)
+	runner.EXPECT().Run(gomock.Any(), dir, "rev-parse", "--abbrev-ref", "HEAD").Return(nil, errors.New("unborn branch"))
+	det.runner = runner
+	// A second metadata lookup would expire the first result.
+	now := time.Now()
+	det.now = func() time.Time { now = now.Add(det.cacheTTL); return now }
+	t.Cleanup(setGitDetector(det))
+	if repo, branch := GetGitInfo(dir); repo != filepath.Base(dir) || branch != "unknown" {
+		t.Fatalf("repo=%q branch=%q", repo, branch)
+	}
+	if repo, branch := GetGitInfo(""); repo != "" || branch != "" {
+		t.Fatalf("outside a repository got %q, %q", repo, branch)
+	}
+}

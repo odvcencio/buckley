@@ -319,10 +319,16 @@ func (t *ProgramTool) ExecuteWithContext(ctx context.Context, params map[string]
 	// Execution has ended: record its outcome even when the caller stopped it.
 	finalCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalizationTimeout)
 	defer cancel()
+	const outputHeader = "exit=%d\nstdout_truncated=%t\nstderr_truncated=%t\n--- stdout ---\n"
+	outputBody := make([]byte, 0, len(result.Stdout)+len(result.Stderr)+len(outputHeader)+32)
+	outputBody = fmt.Appendf(outputBody, outputHeader, result.ExitCode, result.StdoutTruncated, result.StderrTruncated)
+	outputBody = append(outputBody, result.Stdout...)
+	outputBody = append(outputBody, "\n--- stderr ---\n"...)
+	outputBody = append(outputBody, result.Stderr...)
 	output, evidenceErr := t.evidence.Put(finalCtx, evidence.Object{
 		Kind:       evidence.KindToolResult,
 		MediaType:  "text/plain",
-		InlineBody: []byte(fmt.Sprintf("exit=%d\nstdout_truncated=%t\nstderr_truncated=%t\n--- stdout ---\n%s\n--- stderr ---\n%s", result.ExitCode, result.StdoutTruncated, result.StderrTruncated, result.Stdout, result.Stderr)),
+		InlineBody: outputBody,
 		Metadata: map[string]any{
 			evidence.MetaRunID:     t.runID,
 			evidence.MetaSessionID: t.sessionID,

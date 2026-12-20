@@ -653,18 +653,19 @@ func (l *swarmLowerer) addWorker(node eusocia.Node, fields map[string]any, sourc
 	}
 	cw := &collectedWorker{node: node, fields: fields, id: id}
 	l.workers = append(l.workers, cw)
-	seen := make(map[string]bool)
-	ids := append([]string{}, sourceIDs...)
-	if node.ID != "" {
-		ids = append(ids, node.ID)
-	}
-	for _, mid := range ids {
-		if mid == "" || seen[mid] {
-			continue
+	registerSourceID := func(sourceID string) {
+		if sourceID == "" {
+			return
 		}
-		seen[mid] = true
-		l.byNodeID[mid] = append(l.byNodeID[mid], cw)
+		workers := l.byNodeID[sourceID]
+		if len(workers) == 0 || workers[len(workers)-1] != cw {
+			l.byNodeID[sourceID] = append(workers, cw)
+		}
 	}
+	for _, sourceID := range sourceIDs {
+		registerSourceID(sourceID)
+	}
+	registerSourceID(node.ID)
 	if node.ID != "" {
 		l.nodeKinds[node.ID] = node.Kind.Name
 	}

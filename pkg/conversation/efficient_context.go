@@ -430,29 +430,40 @@ func collapseHistoricalPrefix(messages []model.Message, maxBytes, pinnedFromInde
 }
 
 func safeToolPairTailStart(messages []model.Message, start int) int {
-	if start < 0 {
-		start = 0
+	if start <= 0 {
+		return 0
 	}
-	for {
-		earliest := start
-		for i := start; i < len(messages); i++ {
-			if messages[i].Role != "tool" || messages[i].ToolCallID == "" {
-				continue
-			}
-			for j := start - 1; j >= 0; j-- {
-				if assistantHasToolCall(messages[j], messages[i].ToolCallID) {
-					if j < earliest {
-						earliest = j
-					}
-					break
-				}
+	if start >= len(messages) {
+		return start
+	}
+
+	// Only index results in the retained tail. Each rewind can expose
+	// more results, including earlier uses of an already matched ID.
+	needed := make(map[string]bool)
+	include := func(from, to int) {
+		for i := from; i < to; i++ {
+			if messages[i].Role == "tool" && messages[i].ToolCallID != "" {
+				needed[messages[i].ToolCallID] = true
 			}
 		}
-		if earliest == start {
-			return start
-		}
-		start = earliest
 	}
+	include(start, len(messages))
+	if len(needed) == 0 {
+		return start
+	}
+	for i := start - 1; i >= 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		for _, call := range messages[i].ToolCalls {
+			if needed[call.ID] {
+				include(i+1, start)
+				start = i
+				break
+			}
+		}
+	}
+	return start
 }
 
 func assistantHasToolCall(msg model.Message, id string) bool {

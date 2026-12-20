@@ -331,7 +331,7 @@ func makePromptHandler(
 		// the skill registry through the whole tool-call loop.
 		skillsBefore := 0
 		if state.skills != nil {
-			skillsBefore = len(state.skills.List())
+			skillsBefore = state.skills.Count()
 		}
 
 		// S1: runACPLoop streams accepted messages as agent_message_chunk
@@ -369,7 +369,7 @@ func makePromptHandler(
 			return nil, projected
 		}
 
-		if state.skills != nil && len(state.skills.List()) != skillsBefore {
+		if state.skills != nil && state.skills.Count() != skillsBefore {
 			sendACPAvailableCommandsUpdate(stream, state.skills)
 		}
 

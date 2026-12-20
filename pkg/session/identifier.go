@@ -32,21 +32,6 @@ func DetermineSessionID(cwd string) string {
 	return fmt.Sprintf("%s-%s", dirName, pathHash)
 }
 
-// detectGitRepo detects if the current directory is a git repository
-// Returns the repository name if found, empty string otherwise
-func detectGitRepo(cwd string) string {
-	return getGitMetadata(cwd).repoName
-}
-
-// getCurrentBranch returns the current git branch name
-func getCurrentBranch(cwd string) string {
-	branch := getGitMetadata(cwd).branch
-	if branch == "" {
-		return "unknown"
-	}
-	return branch
-}
-
 // shortHash generates a short hash of a string
 func shortHash(s string) string {
 	h := sha256.Sum256([]byte(s))
@@ -55,9 +40,13 @@ func shortHash(s string) string {
 
 // GetGitInfo returns git repository and branch information
 func GetGitInfo(cwd string) (repo string, branch string) {
-	repo = detectGitRepo(cwd)
+	info := getGitMetadata(cwd)
+	repo = info.repoName
 	if repo != "" {
-		branch = getCurrentBranch(cwd)
+		branch = info.branch
+		if branch == "" {
+			branch = "unknown"
+		}
 	}
 	return
 }

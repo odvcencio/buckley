@@ -106,10 +106,9 @@ func main(){fmt.Print(strings.Repeat("x",%d));fmt.Fprint(os.Stderr,strings.Repea
 			if output.Metadata["stdout_truncated"] != stdoutTruncated || output.Metadata["stderr_truncated"] != stderrTruncated {
 				t.Fatalf("evidence flags=%v/%v", output.Metadata["stdout_truncated"], output.Metadata["stderr_truncated"])
 			}
-			for _, marker := range []string{fmt.Sprintf("stdout_truncated=%t", stdoutTruncated), fmt.Sprintf("stderr_truncated=%t", stderrTruncated)} {
-				if !strings.Contains(string(output.InlineBody), marker) {
-					t.Fatalf("evidence missing %q", marker)
-				}
+			want := fmt.Sprintf("exit=%d\nstdout_truncated=%t\nstderr_truncated=%t\n--- stdout ---\n%s\n--- stderr ---\n%s", tc.exit, stdoutTruncated, stderrTruncated, stdout, stderr)
+			if string(output.InlineBody) != want {
+				t.Fatalf("output evidence differs from captured streams: got %d bytes, want %d", len(output.InlineBody), len(want))
 			}
 		})
 	}

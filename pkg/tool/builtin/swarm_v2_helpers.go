@@ -246,27 +246,28 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 			if goModDir := findGoModDir(workDir); goModDir != "" {
 				seenPkgs := make(map[string]bool)
 				var goPkgs []string
-				allFiles := append(append([]string(nil), delta.ChangedFiles...), delta.ImpactedFiles...)
-				for _, f := range allFiles {
-					if !strings.HasSuffix(f, ".go") {
-						continue
-					}
-					absPath := filepath.Join(workDir, filepath.FromSlash(f))
-					rel, err := filepath.Rel(goModDir, absPath)
-					if err != nil {
-						continue
-					}
-					if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-						continue
-					}
-					dir := filepath.Dir(rel)
-					pkg := "."
-					if dir != "." {
-						pkg = "./" + filepath.ToSlash(dir)
-					}
-					if !seenPkgs[pkg] {
-						seenPkgs[pkg] = true
-						goPkgs = append(goPkgs, pkg)
+				for _, files := range [][]string{delta.ChangedFiles, delta.ImpactedFiles} {
+					for _, f := range files {
+						if !strings.HasSuffix(f, ".go") {
+							continue
+						}
+						absPath := filepath.Join(workDir, filepath.FromSlash(f))
+						rel, err := filepath.Rel(goModDir, absPath)
+						if err != nil {
+							continue
+						}
+						if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+							continue
+						}
+						dir := filepath.Dir(rel)
+						pkg := "."
+						if dir != "." {
+							pkg = "./" + filepath.ToSlash(dir)
+						}
+						if !seenPkgs[pkg] {
+							seenPkgs[pkg] = true
+							goPkgs = append(goPkgs, pkg)
+						}
 					}
 				}
 				sort.Strings(goPkgs)

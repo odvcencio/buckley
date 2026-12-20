@@ -150,6 +150,33 @@ func TestCompactModelMessagesForRequest_CollapsesPrefixAndKeepsToolPair(t *testi
 	}
 }
 
+func TestSafeToolPairTailStart_LinkedResults(t *testing.T) {
+	messages := []model.Message{
+		{Role: "user", Content: "inspect files"},
+		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "first"}}},
+		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "second"}}},
+		{Role: "tool", ToolCallID: "first"},
+		{Role: "tool", ToolCallID: "second"},
+		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "duplicate"}}},
+		{Role: "assistant", ToolCalls: []model.ToolCall{{ID: "duplicate"}}},
+		{Role: "tool", ToolCallID: "duplicate"},
+		{Role: "tool", ToolCallID: "orphan"},
+	}
+	for _, tc := range []struct {
+		name        string
+		start, want int
+	}{
+		{"negative", -1, 0},
+		{"transitive rewind", 4, 1},
+		{"earliest duplicate", 7, 5},
+		{"orphan", 8, 8},
+	} {
+		if got := safeToolPairTailStart(messages, tc.start); got != tc.want {
+			t.Errorf("%s: start %d yielded %d, want %d", tc.name, tc.start, got, tc.want)
+		}
+	}
+}
+
 func TestCompactModelMessagesForRequest_CollapseRetainsRootTaskBoundaries(t *testing.T) {
 	const acceptance = "ACCEPTANCE: close the service before the store and run the race test"
 	task := "Edit only the four gRPC subscription fixtures. " + strings.Repeat("Preserve existing behavior and avoid production changes. ", 20) + acceptance

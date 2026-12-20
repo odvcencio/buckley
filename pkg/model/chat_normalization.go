@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"m31labs.dev/buckley/pkg/toolargs"
@@ -377,8 +378,10 @@ func repairToolMessageSequence(messages []Message) []Message {
 func consumePendingToolCall(pending []pendingToolCall, id string) ([]pendingToolCall, pendingToolCall, bool) {
 	for i, call := range pending {
 		if call.id == id {
-			next := append(pending[:i:i], pending[i+1:]...)
-			return next, call, true
+			if i == 0 {
+				return pending[1:], call, true
+			}
+			return slices.Delete(pending, i, i+1), call, true
 		}
 	}
 	return pending, pendingToolCall{}, false

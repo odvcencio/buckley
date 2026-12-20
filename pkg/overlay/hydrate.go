@@ -301,54 +301,38 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 		}
 		slices.Sort(siblingFiles)
 
-		type siblingSym struct {
-			file string
-			sym  model.Symbol
-		}
-		var siblingOrdered []siblingSym
-		seenSibling := map[string]bool{}
-		addSibling := func(file string, sym model.Symbol) {
-			key := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", file, sym.Kind, hydrateDisplayName(sym), sym.StartLine, sym.EndLine)
-			if seenSibling[key] {
-				return
-			}
-			seenSibling[key] = true
-			siblingOrdered = append(siblingOrdered, siblingSym{file: file, sym: sym})
-		}
-		for _, sib := range siblingFiles {
-			sum := summaryByPath[sib]
-			for _, sym := range sum.Symbols {
-				if symbolMatchesTaskTokens(sym, taskTokens) {
-					addSibling(sib, sym)
+		seenSibling := make(map[string]bool)
+		writeSiblings := func(match func(string, model.Symbol) bool) {
+			for _, file := range siblingFiles {
+				sum := summaryByPath[file]
+				for _, sym := range sum.Symbols {
+					if !match(sum.Language, sym) {
+						continue
+					}
+					name := hydrateDisplayName(sym)
+					key := fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d", file, sym.Kind, name, sym.StartLine, sym.EndLine)
+					if seenSibling[key] {
+						continue
+					}
+					if len(seenSibling) == 0 {
+						b.WriteString("\nSame-package sibling symbols:\n")
+					}
+					seenSibling[key] = true
+					fmt.Fprintf(&b, "  * %s: %s %s [L%d-L%d] %s\n", file, sym.Kind, name, sym.StartLine, sym.EndLine, sym.Signature)
+					if len(seenSibling) == opts.MaxSiblingSymbols {
+						return
+					}
 				}
 			}
 		}
-		for _, sib := range siblingFiles {
-			sum := summaryByPath[sib]
-			for _, sym := range sum.Symbols {
-				if refSet[sym.Name] {
-					addSibling(sib, sym)
-				}
-			}
+		if len(taskTokens) != 0 {
+			writeSiblings(func(_ string, sym model.Symbol) bool { return symbolMatchesTaskTokens(sym, taskTokens) })
 		}
-		for _, sib := range siblingFiles {
-			sum := summaryByPath[sib]
-			for _, sym := range sum.Symbols {
-				if isExportedOrTopLevel(sum.Language, sym.Name) {
-					addSibling(sib, sym)
-				}
-			}
+		if len(refSet) != 0 && len(seenSibling) < opts.MaxSiblingSymbols {
+			writeSiblings(func(_ string, sym model.Symbol) bool { return refSet[sym.Name] })
 		}
-		if len(siblingOrdered) > 0 {
-			b.WriteString("\nSame-package sibling symbols:\n")
-			shown := len(siblingOrdered)
-			if shown > opts.MaxSiblingSymbols {
-				shown = opts.MaxSiblingSymbols
-			}
-			for i := 0; i < shown; i++ {
-				e := siblingOrdered[i]
-				fmt.Fprintf(&b, "  * %s: %s %s [L%d-L%d] %s\n", e.file, e.sym.Kind, hydrateDisplayName(e.sym), e.sym.StartLine, e.sym.EndLine, e.sym.Signature)
-			}
+		if len(seenSibling) < opts.MaxSiblingSymbols {
+			writeSiblings(func(language string, sym model.Symbol) bool { return isExportedOrTopLevel(language, sym.Name) })
 		}
 
 		// Cross-package local Go imports.

@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -53,6 +54,30 @@ func TestApplyProviderTransformsRepairsInterruptedToolCall(t *testing.T) {
 	}
 	if got.Messages[3].Role != "user" || got.Messages[3].Content != "continue" {
 		t.Fatalf("expected original user message after repair, got %+v", got.Messages[3])
+	}
+}
+
+func TestRepairToolMessageSequence_OutOfOrderResultsBeforeMissing(t *testing.T) {
+	calls := Message{Role: "assistant", ToolCalls: []ToolCall{
+		{ID: "a", Function: FunctionCall{Name: "read_file"}},
+		{ID: "b", Function: FunctionCall{Name: "search_files"}},
+		{ID: "c", Function: FunctionCall{Name: "read_decl"}},
+		{ID: "d", Function: FunctionCall{Name: "list_files"}},
+	}}
+	got := repairToolMessageSequence([]Message{
+		calls,
+		{Role: "tool", ToolCallID: "c", Content: "declaration"},
+		{Role: "tool", ToolCallID: "a", Content: "file"},
+	})
+	want := []Message{
+		calls,
+		{Role: "tool", ToolCallID: "c", Name: "read_decl", Content: "declaration"},
+		{Role: "tool", ToolCallID: "a", Name: "read_file", Content: "file"},
+		{Role: "tool", ToolCallID: "b", Name: "search_files", Content: missingToolResultContent},
+		{Role: "tool", ToolCallID: "d", Name: "list_files", Content: missingToolResultContent},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("repaired sequence = %+v, want %+v", got, want)
 	}
 }
 

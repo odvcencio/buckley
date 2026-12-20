@@ -144,8 +144,11 @@ func (t *FindDuplicatesTool) ExecuteWithContext(parent context.Context, params m
 				prefix--
 			}
 			points := make([]map[string]any, 0, min(locations, group.count))
-			all := append([]duplicateLocation{group.first}, group.locations...)
-			for _, point := range all[:min(locations, len(all))] {
+			for i := range min(locations, 1+len(group.locations)) {
+				point := group.first
+				if i > 0 {
+					point = group.locations[i-1]
+				}
 				file := analysis.snapshots[point.file]
 				points = append(points, map[string]any{"file": file.path, "start_line": point.line + 1, "end_line": point.line + minLines})
 			}

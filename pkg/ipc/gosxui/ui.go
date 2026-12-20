@@ -419,8 +419,8 @@ func actionHandler(guard MutationGuard, fn func(context.Context, *http.Request, 
 }
 
 func embeddedAsset(name, contentType string) http.Handler {
+	data, err := styles.ReadFile(name)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		data, err := styles.ReadFile(name)
 		if err != nil {
 			http.NotFound(w, r)
 			return

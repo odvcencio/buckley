@@ -503,6 +503,33 @@ func TestOrchestrator_WorktreeCreationFailure(t *testing.T) {
 
 // Either succeeds or task already completed (race condition)
 
+func TestOrchestrator_CleanupRetriesOnlyFailedRemovals(t *testing.T) {
+	o := NewOrchestrator(&failingRemoveMockManager{}, nil, Config{})
+	t.Cleanup(o.Stop)
+	wt := &worktree.Worktree{Branch: "retry"}
+	agent := &Agent{ID: "worker", Status: StatusFailed, Worktree: wt}
+	o.agents[agent.ID] = agent
+	if err := o.Cleanup(); err == nil || agent.Worktree != wt {
+		t.Fatalf("failed removal lost retry state: worktree=%v err=%v", agent.Worktree, err)
+	}
+
+	mock := newMockWorktreeManager()
+	mock.worktrees[wt.Branch] = wt
+	done := &Agent{ID: "done", Status: StatusCompleted, Worktree: &worktree.Worktree{Branch: "done"}}
+	mock.worktrees[done.Worktree.Branch] = done.Worktree
+	o.agents[done.ID] = done
+	o.worktreeManager = mock
+	if err := o.Cleanup(); err != nil || agent.Worktree != nil || done.Worktree != nil || len(mock.worktrees) != 0 {
+		t.Fatalf("retry did not remove and forget worktree: worktree=%v err=%v", agent.Worktree, err)
+	}
+	// A later checkout can reuse the branch without belonging to this agent.
+	reused := &worktree.Worktree{Branch: wt.Branch}
+	mock.worktrees[wt.Branch] = reused
+	if err := o.Cleanup(); err != nil || mock.worktrees[wt.Branch] != reused {
+		t.Fatalf("repeated cleanup removed a reused branch: %v", err)
+	}
+}
+
 // TestOrchestrator_Cleanup tests the Cleanup function
 func TestOrchestrator_Cleanup(t *testing.T) {
 	mock := newMockWorktreeManager()
