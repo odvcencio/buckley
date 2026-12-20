@@ -1221,7 +1221,8 @@ func shouldSkipFindFilesDir(path, base string) bool {
 		"node_modules", "bower_components",
 		"target", ".next", ".nuxt", ".turbo", ".cache",
 		"dist", "coverage",
-		".venv", "venv", "__pycache__":
+		".venv", "venv", "__pycache__",
+		"runs", "datasets":
 		return true
 	default:
 		return false

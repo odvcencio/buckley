@@ -146,6 +146,11 @@ func (t *SearchTextTool) Execute(params map[string]any) (*Result, error) {
 			"--no-config", "--no-follow", "--hidden", "--glob", "!.git/**", "--with-filename", "--line-number", "--column", "--no-heading", "--color", "never",
 			"--field-match-separator=\x1e", "--field-context-separator=\x1f", "--no-context-separator",
 		}
+		for _, dir := range []string{"runs", "datasets"} {
+			if !searchPathTargetsDir(absSearchPath, dir) {
+				args = append(args, "--glob", "!"+dir+"/**")
+			}
+		}
 		if literal {
 			args = append(args, "-F")
 		}
@@ -166,6 +171,20 @@ func (t *SearchTextTool) Execute(params map[string]any) (*Result, error) {
 		toolName = "rg"
 	} else {
 		args := []string{"-n", "-r", "-H", "-Z", "--exclude-dir=.git", "--binary-files=without-match"}
+		for _, dir := range []string{
+			".hg", ".svn",
+			"node_modules", "bower_components",
+			"target", ".next", ".nuxt", ".turbo", ".cache",
+			"dist", "coverage",
+			".venv", "venv", "__pycache__",
+		} {
+			args = append(args, "--exclude-dir="+dir)
+		}
+		for _, dir := range []string{"runs", "datasets"} {
+			if !searchPathTargetsDir(absSearchPath, dir) {
+				args = append(args, "--exclude-dir="+dir)
+			}
+		}
 		if literal {
 			args = append(args, "-F")
 		} else {
@@ -629,6 +648,15 @@ func extractGlobParams(value any) []string {
 		}
 	}
 	return globs
+}
+
+func searchPathTargetsDir(absPath, name string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(filepath.Clean(absPath)), "/") {
+		if seg == name {
+			return true
+		}
+	}
+	return false
 }
 
 func toolExists(name string) bool {

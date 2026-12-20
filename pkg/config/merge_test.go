@@ -391,3 +391,39 @@ func TestMergeConfigsOpenAICompatibleFirstContentReasoningChunkLimit(t *testing.
 		t.Fatal("reasoning chunk limit-only override should preserve the existing implicit-enable behavior")
 	}
 }
+
+func TestMergeConfigsOpenAICompatibleSamplingDefaults(t *testing.T) {
+	temp := 0.2
+	rep := 1.05
+	base := DefaultConfig()
+	override := &Config{Providers: ProviderConfig{OpenAICompatible: OpenAICompatibleConfig{
+		SamplingDefaults: map[string]ModelSamplingDefaults{
+			"qwen4-35b-a3b": {Temperature: &temp, RepetitionPenalty: &rep},
+		},
+	}}}
+	raw := map[string]any{
+		"providers": map[string]any{
+			"openai_compatible": map[string]any{
+				"sampling_defaults": map[string]any{
+					"qwen4-35b-a3b": map[string]any{"temperature": 0.2, "repetition_penalty": 1.05},
+				},
+			},
+		},
+	}
+
+	mergeConfigs(base, override, raw, false)
+
+	if !base.Providers.OpenAICompatible.Enabled {
+		t.Fatal("sampling_defaults should implicitly enable openai_compatible provider")
+	}
+	got, ok := base.Providers.OpenAICompatible.SamplingDefaults["qwen4-35b-a3b"]
+	if !ok || got.Temperature == nil || *got.Temperature != 0.2 || got.RepetitionPenalty == nil || *got.RepetitionPenalty != 1.05 {
+		t.Fatalf("unexpected merged sampling_defaults: %+v", got)
+	}
+	// Mutating override pointers must not mutate merged config.
+	temp = 1.9
+	rep = 2.0
+	if *got.Temperature != 0.2 || *got.RepetitionPenalty != 1.05 {
+		t.Fatalf("sampling_defaults pointers were aliased: temp=%v rep=%v", *got.Temperature, *got.RepetitionPenalty)
+	}
+}

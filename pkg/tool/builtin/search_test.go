@@ -713,3 +713,39 @@ func TestParseSearchLine(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchTextTool_SkipsArtifactDirsUnlessTargeted(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, rel := range []string{"src/main.go", "runs/exp1/out.txt", "datasets/d/meta.txt", "node_modules/pkg/index.js"} {
+		full := filepath.Join(tmpDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("NEEDLE_TOKEN\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := &SearchTextTool{}
+	tool.SetWorkDir(tmpDir)
+
+	res, err := tool.Execute(map[string]any{"query": "NEEDLE_TOKEN"})
+	if err != nil || !res.Success {
+		t.Fatalf("default search_text failed: res=%+v err=%v", res, err)
+	}
+	matches, _ := res.Data["matches"].([]map[string]any)
+	if len(matches) != 1 {
+		t.Fatalf("default search_text matches = %+v, want only src/main.go", matches)
+	}
+	if p, _ := matches[0]["path"].(string); !strings.HasSuffix(filepath.ToSlash(p), "src/main.go") {
+		t.Fatalf("default search_text matched %q, want src/main.go", p)
+	}
+
+	resRuns, err := tool.Execute(map[string]any{"query": "NEEDLE_TOKEN", "path": "runs"})
+	if err != nil || !resRuns.Success {
+		t.Fatalf("targeted search_text(runs) failed: res=%+v err=%v", resRuns, err)
+	}
+	runMatches, _ := resRuns.Data["matches"].([]map[string]any)
+	if len(runMatches) != 1 {
+		t.Fatalf("targeted search_text(runs) matches = %+v, want 1 match", runMatches)
+	}
+}

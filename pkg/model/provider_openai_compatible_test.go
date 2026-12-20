@@ -1758,3 +1758,55 @@ func TestOpenAICompatibleProvider_UnmatchedModelKeepsPricingUnknown(t *testing.T
 		t.Fatal("PricingKnown = true, want false for a model with no configured override")
 	}
 }
+
+func TestOpenAICompatibleProvider_SamplingDefaultsAppliedWithoutOverridingExplicit(t *testing.T) {
+	var captured []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+		}
+		captured = append(captured, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","model":"qwen4-35b-a3b","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	temp := 0.2
+	topP := 0.9
+	rep := 1.05
+	provider := NewOpenAICompatibleProvider(config.OpenAICompatibleConfig{
+		BaseURL: server.URL,
+		SamplingDefaults: map[string]config.ModelSamplingDefaults{
+			"qwen4-35b-a3b": {Temperature: &temp, TopP: &topP, RepetitionPenalty: &rep},
+		},
+	}, false)
+	provider.httpClient = server.Client()
+
+	// Zero fields receive defaults.
+	if _, err := provider.ChatCompletion(context.Background(), ChatRequest{
+		Model:    "openai_compatible/qwen4-35b-a3b",
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	}); err != nil {
+		t.Fatalf("ChatCompletion default: %v", err)
+	}
+	// Explicit non-zero fields are preserved.
+	if _, err := provider.ChatCompletion(context.Background(), ChatRequest{
+		Model:             "openai_compatible/qwen4-35b-a3b",
+		Messages:          []Message{{Role: "user", Content: "hi"}},
+		Temperature:       0.7,
+		RepetitionPenalty: 1.2,
+	}); err != nil {
+		t.Fatalf("ChatCompletion explicit: %v", err)
+	}
+
+	if len(captured) != 2 {
+		t.Fatalf("captured %d requests, want 2", len(captured))
+	}
+	if captured[0]["temperature"] != 0.2 || captured[0]["top_p"] != 0.9 || captured[0]["repetition_penalty"] != 1.05 {
+		t.Fatalf("defaults not applied: %+v", captured[0])
+	}
+	if captured[1]["temperature"] != 0.7 || captured[1]["top_p"] != 0.9 || captured[1]["repetition_penalty"] != 1.2 {
+		t.Fatalf("explicit values overwritten: %+v", captured[1])
+	}
+}

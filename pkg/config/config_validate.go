@@ -132,6 +132,33 @@ func validateOpenAICompatible(c *Config) error {
 	if c.Providers.LiteLLM.StreamFirstContentMaxReasoningChunks < 0 {
 		return fmt.Errorf("providers.litellm.stream_first_content_max_reasoning_chunks must be >= 0")
 	}
+	if err := validateSamplingDefaults("providers.openai_compatible.sampling_defaults", c.Providers.OpenAICompatible.SamplingDefaults); err != nil {
+		return err
+	}
+	if err := validateSamplingDefaults("providers.litellm.sampling_defaults", c.Providers.LiteLLM.SamplingDefaults); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateSamplingDefaults(prefix string, defaults map[string]ModelSamplingDefaults) error {
+	for model, d := range defaults {
+		if d.Temperature != nil && (*d.Temperature < 0 || *d.Temperature > 2) {
+			return fmt.Errorf("%s.%s.temperature must be between 0 and 2", prefix, model)
+		}
+		if d.TopP != nil && (*d.TopP <= 0 || *d.TopP > 1) {
+			return fmt.Errorf("%s.%s.top_p must be > 0 and <= 1", prefix, model)
+		}
+		if d.PresencePenalty != nil && (*d.PresencePenalty < -2 || *d.PresencePenalty > 2) {
+			return fmt.Errorf("%s.%s.presence_penalty must be between -2 and 2", prefix, model)
+		}
+		if d.FrequencyPenalty != nil && (*d.FrequencyPenalty < -2 || *d.FrequencyPenalty > 2) {
+			return fmt.Errorf("%s.%s.frequency_penalty must be between -2 and 2", prefix, model)
+		}
+		if d.RepetitionPenalty != nil && *d.RepetitionPenalty <= 0 {
+			return fmt.Errorf("%s.%s.repetition_penalty must be > 0", prefix, model)
+		}
+	}
 	return nil
 }
 

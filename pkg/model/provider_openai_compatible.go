@@ -32,6 +32,7 @@ type OpenAICompatibleProvider struct {
 	staticParams                         map[string][]string
 	staticContext                        map[string]int
 	staticPricing                        map[string]config.ModelPricingOverride
+	staticSampling                       map[string]config.ModelSamplingDefaults
 	streamIdle                           time.Duration
 	streamFirstContent                   time.Duration
 	streamFirstContentMaxReasoningChunks int
@@ -71,6 +72,7 @@ func newOpenAICompatibleProvider(providerID string, liteLLMInfo bool, cfg config
 		staticParams:                         cfg.SupportedParameters,
 		staticContext:                        cfg.ContextLengths,
 		staticPricing:                        cfg.Pricing,
+		staticSampling:                       cfg.SamplingDefaults,
 		streamIdle:                           cfg.StreamIdleTimeout,
 		streamFirstContent:                   cfg.StreamFirstContentTimeout,
 		streamFirstContentMaxReasoningChunks: cfg.StreamFirstContentMaxReasoningChunks,
@@ -630,7 +632,38 @@ type openAICompatibleWireMessage struct {
 	ReasoningDetails []ReasoningDetail `json:"reasoning_details,omitempty"`
 }
 
+func (p *OpenAICompatibleProvider) applySamplingDefaults(req ChatRequest) ChatRequest {
+	if len(p.staticSampling) == 0 {
+		return req
+	}
+	def, ok := p.staticSampling[req.Model]
+	if !ok {
+		bare := strings.TrimPrefix(req.Model, p.modelPrefix)
+		def, ok = p.staticSampling[bare]
+		if !ok {
+			return req
+		}
+	}
+	if req.Temperature == 0 && def.Temperature != nil {
+		req.Temperature = *def.Temperature
+	}
+	if req.TopP == 0 && def.TopP != nil {
+		req.TopP = *def.TopP
+	}
+	if req.PresencePenalty == 0 && def.PresencePenalty != nil {
+		req.PresencePenalty = *def.PresencePenalty
+	}
+	if req.FrequencyPenalty == 0 && def.FrequencyPenalty != nil {
+		req.FrequencyPenalty = *def.FrequencyPenalty
+	}
+	if req.RepetitionPenalty == 0 && def.RepetitionPenalty != nil {
+		req.RepetitionPenalty = *def.RepetitionPenalty
+	}
+	return req
+}
+
 func (p *OpenAICompatibleProvider) compatiblePayload(req ChatRequest) any {
+	req = p.applySamplingDefaults(req)
 	req.Reasoning = NormalizeReasoningConfig(req.Reasoning)
 	reasoningEffort := ""
 	if req.Reasoning != nil && p.supportsParameter(req.Model, "reasoning_effort") {

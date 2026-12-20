@@ -971,3 +971,41 @@ func TestSearchReplaceTool(t *testing.T) {
 		}
 	})
 }
+
+func TestFindFilesTool_SkipsRunsAndDatasetsUnlessTargeted(t *testing.T) {
+	tmpDir := t.TempDir()
+	for _, rel := range []string{"src/main.go", "runs/exp1/log.txt", "datasets/m/weights.bin"} {
+		full := filepath.Join(tmpDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := &FindFilesTool{}
+	tool.SetWorkDir(tmpDir)
+
+	res, err := tool.Execute(map[string]any{"pattern": "**/*"})
+	if err != nil || !res.Success {
+		t.Fatalf("default find_files failed: res=%+v err=%v", res, err)
+	}
+	files, _ := res.Data["matches"].([]string)
+	for _, f := range files {
+		if strings.HasPrefix(f, "runs/") || strings.HasPrefix(f, "datasets/") {
+			t.Fatalf("default find_files unexpectedly included %q in %v", f, files)
+		}
+	}
+	if len(files) != 1 || files[0] != "src/main.go" {
+		t.Fatalf("default find_files = %v, want [src/main.go]", files)
+	}
+
+	resRuns, err := tool.Execute(map[string]any{"base_path": "runs", "pattern": "**/*"})
+	if err != nil || !resRuns.Success {
+		t.Fatalf("targeted find_files(runs) failed: res=%+v err=%v", resRuns, err)
+	}
+	runFiles, _ := resRuns.Data["matches"].([]string)
+	if len(runFiles) != 1 || runFiles[0] != "exp1/log.txt" {
+		t.Fatalf("targeted find_files(runs) = %v, want [exp1/log.txt]", runFiles)
+	}
+}

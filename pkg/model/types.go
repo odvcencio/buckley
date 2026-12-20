@@ -181,6 +181,10 @@ type ChatRequest struct {
 	Models               []string          `json:"models,omitempty"` // OpenRouter fallback model list
 	Messages             []Message         `json:"messages"`
 	Temperature          float64           `json:"temperature,omitempty"`
+	TopP                 float64           `json:"top_p,omitempty"`
+	PresencePenalty      float64           `json:"presence_penalty,omitempty"`
+	FrequencyPenalty     float64           `json:"frequency_penalty,omitempty"`
+	RepetitionPenalty    float64           `json:"repetition_penalty,omitempty"`
 	MaxTokens            int               `json:"max_tokens,omitempty"`
 	MaxCompletionTokens  int               `json:"max_completion_tokens,omitempty"`
 	Stream               bool              `json:"stream"`
@@ -1247,6 +1251,22 @@ func estimateFixedRequestBytes(req ChatRequest) int {
 
 	if req.Temperature != 0 {
 		n += jsonKeyValueBytes("temperature", jsonFloatBytes(req.Temperature))
+		fields++
+	}
+	if req.TopP != 0 {
+		n += jsonKeyValueBytes("top_p", jsonFloatBytes(req.TopP))
+		fields++
+	}
+	if req.PresencePenalty != 0 {
+		n += jsonKeyValueBytes("presence_penalty", jsonFloatBytes(req.PresencePenalty))
+		fields++
+	}
+	if req.FrequencyPenalty != 0 {
+		n += jsonKeyValueBytes("frequency_penalty", jsonFloatBytes(req.FrequencyPenalty))
+		fields++
+	}
+	if req.RepetitionPenalty != 0 {
+		n += jsonKeyValueBytes("repetition_penalty", jsonFloatBytes(req.RepetitionPenalty))
 		fields++
 	}
 	if req.MaxTokens != 0 {

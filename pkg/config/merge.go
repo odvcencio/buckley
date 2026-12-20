@@ -427,6 +427,7 @@ func mergeOpenAICompatibleProvider(ctx mergeCtx, base, override reflect.Value, p
 	fallbacksSet := boolFieldSet(ctx.raw, sub(path, "fallbacks")...)
 	routerSet := boolFieldSet(ctx.raw, sub(path, "router")...)
 	pricingSet := boolFieldSet(ctx.raw, sub(path, "pricing")...)
+	samplingDefaultsSet := boolFieldSet(ctx.raw, sub(path, "sampling_defaults")...)
 	enabledSet := boolFieldSet(ctx.raw, sub(path, "enabled")...)
 
 	if baseURLSet {
@@ -474,11 +475,38 @@ func mergeOpenAICompatibleProvider(ctx mergeCtx, base, override reflect.Value, p
 	if pricingSet {
 		b.Pricing = clonePricingMap(o.Pricing)
 	}
+	if samplingDefaultsSet {
+		b.SamplingDefaults = cloneSamplingDefaultsMap(o.SamplingDefaults)
+	}
 	if enabledSet {
 		b.Enabled = o.Enabled
-	} else if apiKeySet || baseURLSet || modelsSet || supportedParametersSet || contextLengthsSet || fallbacksSet || routerSet || pricingSet {
+	} else if apiKeySet || baseURLSet || modelsSet || supportedParametersSet || contextLengthsSet || fallbacksSet || routerSet || pricingSet || samplingDefaultsSet {
 		b.Enabled = true
 	}
+}
+
+func cloneSamplingDefaultsMap(source map[string]ModelSamplingDefaults) map[string]ModelSamplingDefaults {
+	if source == nil {
+		return nil
+	}
+	cloneF64 := func(p *float64) *float64 {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
+	}
+	out := make(map[string]ModelSamplingDefaults, len(source))
+	for k, v := range source {
+		out[k] = ModelSamplingDefaults{
+			Temperature:       cloneF64(v.Temperature),
+			TopP:              cloneF64(v.TopP),
+			PresencePenalty:   cloneF64(v.PresencePenalty),
+			FrequencyPenalty:  cloneF64(v.FrequencyPenalty),
+			RepetitionPenalty: cloneF64(v.RepetitionPenalty),
+		}
+	}
+	return out
 }
 
 func clonePricingMap(source map[string]ModelPricingOverride) map[string]ModelPricingOverride {

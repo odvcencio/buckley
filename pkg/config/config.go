@@ -400,6 +400,19 @@ type OpenAICompatibleConfig struct {
 	// refuse to admit a model whose catalog pricing is zero or missing,
 	// because zero pricing is normally indistinguishable from "unknown".
 	Pricing map[string]ModelPricingOverride `yaml:"pricing"`
+	// SamplingDefaults declares per-model default sampling parameters applied
+	// only when the outgoing ChatRequest leaves the field at zero.
+	SamplingDefaults map[string]ModelSamplingDefaults `yaml:"sampling_defaults"`
+}
+
+// ModelSamplingDefaults declares optional per-model sampling defaults for
+// OpenAI-compatible endpoints.
+type ModelSamplingDefaults struct {
+	Temperature       *float64 `yaml:"temperature,omitempty"`
+	TopP              *float64 `yaml:"top_p,omitempty"`
+	PresencePenalty   *float64 `yaml:"presence_penalty,omitempty"`
+	FrequencyPenalty  *float64 `yaml:"frequency_penalty,omitempty"`
+	RepetitionPenalty *float64 `yaml:"repetition_penalty,omitempty"`
 }
 
 // ModelPricingOverride is one operator-declared per-million-token USD price
