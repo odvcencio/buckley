@@ -1288,13 +1288,18 @@ func (r *buckleySubagentRunner) runInProcess(
 	if resolved.Budget.MaxToolCalls > 0 {
 		govCfg.MaxToolCalls = resolved.Budget.MaxToolCalls
 	}
-	governor := agentloop.New(govCfg)
-
-	var completionContract *agentloop.CompletionContract
 	isReadOnlyProfile := false
 	if prof, ok := pkgeusocia.ResolveWorkerProfile(roleLabel); ok && prof.WriteScope == pkgeusocia.ProfileWriteNone {
 		isReadOnlyProfile = true
 	}
+	if !isReadOnlyProfile && hasAnyMutatingInProcTool(tools) && govCfg.MaxReadOnlyCalls == 0 {
+		govCfg.ReadOnlyWarningAt = 40
+		govCfg.ReadOnlyActionAt = 60
+		govCfg.MaxReadOnlyCalls = 80
+	}
+	governor := agentloop.New(govCfg)
+
+	var completionContract *agentloop.CompletionContract
 	if tools["run_verification"] != nil && !isReadOnlyProfile && !strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_VERIFY_MODE"]), "batch") {
 		cc := &agentloop.CompletionContract{
 			RequirePostChangeVerification: true,
@@ -1395,9 +1400,7 @@ func (r *buckleySubagentRunner) runInProcess(
 		BuildRequest: func(_ context.Context, _ int) (model.ChatRequest, error) {
 			drainCommands()
 			stallTracker.RecordTurn()
-			if folded := folder.MaybeFold(conv, sess, basePrefixLen); folded {
-				governor.ResetRepeatWindow()
-			}
+			_ = folder.MaybeFold(conv, sess, basePrefixLen)
 			if !escalated && fallbackModel != "" && fallbackModel != activeModel && stallTracker.ShouldEscalate(isReadOnlyProfile) {
 				activeModel = fallbackModel
 				escalated = true
@@ -1670,6 +1673,15 @@ func isMutatingInProcTool(name string) bool {
 	}
 }
 
+func hasAnyMutatingInProcTool(tools map[string]inProcTool) bool {
+	for name := range tools {
+		if isMutatingInProcTool(name) {
+			return true
+		}
+	}
+	return false
+}
+
 func formatInProcToolOutput(res *Result, execErr error) string {
 	if execErr != nil {
 		return fmt.Sprintf("Error: %v", execErr)
@@ -1679,8 +1691,12 @@ func formatInProcToolOutput(res *Result, execErr error) string {
 	}
 	const maxBytes = 24 * 1024
 	payload := map[string]any{"success": res.Success}
-	if len(res.Data) > 0 {
-		payload["data"] = res.Data
+	data := res.Data
+	if res.ShouldAbridge && len(res.DisplayData) > 0 {
+		data = res.DisplayData
+	}
+	if len(data) > 0 {
+		payload["data"] = data
 	}
 	if res.Error != "" {
 		payload["error"] = res.Error
@@ -1706,7 +1722,8 @@ func formatInProcToolOutput(res *Result, execErr error) string {
 }
 
 const (
-	defaultContextFoldToolCalls = 10
+	defaultContextFoldToolCalls = 0
+	defaultMinFoldHistoryBytes  = 256 * 1024
 	maxDiffCheckpointBytes      = 16 * 1024
 	maxFoldDiagBytes            = 2 * 1024
 	maxFoldCoordinatorNotes     = 8
@@ -1715,6 +1732,7 @@ const (
 type diffCheckpointFolder struct {
 	mu                 sync.Mutex
 	foldEveryToolCalls int
+	minHistoryBytes    int
 	turnWindow         int
 	toolCallsSinceFold int
 	turnsSinceFold     int
@@ -1723,11 +1741,8 @@ type diffCheckpointFolder struct {
 	foldCount          int
 }
 
-func newDiffCheckpointFolderFromEnv(workerEnv map[string]string, hasOverlay bool) *diffCheckpointFolder {
-	foldTools := 0
-	if hasOverlay {
-		foldTools = defaultContextFoldToolCalls
-	}
+func newDiffCheckpointFolderFromEnv(workerEnv map[string]string, _ bool) *diffCheckpointFolder {
+	foldTools := defaultContextFoldToolCalls
 	if raw := strings.TrimSpace(os.Getenv("BUCKLEY_CONTEXT_FOLD_TOOL_CALLS")); raw != "" {
 		if n, err := parsePositiveOrZeroInt(raw); err == nil {
 			foldTools = n
@@ -1737,6 +1752,19 @@ func newDiffCheckpointFolderFromEnv(workerEnv map[string]string, hasOverlay bool
 		if raw := strings.TrimSpace(workerEnv["BUCKLEY_CONTEXT_FOLD_TOOL_CALLS"]); raw != "" {
 			if n, err := parsePositiveOrZeroInt(raw); err == nil {
 				foldTools = n
+			}
+		}
+	}
+	minHistoryBytes := defaultMinFoldHistoryBytes
+	if raw := strings.TrimSpace(os.Getenv("BUCKLEY_CONTEXT_FOLD_MIN_BYTES")); raw != "" {
+		if n, err := parsePositiveOrZeroInt(raw); err == nil {
+			minHistoryBytes = n
+		}
+	}
+	if workerEnv != nil {
+		if raw := strings.TrimSpace(workerEnv["BUCKLEY_CONTEXT_FOLD_MIN_BYTES"]); raw != "" {
+			if n, err := parsePositiveOrZeroInt(raw); err == nil {
+				minHistoryBytes = n
 			}
 		}
 	}
@@ -1750,8 +1778,23 @@ func newDiffCheckpointFolderFromEnv(workerEnv map[string]string, hasOverlay bool
 	}
 	return &diffCheckpointFolder{
 		foldEveryToolCalls: foldTools,
+		minHistoryBytes:    minHistoryBytes,
 		turnWindow:         turnWindow,
 	}
+}
+
+func conversationTailBytes(conv *conversation.Conversation, basePrefixLen int) int {
+	if conv == nil || basePrefixLen < 0 || basePrefixLen >= len(conv.Messages) {
+		return 0
+	}
+	total := 0
+	for _, m := range conv.Messages[basePrefixLen:] {
+		total += len(modelMessageText(m.Content)) + len(m.Reasoning)
+		for _, tc := range m.ToolCalls {
+			total += len(tc.Function.Name) + len(tc.Function.Arguments)
+		}
+	}
+	return total
 }
 
 func parsePositiveOrZeroInt(raw string) (int, error) {
@@ -1824,6 +1867,9 @@ func (f *diffCheckpointFolder) MaybeFold(conv *conversation.Conversation, sess *
 	byTurns := f.turnWindow > 0 && f.turnsSinceFold >= f.turnWindow
 	f.mu.Unlock()
 	if !byTools && !byTurns {
+		return false
+	}
+	if f.minHistoryBytes > 0 && conversationTailBytes(conv, basePrefixLen) < f.minHistoryBytes {
 		return false
 	}
 

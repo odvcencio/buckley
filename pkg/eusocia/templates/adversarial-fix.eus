@@ -12,7 +12,6 @@ swarm "adversarial_fix" {
   commit_policy = "completed"
   max_concurrency = 2
   verify_mode = "adversarial"
-  context_fold_tool_calls = 10
   turn_window = 8
   on_scope_fault = "escalate"
   timeout = 15m

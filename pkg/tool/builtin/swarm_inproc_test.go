@@ -720,7 +720,10 @@ func TestDiffCheckpointFolder_PreservesPrefixAndState(t *testing.T) {
 	conv.AddUserMessage(userText)
 	basePrefixLen := len(conv.Messages)
 
-	folder := newDiffCheckpointFolderFromEnv(map[string]string{"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2"}, true)
+	folder := newDiffCheckpointFolderFromEnv(map[string]string{
+		"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2",
+		"BUCKLEY_CONTEXT_FOLD_MIN_BYTES":  "0",
+	}, true)
 	conv.AddToolCallMessage([]model.ToolCall{{ID: "tc1", Type: "function", Function: model.FunctionCall{Name: "read_file"}}})
 	conv.AddToolResponseMessage("tc1", "read_file", "contents")
 	folder.RecordToolOutcome("read_file", agentloop.ToolOutcome{Success: true, Content: "ok"})
@@ -794,7 +797,10 @@ func TestDiffCheckpointFolder_SkipsFoldWithoutDiffOrDiagnostic(t *testing.T) {
 	conv.AddToolResponseMessage("tc2", "code_outline", "Foo")
 	origLen := len(conv.Messages)
 
-	folder := newDiffCheckpointFolderFromEnv(map[string]string{"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2"}, true)
+	folder := newDiffCheckpointFolderFromEnv(map[string]string{
+		"BUCKLEY_CONTEXT_FOLD_TOOL_CALLS": "2",
+		"BUCKLEY_CONTEXT_FOLD_MIN_BYTES":  "0",
+	}, true)
 	folder.RecordToolOutcome("read_file", agentloop.ToolOutcome{Success: true, Content: "ok"})
 	folder.RecordToolOutcome("code_outline", agentloop.ToolOutcome{Success: true, Content: "ok"})
 

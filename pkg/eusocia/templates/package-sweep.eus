@@ -14,7 +14,6 @@ swarm "package_sweep" {
   max_verify_concurrency = 3
   elastic = true
   min_free_mem_mb = 1536
-  context_fold_tool_calls = 10
   on_scope_fault = "escalate"
   timeout = 20m
 

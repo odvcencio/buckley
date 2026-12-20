@@ -248,8 +248,8 @@ func TestParseSwarmWorker_ProfileResolutionAndPresets(t *testing.T) {
 	if w.profile != "planner" || w.role != "planner" {
 		t.Fatalf("w = (profile=%q, role=%q), want (planner, planner)", w.profile, w.role)
 	}
-	if w.contextFoldToolCalls == nil || *w.contextFoldToolCalls != 10 || w.onScopeFault != "escalate" {
-		t.Fatalf("planner defaults not applied: fold=%v fault=%q", w.contextFoldToolCalls, w.onScopeFault)
+	if w.contextFoldToolCalls != nil || w.onScopeFault != "escalate" {
+		t.Fatalf("planner defaults unexpected: fold=%v fault=%q (want nil, \"escalate\")", w.contextFoldToolCalls, w.onScopeFault)
 	}
 
 	fake := newSwarmQueueFake(2)

@@ -1239,7 +1239,7 @@ func TestStubberProfileAndMinConcurrencyElastic(t *testing.T) {
 		if !reflect.DeepEqual(p.AllowedTools, implementerTools) {
 			t.Fatalf("stubber AllowedTools = %v, want implementerTools", p.AllowedTools)
 		}
-		if p.DefaultEffort != "low" || !p.DefaultAutoContext || p.DefaultContextFoldToolCalls != 8 || p.DefaultOnScopeFault != "escalate" {
+		if p.DefaultEffort != "low" || !p.DefaultAutoContext || p.DefaultContextFoldToolCalls != 0 || p.DefaultOnScopeFault != "escalate" {
 			t.Fatalf("stubber defaults mismatch: %+v", p)
 		}
 		if !strings.Contains(p.PromptGuidance, "Contract stubber role") || !strings.Contains(p.PromptGuidance, "run_verification") {

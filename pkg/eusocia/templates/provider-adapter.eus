@@ -19,7 +19,6 @@ pipeline "provider_adapter" {
       strategy = "tournament"
       tournament_n = 3
       verify_mode = "adversarial"
-      context_fold_tool_calls = 10
       turn_window = 8
       on_scope_fault = "escalate"
       initial_task = """
