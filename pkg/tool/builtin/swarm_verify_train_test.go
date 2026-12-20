@@ -382,3 +382,153 @@ func TestInjectCombinedGoTestParallelism(t *testing.T) {
 		})
 	}
 }
+
+func TestSwarmVerifyTrain_BucketsScopedRunSeparatelyFromFullPkg(t *testing.T) {
+	var mu sync.Mutex
+	var cmds []string
+
+	train := newSwarmVerifyTrain(t.TempDir(), "", make(chan struct{}, 2), 4)
+	train.window = 40 * time.Millisecond
+	train.execCombined = func(_ context.Context, cmdStr string, _ []overlay.FileChange) (string, int, error) {
+		mu.Lock()
+		cmds = append(cmds, cmdStr)
+		mu.Unlock()
+		return "ok\n", 0, nil
+	}
+
+	tickets := []struct {
+		cmd  string
+		path string
+	}{
+		{"go test ./pkg/a -run '^TestAlpha$'", "pkg/a/a_test.go"},
+		{"go test ./pkg/b -run '^TestBeta$'", "pkg/b/b_test.go"},
+		{"go test ./pkg/c", "pkg/c/c_test.go"},
+		{"go test ./pkg/d", "pkg/d/d_test.go"},
+	}
+
+	var wg sync.WaitGroup
+	for _, tk := range tickets {
+		wg.Add(1)
+		go func(cmd, path string) {
+			defer wg.Done()
+			outcome, rode := train.Submit(context.Background(), cmd, []overlay.FileChange{{RelPath: path}})
+			if !rode || !outcome.Success || !outcome.VerificationPassed {
+				t.Errorf("%s: got rode=%v outcome=%+v, want coalesced pass", cmd, rode, outcome)
+			}
+		}(tk.cmd, tk.path)
+	}
+	wg.Wait()
+
+	if len(cmds) != 2 {
+		t.Fatalf("combined command count = %d (%v), want 2", len(cmds), cmds)
+	}
+	sawRun, sawFull := false, false
+	for _, cmd := range cmds {
+		if strings.Contains(cmd, "-run") && strings.Contains(cmd, "TestAlpha") && strings.Contains(cmd, "TestBeta") {
+			sawRun = true
+		} else if !strings.Contains(cmd, "-run") && strings.Contains(cmd, "./pkg/c") && strings.Contains(cmd, "./pkg/d") {
+			sawFull = true
+		}
+	}
+	if !sawRun || !sawFull {
+		t.Fatalf("expected one scoped -run batch and one full-pkg batch, got %v", cmds)
+	}
+	stats := train.Stats()
+	if stats["coalesced_runs"] != 2 || stats["coalesced_workers"] != 4 {
+		t.Fatalf("stats = %+v, want coalesced_runs=2 coalesced_workers=4", stats)
+	}
+}
+
+func TestSwarmVerifyTrain_PartialPassCreditsDisjointTestFailures(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/mod\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	train := newSwarmVerifyTrain(dir, "", make(chan struct{}, 2), 4)
+	train.window = 40 * time.Millisecond
+	train.execCombined = func(_ context.Context, _ string, _ []overlay.FileChange) (string, int, error) {
+		return strings.Join([]string{
+			"ok  \texample.com/mod/pkg/a\t0.01s",
+			"--- FAIL: TestBroken (0.00s)",
+			"FAIL\texample.com/mod/pkg/b\t0.02s",
+			"ok  \texample.com/mod/pkg/c\t(cached)",
+		}, "\n"), 1, errors.New("exit status 1")
+	}
+
+	type res struct {
+		path string
+		rode bool
+		ok   bool
+	}
+	results := make(chan res, 3)
+	for _, item := range []struct{ cmd, path string }{
+		{"go test ./pkg/a", "pkg/a/a_test.go"},
+		{"go test ./pkg/b", "pkg/b/b_test.go"},
+		{"go test ./pkg/c", "pkg/c/c_test.go"},
+	} {
+		go func(cmd, path string) {
+			outcome, rode := train.Submit(context.Background(), cmd, []overlay.FileChange{{RelPath: path}})
+			results <- res{path: path, rode: rode, ok: outcome.Success && outcome.VerificationPassed}
+		}(item.cmd, item.path)
+	}
+
+	got := make(map[string]res, 3)
+	for range 3 {
+		r := <-results
+		got[r.path] = r
+	}
+	if !got["pkg/a/a_test.go"].rode || !got["pkg/a/a_test.go"].ok {
+		t.Errorf("pkg/a should receive partial pass credit, got %+v", got["pkg/a/a_test.go"])
+	}
+	if !got["pkg/c/c_test.go"].rode || !got["pkg/c/c_test.go"].ok {
+		t.Errorf("pkg/c should receive partial pass credit, got %+v", got["pkg/c/c_test.go"])
+	}
+	if got["pkg/b/b_test.go"].rode {
+		t.Errorf("failing pkg/b must retry solo, got %+v", got["pkg/b/b_test.go"])
+	}
+	stats := train.Stats()
+	if stats["coalesced_runs"] != 1 || stats["coalesced_workers"] != 2 || stats["fallback_runs"] != 1 {
+		t.Fatalf("stats = %+v, want coalesced_runs=1 coalesced_workers=2 fallback_runs=1", stats)
+	}
+}
+
+func TestSwarmVerifyTrain_PartialPassSoundnessGuardFallsBackOnProdCodeFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/mod\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	train := newSwarmVerifyTrain(dir, "", make(chan struct{}, 2), 4)
+	train.window = 40 * time.Millisecond
+	train.execCombined = func(_ context.Context, _ string, _ []overlay.FileChange) (string, int, error) {
+		return strings.Join([]string{
+			"ok  \texample.com/mod/pkg/a\t0.01s",
+			"# example.com/mod/pkg/b",
+			"pkg/b/b.go:3:1: syntax error",
+			"FAIL\texample.com/mod/pkg/b [build failed]",
+			"ok  \texample.com/mod/pkg/c\t0.01s",
+		}, "\n"), 1, errors.New("exit status 1")
+	}
+
+	results := make(chan bool, 3)
+	for _, item := range []struct{ cmd, path string }{
+		{"go test ./pkg/a", "pkg/a/a_test.go"},
+		{"go test ./pkg/b", "pkg/b/b.go"},
+		{"go test ./pkg/c", "pkg/c/c_test.go"},
+	} {
+		go func(cmd, path string) {
+			_, rode := train.Submit(context.Background(), cmd, []overlay.FileChange{{RelPath: path}})
+			results <- rode
+		}(item.cmd, item.path)
+	}
+	for range 3 {
+		if rode := <-results; rode {
+			t.Fatal("expected all workers to fall back solo when a failing worker modified non-test .go code")
+		}
+	}
+	stats := train.Stats()
+	if stats["coalesced_runs"] != 0 || stats["fallback_runs"] != 1 {
+		t.Fatalf("stats = %+v, want coalesced_runs=0 fallback_runs=1", stats)
+	}
+}

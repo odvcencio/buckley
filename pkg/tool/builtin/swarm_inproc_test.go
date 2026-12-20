@@ -953,24 +953,52 @@ func TestStripStaleInProcReasoning(t *testing.T) {
 			{Role: "assistant", Content: "last", Reasoning: "r3", ReasoningDetails: []model.ReasoningDetail{{Text: "r3"}}, ToolCalls: []model.ToolCall{{ID: "t3"}}},
 		}
 	}
-	msgs := mkMsgs()
-	stripStaleInProcReasoning(msgs, "openai")
-	if msgs[1].Reasoning != "" || len(msgs[1].ReasoningDetails) != 0 {
-		t.Fatalf("stale assistant reasoning not stripped: %+v", msgs[1])
+	for _, pid := range []string{"openrouter", "openai_compatible"} {
+		msgs := mkMsgs()
+		stripStaleInProcReasoning(msgs, pid)
+		if msgs[1].Reasoning != "" || len(msgs[1].ReasoningDetails) != 0 {
+			t.Fatalf("provider %q: stale assistant reasoning not stripped: %+v", pid, msgs[1])
+		}
+		if msgs[3].Reasoning != "r2" {
+			t.Fatalf("provider %q: contentless/toolless assistant reasoning must be preserved: %+v", pid, msgs[3])
+		}
+		if msgs[4].Reasoning != "r3" || len(msgs[4].ReasoningDetails) != 1 {
+			t.Fatalf("provider %q: last assistant reasoning must be preserved: %+v", pid, msgs[4])
+		}
 	}
-	if msgs[3].Reasoning != "r2" {
-		t.Fatalf("contentless/toolless assistant reasoning must be preserved: %+v", msgs[3])
-	}
-	if msgs[4].Reasoning != "r3" || len(msgs[4].ReasoningDetails) != 1 {
-		t.Fatalf("last assistant reasoning must be preserved: %+v", msgs[4])
-	}
-	for _, pid := range []string{"anthropic", "google", "Anthropic", "google-vertex"} {
+	for _, pid := range []string{"openai", "openai/responses", "anthropic", "google", "Anthropic", "google-vertex"} {
 		m := mkMsgs()
 		stripStaleInProcReasoning(m, pid)
-		if m[1].Reasoning != "r1" {
+		if m[1].Reasoning != "r1" || len(m[1].ReasoningDetails) != 1 {
 			t.Fatalf("provider %q must be untouched, got %+v", pid, m[1])
 		}
 	}
+	t.Run("openrouter_preserves_opaque_reasoning_details", func(t *testing.T) {
+		sig := "sig-abc"
+		msgs := []model.Message{
+			{Role: "user", Content: "task"},
+			{Role: "assistant", Content: "plain", Reasoning: "plain-r", ReasoningDetails: []model.ReasoningDetail{{Text: "plain-r"}}, ToolCalls: []model.ToolCall{{ID: "t1"}}},
+			{Role: "tool", Content: "out1"},
+			{Role: "assistant", Content: "enc", ReasoningDetails: []model.ReasoningDetail{{Type: "reasoning.encrypted", Format: "openai-responses-v1", Data: `{"type":"reasoning"}`}}, ToolCalls: []model.ToolCall{{ID: "t2"}}},
+			{Role: "tool", Content: "out2"},
+			{Role: "assistant", Content: "sig", ReasoningDetails: []model.ReasoningDetail{{Type: "thinking", Signature: &sig}}, ToolCalls: []model.ToolCall{{ID: "t3"}}},
+			{Role: "tool", Content: "out3"},
+			{Role: "assistant", Content: "last", Reasoning: "last-r", ToolCalls: []model.ToolCall{{ID: "t4"}}},
+		}
+		stripStaleInProcReasoning(msgs, "openrouter")
+		if msgs[1].Reasoning != "" || len(msgs[1].ReasoningDetails) != 0 {
+			t.Fatalf("plain reasoning should be stripped: %+v", msgs[1])
+		}
+		if len(msgs[3].ReasoningDetails) != 1 || msgs[3].ReasoningDetails[0].Format != "openai-responses-v1" {
+			t.Fatalf("encrypted openai-responses-v1 details must be preserved: %+v", msgs[3])
+		}
+		if len(msgs[5].ReasoningDetails) != 1 || msgs[5].ReasoningDetails[0].Signature == nil || *msgs[5].ReasoningDetails[0].Signature != "sig-abc" {
+			t.Fatalf("signed reasoning details must be preserved: %+v", msgs[5])
+		}
+		if msgs[7].Reasoning != "last-r" {
+			t.Fatalf("last assistant reasoning must be preserved: %+v", msgs[7])
+		}
+	})
 }
 
 func TestDiffCheckpointFolder_ForceFoldAndResetRepeatWindow(t *testing.T) {

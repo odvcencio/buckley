@@ -120,6 +120,10 @@ func WithSwarmReceipt(ctx context.Context, callback func(json.RawMessage)) conte
 	return context.WithValue(ctx, swarmReceiptContextKey{}, callback)
 }
 
+func shouldStartSwarmGateway(egressMode string, allowlist []string, rules []sandbox.GatewayRule) bool {
+	return egressMode != "none" && egressMode != "deny" && (len(allowlist) > 0 || len(rules) > 0)
+}
+
 func parseSwarmGatewayConfig(params map[string]any, rawWorkers []any) (egressMode string, allowlist []string, rules []sandbox.GatewayRule, err error) {
 	if v, ok := params["egress"]; ok && v != nil {
 		s, isStr := v.(string)
@@ -2205,7 +2209,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if gwCfgErr != nil {
 		return swarmResult(nil, gwCfgErr.Error()), nil
 	}
-	wantGateway := egressMode != "none" && egressMode != "deny" && (egressMode == "gateway" || len(gatewayAllowlist) > 0 || len(gatewayRules) > 0)
+	wantGateway := shouldStartSwarmGateway(egressMode, gatewayAllowlist, gatewayRules)
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
 	if runner != nil && (overlayEnabled || wantGateway || cargoEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {

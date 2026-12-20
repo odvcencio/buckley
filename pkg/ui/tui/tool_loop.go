@@ -1243,13 +1243,33 @@ func (c *Controller) dispatchToolLoopReadBatch(ctx context.Context, sess *Sessio
 	return outcomes
 }
 
+func hasOpaqueTUIReasoningDetails(details []model.ReasoningDetail) bool {
+	for _, d := range details {
+		if strings.EqualFold(strings.TrimSpace(d.Format), "openai-responses-v1") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(strings.TrimSpace(d.Type)), "encrypted") {
+			return true
+		}
+		if d.Signature != nil && strings.TrimSpace(*d.Signature) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // stripStaleTUIChatReasoning drops reasoning payloads from assistant messages
 // prior to the latest assistant turn when replaying interactive chat history.
-// Anthropic and Google providers are left untouched because they require signed
-// thinking/thought blocks to be replayed intact.
+// Anthropic, Google, and direct OpenAI Responses providers (plus any message
+// carrying opaque/encrypted reasoning details) are left untouched because
+// stripping them breaks replay requirements or destroys prompt KV-cache hits.
 func stripStaleTUIChatReasoning(msgs []model.Message, providerID string) []model.Message {
 	pid := strings.ToLower(strings.TrimSpace(providerID))
-	if strings.Contains(pid, "anthropic") || strings.Contains(pid, "google") || strings.Contains(pid, "gemini") {
+	if strings.Contains(pid, "anthropic") ||
+		strings.Contains(pid, "google") ||
+		strings.Contains(pid, "gemini") ||
+		pid == "openai" ||
+		strings.HasPrefix(pid, "openai/") {
 		return msgs
 	}
 	lastAssistant := -1
@@ -1270,6 +1290,9 @@ func stripStaleTUIChatReasoning(msgs []model.Message, providerID string) []model
 			continue
 		}
 		if msgs[i].Reasoning == "" && !msgs[i].ReasoningContent && len(msgs[i].ReasoningDetails) == 0 {
+			continue
+		}
+		if hasOpaqueTUIReasoningDetails(msgs[i].ReasoningDetails) {
 			continue
 		}
 		if out == nil {

@@ -128,3 +128,30 @@ func TestSwarmCellSession_LiveUnixEgressGateway(t *testing.T) {
 		t.Fatalf("backend = %q, want %q", sess.Backend(), overlay.BackendCells)
 	}
 }
+
+func TestParseSwarmGatewayConfig_EmptyAllowlistStaysDenyAll(t *testing.T) {
+	mode, allowlist, rules, err := parseSwarmGatewayConfig(map[string]any{
+		"egress":            "gateway",
+		"network_allowlist": []string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("parseSwarmGatewayConfig(empty allowlist): %v", err)
+	}
+	if mode != "gateway" || len(allowlist) != 0 || len(rules) != 0 {
+		t.Fatalf("got mode=%q allowlist=%v rules=%v, want gateway with empty rules", mode, allowlist, rules)
+	}
+	if shouldStartSwarmGateway(mode, allowlist, rules) {
+		t.Fatal("empty allowlist gateway must not start proxy socket; cell enforces NetworkPolicy none")
+	}
+
+	mode, allowlist, rules, err = parseSwarmGatewayConfig(map[string]any{
+		"egress":            "gateway",
+		"network_allowlist": []string{"api.example.com"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("parseSwarmGatewayConfig(allowlist): %v", err)
+	}
+	if !shouldStartSwarmGateway(mode, allowlist, rules) {
+		t.Fatal("non-empty allowlist gateway must start proxy socket")
+	}
+}

@@ -1146,3 +1146,60 @@ pipeline "fault_flow" {
 		t.Fatalf("done.txt = (%q, %v), want resumed_ok", string(got), err)
 	}
 }
+
+func TestRunEusociaCLI_HistorySupportsHistoryDir(t *testing.T) {
+	histDir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"history", "--history-dir", histDir, "--backend", "corkscrew", "--format", "json"}, &out, &errBuf); err != nil {
+		t.Fatalf("eusocia history --history-dir failed: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"TotalRuns": 0`) {
+		t.Fatalf("unexpected history JSON output:\n%s", out.String())
+	}
+}
+
+func TestRecordSwarmEusociaJournal_VisibleInRunsAndStatus(t *testing.T) {
+	runsDir := t.TempDir()
+	workDir := t.TempDir()
+	ir := &eusocia.IR{}
+	started := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	finished := started.Add(3 * time.Second)
+	result := &builtin.Result{
+		Success: true,
+		Data: map[string]any{
+			"swarm_id": "swarm_journal_test_1",
+			"cost":     map[string]any{"total_cost_usd": 0.0025},
+			"workers": []map[string]any{
+				{"id": "w_one", "state": "completed", "model": "openai/gpt-6-luna"},
+				{"id": "w_two", "state": "completed", "model": "openai/gpt-6-luna"},
+			},
+		},
+	}
+	if err := recordSwarmEusociaJournal(runsDir, workDir, "journal_swarm", "test.eus", ir, nil, result, nil, started, finished); err != nil {
+		t.Fatalf("recordSwarmEusociaJournal: %v", err)
+	}
+
+	var runsOut, errBuf bytes.Buffer
+	if err := runEusociaCLI([]string{"runs", "--runs-dir", runsDir, "--format", "json"}, &runsOut, &errBuf); err != nil {
+		t.Fatalf("eusocia runs: %v (stderr: %s)", err, errBuf.String())
+	}
+	var runs []journal.RunState
+	if err := json.Unmarshal(runsOut.Bytes(), &runs); err != nil {
+		t.Fatalf("decode runs JSON: %v\n%s", err, runsOut.String())
+	}
+	if len(runs) != 1 || runs[0].RunID != "swarm_journal_test_1" || runs[0].Status != "ok" {
+		t.Fatalf("runs = %+v, want 1 ok run swarm_journal_test_1", runs)
+	}
+	if runs[0].TotalCostMicros != 2500 {
+		t.Fatalf("TotalCostMicros = %d, want 2500", runs[0].TotalCostMicros)
+	}
+
+	var statusOut bytes.Buffer
+	errBuf.Reset()
+	if err := runEusociaCLI([]string{"status", "--runs-dir", runsDir, "--events", "--format", "json", "swarm_journal_test_1"}, &statusOut, &errBuf); err != nil {
+		t.Fatalf("eusocia status: %v (stderr: %s)", err, errBuf.String())
+	}
+	if !strings.Contains(statusOut.String(), `"w_one"`) || !strings.Contains(statusOut.String(), `"w_two"`) || !strings.Contains(statusOut.String(), `"run_completed"`) {
+		t.Fatalf("status JSON missing expected nodes/events:\n%s", statusOut.String())
+	}
+}

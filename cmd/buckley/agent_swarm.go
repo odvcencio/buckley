@@ -96,7 +96,8 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
-			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "min_free_mem_mb", "elastic":
+			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "min_free_mem_mb", "elastic",
+			"egress", "gateway_rules", "network_allowlist", "image", "secrets":
 		default:
 			return nil, fmt.Errorf("swarm request: unknown field %q", k)
 		}
@@ -465,6 +466,59 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request on_scope_fault: on_scope_fault must be \"fail\" or \"escalate\"")
 		}
 		params["on_scope_fault"] = trimmed
+	}
+	if v, present := envelope["egress"]; present && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request egress: egress must be one of none, deny, gateway, or host")
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(s))
+		switch trimmed {
+		case "", "none", "deny", "gateway", "host":
+			params["egress"] = trimmed
+		default:
+			return nil, fmt.Errorf("parse swarm request egress: egress must be one of none, deny, gateway, or host")
+		}
+	}
+	if v, present := envelope["network_allowlist"]; present && v != nil {
+		allowlist, err := swarmEnvelopeStringSlice(v, "network_allowlist")
+		if err != nil {
+			return nil, err
+		}
+		params["network_allowlist"] = allowlist
+	}
+	if v, present := envelope["gateway_rules"]; present && v != nil {
+		switch rules := v.(type) {
+		case []any:
+			for i, item := range rules {
+				if _, ok := item.(map[string]any); !ok {
+					return nil, fmt.Errorf("parse swarm request gateway_rules: gateway_rules[%d] must be an object", i)
+				}
+			}
+			params["gateway_rules"] = rules
+		case []map[string]any:
+			out := make([]any, len(rules))
+			for i, item := range rules {
+				out[i] = item
+			}
+			params["gateway_rules"] = out
+		default:
+			return nil, fmt.Errorf("parse swarm request gateway_rules: gateway_rules must be an array of objects")
+		}
+	}
+	if v, present := envelope["image"]; present && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("parse swarm request image: image must be a string")
+		}
+		params["image"] = strings.TrimSpace(s)
+	}
+	if v, present := envelope["secrets"]; present && v != nil {
+		secrets, err := swarmEnvelopeStringSlice(v, "secrets")
+		if err != nil {
+			return nil, err
+		}
+		params["secrets"] = secrets
 	}
 	return params, nil
 }

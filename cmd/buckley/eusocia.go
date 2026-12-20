@@ -91,13 +91,13 @@ Subcommands:
   emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus|@template>
   explain [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
   templates [--format text|json]
-  history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
-  history compact [--dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
-  history search [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
-  history compare [--dir DIR] [--backend corkscrew|json] --pipeline NAME (--from-plan A --to-plan B | --from-env A --to-env B) [--format text|json]
-  history at [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] --at RFC3339 [--format text|json]
-  history flush [--dir DIR] [--backend corkscrew|json]
-  history recall [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
+  history [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
+  history compact [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] --pipeline NAME [--keep-runs N] [--keep-for DUR]
+  history search [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--kind run|sunset|resolution] [--limit N] [--format text|json] <query>
+  history compare [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] --pipeline NAME (--from-plan A --to-plan B | --from-env A --to-env B) [--format text|json]
+  history at [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] --at RFC3339 [--format text|json]
+  history flush [--dir DIR] [--history-dir DIR] [--backend corkscrew|json]
+  history recall [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--limit N] [--format text|json] <query>
   cache gc [--dir DIR] [--max-age DUR]
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--cache-digest sha256|stat|merkle] [--workspace-digest auto|git|stat|full|none] [--zero-copy-artifacts] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus|@template>
@@ -358,6 +358,13 @@ func openEusHistoryStore(dir, backend string) (*history.Store, error) {
 		dir = filepath.Join(".", ".eusocia", "history")
 	}
 	return history.NewStoreWithBackend(dir, history.BackendKind(strings.TrimSpace(backend)))
+}
+
+func openEusHistoryStoreForFlags(pf eusParsedFlags) (*history.Store, error) {
+	if hd := strings.TrimSpace(pf.get("history-dir")); hd != "" {
+		return openEusHistoryStore(hd, pf.get("backend"))
+	}
+	return openEusHistoryStore(pf.get("dir"), pf.get("backend"))
 }
 
 func runEusociaCheck(args []string, stdout, stderr io.Writer) error {
@@ -726,6 +733,7 @@ func runEusociaHistory(args []string, stdout io.Writer) error {
 	}
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
@@ -748,7 +756,7 @@ func runEusociaHistory(args []string, stdout io.Writer) error {
 	if format != "text" && format != "json" {
 		return fmt.Errorf("invalid --format %q: want text or json", format)
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -807,6 +815,7 @@ func writeEusHistoryQuery(stdout io.Writer, format, pipeline string, res history
 func runEusociaHistoryCompact(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "keep-runs", hasValue: true},
@@ -821,7 +830,7 @@ func runEusociaHistoryCompact(args []string, stdout io.Writer) error {
 	}
 	pipeline := strings.TrimSpace(pf.get("pipeline"))
 	if pipeline == "" {
-		return fmt.Errorf("usage: buckley eusocia history compact [--dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]")
+		return fmt.Errorf("usage: buckley eusocia history compact [--dir DIR] [--history-dir DIR] --pipeline NAME [--keep-runs N] [--keep-for DUR]")
 	}
 	var pol eusocia.RetentionPolicy
 	if kr := pf.get("keep-runs"); kr != "" {
@@ -838,7 +847,7 @@ func runEusociaHistoryCompact(args []string, stdout io.Writer) error {
 		}
 		pol.KeepDetailedFor = dur
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -856,6 +865,7 @@ func runEusociaHistoryCompact(args []string, stdout io.Writer) error {
 func runEusociaHistorySearch(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
@@ -885,7 +895,7 @@ func runEusociaHistorySearch(args []string, stdout io.Writer) error {
 		}
 		limit = n
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -924,6 +934,7 @@ func runEusociaHistorySearch(args []string, stdout io.Writer) error {
 func runEusociaHistoryCompare(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "from-plan", aliases: []string{"from_plan"}, hasValue: true},
@@ -949,7 +960,7 @@ func runEusociaHistoryCompare(args []string, stdout io.Writer) error {
 	if format != "text" && format != "json" {
 		return fmt.Errorf("invalid --format %q: want text or json", format)
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -988,6 +999,7 @@ func runEusociaHistoryCompare(args []string, stdout io.Writer) error {
 func runEusociaHistoryAt(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "env", aliases: []string{"env-fingerprint"}, hasValue: true},
@@ -1022,7 +1034,7 @@ func runEusociaHistoryAt(args []string, stdout io.Writer) error {
 			return fmt.Errorf("invalid --at %q: want RFC3339", atRaw)
 		}
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -1040,6 +1052,7 @@ func runEusociaHistoryAt(args []string, stdout io.Writer) error {
 func runEusociaHistoryFlush(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 	})
 	if err != nil {
@@ -1052,7 +1065,7 @@ func runEusociaHistoryFlush(args []string, stdout io.Writer) error {
 	if len(pf.positionals) != 0 {
 		return fmt.Errorf("unexpected argument %q", pf.positionals[0])
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -1067,6 +1080,7 @@ func runEusociaHistoryFlush(args []string, stdout io.Writer) error {
 func runEusociaHistoryRecall(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
+		{name: "history-dir", aliases: []string{"history_dir"}, hasValue: true},
 		{name: "backend", hasValue: true},
 		{name: "pipeline", hasValue: true},
 		{name: "limit", hasValue: true},
@@ -1094,7 +1108,7 @@ func runEusociaHistoryRecall(args []string, stdout io.Writer) error {
 		}
 		limit = n
 	}
-	store, err := openEusHistoryStore(pf.get("dir"), pf.get("backend"))
+	store, err := openEusHistoryStoreForFlags(pf)
 	if err != nil {
 		return err
 	}
@@ -1717,6 +1731,74 @@ func runEusociaStop(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func recordSwarmEusociaJournal(runsDir, workDir, pipelineID, sourcePath string, ir *eusocia.IR, params map[string]eusocia.Value, result *builtin.Result, execErr error, startedAt, finishedAt time.Time) error {
+	if ir == nil {
+		return nil
+	}
+	if strings.TrimSpace(runsDir) == "" {
+		return nil
+	}
+	runID := ""
+	if result != nil && result.Data != nil {
+		if sid, ok := result.Data["swarm_id"].(string); ok {
+			runID = strings.TrimSpace(sid)
+		}
+	}
+	planHash, _ := ir.SemanticHash()
+	store, err := journal.NewStore(runsDir)
+	if err != nil {
+		return fmt.Errorf("open journal store: %w", err)
+	}
+	runLog, err := store.CreateRun(journal.RunMeta{
+		RunID:            runID,
+		PipelineID:       pipelineID,
+		SourcePath:       sourcePath,
+		SemanticPlanHash: planHash,
+		Params:           params,
+		Now:              startedAt,
+		ActivePID:        os.Getpid(),
+	})
+	if err != nil {
+		return fmt.Errorf("create journal run: %w", err)
+	}
+
+	totalDur := finishedAt.Sub(startedAt).Milliseconds()
+	if totalDur < 0 {
+		totalDur = 0
+	}
+	steps := extractSwarmStepDiagnostics(workDir, result, startedAt, finishedAt, totalDur)
+	totalCostMicros := int64(0)
+	if result != nil {
+		if usd, known := swarmDataCostUSD(result.Data); known || usd > 0 {
+			totalCostMicros = eusSwarmUSDToMicros(usd)
+		}
+	}
+	for i, step := range steps {
+		nodeID := strings.TrimSpace(step.NodeID)
+		if nodeID == "" {
+			nodeID = fmt.Sprintf("worker_%d", i)
+		}
+		nodeStatus := "ok"
+		if step.Status != "ok" && step.Status != "completed" {
+			nodeStatus = "failed"
+		}
+		if err := runLog.RecordNodeCompleted(nodeID, nodeStatus, nil, step, step.CostMicrosUSD); err != nil {
+			return fmt.Errorf("record journal node %q: %w", nodeID, err)
+		}
+		if totalCostMicros == 0 {
+			totalCostMicros += step.CostMicrosUSD
+		}
+	}
+	runStatus := "ok"
+	if execErr != nil || result == nil || !result.Success {
+		runStatus = "failed"
+	}
+	if err := runLog.RecordRunCompleted(runStatus, totalCostMicros); err != nil {
+		return fmt.Errorf("record journal completion: %w", err)
+	}
+	return nil
+}
+
 func runEusociaExec(args []string, stdout, stderr io.Writer) error {
 	return runEusociaExecOrResume(args, false, stdout, stderr)
 }
@@ -1905,6 +1987,9 @@ func runEusociaExecOrResume(args []string, resume bool, stdout, stderr io.Writer
 				pipelineID = pkgeusocia.PipelineName(compiled.IR, srcName)
 			}
 			if dryRun, _ := validatedParams["dry_run"].(bool); !dryRun && compiled.IR != nil {
+				if jErr := recordSwarmEusociaJournal(resolveBuckleyRunsDir(pf), workDir, pipelineID, srcName, compiled.IR, params, result, execErr, started, finished); jErr != nil {
+					fmt.Fprintf(stderr, "warning: record eusocia journal: %v\n", jErr)
+				}
 				if hErr := recordSwarmEusociaHistoryTo(workDir, pf.get("history-dir"), pf.get("backend"), pipelineID, srcName, compiled.IR, result, execErr, started, finished); hErr != nil {
 					fmt.Fprintf(stderr, "warning: record eusocia history: %v\n", hErr)
 				}

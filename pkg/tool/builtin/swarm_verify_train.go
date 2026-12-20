@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -58,6 +59,8 @@ type swarmVerifyTrain struct {
 	coalescedRuns    atomic.Int64
 	coalescedWorkers atomic.Int64
 	fallbackRuns     atomic.Int64
+	moduleOnce       sync.Once
+	modulePath       string
 }
 
 // Stats returns non-zero coalesced/fallback counters observed by this train.
@@ -176,7 +179,11 @@ func (t *swarmVerifyTrain) dispatchBatch(tickets []*swarmVerifyTrainTicket) {
 	buckets := make(map[string][]*swarmVerifyTrainTicket)
 	var bucketOrder []string
 	for _, tk := range active {
-		sig := tk.cmd.flagSig
+		runMode := "all"
+		if tk.cmd.runPattern != "" {
+			runMode = "run"
+		}
+		sig := tk.cmd.flagSig + "\x01" + runMode
 		if _, exists := buckets[sig]; !exists {
 			bucketOrder = append(bucketOrder, sig)
 		}
@@ -280,6 +287,45 @@ func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
 
 	out, exitCode, err := t.runCombined(groupCtx, mergedCmd, combinedChanges)
 	if err != nil || exitCode != 0 {
+		if groupCtx.Err() == nil && exitCode != 0 && strings.TrimSpace(out) != "" {
+			credited, retry := creditPartialTrainPasses(group, t.goModulePath(), out)
+			if len(credited) > 0 {
+				t.coalescedRuns.Add(1)
+				t.coalescedWorkers.Add(int64(len(credited)))
+				payload := map[string]any{
+					"success": true,
+					"data": map[string]any{
+						"command":           mergedCmd,
+						"exit_code":         0,
+						"coalesced_workers": len(credited),
+						"partial_credit":    true,
+						"output":            strings.TrimSpace(out),
+					},
+				}
+				encoded, mErr := json.Marshal(payload)
+				content := string(encoded)
+				if mErr != nil {
+					content = fmt.Sprintf(`{"success":true,"data":{"command":%q,"exit_code":0,"coalesced_workers":%d,"partial_credit":true}}`, mergedCmd, len(credited))
+				}
+				outcome := agentloop.ToolOutcome{
+					Content:              content,
+					Success:              true,
+					EffectClass:          "modifying",
+					VerificationObserved: true,
+					VerificationPassed:   true,
+				}
+				for _, tk := range credited {
+					tk.done <- swarmVerifyTrainResult{outcome: outcome, rode: true}
+				}
+				if len(retry) > 0 {
+					t.fallbackRuns.Add(1)
+					for _, tk := range retry {
+						tk.done <- swarmVerifyTrainResult{rode: false}
+					}
+				}
+				return
+			}
+		}
 		t.fallbackRuns.Add(1)
 		sendAllSolo()
 		return
@@ -622,6 +668,137 @@ func mergeGoTestTrainCmds(cmds []goTestTrainCmd) (string, bool) {
 		}
 	}
 	return strings.Join(parts, " "), true
+}
+
+func (t *swarmVerifyTrain) goModulePath() string {
+	t.moduleOnce.Do(func() {
+		if strings.TrimSpace(t.workDir) == "" {
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(t.workDir, "go.mod"))
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "module ") {
+				fields := strings.Fields(trimmed)
+				if len(fields) >= 2 {
+					t.modulePath = strings.Trim(fields[1], `"`)
+				}
+				return
+			}
+		}
+	})
+	return t.modulePath
+}
+
+func parseGoTestPackageResults(output string) (okPkgs, failPkgs map[string]bool) {
+	okPkgs = make(map[string]bool)
+	failPkgs = make(map[string]bool)
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "ok\t") || strings.HasPrefix(trimmed, "ok "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				okPkgs[fields[1]] = true
+			}
+		case strings.HasPrefix(trimmed, "FAIL\t") || strings.HasPrefix(trimmed, "FAIL "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				failPkgs[fields[1]] = true
+			}
+		case strings.HasPrefix(trimmed, "# "):
+			fields := strings.Fields(trimmed)
+			if len(fields) >= 2 {
+				failPkgs[fields[1]] = true
+			}
+		}
+	}
+	return okPkgs, failPkgs
+}
+
+func resolveTicketImportPaths(tk *swarmVerifyTrainTicket, modulePath string) ([]string, bool) {
+	if tk == nil || len(tk.cmd.packages) == 0 || modulePath == "" {
+		return nil, false
+	}
+	imports := make([]string, 0, len(tk.cmd.packages))
+	for _, pkg := range tk.cmd.packages {
+		clean := strings.TrimSpace(pkg)
+		if clean == "" || strings.Contains(clean, "...") {
+			return nil, false
+		}
+		if clean == "." {
+			imports = append(imports, modulePath)
+			continue
+		}
+		rel := strings.TrimPrefix(clean, "./")
+		rel = strings.TrimSuffix(rel, "/")
+		if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") {
+			return nil, false
+		}
+		imports = append(imports, modulePath+"/"+rel)
+	}
+	return imports, true
+}
+
+func ticketModifiedProdGoFile(tk *swarmVerifyTrainTicket) bool {
+	for _, ch := range tk.changes {
+		rel := strings.TrimSpace(ch.RelPath)
+		if strings.HasSuffix(rel, ".go") && !strings.HasSuffix(rel, "_test.go") {
+			return true
+		}
+	}
+	return false
+}
+
+// creditPartialTrainPasses returns disjoint tickets whose packages all passed
+// in a failed combined `go test` output, provided no failing/uncredited ticket
+// modified a non-test `.go` file. Otherwise it falls back conservatively so
+// every worker retries in isolation.
+func creditPartialTrainPasses(group []*swarmVerifyTrainTicket, modulePath, out string) (credited, retry []*swarmVerifyTrainTicket) {
+	if modulePath == "" || len(group) < 2 {
+		return nil, group
+	}
+	seenPkgs := make(map[string]bool)
+	ticketImports := make([][]string, len(group))
+	for i, tk := range group {
+		imps, ok := resolveTicketImportPaths(tk, modulePath)
+		if !ok {
+			return nil, group
+		}
+		for _, imp := range imps {
+			if seenPkgs[imp] {
+				return nil, group
+			}
+			seenPkgs[imp] = true
+		}
+		ticketImports[i] = imps
+	}
+
+	okPkgs, failPkgs := parseGoTestPackageResults(out)
+	for i, tk := range group {
+		passed := true
+		for _, imp := range ticketImports[i] {
+			if !okPkgs[imp] || failPkgs[imp] {
+				passed = false
+				break
+			}
+		}
+		if passed {
+			credited = append(credited, tk)
+			continue
+		}
+		if ticketModifiedProdGoFile(tk) {
+			return nil, group
+		}
+		retry = append(retry, tk)
+	}
+	if len(credited) == 0 {
+		return nil, group
+	}
+	return credited, retry
 }
 
 func extractVerificationCommandArg(rawArgs string, fallback string) string {

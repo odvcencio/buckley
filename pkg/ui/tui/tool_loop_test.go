@@ -332,7 +332,7 @@ func TestStripStaleTUIChatReasoning(t *testing.T) {
 		}
 	})
 
-	for _, providerID := range []string{"anthropic", "google", "gemini"} {
+	for _, providerID := range []string{"openai", "anthropic", "google", "gemini"} {
 		t.Run("preserves "+providerID, func(t *testing.T) {
 			in := makeMsgs()
 			got := stripStaleTUIChatReasoning(in, providerID)
@@ -341,6 +341,38 @@ func TestStripStaleTUIChatReasoning(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("openrouter preserves opaque encrypted reasoning details", func(t *testing.T) {
+		in := []model.Message{
+			{Role: "user", Content: "hi"},
+			{
+				Role:             "assistant",
+				Content:          "plain",
+				Reasoning:        "old thought",
+				ReasoningDetails: []model.ReasoningDetail{{Type: "reasoning.text", Text: "old detail"}},
+			},
+			{
+				Role:             "assistant",
+				Content:          "enc",
+				ReasoningDetails: []model.ReasoningDetail{{Type: "reasoning.encrypted", Format: "openai-responses-v1", Data: `{"type":"reasoning"}`}},
+			},
+			{
+				Role:      "assistant",
+				Content:   "latest",
+				Reasoning: "latest thought",
+			},
+		}
+		got := stripStaleTUIChatReasoning(in, "openrouter")
+		if got[1].Reasoning != "" || len(got[1].ReasoningDetails) != 0 {
+			t.Fatalf("plain reasoning not stripped: %+v", got[1])
+		}
+		if len(got[2].ReasoningDetails) != 1 || got[2].ReasoningDetails[0].Format != "openai-responses-v1" {
+			t.Fatalf("encrypted reasoning detail must be preserved: %+v", got[2])
+		}
+		if got[3].Reasoning != "latest thought" {
+			t.Fatalf("latest assistant reasoning altered: %+v", got[3])
+		}
+	})
 }
 
 type fakeConcurrentReadTool struct {

@@ -185,10 +185,9 @@ var canonicalWorkerProfiles = []WorkerProfile{
 		Aliases:                     []string{"documenter"},
 		Category:                    "documentation",
 		Description:                 "Documentation and README/spec editor restricted strictly to markdown/doc files and verified against current code.",
-		WriteScope:                  ProfileWriteDocs,
-		AllowedTools:                []string{"read_file", "read_decl", "edit_file", "write_file", "apply_patch", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "scratch_put", "scratch_query", "repo_recall", "request_scope"},
-		DefaultContextFoldToolCalls: 10,
-		PromptGuidance:              "Documentation role: you may create or modify ONLY documentation files (*.md, *.mdx, *.txt, *.rst, *.adoc, docs/**, README*, CHANGELOG*, CONTRIBUTING*, LICENSE*). Verify every documented flag, symbol, and path against actual code.",
+		WriteScope:     ProfileWriteDocs,
+		AllowedTools:   []string{"read_file", "read_decl", "edit_file", "write_file", "apply_patch", "search_text", "find_files", "list_directory", "code_outline", "find_symbol", "scratch_put", "scratch_query", "repo_recall", "request_scope"},
+		PromptGuidance: "Documentation role: you may create or modify ONLY documentation files (*.md, *.mdx, *.txt, *.rst, *.adoc, docs/**, README*, CHANGELOG*, CONTRIBUTING*, LICENSE*). Verify every documented flag, symbol, and path against actual code.",
 	},
 }
 

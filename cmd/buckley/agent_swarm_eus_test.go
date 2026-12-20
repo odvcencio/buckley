@@ -257,3 +257,57 @@ func TestSwarmWorkerProfilesCLIAndEnvelope(t *testing.T) {
 		t.Fatalf("unexpected recon plan output:\n%s", string(eusBytes))
 	}
 }
+
+func TestValidateSwarmEnvelope_CellGatewayFields(t *testing.T) {
+	params, err := validateSwarmEnvelope(map[string]any{
+		"workers":           []any{map[string]any{"initial_task": "probe"}},
+		"isolation":         "cell",
+		"egress":            "gateway",
+		"network_allowlist": []any{},
+		"gateway_rules":     []any{map[string]any{"host": "api.example.com", "scheme": "https"}},
+		"image":             "alpine:latest",
+		"secrets":           []any{"OPENAI_API_KEY"},
+	})
+	if err != nil {
+		t.Fatalf("validateSwarmEnvelope valid cell gateway fields: %v", err)
+	}
+	if params["egress"] != "gateway" {
+		t.Fatalf("egress = %#v, want gateway", params["egress"])
+	}
+	allowlist, ok := params["network_allowlist"].([]string)
+	if !ok || len(allowlist) != 0 {
+		t.Fatalf("network_allowlist = %#v, want empty []string", params["network_allowlist"])
+	}
+	if params["image"] != "alpine:latest" {
+		t.Fatalf("image = %#v, want alpine:latest", params["image"])
+	}
+	if _, err := validateSwarmEnvelope(map[string]any{
+		"workers": []any{},
+		"egress":  "bogus",
+	}); err == nil {
+		t.Fatal("expected error for invalid egress mode")
+	}
+
+	eusSrc := `swarm "cell_gw" {
+  model = "openai/gpt-6-luna"
+  execution_mode = "inproc"
+  isolation = "cell"
+  egress = "gateway"
+  network_allowlist = []
+  worker "w1" {
+    resources = ["pkg/scratch/test.go"]
+    initial_task = "check"
+  }
+}`
+	compiled, err := pkgeusocia.CompileSwarm("cell_gw.eus", []byte(eusSrc), pkgeusocia.CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm: %v", err)
+	}
+	validated, err := validateSwarmEnvelope(compiled.Params)
+	if err != nil {
+		t.Fatalf("validateSwarmEnvelope(compiled .eus): %v", err)
+	}
+	if validated["egress"] != "gateway" {
+		t.Fatalf("compiled egress = %#v, want gateway", validated["egress"])
+	}
+}

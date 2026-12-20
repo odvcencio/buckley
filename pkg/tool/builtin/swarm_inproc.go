@@ -1128,14 +1128,40 @@ func (t *inProcStallTracker) ShouldEscalate(isReadOnlyProfile bool) bool {
 	return !isReadOnlyProfile && t.mutatingEdits == 0 && t.turnsSinceMutation >= 20
 }
 
-// stripStaleInProcReasoning clears reasoning carried on older assistant
-// messages before they are replayed to the provider. Anthropic and Google
-// providers require signed reasoning blocks to be replayed untouched, so
-// they are left alone. The last assistant message keeps its reasoning, as
-// does any contentless/toolless assistant message.
-func stripStaleInProcReasoning(msgs []model.Message, providerID string) {
+func preservesProviderReasoning(providerID string) bool {
 	pid := strings.ToLower(strings.TrimSpace(providerID))
-	if strings.Contains(pid, "anthropic") || strings.Contains(pid, "google") {
+	return strings.Contains(pid, "anthropic") ||
+		strings.Contains(pid, "google") ||
+		strings.Contains(pid, "gemini") ||
+		pid == "openai" ||
+		strings.HasPrefix(pid, "openai/")
+}
+
+func hasOpaqueReasoningDetails(details []model.ReasoningDetail) bool {
+	for _, d := range details {
+		if strings.EqualFold(strings.TrimSpace(d.Format), "openai-responses-v1") {
+			return true
+		}
+		if strings.Contains(strings.ToLower(strings.TrimSpace(d.Type)), "encrypted") {
+			return true
+		}
+		if d.Signature != nil && strings.TrimSpace(*d.Signature) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// stripStaleInProcReasoning clears reasoning carried on older assistant
+// messages before they are replayed to the provider. Anthropic, Google, and
+// direct OpenAI Responses providers (plus any message carrying opaque or
+// encrypted reasoning details, such as OpenRouter-routed OpenAI/Anthropic
+// reasoning blocks) are left untouched because stripping them either violates
+// replay requirements or mutates the prompt prefix and destroys KV-cache hits.
+// The last assistant message keeps its reasoning, as does any
+// contentless/toolless assistant message.
+func stripStaleInProcReasoning(msgs []model.Message, providerID string) {
+	if preservesProviderReasoning(providerID) {
 		return
 	}
 	lastAssistant := -1
@@ -1149,6 +1175,9 @@ func stripStaleInProcReasoning(msgs []model.Message, providerID string) {
 			continue
 		}
 		if len(msgs[i].ToolCalls) == 0 && strings.TrimSpace(modelMessageText(msgs[i].Content)) == "" {
+			continue
+		}
+		if hasOpaqueReasoningDetails(msgs[i].ReasoningDetails) {
 			continue
 		}
 		msgs[i].Reasoning = ""
