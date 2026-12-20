@@ -202,6 +202,11 @@ func (s *Server) handlePushSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := push.ValidateEndpointURL(r.Context(), req.Endpoint); err != nil {
+		respondError(w, http.StatusBadRequest, err)
+		return
+	}
+
 	sub := &push.Subscription{
 		ID:        uuid.New().String(),
 		Endpoint:  req.Endpoint,

@@ -43,19 +43,51 @@ const (
 // MaxJSONRPCMessageBytes bounds the maximum Content-Length accepted by ReadMessage.
 const MaxJSONRPCMessageBytes = 16 * 1024 * 1024 // 16 MiB
 
+// MaxJSONRPCHeaderBytes bounds total header bytes accepted before the body separator.
+const MaxJSONRPCHeaderBytes = 64 * 1024 // 64 KiB
+
+// MaxJSONRPCHeaderCount bounds the maximum number of header lines per message.
+const MaxJSONRPCHeaderCount = 64
+
+func readBoundedHeaderLine(reader *bufio.Reader, remaining int) (string, int, error) {
+	if remaining <= 0 {
+		return "", 0, fmt.Errorf("JSON-RPC headers exceed maximum size of %d bytes", MaxJSONRPCHeaderBytes)
+	}
+	var buf []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(buf)+len(chunk) > remaining {
+			return "", 0, fmt.Errorf("JSON-RPC headers exceed maximum size of %d bytes", MaxJSONRPCHeaderBytes)
+		}
+		buf = append(buf, chunk...)
+		if err == nil {
+			return string(buf), len(buf), nil
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return "", 0, err
+	}
+}
+
 // ReadMessage reads a JSON-RPC message from the reader
 func ReadMessage(reader *bufio.Reader) (*JSONRPCMessage, error) {
 	// Read headers
 	headers := make(map[string]string)
-	for {
-		line, err := reader.ReadString('\n')
+	headerBytes := 0
+	for headerCount := 0; ; headerCount++ {
+		line, n, err := readBoundedHeaderLine(reader, MaxJSONRPCHeaderBytes-headerBytes)
 		if err != nil {
 			return nil, err
 		}
+		headerBytes += n
 
 		line = strings.TrimSpace(line)
 		if line == "" {
 			break // End of headers
+		}
+		if headerCount >= MaxJSONRPCHeaderCount {
+			return nil, fmt.Errorf("JSON-RPC header count exceeds maximum of %d", MaxJSONRPCHeaderCount)
 		}
 
 		parts := strings.SplitN(line, ":", 2)

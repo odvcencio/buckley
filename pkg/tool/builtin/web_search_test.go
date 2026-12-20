@@ -196,7 +196,7 @@ func TestHeadlessBrowseTool_PDFInputAndOutputLimits(t *testing.T) {
 	defer server.Close()
 	browse := func(path string) *Result {
 		t.Helper()
-		result, err := (&HeadlessBrowseTool{}).ExecuteWithContext(t.Context(), map[string]any{"url": server.URL + path, "max_length": 6})
+		result, err := (&HeadlessBrowseTool{httpClient: server.Client()}).ExecuteWithContext(t.Context(), map[string]any{"url": server.URL + path, "max_length": 6})
 		if err != nil {
 			t.Fatal(err)
 		}

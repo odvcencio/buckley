@@ -206,6 +206,7 @@ func runExperimentList(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer store.Close()
 	expStore := experiment.NewStoreFromStorage(store)
 	if expStore == nil {
 		return fmt.Errorf("experiment store unavailable")
@@ -381,6 +382,7 @@ func runExperimentDiff(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer store.Close()
 	expStore := experiment.NewStoreFromStorage(store)
 	if expStore == nil {
 		return fmt.Errorf("experiment store unavailable")

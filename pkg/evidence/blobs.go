@@ -196,9 +196,18 @@ func (b *BlobStore) confinePath(path string) (string, error) {
 	return abs, nil
 }
 
-// Read decompresses and returns the content stored at path. The path must
-// resolve inside the blob root.
+// Read decompresses and returns the content stored at path using the default
+// maximum body size. The path must resolve inside the blob root.
 func (b *BlobStore) Read(path string) ([]byte, error) {
+	return b.ReadBounded(path, defaultMaxBlobBytes)
+}
+
+// ReadBounded reads a blob while limiting its decompressed size. Non-positive
+// limits use the package default.
+func (b *BlobStore) ReadBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxBlobBytes
+	}
 	confined, err := b.confinePath(path)
 	if err != nil {
 		return nil, err
@@ -208,7 +217,7 @@ func (b *BlobStore) Read(path string) ([]byte, error) {
 		return nil, fmt.Errorf("evidence: read blob: %w", err)
 	}
 	defer file.Close()
-	return decompressZstd(file)
+	return decompressZstdLimited(file, maxBytes)
 }
 
 // verify checks a deduplicated body without materializing a second copy. The
@@ -386,7 +395,16 @@ func compressZstd(content []byte) (compressedBlob, error) {
 // completely, growing the output only as their bytes arrive.
 const maxBlobReadPrealloc = 64 << 20
 
+const defaultMaxBlobBytes int64 = 64 << 20
+
 func decompressZstd(compressed io.Reader) ([]byte, error) {
+	return decompressZstdLimited(compressed, defaultMaxBlobBytes)
+}
+
+func decompressZstdLimited(compressed io.Reader, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 {
+		maxBytes = defaultMaxBlobBytes
+	}
 	source := &blobReadSource{reader: compressed}
 	reader := bufio.NewReader(source)
 	prefix, err := reader.Peek(zstd.HeaderMaxSize)
@@ -396,7 +414,7 @@ func decompressZstd(compressed io.Reader) ([]byte, error) {
 	initial := 0
 	var header zstd.Header
 	if header.Decode(prefix) == nil && header.HasFCS {
-		initial = int(min(header.FrameContentSize, maxBlobReadPrealloc))
+		initial = int(min(min(header.FrameContentSize, uint64(maxBlobReadPrealloc)), uint64(maxBytes)))
 	}
 	dec, err := zstd.NewReader(reader, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
@@ -404,7 +422,10 @@ func decompressZstd(compressed io.Reader) ([]byte, error) {
 	}
 	defer dec.Close()
 	out := blobReadOutput{hint: initial}
-	_, decodeErr := dec.WriteTo(&out)
+	_, decodeErr := io.Copy(&out, io.LimitReader(dec, maxBytes+1))
+	if int64(out.buffer.Len()) > maxBytes {
+		return nil, fmt.Errorf("%w: blob exceeds maximum decompressed size", ErrIntegrity)
+	}
 	if err := errors.Join(decodeErr, source.err); err != nil {
 		return nil, err
 	}

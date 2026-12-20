@@ -237,11 +237,11 @@ func (m *Manager) costBoundedCachePricing(selectedModel, providerID string) erro
 	pricing := tieredPricing(selectedModel, providerID, info.Pricing, 0)
 	missing := ""
 	switch {
-	case pricing.CacheRead <= 0:
+	case !finiteNonNegative(pricing.CacheRead) || pricing.CacheRead <= 0:
 		missing = "cache_read_per_million"
-	case pricing.CacheWrite <= 0:
+	case !finiteNonNegative(pricing.CacheWrite) || pricing.CacheWrite <= 0:
 		missing = "cache_write_per_million"
-	case m.promptCacheTTL(nil) == "1h" && pricing.CacheWrite1h <= 0:
+	case m.promptCacheTTL(nil) == "1h" && (!finiteNonNegative(pricing.CacheWrite1h) || pricing.CacheWrite1h <= 0):
 		missing = "cache_write_1h_per_million"
 	}
 	if missing == "" {

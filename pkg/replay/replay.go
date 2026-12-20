@@ -489,7 +489,7 @@ func validateEventOutputEvidence(ctx context.Context, evidenceStore evidence.Sto
 	}
 	object, err := evidenceStore.Get(ctx, eventEvidenceID)
 	if err != nil {
-		return nil
+		return fmt.Errorf("load event output evidence %q: %w", eventEvidenceID, err)
 	}
 	if object.ID != step.OutputEvidenceID || object.ContentSHA256 != step.OutputDigest {
 		return fmt.Errorf("event output evidence identity does not match the execution step output digest")

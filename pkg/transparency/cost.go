@@ -204,11 +204,15 @@ type CostEntry struct {
 	InvocationID string `json:"invocation_id,omitempty"`
 }
 
+const defaultMaxCostEntries = 4096
+
 // CostLedger tracks costs across a session.
 // It provides running totals and historical data for transparency.
 type CostLedger struct {
-	mu      sync.Mutex
-	entries []CostEntry
+	mu          sync.Mutex
+	entries     []CostEntry
+	totalCost   float64
+	totalTokens TokenUsage
 }
 
 // NewCostLedger creates an empty cost ledger.
@@ -227,31 +231,28 @@ func (cl *CostLedger) Record(entry CostEntry) {
 		entry.Timestamp = time.Now()
 	}
 	entry.Tokens = CloneTokenUsage(entry.Tokens)
+	cl.totalCost += entry.Cost
+	cl.totalTokens = AddTokenUsage(cl.totalTokens, entry.Tokens)
 	cl.entries = append(cl.entries, entry)
+	if len(cl.entries) > defaultMaxCostEntries {
+		drop := len(cl.entries) - defaultMaxCostEntries
+		copy(cl.entries, cl.entries[drop:])
+		cl.entries = cl.entries[:defaultMaxCostEntries]
+	}
 }
 
 // SessionTotal returns the total cost for the current session.
 func (cl *CostLedger) SessionTotal() float64 {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
-
-	var total float64
-	for _, e := range cl.entries {
-		total += e.Cost
-	}
-	return total
+	return cl.totalCost
 }
 
 // SessionTokens returns total tokens for the current session.
 func (cl *CostLedger) SessionTokens() TokenUsage {
 	cl.mu.Lock()
 	defer cl.mu.Unlock()
-
-	var total TokenUsage
-	for _, e := range cl.entries {
-		total = AddTokenUsage(total, e.Tokens)
-	}
-	return total
+	return CloneTokenUsage(cl.totalTokens)
 }
 
 // InvocationCount returns the number of LLM invocations.

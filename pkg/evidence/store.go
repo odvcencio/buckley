@@ -422,9 +422,21 @@ func (s *SQLiteStore) reuseByKindHash(ctx context.Context, conn *sql.Conn, kind 
 
 func (s *SQLiteStore) materialize(obj Object) (Object, error) {
 	if obj.Storage == StorageBlob && obj.BlobPath != "" {
-		body, err := s.blobs.Read(obj.BlobPath)
+		var body []byte
+		var err error
+		if obj.ByteCount > 0 {
+			body, err = s.blobs.ReadBounded(obj.BlobPath, obj.ByteCount)
+		} else {
+			body, err = s.blobs.Read(obj.BlobPath)
+		}
 		if err != nil {
 			return Object{}, fmt.Errorf("evidence: read blob for %s: %w", obj.ID, err)
+		}
+		if obj.ByteCount > 0 && int64(len(body)) != obj.ByteCount {
+			return Object{}, fmt.Errorf("%w: byte count for %s", ErrIntegrity, obj.ID)
+		}
+		if obj.ContentSHA256 != "" && ContentSHA256Hex(body) != strings.ToLower(obj.ContentSHA256) {
+			return Object{}, fmt.Errorf("%w: content hash for %s", ErrIntegrity, obj.ID)
 		}
 		obj.InlineBody = body
 	}

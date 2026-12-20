@@ -89,10 +89,11 @@ func (s *SQLiteStore) AcquireScopedClaims(ctx context.Context, runID, scope stri
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("runledger: begin claim transaction: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `UPDATE agent_claim_locks SET touched_at = ? WHERE lock_key = 'workspace'`, sqliteTimestamp(time.Now().UTC())); err != nil {
 		return nil, fmt.Errorf("runledger: lock claims: %w", err)
@@ -192,10 +193,11 @@ func (s *SQLiteStore) ReleaseScopedClaims(ctx context.Context, runID, scope stri
 		resources = scoped
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("runledger: begin release transaction: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if _, err := tx.ExecContext(ctx, `UPDATE agent_claim_locks SET touched_at = ? WHERE lock_key = 'workspace'`, sqliteTimestamp(time.Now().UTC())); err != nil {
 		return fmt.Errorf("runledger: lock claims: %w", err)
@@ -210,6 +212,11 @@ func (s *SQLiteStore) ReleaseScopedClaims(ctx context.Context, runID, scope stri
 			args = append(args, resource)
 		}
 		query += " AND resource IN (" + strings.Join(placeholders, ",") + ")"
+	} else if scope != "" {
+		escaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+		pattern := escaper.Replace(claimScopePrefix+scope) + "\x00%"
+		query += ` AND resource LIKE ? ESCAPE '\'`
+		args = append(args, pattern)
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("runledger: release claims: %w", err)

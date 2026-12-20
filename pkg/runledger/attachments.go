@@ -78,10 +78,11 @@ func (s *SQLiteStore) attachOnce(ctx context.Context, request agentcoord.Attachm
 		duration = AttachmentMaxLease
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return agentcoord.AttachmentLease{}, fmt.Errorf("runledger: begin attachment: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if err := validateAttachableRun(ctx, tx, request); err != nil {
 		return agentcoord.AttachmentLease{}, err
@@ -225,10 +226,11 @@ func (s *SQLiteStore) currentOnce(ctx context.Context, sessionID, runID string) 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return agentcoord.AttachmentLease{}, fmt.Errorf("runledger: read current attachment: %w", err)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return agentcoord.AttachmentLease{}, fmt.Errorf("runledger: begin current attachment: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	now, err := sqliteDBTime(ctx, tx)
 	if err != nil {
@@ -308,10 +310,11 @@ func (s *SQLiteStore) heartbeatOnce(ctx context.Context, request agentcoord.Atta
 	if err := validateAttachmentFence(request.SessionID, request.RunID, request.AttemptID, request.LeaseGeneration); err != nil {
 		return agentcoord.AttachmentLease{}, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return agentcoord.AttachmentLease{}, fmt.Errorf("runledger: begin attachment heartbeat: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	lease, err := s.attachmentForMutation(ctx, tx, request.SessionID, request.RunID, request.AttemptID, request.LeaseGeneration)
 	if err != nil {
@@ -365,10 +368,11 @@ func (s *SQLiteStore) Detach(ctx context.Context, request agentcoord.AttachmentD
 	if err := validateAttachmentFence(request.SessionID, request.RunID, request.AttemptID, request.LeaseGeneration); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("runledger: begin attachment detach: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	lease, err := s.attachmentForMutation(ctx, tx, strings.TrimSpace(request.SessionID), strings.TrimSpace(request.RunID), strings.TrimSpace(request.AttemptID), request.LeaseGeneration)
 	if err != nil {
@@ -411,10 +415,11 @@ func (s *SQLiteStore) ValidateAttachment(ctx context.Context, lease agentcoord.A
 	if err := validateAttachmentFence(strings.TrimSpace(lease.SessionID), strings.TrimSpace(lease.RunID), strings.TrimSpace(lease.AttemptID), lease.LeaseGeneration); err != nil {
 		return err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return fmt.Errorf("runledger: begin attachment validation: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	stored, err := s.attachmentForMutation(ctx, tx, lease.SessionID, lease.RunID, lease.AttemptID, lease.LeaseGeneration)
 	if err != nil {

@@ -179,7 +179,7 @@ func (s *Service) callEmbeddingAPI(ctx context.Context, text string) ([]float64,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("api returned status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -230,7 +230,7 @@ func (s *Service) callEmbeddingBatchAPI(ctx context.Context, texts []string) ([]
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, fmt.Errorf("api returned status %d: %s", resp.StatusCode, string(body))
 	}
 

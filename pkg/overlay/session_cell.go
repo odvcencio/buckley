@@ -30,7 +30,10 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 		return nil, err
 	}
 
-	cellCache := filepath.Join(os.TempDir(), "buckley-cells-cache")
+	cellCache, err := defaultCellCacheDir()
+	if err != nil {
+		return fail(fmt.Errorf("overlay: prepare cells cache: %w", err))
+	}
 	rt, err := cells.New(
 		cells.WithWorkDir(s.absRoot),
 		cells.WithStateDir(filepath.Join(s.scratchDir, "cell-state")),
@@ -91,6 +94,18 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 	s.cellRT = rt
 	s.cellInst = inst
 	return s, nil
+}
+
+func defaultCellCacheDir() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return filepath.Join(os.TempDir(), fmt.Sprintf("buckley-cells-cache-%d", os.Getuid())), nil
+	}
+	dir = filepath.Join(dir, "buckley", "cells-cache")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	return dir, nil
 }
 
 func sortedSeedRels(m map[string]FileChange) []string {

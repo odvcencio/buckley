@@ -56,6 +56,7 @@ type Server struct {
 	projectRoot   string
 	docsRoot      string
 	sessions      map[string]*acppb.Session
+	sessionsMux   sync.RWMutex
 	toolApprover  *security.ToolApprover
 	telemetryHub  *telemetry.Hub
 	engine        *rules.Engine
@@ -316,6 +317,8 @@ func (s *Server) CreateSession(_ context.Context, req *acppb.CreateSessionReques
 		Metadata:  req.Metadata,
 		CreatedAt: timestamppb.New(time.Now().UTC()),
 	}
+	s.sessionsMux.Lock()
+	defer s.sessionsMux.Unlock()
 	if s.sessions == nil {
 		s.sessions = make(map[string]*acppb.Session)
 	}

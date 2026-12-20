@@ -78,7 +78,9 @@ type Orchestrator struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
+	startOnce       sync.Once
 	stopOnce        sync.Once
+	stopped         bool
 }
 
 // TaskExecutor executes a task in a worktree
@@ -128,17 +130,27 @@ func NewOrchestrator(wtManager WorktreeManager, executor TaskExecutor, cfg Confi
 
 // Start starts the orchestrator and agent workers
 func (o *Orchestrator) Start() {
-	for i := 0; i < o.maxAgents; i++ {
-		o.wg.Add(1)
-		go o.worker(i)
-	}
+	o.startOnce.Do(func() {
+		o.mu.Lock()
+		if o.stopped {
+			o.mu.Unlock()
+			return
+		}
+		o.mu.Unlock()
+		for i := 0; i < o.maxAgents; i++ {
+			o.wg.Add(1)
+			go o.worker(i)
+		}
+	})
 }
 
 // Stop stops all agents and waits for completion
 func (o *Orchestrator) Stop() {
 	o.stopOnce.Do(func() {
+		o.mu.Lock()
+		o.stopped = true
 		o.cancel()
-		close(o.tasks)
+		o.mu.Unlock()
 		o.wg.Wait()
 		close(o.results)
 	})
@@ -148,6 +160,11 @@ func (o *Orchestrator) Stop() {
 func (o *Orchestrator) Submit(task *AgentTask) error {
 	if task == nil {
 		return fmt.Errorf("task is nil")
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.stopped {
+		return fmt.Errorf("orchestrator stopped")
 	}
 	if task.ID == "" {
 		task.ID = generateTaskID()
@@ -232,6 +249,17 @@ func (o *Orchestrator) executeTask(agentID string, task *AgentTask) *AgentResult
 			Branch:   task.Branch,
 		}
 	}
+	if err := o.ctx.Err(); err != nil {
+		_ = o.worktreeManager.Remove(task.Branch, true)
+		o.updateAgentStatus(agentID, StatusFailed, err)
+		return &AgentResult{
+			TaskID:   task.ID,
+			Success:  false,
+			Error:    fmt.Errorf("orchestrator canceled during worktree creation: %w", err),
+			Duration: time.Since(start),
+			Branch:   task.Branch,
+		}
+	}
 
 	o.mu.Lock()
 	if agent, ok := o.agents[agentID]; ok {
@@ -291,13 +319,17 @@ func (o *Orchestrator) Cleanup() error {
 
 	var errors []string
 	for _, agent := range o.agents {
-		if agent.Status == StatusCompleted || agent.Status == StatusFailed {
-			if agent.Worktree != nil {
-				if err := o.worktreeManager.Remove(agent.Worktree.Branch, false); err != nil {
-					errors = append(errors, fmt.Sprintf("%s: %v", agent.ID, err))
-				}
-			}
+		if agent.Status != StatusCompleted && agent.Status != StatusFailed {
+			continue
 		}
+		if agent.Worktree == nil {
+			continue
+		}
+		if err := o.worktreeManager.Remove(agent.Worktree.Branch, false); err != nil {
+			errors = append(errors, fmt.Sprintf("%s: %v", agent.ID, err))
+			continue
+		}
+		agent.Worktree = nil
 	}
 
 	if len(errors) > 0 {

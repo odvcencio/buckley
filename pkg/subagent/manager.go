@@ -607,7 +607,14 @@ func (m *Manager) run(ctx context.Context, current *run, request Request) {
 	launchRunner := heartbeatStartErr == nil && launchContextErr == nil && current.snapshot.State == StateRunning
 	m.mu.Unlock()
 	if launchRunner {
-		capture, err = m.runCaptured(ctx, request, started, current.commands)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("subagent runner panicked: %v", r)
+				}
+			}()
+			capture, err = m.runCaptured(ctx, request, started, current.commands)
+		}()
 	}
 	// The heartbeat loop owns the durable attachment until it has stopped and
 	// its final in-flight renewal has a definitive result. Classifying or

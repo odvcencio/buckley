@@ -124,10 +124,11 @@ func (s *SQLiteStore) EnsureRunContract(ctx context.Context, run AgentRun, input
 }
 
 func (s *SQLiteStore) ensureRunContractOnce(ctx context.Context, run AgentRun, inputDigest, taskEvidenceID string, budgetJSON, outcomeJSON any) (AgentRun, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return AgentRun{}, false, fmt.Errorf("runledger: begin run contract: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 
 	existing, err := scanRun(tx.QueryRowContext(ctx, runSelectColumns+" WHERE run_id = ?", run.RunID))
@@ -341,10 +342,11 @@ func (s *SQLiteStore) FinalizeRunAttempt(ctx context.Context, finalization Attem
 }
 
 func (s *SQLiteStore) finalizeRunAttemptOnce(ctx context.Context, finalization AttemptFinalization, outcomeJSON any, events []preparedKernelEvent, trackRalph bool) ([]Event, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("runledger: begin attempt finalization: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	lease, err := s.attachmentForMutation(ctx, tx, finalization.SessionID, finalization.RunID, finalization.AttemptID, finalization.LeaseGeneration)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"sync"
 	"time"
 
@@ -85,6 +86,12 @@ func (c *Coordinator) RegisterAgent(ctx context.Context, agent *AgentInfo) (stri
 		return "", fmt.Errorf("max agents limit reached (%d)", c.config.MaxAgents)
 	}
 
+	// Generate session token before mutating state or emitting an event.
+	token, err := generateToken()
+	if err != nil {
+		return "", fmt.Errorf("failed to generate session token: %w", err)
+	}
+
 	// Store agent
 	c.agents[agent.ID] = agent
 
@@ -97,9 +104,6 @@ func (c *Coordinator) RegisterAgent(ctx context.Context, agent *AgentInfo) (stri
 		delete(c.agents, agent.ID)
 		return "", fmt.Errorf("failed to emit event: %w", err)
 	}
-
-	// Generate session token
-	token := generateToken()
 
 	return token, nil
 }
@@ -126,13 +130,17 @@ func (c *Coordinator) UnregisterAgent(ctx context.Context, agentID string, reaso
 		return fmt.Errorf("agent %s not found", agentID)
 	}
 
-	delete(c.agents, agentID)
-
-	// Emit event
+	// Emit event before mutating in-memory state so a failed append leaves the
+	// coordinator consistent with the event store.
 	event := events.NewAgentUnregisteredEvent(agentID, reason)
 	event.StreamID = "coordinator"
-	event.Version = int64(len(c.agents) + 1)
-	return c.eventStore.Append(ctx, "coordinator", []events.Event{event})
+	event.Version = int64(len(c.agents))
+	if err := c.eventStore.Append(ctx, "coordinator", []events.Event{event}); err != nil {
+		return fmt.Errorf("failed to emit event: %w", err)
+	}
+
+	delete(c.agents, agentID)
+	return nil
 }
 
 // DiscoverAgents finds agents matching the query
@@ -182,11 +190,16 @@ func matchesQuery(agent *AgentInfo, query *DiscoveryQuery) bool {
 	return true
 }
 
+// tokenRandom is replaceable in tests to exercise entropy-source failures.
+var tokenRandom io.Reader = rand.Reader
+
 // generateToken creates a random session token
-func generateToken() string {
+func generateToken() (string, error) {
 	b := make([]byte, 16)
-	rand.Read(b)
-	return hex.EncodeToString(b)
+	if _, err := io.ReadFull(tokenRandom, b); err != nil {
+		return "", fmt.Errorf("failed to read random token bytes: %w", err)
+	}
+	return hex.EncodeToString(b), nil
 }
 
 // GetP2PEndpoint returns the endpoint and temporary token for P2P connection
@@ -206,9 +219,14 @@ func (c *Coordinator) GetP2PEndpoint(ctx context.Context, requesterID, targetAge
 		return "", "", fmt.Errorf("target agent %s not found", targetAgentID)
 	}
 
+	tokenID, err := generateToken()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to generate P2P token: %w", err)
+	}
+
 	// Generate P2P token with 5-minute expiration
 	token := &P2PToken{
-		TokenID:     generateToken(),
+		TokenID:     tokenID,
 		RequesterID: requester.ID,
 		TargetID:    target.ID,
 		IssuedAt:    time.Now(),

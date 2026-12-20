@@ -191,6 +191,15 @@ func (c *Client) CallTool(ctx context.Context, name string, arguments map[string
 		return nil, fmt.Errorf("mcp: not connected")
 	}
 
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.cfg.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.cfg.Timeout)
+		defer cancel()
+	}
+
 	res, err := session.CallTool(ctx, &sdkmcp.CallToolParams{
 		Name:      name,
 		Arguments: arguments,

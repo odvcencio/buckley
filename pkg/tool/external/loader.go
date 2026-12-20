@@ -37,28 +37,46 @@ func DiscoverPlugins(pluginDir string) ([]*ExternalTool, error) {
 			manifestDir := filepath.Dir(path)
 			execPath := filepath.Join(manifestDir, manifest.Executable)
 
-			// Prevent path traversal outside plugin directory
-			absManifestDir, _ := filepath.Abs(manifestDir)
-			absExecPath, _ := filepath.Abs(execPath)
-			if !strings.HasPrefix(absExecPath, absManifestDir+string(filepath.Separator)) && absExecPath != absManifestDir {
+			// Prevent path traversal and symlink escapes outside plugin directory
+			absManifestDir, err := filepath.Abs(manifestDir)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to resolve plugin directory for %s: %v\n", manifest.Name, err)
+				return nil
+			}
+			absExecPath, err := filepath.Abs(execPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to resolve executable path for %s: %v\n", manifest.Name, err)
+				return nil
+			}
+			realManifestDir, err := filepath.EvalSymlinks(absManifestDir)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to evaluate plugin directory for %s: %v\n", manifest.Name, err)
+				return nil
+			}
+			realExecPath, err := filepath.EvalSymlinks(absExecPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: executable not found for %s: %s (%v)\n", manifest.Name, execPath, err)
+				return nil
+			}
+			if !strings.HasPrefix(realExecPath, realManifestDir+string(filepath.Separator)) && realExecPath != realManifestDir {
 				fmt.Fprintf(os.Stderr, "Warning: executable path escapes plugin directory for %s: %s\n", manifest.Name, execPath)
 				return nil
 			}
 
 			// Validate executable exists
-			if _, err := os.Stat(execPath); err != nil {
+			if _, err := os.Stat(realExecPath); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: executable not found for %s: %s\n", manifest.Name, execPath)
 				return nil
 			}
 
 			// Check if executable is actually executable
-			if err := checkExecutable(execPath); err != nil {
+			if err := checkExecutable(realExecPath); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: file is not executable for %s: %s (%v)\n", manifest.Name, execPath, err)
 				return nil
 			}
 
 			// Create the tool
-			tool := NewTool(manifest, execPath)
+			tool := NewTool(manifest, realExecPath)
 			tools = append(tools, tool)
 		}
 

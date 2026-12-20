@@ -1,6 +1,7 @@
 package hyphae
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os/exec"
@@ -13,10 +14,11 @@ import (
 )
 
 const (
-	defaultBinary    = "hypha"
-	defaultMaxTokens = 600
-	defaultTimeout   = 3 * time.Second
-	maxQueryBytes    = 1_200
+	defaultBinary         = "hypha"
+	defaultMaxTokens      = 600
+	defaultTimeout        = 3 * time.Second
+	maxQueryBytes         = 1_200
+	maxCommandOutputBytes = 2 << 20
 )
 
 type commandRunner func(context.Context, string, ...string) ([]byte, error)
@@ -121,8 +123,43 @@ func buildReviewQuery(request commands.PRContextProviderRequest) string {
 	return utf8Prefix(sb.String(), maxQueryBytes)
 }
 
+type boundedCommandBuffer struct {
+	buf      bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+func (b *boundedCommandBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len() < b.limit {
+		rem := b.limit - b.buf.Len()
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+			b.exceeded = true
+			return len(p), nil
+		}
+		return b.buf.Write(p)
+	}
+	b.exceeded = true
+	return len(p), nil
+}
+
 func runCommand(ctx context.Context, binary string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, binary, args...).Output()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	stdout := &boundedCommandBuffer{limit: maxCommandOutputBytes}
+	stderr := &boundedCommandBuffer{limit: 64 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	if stdout.exceeded {
+		return nil, fmt.Errorf("command %s stdout exceeded %d bytes", binary, maxCommandOutputBytes)
+	}
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok && stderr.buf.Len() > 0 {
+			exitErr.Stderr = append([]byte(nil), stderr.buf.Bytes()...)
+		}
+		return nil, err
+	}
+	return stdout.buf.Bytes(), nil
 }
 
 func utf8Prefix(value string, maxBytes int) string {

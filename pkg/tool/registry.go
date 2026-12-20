@@ -39,6 +39,12 @@ type Registry struct {
 	coordinationGroup      string
 	coordinationRoot       string
 	coordinationScoped     bool
+	workDir                string
+	readRoots               []string
+	deniedReadPaths         []string
+	deniedReadPathsConfigured bool
+	env                     map[string]string
+	envConfigured           bool
 	missionStore           *mission.Store
 	missionSession         string
 	missionAgent           string
@@ -113,6 +119,7 @@ func (r *Registry) SetWorkDir(workDir string) {
 	workDir = filepath.Clean(workDir)
 	r.mu.Lock()
 	r.coordinationRoot = workDir
+	r.workDir = workDir
 	r.mu.Unlock()
 	tools := r.snapshotTools()
 	for _, t := range tools {
@@ -129,21 +136,25 @@ func (r *Registry) SetReadRoots(roots []string) {
 	if r == nil || len(roots) == 0 {
 		return
 	}
+	r.mu.Lock()
+	r.readRoots = append([]string(nil), roots...)
+	r.mu.Unlock()
 	for _, t := range r.snapshotTools() {
 		if setter, ok := t.(interface{ SetReadRoots([]string) }); ok {
-			setter.SetReadRoots(roots)
+			setter.SetReadRoots(append([]string(nil), roots...))
 		}
 	}
 }
 
 // SetDeniedReadPaths keeps operator denials in force across read-only tools.
 func (r *Registry) SetDeniedReadPaths(paths []string) {
-	if r == nil {
-		return
-	}
+	r.mu.Lock()
+	r.deniedReadPaths = append([]string(nil), paths...)
+	r.deniedReadPathsConfigured = true
+	r.mu.Unlock()
 	for _, candidate := range r.snapshotTools() {
 		if setter, ok := candidate.(interface{ SetDeniedReadPaths([]string) }); ok {
-			setter.SetDeniedReadPaths(paths)
+			setter.SetDeniedReadPaths(append([]string(nil), paths...))
 		}
 	}
 }
@@ -156,10 +167,21 @@ func (r *Registry) SetEnv(env map[string]string) {
 	if len(env) == 0 {
 		return
 	}
+	r.mu.Lock()
+	r.env = make(map[string]string, len(env))
+	for key, value := range env {
+		r.env[key] = value
+	}
+	r.envConfigured = true
+	r.mu.Unlock()
 	tools := r.snapshotTools()
 	for _, t := range tools {
 		if setter, ok := t.(interface{ SetEnv(map[string]string) }); ok {
-			setter.SetEnv(env)
+			copyEnv := make(map[string]string, len(env))
+			for key, value := range env {
+				copyEnv[key] = value
+			}
+			setter.SetEnv(copyEnv)
 		}
 	}
 }

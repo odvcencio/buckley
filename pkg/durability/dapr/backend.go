@@ -200,6 +200,9 @@ func buildTransportCredentials(endpoint string, cfg Config) (credentials.Transpo
 		return insecure.NewCredentials(), nil
 	}
 
+	if certFile != "" && keyFile == "" {
+		return nil, fmt.Errorf("dapr: tls cert file requires tls key file")
+	}
 	if keyFile != "" && certFile == "" {
 		return nil, fmt.Errorf("dapr: tls key file requires tls cert file")
 	}
@@ -217,25 +220,14 @@ func buildTransportCredentials(endpoint string, cfg Config) (credentials.Transpo
 		tlsCfg.Certificates = []tls.Certificate{cert}
 	}
 
-	if caFile != "" || (certFile != "" && keyFile == "") {
+	if caFile != "" {
 		pool := x509.NewCertPool()
-		if caFile != "" {
-			pemBytes, err := os.ReadFile(caFile)
-			if err != nil {
-				return nil, fmt.Errorf("dapr: read tls ca file %s: %w", caFile, err)
-			}
-			if !pool.AppendCertsFromPEM(pemBytes) {
-				return nil, fmt.Errorf("dapr: parse tls ca file %s: no valid PEM certificates", caFile)
-			}
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("dapr: read tls ca file %s: %w", caFile, err)
 		}
-		if certFile != "" && keyFile == "" {
-			pemBytes, err := os.ReadFile(certFile)
-			if err != nil {
-				return nil, fmt.Errorf("dapr: read tls cert file %s: %w", certFile, err)
-			}
-			if !pool.AppendCertsFromPEM(pemBytes) {
-				return nil, fmt.Errorf("dapr: parse tls cert file %s: no valid PEM certificates", certFile)
-			}
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("dapr: parse tls ca file %s: no valid PEM certificates", caFile)
 		}
 		tlsCfg.RootCAs = pool
 	}

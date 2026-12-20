@@ -1,6 +1,8 @@
 package model
 
 import (
+	"strings"
+
 	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/transparency"
 )
@@ -118,7 +120,7 @@ func (r *Resolver) cheapestModelForTier(tier string) string {
 
 // configModelForPhase returns the static config model for a phase.
 func (r *Resolver) configModelForPhase(phase string) string {
-	switch phase {
+	switch strings.ToLower(strings.TrimSpace(phase)) {
 	case "planning":
 		return r.config.Planning
 	case "execution":

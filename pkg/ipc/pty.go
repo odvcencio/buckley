@@ -319,6 +319,11 @@ func (s *Server) logPTY(format string, args ...any) {
 	}
 }
 
+const (
+	maxPTYAuthFrames = 16
+	maxPTYAuthBytes  = 64 << 10
+)
+
 func (s *Server) readPTYAuthToken(ctx context.Context, conn *websocket.Conn) (string, error) {
 	if conn == nil {
 		return "", errors.New("pty connection unavailable")
@@ -326,10 +331,15 @@ func (s *Server) readPTYAuthToken(ctx context.Context, conn *websocket.Conn) (st
 	authCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	for {
+	var totalBytes int
+	for frame := 0; frame < maxPTYAuthFrames; frame++ {
 		msgType, data, err := conn.Read(authCtx)
 		if err != nil {
 			return "", errors.New("missing session token")
+		}
+		totalBytes += len(data)
+		if totalBytes > maxPTYAuthBytes {
+			return "", errors.New("pty auth payload limit exceeded")
 		}
 		if msgType != websocket.MessageText {
 			continue
@@ -351,6 +361,7 @@ func (s *Server) readPTYAuthToken(ctx context.Context, conn *websocket.Conn) (st
 			// ignore until auth is received
 		}
 	}
+	return "", errors.New("pty auth frame limit exceeded")
 }
 
 func buildPTYCommand(r *http.Request) *exec.Cmd {
@@ -391,8 +402,44 @@ func buildPTYCommand(r *http.Request) *exec.Cmd {
 			cmd.Dir = abs
 		}
 	}
-	cmd.Env = os.Environ()
+	cmd.Env = scrubbedPTYEnv(os.Environ())
 	return cmd
+}
+
+var allowedPTYEnvKeys = map[string]bool{
+	"PATH":        true,
+	"HOME":        true,
+	"SHELL":       true,
+	"USER":        true,
+	"LOGNAME":     true,
+	"TERM":        true,
+	"COLORTERM":   true,
+	"NO_COLOR":    true,
+	"LANG":        true,
+	"LC_ALL":      true,
+	"LC_CTYPE":    true,
+	"TZ":          true,
+	"TMPDIR":      true,
+	"TMP":         true,
+	"TEMP":        true,
+	"SystemRoot":  true,
+	"COMSPEC":     true,
+	"USERPROFILE": true,
+	"PATHEXT":     true,
+}
+
+func scrubbedPTYEnv(ambient []string) []string {
+	out := make([]string, 0, len(allowedPTYEnvKeys))
+	for _, entry := range ambient {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if allowedPTYEnvKeys[key] || strings.HasPrefix(key, "XDG_") {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func startPTY(cmd *exec.Cmd, r *http.Request) (*os.File, error) {

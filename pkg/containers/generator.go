@@ -11,7 +11,8 @@ import (
 
 // Generator creates docker-compose files from environment profiles
 type Generator struct {
-	overrides map[string]any
+	ForwardSSH bool
+	overrides  map[string]any
 }
 
 // NewGenerator creates a new generator instance
@@ -80,19 +81,22 @@ func (g *Generator) generateDevService(lang envdetect.Language) Service {
 
 	workdir := "/workspace"
 
+	volumes := []string{
+		".:" + workdir,                            // Mount worktree
+		fmt.Sprintf("%s-cache:/cache", lang.Name), // Build cache
+	}
+	environment := map[string]string{}
+	if g.ForwardSSH {
+		volumes = append(volumes, "~/.ssh:/root/.ssh:ro", "${SSH_AUTH_SOCK}:/ssh-agent")
+		environment["SSH_AUTH_SOCK"] = "/ssh-agent"
+	}
+
 	return Service{
 		Image:      image,
 		Init:       true,
 		WorkingDir: workdir,
-		Volumes: []string{
-			".:" + workdir,                            // Mount worktree
-			"~/.ssh:/root/.ssh:ro",                    // SSH keys
-			"${SSH_AUTH_SOCK}:/ssh-agent",             // SSH agent
-			fmt.Sprintf("%s-cache:/cache", lang.Name), // Build cache
-		},
-		Environment: map[string]string{
-			"SSH_AUTH_SOCK": "/ssh-agent",
-		},
+		Volumes:    volumes,
+		Environment: environment,
 		Networks: []string{"buckley"},
 		Command:  []string{"sleep", "infinity"},
 		Healthcheck: &Healthcheck{

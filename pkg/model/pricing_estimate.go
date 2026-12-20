@@ -24,6 +24,9 @@ type EstimateRates struct {
 // tier whose min_prompt_tokens the call reached. The second result is false when
 // the catalog has no usable prompt and completion price.
 func (m ModelInfo) EstimateRates(promptTokens int) (EstimateRates, bool) {
+	if promptTokens < 0 {
+		return EstimateRates{}, false
+	}
 	if len(m.RawPricingJSON) == 0 {
 		if m.PricingKnown {
 			return EstimateRates{Prompt: m.Pricing.Prompt, Completion: m.Pricing.Completion}, validRates(m.Pricing.Prompt, m.Pricing.Completion)

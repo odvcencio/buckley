@@ -187,7 +187,7 @@ func (p *GoogleProvider) streamGenerateContent(ctx context.Context, req ChatRequ
 }
 
 func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, chunkChan chan<- StreamChunk) error {
-	reader := bufio.NewReader(r)
+	reader := bufio.NewReader(newProviderStreamReader(r))
 	// Some Gemini-compatible proxies or test servers return a single completed
 	// JSON response even when alt=sse is requested. Consume that cleanly.
 	for {

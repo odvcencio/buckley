@@ -117,7 +117,7 @@ func (s *SlackAdapter) sendWebhook(payload map[string]any) error {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("slack webhook error: %s", string(body))
 	}
 

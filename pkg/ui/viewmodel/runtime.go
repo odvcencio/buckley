@@ -66,10 +66,9 @@ func (t *RuntimeStateTracker) Stop() {
 // GetRuntimeState returns the current runtime state for a session.
 func (t *RuntimeStateTracker) GetRuntimeState(sessionID string) (isStreaming bool, tools []ToolCall, files []FileTouch, touches []CodeTouch) {
 	t.mu.RLock()
-	defer t.mu.RUnlock()
-
 	sess := t.sessions[sessionID]
 	if sess == nil {
+		t.mu.RUnlock()
 		return false, nil, nil, nil
 	}
 
@@ -85,12 +84,27 @@ func (t *RuntimeStateTracker) GetRuntimeState(sessionID string) (isStreaming boo
 
 	now := time.Now()
 	touches = make([]CodeTouch, 0, len(sess.activeTouches))
+	expiredIDs := make([]string, 0)
 	for id, touch := range sess.activeTouches {
 		if !touch.ExpiresAt.IsZero() && now.After(touch.ExpiresAt) {
-			delete(sess.activeTouches, id)
+			expiredIDs = append(expiredIDs, id)
 			continue
 		}
 		touches = append(touches, touch)
+	}
+	t.mu.RUnlock()
+
+	if len(expiredIDs) > 0 {
+		t.mu.Lock()
+		if t.sessions[sessionID] == sess {
+			now = time.Now()
+			for _, id := range expiredIDs {
+				if touch, ok := sess.activeTouches[id]; ok && !touch.ExpiresAt.IsZero() && now.After(touch.ExpiresAt) {
+					delete(sess.activeTouches, id)
+				}
+			}
+		}
+		t.mu.Unlock()
 	}
 
 	return isStreaming, tools, files, touches

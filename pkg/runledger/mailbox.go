@@ -93,10 +93,11 @@ func (s *SQLiteStore) enqueueOnce(ctx context.Context, message agentcoord.Messag
 	if err != nil {
 		return agentcoord.Message{}, false, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return agentcoord.Message{}, false, fmt.Errorf("runledger: begin mailbox enqueue: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if err := validateMailboxEnqueueTarget(ctx, tx, normalized); err != nil {
 		return agentcoord.Message{}, false, err
@@ -251,10 +252,11 @@ func (s *SQLiteStore) claimOnce(ctx context.Context, request agentcoord.MailboxC
 		limit = MailboxMaxLimit
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("runledger: begin mailbox claim: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if err := validateMailboxRun(ctx, tx, request.SessionID, request.RunID); err != nil {
 		return nil, err
@@ -392,10 +394,11 @@ func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequ
 	if err := prepareMailboxMutation(&request); err != nil {
 		return err
 	}
-	row, tx, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)
+	row, tx, releaseWrite, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)
 	if err != nil {
 		return err
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	now, err := sqliteDBTime(ctx, tx)
 	if err != nil {
@@ -433,10 +436,11 @@ func (s *SQLiteStore) Nack(ctx context.Context, request agentcoord.MailboxNackRe
 	if err := prepareMailboxMutation(&request.MailboxAckRequest); err != nil {
 		return err
 	}
-	row, tx, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)
+	row, tx, releaseWrite, err := s.mailboxMutationRow(ctx, request.SessionID, request.RunID, request.MessageID)
 	if err != nil {
 		return err
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	now, err := sqliteDBTime(ctx, tx)
 	if err != nil {
@@ -578,10 +582,11 @@ func (s *SQLiteStore) Expire(ctx context.Context, sessionID, runID string, now t
 	if err := validateMailboxIdentifiers(map[string]string{"session_id": sessionID, "run_id": runID}); err != nil {
 		return 0, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("runledger: begin mailbox expiry: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	if err := validateMailboxRun(ctx, tx, sessionID, runID); err != nil {
 		return 0, err
@@ -867,17 +872,17 @@ func scanMailboxMessage(scanner mailboxScanner) (agentcoord.Message, error) {
 	return message, nil
 }
 
-func (s *SQLiteStore) mailboxMutationRow(ctx context.Context, sessionID, runID, messageID string) (agentcoord.Message, *sql.Tx, error) {
+func (s *SQLiteStore) mailboxMutationRow(ctx context.Context, sessionID, runID, messageID string) (agentcoord.Message, *sql.Tx, func(), error) {
 	sessionID, runID, messageID = strings.TrimSpace(sessionID), strings.TrimSpace(runID), strings.TrimSpace(messageID)
 	if sessionID == "" || runID == "" || messageID == "" {
-		return agentcoord.Message{}, nil, fmt.Errorf("%w: session_id, run_id, and message_id are required", ErrMailboxInvalid)
+		return agentcoord.Message{}, nil, nil, fmt.Errorf("%w: session_id, run_id, and message_id are required", ErrMailboxInvalid)
 	}
 	if err := validateMailboxIdentifiers(map[string]string{"session_id": sessionID, "run_id": runID, "message_id": messageID}); err != nil {
-		return agentcoord.Message{}, nil, err
+		return agentcoord.Message{}, nil, nil, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
-		return agentcoord.Message{}, nil, fmt.Errorf("runledger: begin mailbox mutation: %w", err)
+		return agentcoord.Message{}, nil, nil, fmt.Errorf("runledger: begin mailbox mutation: %w", err)
 	}
 	row, err := scanMailboxMessage(tx.QueryRowContext(ctx, `
 		SELECT message_id, schema_version, session_id, run_id, parent_run_id,
@@ -891,13 +896,15 @@ func (s *SQLiteStore) mailboxMutationRow(ctx context.Context, sessionID, runID, 
 	`, sessionID, runID, messageID))
 	if errors.Is(err, sql.ErrNoRows) {
 		tx.Rollback()
-		return agentcoord.Message{}, nil, fmt.Errorf("%w: %s", ErrMailboxNotFound, messageID)
+		releaseWrite()
+		return agentcoord.Message{}, nil, nil, fmt.Errorf("%w: %s", ErrMailboxNotFound, messageID)
 	}
 	if err != nil {
 		tx.Rollback()
-		return agentcoord.Message{}, nil, fmt.Errorf("runledger: read mailbox mutation: %w", err)
+		releaseWrite()
+		return agentcoord.Message{}, nil, nil, fmt.Errorf("runledger: read mailbox mutation: %w", err)
 	}
-	return row, tx, nil
+	return row, tx, releaseWrite, nil
 }
 
 func validateMailboxClaim(message agentcoord.Message, request agentcoord.MailboxAckRequest, now time.Time) error {
@@ -1058,7 +1065,7 @@ func firstNonEmptyMailbox(values ...string) string {
 	return ""
 }
 
-const mailboxBusyRetryWindow = 5 * time.Second
+const mailboxBusyRetryWindow = 15 * time.Second
 
 func retryMailboxBusy(ctx context.Context, operation func() error) error {
 	deadline := time.Now().Add(mailboxBusyRetryWindow)

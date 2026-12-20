@@ -645,14 +645,37 @@ func (c *Client) calculateBackoff(attempt int) time.Duration {
 		return c.retryConfig.InitialInterval
 	}
 
-	// Calculate exponential delay: InitialInterval * Multiplier^attempt
-	delay := float64(c.retryConfig.InitialInterval)
-	for range attempt {
-		delay *= c.retryConfig.Multiplier
+	initial := float64(c.retryConfig.InitialInterval)
+	maxDelay := float64(c.retryConfig.MaxInterval)
+	multiplier := c.retryConfig.Multiplier
+	if math.IsNaN(initial) || math.IsInf(initial, 0) || initial <= 0 {
+		return 0
+	}
+	if math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier <= 0 {
+		multiplier = 1
 	}
 
-	// Cap at MaxInterval
-	delay = min(delay, float64(c.retryConfig.MaxInterval))
+	// Calculate exponential delay: InitialInterval * Multiplier^attempt, clamping inside loop to avoid float64 overflow.
+	delay := initial
+	for range attempt {
+		if maxDelay > 0 && delay >= maxDelay {
+			delay = maxDelay
+			break
+		}
+		next := delay * multiplier
+		if math.IsNaN(next) || math.IsInf(next, 0) || (maxDelay > 0 && next >= maxDelay) {
+			delay = maxDelay
+			break
+		}
+		delay = next
+	}
+
+	if maxDelay > 0 {
+		delay = min(delay, maxDelay)
+	}
+	if math.IsNaN(delay) || math.IsInf(delay, 0) || delay <= 0 {
+		return 0
+	}
 
 	// Add jitter: random value between 0 and delay/2
 	// This helps prevent thundering herd when multiple clients retry simultaneously

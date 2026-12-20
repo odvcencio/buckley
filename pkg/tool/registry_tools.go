@@ -20,8 +20,38 @@ func (r *Registry) Register(t Tool) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.tools[t.Name()] = t
+	workDir := r.workDir
+	readRoots := append([]string(nil), r.readRoots...)
+	deniedReadPaths := append([]string(nil), r.deniedReadPaths...)
+	deniedConfigured := r.deniedReadPathsConfigured
+	envConfigured := r.envConfigured
+	env := make(map[string]string, len(r.env))
+	for key, value := range r.env {
+		env[key] = value
+	}
+	r.mu.Unlock()
+
+	if workDir != "" {
+		if setter, ok := t.(interface{ SetWorkDir(string) }); ok {
+			setter.SetWorkDir(workDir)
+		}
+	}
+	if len(readRoots) > 0 {
+		if setter, ok := t.(interface{ SetReadRoots([]string) }); ok {
+			setter.SetReadRoots(readRoots)
+		}
+	}
+	if deniedConfigured {
+		if setter, ok := t.(interface{ SetDeniedReadPaths([]string) }); ok {
+			setter.SetDeniedReadPaths(deniedReadPaths)
+		}
+	}
+	if envConfigured {
+		if setter, ok := t.(interface{ SetEnv(map[string]string) }); ok {
+			setter.SetEnv(env)
+		}
+	}
 }
 
 // Remove unregisters a tool by name.

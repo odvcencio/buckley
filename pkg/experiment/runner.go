@@ -173,7 +173,14 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 	}
 
 	r.parallel.Start()
-	defer r.parallel.Stop()
+	defer func() {
+		r.parallel.Stop()
+		if r.cfg.CleanupOnDone {
+			if err := r.parallel.Cleanup(); err != nil {
+				r.reportCleanupWarning(ctx, runExp, err)
+			}
+		}
+	}()
 
 	for i := range prepared {
 		preparedRun := prepared[i]
@@ -211,12 +218,6 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 				r.notifyVariantResult(ctx, runExp, result)
 			}
 			results = append(results, result)
-		}
-	}
-
-	if r.cfg.CleanupOnDone {
-		if err := r.parallel.Cleanup(); err != nil {
-			r.reportCleanupWarning(ctx, runExp, err)
 		}
 	}
 

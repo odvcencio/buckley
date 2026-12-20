@@ -136,7 +136,15 @@ func (g *GCS) get(ctx context.Context, endpoint string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("GCS read: HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	const maxGCSObjectBytes = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxGCSObjectBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxGCSObjectBytes {
+		return nil, fmt.Errorf("GCS read: object exceeds %d bytes", maxGCSObjectBytes)
+	}
+	return data, nil
 }
 
 func (g *GCS) List(ctx context.Context, prefix string) ([]string, error) {

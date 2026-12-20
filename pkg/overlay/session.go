@@ -554,7 +554,7 @@ func (s *Session) buildBwrapDirs() error {
 				} else if err := os.WriteFile(shadowChild, nil, 0o644); err != nil {
 					return fmt.Errorf("overlay: create stub file %q: %w", name, err)
 				}
-				spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: name != ".git"})
+				spec.binds = append(spec.binds, roBindSpec{src: hostChild, dst: hostChild, rw: false})
 				continue
 			}
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"flag"
 	"fmt"
@@ -164,6 +165,9 @@ func runDBRestore(args []string) error {
 
 	backupPath := ""
 	if destExists {
+		if err := ensureSQLiteDBNotInUse(dbPath); err != nil {
+			return err
+		}
 		stamp := time.Now().UTC().Format("20060102T150405Z")
 		backupPath = fmt.Sprintf("%s.bak.%s", dbPath, stamp)
 		for suffix := 1; ; suffix++ {
@@ -197,6 +201,36 @@ func runDBRestore(args []string) error {
 
 	fmt.Printf("✅ Restored %s -> %s\n", inPath, dbPath)
 	fmt.Println("Next: run `buckley migrate` before starting the server if you upgraded versions.")
+	return nil
+}
+
+// ensureSQLiteDBNotInUse rejects restore when another connection holds a lock
+// on the destination SQLite database.
+func ensureSQLiteDBNotInUse(dbPath string) error {
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return fmt.Errorf("resolve destination database path: %w", err)
+	}
+	dsn := (&url.URL{Scheme: "file", Path: absPath, RawQuery: "_pragma=busy_timeout(0)"}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return fmt.Errorf("check destination database lock: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("destination database is in use; stop Buckley before restoring: %w", err)
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
+		return fmt.Errorf("destination database is in use; stop Buckley before restoring: %w", err)
+	}
+	_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 	return nil
 }
 

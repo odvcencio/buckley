@@ -484,7 +484,11 @@ func ParseDecisionsLog(r io.Reader, maxRecent int) (DecisionCalibrationView, err
 	var result DecisionCalibrationView
 	probSum := make(map[string]float64)
 	probCount := make(map[string]int)
-	recent := make([]DecisionGateView, 0, maxRecent)
+	recentCap := maxRecent
+	if recentCap > 256 {
+		recentCap = 256
+	}
+	recent := make([]DecisionGateView, 0, recentCap)
 
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxDecisionsLineBytes)

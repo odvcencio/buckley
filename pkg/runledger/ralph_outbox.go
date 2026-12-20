@@ -165,10 +165,11 @@ deliver:
 }
 
 func (s *SQLiteStore) claimRalphOutbox(ctx context.Context, eventID, owner string) (string, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return "", fmt.Errorf("runledger: begin ralph delivery claim: %w", err)
 	}
+	defer releaseWrite()
 	defer tx.Rollback()
 	now, err := sqliteDBTime(ctx, tx)
 	if err != nil {

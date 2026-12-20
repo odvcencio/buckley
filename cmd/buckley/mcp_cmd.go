@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -174,13 +175,47 @@ func executeMCPServe(ctx context.Context, opts mcpServeOptions, stderr io.Writer
 	return srv.ServeStdio(ctx)
 }
 
+func isLoopbackBindHost(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func requireMCPBearerToken(token string, next http.Handler) http.Handler {
+	expected := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("Authorization"))
+		if subtle.ConstantTimeCompare(got, expected) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func serveMCPHTTP(ctx context.Context, addr string, srv *mcp.Server, stderr io.Writer, onReady func(addr string)) error {
+	token := strings.TrimSpace(os.Getenv("BUCKLEY_MCP_HTTP_TOKEN"))
+	if !isLoopbackBindHost(addr) && token == "" {
+		return fmt.Errorf("refusing to serve unauthenticated MCP HTTP on non-loopback address %q; bind to 127.0.0.1 or set BUCKLEY_MCP_HTTP_TOKEN", addr)
+	}
+
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", addr, err)
 	}
 
 	mcpHandler := srv.HTTPHandler()
+	if token != "" {
+		mcpHandler = requireMCPBearerToken(token, mcpHandler)
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

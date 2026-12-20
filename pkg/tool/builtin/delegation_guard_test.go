@@ -27,9 +27,9 @@ func TestDelegationGuard_DepthTracking(t *testing.T) {
 	os.Setenv(DelegationDepthEnvVar, "2")
 	assert.Equal(t, 2, guard.GetCurrentDepth())
 
-	// Test invalid depth defaults to 0
+	// Test invalid depth fails closed to MaxDelegationDepth
 	os.Setenv(DelegationDepthEnvVar, "invalid")
-	assert.Equal(t, 0, guard.GetCurrentDepth())
+	assert.Equal(t, MaxDelegationDepth, guard.GetCurrentDepth())
 }
 
 func TestDelegationGuard_PrepareChildEnv(t *testing.T) {

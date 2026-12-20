@@ -26,12 +26,16 @@ func runCommitCheckCommand(args []string) error {
 		return err
 	}
 
+	const maxCommitMessageBytes = 1 << 20
 	var raw []byte
 	var err error
 	if *file != "" && *file != "-" {
 		raw, err = os.ReadFile(*file)
 	} else {
-		raw, err = io.ReadAll(os.Stdin)
+		raw, err = io.ReadAll(io.LimitReader(os.Stdin, maxCommitMessageBytes+1))
+		if err == nil && len(raw) > maxCommitMessageBytes {
+			return fmt.Errorf("commit message exceeds %d byte limit", maxCommitMessageBytes)
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("read commit message: %w", err)

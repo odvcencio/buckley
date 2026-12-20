@@ -125,6 +125,13 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 	writable := make([]bool, n)
 	for i, cw := range workers {
 		writable[i] = isWritableWorker(cw)
+		if profileWriteNone(cw) && hasWriteCapableTool(cw.allowedTools) {
+			diags = append(diags, eusocia.Diagnostic{
+				Code:     "BUC1106",
+				Severity: eusocia.SeverityError,
+				Message:  fmt.Sprintf("worker %q has write-capable allowed_tools on a read-only profile", workerDisplayName(cw)),
+			})
+		}
 		for _, r := range cw.resources {
 			parsed[i] = append(parsed[i], parseClaimResource(r))
 		}
@@ -205,27 +212,39 @@ func asStringSlice(v any) ([]string, bool) {
 }
 
 func isWritableWorker(cw claimWorker) bool {
+	if profileWriteNone(cw) {
+		return false
+	}
+	if cw.hasTools {
+		return hasWriteCapableTool(cw.allowedTools)
+	}
+	return true
+}
+
+func profileWriteNone(cw claimWorker) bool {
 	target := strings.TrimSpace(cw.profile)
 	if target == "" {
 		target = strings.TrimSpace(cw.role)
 	}
-	readOnlyRole := false
 	if prof, ok := ResolveWorkerProfile(target); ok {
-		readOnlyRole = prof.WriteScope == ProfileWriteNone
-	} else {
-		role := strings.ToLower(target)
-		readOnlyRole = role == "scout" || role == "review" || role == "reviewer" || role == "verifier" || role == "recon" || role == "auditor" || role == "debugger"
+		return prof.WriteScope == ProfileWriteNone
 	}
-	if cw.hasTools {
-		for _, t := range cw.allowedTools {
-			switch strings.ToLower(strings.TrimSpace(t)) {
-			case "write_file", "edit_file", "edit_decl", "edit_decls", "apply_patch", "patch_file", "edit_entity", "insert_text", "delete_lines", "search_replace", "delete_file":
-				return true
-			}
-		}
+	switch strings.ToLower(target) {
+	case "scout", "review", "reviewer", "verifier", "recon", "auditor", "debugger":
+		return true
+	default:
 		return false
 	}
-	return !readOnlyRole
+}
+
+func hasWriteCapableTool(tools []string) bool {
+	for _, t := range tools {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "write_file", "edit_file", "edit_decl", "edit_decls", "apply_patch", "patch_file", "edit_entity", "insert_text", "delete_lines", "search_replace", "delete_file":
+			return true
+		}
+	}
+	return false
 }
 
 func parseClaimResource(raw string) parsedResource {

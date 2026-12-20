@@ -588,10 +588,18 @@ func mergeGoTestTrainCmds(cmds []goTestTrainCmd) (string, bool) {
 			parts = append(parts, "-run", "'"+runs[0]+"'")
 		} else {
 			wrapped := make([]string, len(runs))
+			allAnchored := true
 			for i, r := range runs {
 				wrapped[i] = "(" + r + ")"
+				if !strings.HasPrefix(r, "^") || !strings.HasSuffix(r, "$") {
+					allAnchored = false
+				}
 			}
-			parts = append(parts, "-run", "'^(?:"+strings.Join(wrapped, "|")+")$'")
+			combined := "(?:" + strings.Join(wrapped, "|") + ")"
+			if allAnchored {
+				combined = "^(?:" + strings.Join(wrapped, "|") + ")$"
+			}
+			parts = append(parts, "-run", "'"+combined+"'")
 		}
 	}
 	return strings.Join(parts, " "), true

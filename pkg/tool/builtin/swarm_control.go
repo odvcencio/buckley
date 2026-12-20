@@ -702,7 +702,15 @@ func (c *swarmController) startSocketServer() error {
 		sum := sha256.Sum256([]byte(c.controlDir))
 		sockPath = filepath.Join(os.TempDir(), "buckley-ctl-"+hex.EncodeToString(sum[:6])+".sock")
 	}
-	_ = os.Remove(sockPath)
+	if _, err := os.Lstat(sockPath); err == nil {
+		if conn, derr := net.DialTimeout("unix", sockPath, 100*time.Millisecond); derr == nil {
+			_ = conn.Close()
+			return fmt.Errorf("swarm control socket %q is already active", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove stale swarm control socket %q: %w", sockPath, err)
+		}
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return fmt.Errorf("listen swarm control socket %q: %w", sockPath, err)

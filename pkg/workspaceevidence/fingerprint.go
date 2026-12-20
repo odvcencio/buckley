@@ -492,6 +492,7 @@ func runGitCommand(ctx context.Context, root string, limit int64, args ...string
 
 func runGitCommandWithInput(ctx context.Context, root string, limit int64, input io.Reader, args ...string) (gitCommandResult, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...)
+	cmd.Env = sanitizedGitEnv()
 	cmd.Stdin = input
 	stdout := boundedBuffer{limit: limit}
 	stderr := boundedBuffer{limit: limit}

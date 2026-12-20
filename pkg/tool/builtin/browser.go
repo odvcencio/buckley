@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -13,7 +14,100 @@ import (
 )
 
 // HeadlessBrowseTool fetches and extracts text from web pages
-type HeadlessBrowseTool struct{}
+type HeadlessBrowseTool struct {
+	// httpClient overrides the default SSRF-guarded client for unit tests.
+	httpClient *http.Client
+}
+
+func isBlockedBrowseIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func validateBrowseURL(ctx context.Context, parsed *url.URL) error {
+	if parsed == nil {
+		return fmt.Errorf("invalid url provided")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("unsupported url scheme %q: only http and https are allowed", parsed.Scheme)
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return fmt.Errorf("url host is required")
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if isBlockedBrowseIP(ip) {
+			return fmt.Errorf("blocked destination IP %s", ip.String())
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("failed to resolve host %q: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("host %q resolved to no addresses", host)
+	}
+	for _, addr := range ips {
+		if isBlockedBrowseIP(addr.IP) {
+			return fmt.Errorf("blocked destination IP %s for host %q", addr.IP.String(), host)
+		}
+	}
+	return nil
+}
+
+func newSafeBrowseClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if isBlockedBrowseIP(ip) {
+				return nil, fmt.Errorf("blocked destination IP %s", ip.String())
+			}
+			return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var allowed []net.IP
+		for _, a := range ips {
+			if isBlockedBrowseIP(a.IP) {
+				return nil, fmt.Errorf("blocked destination IP %s for host %q", a.IP.String(), host)
+			}
+			allowed = append(allowed, a.IP)
+		}
+		if len(allowed) == 0 {
+			return nil, fmt.Errorf("host %q resolved to no addresses", host)
+		}
+		var lastErr error
+		for _, ip := range allowed {
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			return validateBrowseURL(req.Context(), req.URL)
+		},
+	}
+}
 
 func (t *HeadlessBrowseTool) Name() string {
 	return "browse_url"
@@ -61,15 +155,18 @@ func (t *HeadlessBrowseTool) ExecuteWithContext(parent context.Context, params m
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return &Result{Success: false, Error: "invalid url provided"}, nil
 	}
+	client := t.httpClient
+	if client == nil {
+		if err := validateBrowseURL(ctx, parsed); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		client = newSafeBrowseClient()
+	}
 
 	selector, _ := params["selector"].(string)
 	maxLength := parseInt(params["max_length"], 4000)
 	if maxLength <= 0 || maxLength > 20000 {
 		maxLength = 4000
-	}
-
-	client := &http.Client{
-		Timeout: 15 * time.Second,
 	}
 
 	req, err := http.NewRequestWithContext(ctx, "GET", parsed.String(), nil)

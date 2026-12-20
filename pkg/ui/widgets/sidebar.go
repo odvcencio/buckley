@@ -479,12 +479,22 @@ func (s *Sidebar) renderPlan(buf *runtime.Buffer, x, y, width, maxHeight int) in
 
 	// Tasks
 	maxTasks := maxHeight - 1
+	if maxTasks <= 0 {
+		return y
+	}
 	if maxTasks > len(s.planTasks) {
 		maxTasks = len(s.planTasks)
 	}
+	maxOffset := len(s.planTasks) - maxTasks
+	start := s.planScrollOffset
+	if start < 0 {
+		start = 0
+	} else if start > maxOffset {
+		start = maxOffset
+	}
 
 	for i := 0; i < maxTasks; i++ {
-		task := s.planTasks[i]
+		task := s.planTasks[start+i]
 
 		// Status icon
 		var icon rune

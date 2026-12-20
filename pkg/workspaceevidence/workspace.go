@@ -82,6 +82,25 @@ func workspaceUsesGit(root string) (bool, error) {
 	}
 }
 
+func sanitizedGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		switch key {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+			continue
+		default:
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
 func directoryStateFingerprint(ctx context.Context, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, defaultFingerprintTimeout)
 	defer cancel()

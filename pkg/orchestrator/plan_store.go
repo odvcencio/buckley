@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"text/template"
 	"time"
 
@@ -40,10 +42,25 @@ func (s *FilePlanStore) ensureDir() error {
 	return os.MkdirAll(s.planDir, 0o755)
 }
 
+func validatePlanID(id string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("plan id required")
+	}
+	if id == "." || id == ".." || strings.ContainsAny(id, "/\\\x00") || filepath.Base(id) != id {
+		return fmt.Errorf("invalid plan id %q", id)
+	}
+	return nil
+}
+
 // SavePlan writes both JSON + Markdown plan artifacts.
 func (s *FilePlanStore) SavePlan(plan *Plan) error {
 	if plan == nil {
 		return fmt.Errorf("plan is nil")
+	}
+	if plan.ID != "" {
+		if err := validatePlanID(plan.ID); err != nil {
+			return err
+		}
 	}
 	if err := s.ensureDir(); err != nil {
 		return fmt.Errorf("failed to create plans directory: %w", err)
@@ -56,26 +73,72 @@ func (s *FilePlanStore) SavePlan(plan *Plan) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal plan: %w", err)
 	}
-	if err := os.WriteFile(jsonPath, data, 0o644); err != nil {
-		return fmt.Errorf("failed to write JSON plan: %w", err)
-	}
 
 	mdPath := filepath.Join(s.planDir, plan.ID+".md")
 	content, err := renderPlanTemplate(plan)
 	if err != nil {
 		return fmt.Errorf("failed to render plan template: %w", err)
 	}
-	if err := os.WriteFile(mdPath, []byte(content), 0o644); err != nil {
+
+	if err := writeFileAtomically(jsonPath, data, 0o644); err != nil {
+		return fmt.Errorf("failed to write JSON plan: %w", err)
+	}
+	if err := writeFileAtomically(mdPath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("failed to write markdown plan: %w", err)
 	}
 
 	return nil
 }
 
+func writeFileAtomically(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-plan-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := dirFile.Sync()
+	closeErr := dirFile.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, syscall.ENOSYS) && !errors.Is(syncErr, syscall.EBADF) {
+		return syncErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return nil
+}
+
 // LoadPlan reads a plan from the plan directory.
 func (s *FilePlanStore) LoadPlan(planID string) (*Plan, error) {
-	if strings.TrimSpace(planID) == "" {
-		return nil, fmt.Errorf("plan id required")
+	if err := validatePlanID(planID); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(s.planDir, planID+".json")
 	content, err := os.ReadFile(path)
@@ -220,10 +283,37 @@ func readLogTail(path string, limit int) ([]string, error) {
 	if strings.TrimSpace(path) == "" {
 		return []string{}, nil
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return []string{}, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	if limit > 0 {
+		info, err := file.Stat()
+		if err != nil {
+			return nil, err
+		}
+		// Grow the suffix geometrically for long lines or trailing blank
+		// lines. Discard the partial line at the start of each window.
+		for width := int64(4096); info.Mode().IsRegular() && width < info.Size(); width *= 2 {
+			buf := make([]byte, width)
+			n, err := file.ReadAt(buf, info.Size()-width)
+			if err != nil && err != io.EOF {
+				return nil, err
+			}
+			_, suffix, _ := strings.Cut(string(buf[:n]), "\n")
+			content := strings.TrimSpace(suffix)
+			if strings.Count(content, "\n") >= limit {
+				lines := strings.Split(content, "\n")
+				return lines[len(lines)-limit:], nil
+			}
+		}
+	}
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return nil, err
 	}

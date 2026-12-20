@@ -61,8 +61,8 @@ func (g *DelegationGuard) GetCurrentDepth() int {
 		return 0
 	}
 	depth, err := strconv.Atoi(depthStr)
-	if err != nil {
-		return 0
+	if err != nil || depth < 0 {
+		return MaxDelegationDepth
 	}
 	return depth
 }

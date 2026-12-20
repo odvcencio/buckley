@@ -55,6 +55,7 @@ var ErrRalphDualWriteFailed = errors.New("runledger: ralph dual-write failed")
 type SQLiteStore struct {
 	db         *sql.DB
 	appendGate chan struct{}
+	writeGate  chan struct{}
 	mu         sync.RWMutex
 	liveSink   LiveSink
 	ralphSink  RalphSink
@@ -87,7 +88,7 @@ func New(dbPath string) (*SQLiteStore, error) {
 	// racing to upgrade to a writer" SQLITE_BUSY, which busy_timeout alone
 	// does not resolve. Append relies on this for correct sequence
 	// assignment under concurrent writers.
-	pragmas := "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_txlock=immediate"
+	pragmas := "_pragma=busy_timeout(15000)&_pragma=foreign_keys(1)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(-16000)&_txlock=immediate"
 	dsn := dbPath
 	if strings.Contains(dsn, "?") {
 		dsn += "&" + pragmas
@@ -264,7 +265,33 @@ func discardLaunchForeignKeyConn(conn *sql.Conn) error {
 func newSQLiteStore(db *sql.DB) *SQLiteStore {
 	gate := make(chan struct{}, 1)
 	gate <- struct{}{}
-	return &SQLiteStore{db: db, appendGate: gate}
+	writeGate := make(chan struct{}, 1)
+	writeGate <- struct{}{}
+	return &SQLiteStore{db: db, appendGate: gate, writeGate: writeGate}
+}
+
+func (s *SQLiteStore) beginWriteTx(ctx context.Context) (*sql.Tx, func(), error) {
+	if s.writeGate == nil {
+		tx, err := s.db.BeginTx(ctx, nil)
+		return tx, func() {}, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, func() {}, ctx.Err()
+	case <-s.writeGate:
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		s.writeGate <- struct{}{}
+		return nil, func() {}, err
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			s.writeGate <- struct{}{}
+		})
+	}
+	return tx, release, nil
 }
 
 // Close closes the underlying database connection opened by New. It must
@@ -506,10 +533,16 @@ func (s *SQLiteStore) appendWithBusyRetry(ctx context.Context, event Event, payl
 }
 
 func (s *SQLiteStore) appendOnce(ctx context.Context, event Event, payloadJSON, evidenceIDsJSON, receiptIDsJSON any, trackRalph bool) (Event, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return Event{}, false, fmt.Errorf("runledger: begin append: %w", err)
 	}
+	writeTransferred := false
+	defer func() {
+		if !writeTransferred {
+			releaseWrite()
+		}
+	}()
 	// Fast path: assign the next per-run sequence and insert in a single
 	// statement. ON CONFLICT(event_id) DO NOTHING makes RETURNING yield no
 	// rows (sql.ErrNoRows) when the event_id already exists, which the
@@ -547,9 +580,11 @@ func (s *SQLiteStore) appendOnce(ctx context.Context, event Event, payloadJSON, 
 	select {
 	case err = <-insertDone:
 	case <-ctx.Done():
+		writeTransferred = true
 		go func() {
 			<-insertDone
 			_ = tx.Rollback()
+			releaseWrite()
 		}()
 		return Event{}, false, fmt.Errorf("runledger: append interrupted: %w", ctx.Err())
 	}
@@ -1014,10 +1049,11 @@ func (s *SQLiteStore) CreateContextReceipt(ctx context.Context, receipt ContextR
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return ContextReceipt{}, fmt.Errorf("runledger: begin create receipt: %w", err)
 	}
+	defer releaseWrite()
 	defer func() { _ = tx.Rollback() }()
 
 	_, err = tx.ExecContext(ctx, `
@@ -1192,10 +1228,11 @@ func (s *SQLiteStore) CreateTaskCheckpoint(ctx context.Context, checkpoint TaskC
 		checkpoint.CreatedAt = time.Now().UTC()
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, releaseWrite, err := s.beginWriteTx(ctx)
 	if err != nil {
 		return TaskCheckpoint{}, fmt.Errorf("runledger: begin create checkpoint: %w", err)
 	}
+	defer releaseWrite()
 	defer func() { _ = tx.Rollback() }()
 
 	if checkpoint.Version == 0 {

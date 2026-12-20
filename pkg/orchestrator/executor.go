@@ -403,7 +403,9 @@ func (e *Executor) completeExecution(exec *taskExecution, task *Task, verifyResu
 		artifacts = formatArtifacts(verifyResult)
 	}
 
-	e.recordExecutionComplete(exec.id, task, "completed", exec.validationErrors, verificationSummary, artifacts, exec.startTime, e.retryCount)
+	if err := e.recordExecutionComplete(exec.id, task, "completed", exec.validationErrors, verificationSummary, artifacts, exec.startTime, e.retryCount); err != nil {
+		return fmt.Errorf("record execution complete for task %s: %w", task.ID, err)
+	}
 	e.emitTaskEvent(task, telemetry.EventTaskCompleted)
 	e.sendProgress("🏁 Task %s completed", task.ID)
 	return nil

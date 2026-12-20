@@ -145,9 +145,7 @@ func readDecl(workDir string, sess *Session, relPath, symbol string) (DeclSpan, 
 	if sess != nil {
 		path, _, err = sess.ResolveHostPath(rel)
 	} else {
-		var root string
-		root, err = canonicalWorkDir(workDir)
-		path = joinRel(root, rel)
+		path, err = confineWorkspacePath(workDir, rel)
 	}
 	if err != nil {
 		return DeclSpan{}, err
@@ -258,6 +256,12 @@ func batchEditDecls(workDir string, sess *Session, edits []DeclBatchEdit) ([]Dec
 			return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, err)
 		}
 		fullPath := joinRel(absRoot, rel)
+		if sess == nil {
+			fullPath, err = confineWorkspacePath(workDir, rel)
+			if err != nil {
+				return nil, fmt.Errorf("overlay: batch edit[%d]: %w", i, err)
+			}
+		}
 		if sess != nil {
 			hostPath, writable, err := sess.ResolveHostPath(rel)
 			if err != nil {
@@ -318,6 +322,34 @@ func batchEditDecls(workDir string, sess *Session, edits []DeclBatchEdit) ([]Dec
 		}
 	}
 	return results, nil
+}
+
+func confineWorkspacePath(workDir, rel string) (string, error) {
+	root, err := canonicalWorkDir(workDir)
+	if err != nil {
+		return "", err
+	}
+	if err := ValidateRelPath(rel); err != nil {
+		return "", err
+	}
+	target := joinRel(root, rel)
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("overlay: refusing symlink leaf %q", rel)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("overlay: inspect %s: %w", rel, err)
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(target))
+	if err != nil {
+		return "", fmt.Errorf("overlay: resolve parent for %s: %w", rel, err)
+	}
+	resolved := filepath.Join(parent, filepath.Base(target))
+	inside, err := filepath.Rel(root, resolved)
+	if err != nil || inside == "." || inside == ".." || strings.HasPrefix(inside, ".."+string(filepath.Separator)) || filepath.IsAbs(inside) {
+		return "", fmt.Errorf("overlay: path %q escapes workspace", rel)
+	}
+	return resolved, nil
 }
 
 // ListFileDecls returns all declarations in relPath sorted by 1-based start line.

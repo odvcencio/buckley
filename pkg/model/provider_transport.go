@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -43,6 +46,94 @@ type ProviderTransport struct {
 	rateLimiter    *rate.Limiter
 	circuitBreaker *CircuitBreaker
 	retryConfig    RetryConfig
+
+	cooldownMu     sync.Mutex
+	cooldownUntil  time.Time
+	cooldownStreak int
+}
+
+var retryAfterHintRE = regexp.MustCompile(`(?i)please try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m)\b`)
+
+func parseRetryAfterHint(text string) time.Duration {
+	m := retryAfterHintRE.FindStringSubmatch(text)
+	if len(m) != 3 {
+		return 0
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	var unit time.Duration
+	switch strings.ToLower(m[2]) {
+	case "ms":
+		unit = time.Millisecond
+	case "s":
+		unit = time.Second
+	case "m":
+		unit = time.Minute
+	default:
+		return 0
+	}
+	d := time.Duration(v * float64(unit))
+	if d <= 0 {
+		return 0
+	}
+	const maxHint = 60 * time.Second
+	if d > maxHint {
+		return maxHint
+	}
+	return d
+}
+
+func (t *ProviderTransport) recordRateLimitCooldown(retryAfter time.Duration) {
+	if t == nil {
+		return
+	}
+	maxBackoff := t.retryConfigOrDefault().MaxInterval
+	t.cooldownMu.Lock()
+	defer t.cooldownMu.Unlock()
+	t.cooldownStreak++
+	streak := t.cooldownStreak
+	if streak > 6 {
+		streak = 6
+	}
+	var delay time.Duration
+	if retryAfter > 0 {
+		delay = retryAfter
+	} else {
+		floor := 500 * time.Millisecond
+		if maxBackoff > 0 && maxBackoff < floor {
+			floor = maxBackoff
+		}
+		capDelay := 15 * time.Second
+		if maxBackoff > 0 && maxBackoff < capDelay {
+			capDelay = maxBackoff
+		}
+		delay = floor
+		for i := 1; i < streak; i++ {
+			if delay >= capDelay/2 {
+				delay = capDelay
+				break
+			}
+			delay *= 2
+		}
+		if delay > capDelay {
+			delay = capDelay
+		}
+	}
+	until := time.Now().Add(delay)
+	if until.After(t.cooldownUntil) {
+		t.cooldownUntil = until
+	}
+}
+
+func (t *ProviderTransport) resetRateLimitCooldown() {
+	if t == nil {
+		return
+	}
+	t.cooldownMu.Lock()
+	t.cooldownStreak = 0
+	t.cooldownMu.Unlock()
 }
 
 type requestRetryModeContextKey struct{}
@@ -133,11 +224,36 @@ func (t *ProviderTransport) retryConfigOrDefault() RetryConfig {
 }
 
 func (t *ProviderTransport) waitForRateLimit(ctx context.Context) error {
-	if t == nil || t.rateLimiter == nil {
+	if t == nil {
+		return nil
+	}
+	t.cooldownMu.Lock()
+	until := t.cooldownUntil
+	t.cooldownMu.Unlock()
+	if wait := time.Until(until); wait > 0 {
+		maxBackoff := t.retryConfigOrDefault().MaxInterval
+		jitter := 50*time.Millisecond + time.Duration(rand.Int64N(int64(200*time.Millisecond)))
+		if maxBackoff > 0 && maxBackoff < 250*time.Millisecond {
+			capJitter := maxBackoff / 4
+			if capJitter <= 0 {
+				jitter = 0
+			} else if jitter > capJitter {
+				jitter = capJitter
+			}
+		}
+		timer := time.NewTimer(wait + jitter)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return wrapPreDispatchAdmission(fmt.Errorf("rate limit cooldown wait: %w", ctx.Err()))
+		case <-timer.C:
+		}
+	}
+	if t.rateLimiter == nil {
 		return nil
 	}
 	if err := t.rateLimiter.Wait(ctx); err != nil {
-		return fmt.Errorf("rate limit wait: %w", err)
+		return wrapPreDispatchAdmission(fmt.Errorf("rate limit wait: %w", err))
 	}
 	return nil
 }
@@ -234,6 +350,9 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 			if resp.StatusCode != http.StatusOK {
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
+				if resp.StatusCode == http.StatusTooManyRequests {
+					t.recordRateLimitCooldown(apiErr.RetryAfter)
+				}
 				lastErr = apiErr
 				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
@@ -243,6 +362,7 @@ func (t *ProviderTransport) Do(ctx context.Context, httpClient *http.Client, met
 				}
 				return apiErr
 			}
+			t.resetRateLimitCooldown()
 
 			data, err := readProviderResponse(resp)
 			resp.Body.Close()
@@ -315,6 +435,9 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 			if resp.StatusCode != http.StatusOK {
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
+				if resp.StatusCode == http.StatusTooManyRequests {
+					t.recordRateLimitCooldown(apiErr.RetryAfter)
+				}
 				lastErr = apiErr
 				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
@@ -324,6 +447,7 @@ func (t *ProviderTransport) DoStream(ctx context.Context, httpClient *http.Clien
 				}
 				return apiErr
 			}
+			t.resetRateLimitCooldown()
 
 			if resp.ContentLength > MaxProviderStreamBytes {
 				_ = resp.Body.Close()
@@ -368,6 +492,9 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 			if resp.StatusCode != http.StatusOK {
 				apiErr := parseProviderError(resp)
 				resp.Body.Close()
+				if resp.StatusCode == http.StatusTooManyRequests {
+					t.recordRateLimitCooldown(apiErr.RetryAfter)
+				}
 				lastErr = apiErr
 				if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, apiErr) {
 					continue
@@ -377,6 +504,7 @@ func (t *ProviderTransport) Stream(ctx context.Context, httpClient *http.Client,
 				}
 				return apiErr
 			}
+			t.resetRateLimitCooldown()
 
 			idle := newIdleTimeoutBody(resp.Body, streamIdleTimeout)
 			events, streamErr := ParseSSEStreamWithEventCount(ctx, idle, chunkChan)
@@ -493,6 +621,9 @@ func parseProviderError(resp *http.Response) *APIError {
 		message = fmt.Sprintf("upstream provider rate limit (limit_source: %s)", errResp.LimitSource)
 	} else if message == "" {
 		message = resp.Status
+	}
+	if retryAfter <= 0 && resp.StatusCode == http.StatusTooManyRequests {
+		retryAfter = parseRetryAfterHint(message)
 	}
 	metadataProvider, details := providerErrorMetadata(errResp.Error.Metadata)
 	if len(errResp.OpenRouterMetadata) > 0 && !bytes.Equal(bytes.TrimSpace(errResp.OpenRouterMetadata), []byte("null")) {

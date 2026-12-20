@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const maxTelegramBodyBytes = 4 << 20
+
 // TelegramAdapter sends notifications via Telegram.
 type TelegramAdapter struct {
 	botToken  string
@@ -216,7 +218,13 @@ func (t *TelegramAdapter) getUpdates(offset int) ([]telegramUpdate, error) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxTelegramBodyBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxTelegramBodyBytes {
+		return nil, fmt.Errorf("telegram getUpdates response exceeded %d bytes", maxTelegramBodyBytes)
+	}
 
 	var result struct {
 		OK     bool             `json:"ok"`
@@ -256,11 +264,15 @@ func (t *TelegramAdapter) handleCallback(query *telegramCallbackQuery) {
 		userID = fmt.Sprintf("%d", query.From.ID)
 	}
 
-	t.responses <- &Response{
+	select {
+	case t.responses <- &Response{
 		EventID:   eventID,
 		OptionID:  optionID,
 		UserID:    userID,
 		Timestamp: time.Now(),
+	}:
+	case <-t.stopCh:
+	default:
 	}
 }
 
@@ -287,11 +299,15 @@ func (t *TelegramAdapter) handleMessage(msg *telegramMessage) {
 		userID = fmt.Sprintf("%d", msg.From.ID)
 	}
 
-	t.responses <- &Response{
+	select {
+	case t.responses <- &Response{
 		EventID:   latestEvent.ID,
 		Text:      msg.Text,
 		UserID:    userID,
 		Timestamp: time.Now(),
+	}:
+	case <-t.stopCh:
+	default:
 	}
 }
 
@@ -309,7 +325,7 @@ func (t *TelegramAdapter) sendRequest(method string, payload map[string]any) err
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return fmt.Errorf("telegram API error: %s", string(body))
 	}
 
@@ -320,11 +336,20 @@ func (t *TelegramAdapter) sendRequest(method string, payload map[string]any) err
 func (t *TelegramAdapter) Close() error {
 	t.closeOnce.Do(func() {
 		close(t.stopCh)
+		t.mu.Lock()
+		wasRunning := t.running
+		t.mu.Unlock()
+		if !wasRunning {
+			close(t.responses)
+			return
+		}
 		select {
 		case <-t.done:
+			close(t.responses)
 		case <-time.After(5 * time.Second):
+			// Leave t.responses open if the poller has not exited yet to avoid
+			// racing a send on a closed channel.
 		}
-		close(t.responses)
 	})
 	return nil
 }

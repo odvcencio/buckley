@@ -219,9 +219,62 @@ func matchesException(call ToolCall, exceptions []Exception) bool {
 		if exc.Command != "" {
 			// Command pattern matching
 			if cmd, ok := call.Input["command"].(string); ok {
+				if hasUnsafeShellOperators(cmd) && !hasUnsafeShellOperators(exc.Command) {
+					continue
+				}
 				if matchGlob(exc.Command, cmd) {
 					return true
 				}
+			}
+		}
+	}
+	return false
+}
+
+// hasUnsafeShellOperators reports unquoted shell control, chaining, subshell,
+// redirection, or line-break syntax so broad command exceptions like
+// "go test *" cannot auto-approve chained commands.
+func hasUnsafeShellOperators(cmd string) bool {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if ch == '\n' || ch == '\r' {
+			return true
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if ch == '\\' && i+1 < len(cmd) {
+			i++
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '"':
+				inDouble = false
+			case '`':
+				return true
+			case '$':
+				if i+1 < len(cmd) && cmd[i+1] == '(' {
+					return true
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case ';', '|', '&', '`', '>', '<':
+			return true
+		case '$':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				return true
 			}
 		}
 	}

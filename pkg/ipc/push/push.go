@@ -10,6 +10,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/url"
 	"sync"
 	"time"
 
@@ -67,6 +70,8 @@ type Service struct {
 	vapidPublic  string
 	vapidPrivate string
 	subject      string // mailto: or https: URL for VAPID
+	httpClient *http.Client // test-only override
+	allowInsecureForTest bool
 }
 
 // Config configures the push notification service.
@@ -141,7 +146,97 @@ func (s *Service) SendToSubscription(ctx context.Context, sub *Subscription, not
 	return s.sendPayloadToSubscription(ctx, sub, payload)
 }
 
+// ValidateEndpointURL ensures an endpoint uses HTTPS and cannot target a non-public IP.
+func ValidateEndpointURL(ctx context.Context, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("endpoint must be an https URL with a host")
+	}
+	return validateHostIPs(ctx, u.Hostname())
+}
+
+func blockedIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+func validateHostIPs(ctx context.Context, host string) error {
+	if ip := net.ParseIP(host); ip != nil {
+		if blockedIP(ip) {
+			return fmt.Errorf("endpoint resolves to a prohibited IP address")
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		// An unresolvable host cannot be dialed; the transport repeats this
+		// check immediately before connecting, preventing DNS rebinding.
+		return nil
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("endpoint host has no addresses")
+	}
+	for _, addr := range ips {
+		if blockedIP(addr.IP) {
+			return fmt.Errorf("endpoint resolves to a prohibited IP address")
+		}
+	}
+	return nil
+}
+
+func endpointTransport() *http.Transport {
+	return &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("endpoint host has no addresses")
+		}
+		for _, addr := range ips {
+			if blockedIP(addr.IP) {
+				return nil, fmt.Errorf("endpoint resolves to a prohibited IP address")
+			}
+		}
+		var lastErr error
+		for _, addr := range ips {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(addr.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		return nil, lastErr
+	}}
+}
+
+func (s *Service) pushHTTPClient() *http.Client {
+	if s.httpClient != nil {
+		return s.httpClient
+	}
+	return &http.Client{
+		Transport: endpointTransport(),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if err := ValidateEndpointURL(req.Context(), req.URL.String()); err != nil {
+				return fmt.Errorf("invalid redirect endpoint: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
 func (s *Service) sendPayloadToSubscription(ctx context.Context, sub *Subscription, payload []byte) error {
+	if !s.allowInsecureForTest {
+		if err := ValidateEndpointURL(ctx, sub.Endpoint); err != nil {
+			return fmt.Errorf("invalid push endpoint: %w", err)
+		}
+	}
 	wpSub := &webpush.Subscription{
 		Endpoint: sub.Endpoint,
 		Keys: webpush.Keys{
@@ -156,6 +251,7 @@ func (s *Service) sendPayloadToSubscription(ctx context.Context, sub *Subscripti
 		VAPIDPrivateKey: s.vapidPrivate,
 		TTL:             3600, // 1 hour
 		Urgency:         webpush.UrgencyHigh,
+		HTTPClient:      s.pushHTTPClient(),
 	})
 	if err != nil {
 		return fmt.Errorf("failed to send notification: %w", err)
