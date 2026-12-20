@@ -277,6 +277,7 @@ type Session struct {
 	fuseMerged        string
 	fuseMounted       bool
 	cellRT            *cells.Runtime
+	cellRelease       func()
 	cellInst          *cells.Instance
 	snapshotTree      string
 	snapshotHashes    map[string][32]byte

@@ -71,6 +71,7 @@ type Orchestrator struct {
 	mu              sync.RWMutex
 	worktreeManager WorktreeManager
 	agents          map[string]*Agent
+	retiredTrees    []*Agent
 	tasks           chan *AgentTask
 	results         chan *AgentResult
 	maxAgents       int
@@ -229,6 +230,9 @@ func (o *Orchestrator) executeTask(agentID string, task *AgentTask) *AgentResult
 	// not be performed under the lock. Readers should handle Worktree == nil
 	// gracefully during the window between registration and worktree assignment.
 	o.mu.Lock()
+	if prev, ok := o.agents[agentID]; ok && prev != nil && prev.Worktree != nil {
+		o.retiredTrees = append(o.retiredTrees, prev)
+	}
 	o.agents[agentID] = &Agent{
 		ID:        agentID,
 		Status:    StatusRunning,
@@ -318,6 +322,19 @@ func (o *Orchestrator) Cleanup() error {
 	defer o.mu.Unlock()
 
 	var errors []string
+	var remaining []*Agent
+	for _, agent := range o.retiredTrees {
+		if agent == nil || agent.Worktree == nil {
+			continue
+		}
+		if err := o.worktreeManager.Remove(agent.Worktree.Branch, false); err != nil {
+			errors = append(errors, fmt.Sprintf("%s: %v", agent.ID, err))
+			remaining = append(remaining, agent)
+			continue
+		}
+		agent.Worktree = nil
+	}
+	o.retiredTrees = remaining
 	for _, agent := range o.agents {
 		if agent.Status != StatusCompleted && agent.Status != StatusFailed {
 			continue

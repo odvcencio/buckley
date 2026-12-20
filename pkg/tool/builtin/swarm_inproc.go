@@ -195,7 +195,8 @@ func (r *buckleySubagentRunner) ensureModelManagerForModel(modelID string) (*con
 }
 
 type inProcScopeGuard struct {
-	mu           sync.Mutex
+	pathMu       sync.Mutex
+	pathLocks    map[string]*sync.Mutex
 	workDir      string
 	sess         *overlay.Session
 	allowedRel   map[string]bool
@@ -366,10 +367,44 @@ func combinePathFilters(filters ...func(rel string) error) func(rel string) erro
 	}
 }
 
-func (g *inProcScopeGuard) acquireLock() func() error {
-	g.mu.Lock()
+func (g *inProcScopeGuard) acquirePathLocks(rels []string) func() error {
+	if g == nil || len(rels) == 0 {
+		return func() error { return nil }
+	}
+	unique := make([]string, 0, len(rels))
+	seen := make(map[string]struct{}, len(rels))
+	for _, raw := range rels {
+		key := filepath.ToSlash(filepath.Clean(raw))
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		unique = append(unique, key)
+	}
+	sort.Strings(unique)
+
+	locks := make([]*sync.Mutex, len(unique))
+	g.pathMu.Lock()
+	if g.pathLocks == nil {
+		g.pathLocks = make(map[string]*sync.Mutex, len(unique))
+	}
+	for i, key := range unique {
+		m, ok := g.pathLocks[key]
+		if !ok {
+			m = &sync.Mutex{}
+			g.pathLocks[key] = m
+		}
+		locks[i] = m
+	}
+	g.pathMu.Unlock()
+
+	for _, m := range locks {
+		m.Lock()
+	}
 	return sync.OnceValue(func() error {
-		g.mu.Unlock()
+		for i := len(locks) - 1; i >= 0; i-- {
+			locks[i].Unlock()
+		}
 		return nil
 	})
 }
@@ -382,10 +417,11 @@ func (g *inProcScopeGuard) LockEdit(absPath string) (func() error, error) {
 	if err := g.checkRel(rel); err != nil {
 		return nil, err
 	}
-	return g.acquireLock(), nil
+	return g.acquirePathLocks([]string{rel}), nil
 }
 
 func (g *inProcScopeGuard) LockFiles(paths []string) (func() error, error) {
+	rels := make([]string, 0, len(paths))
 	for _, p := range paths {
 		rel, err := g.normalizeRel(p)
 		if err != nil {
@@ -394,8 +430,9 @@ func (g *inProcScopeGuard) LockFiles(paths []string) (func() error, error) {
 		if err := g.checkRel(rel); err != nil {
 			return nil, err
 		}
+		rels = append(rels, rel)
 	}
-	return g.acquireLock(), nil
+	return g.acquirePathLocks(rels), nil
 }
 
 func (g *inProcScopeGuard) ValidateEdit(absPath, _, _ string) error {

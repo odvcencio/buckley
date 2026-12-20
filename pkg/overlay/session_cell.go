@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/odvcencio/cells"
@@ -17,10 +18,82 @@ import (
 
 const cellLifecycleTimeout = 30 * time.Second
 
+// CellSessionOptions configures optional isolation and egress settings for a Cells session.
+type CellSessionOptions struct {
+	GatewaySocket string
+	Allowlist     []string
+}
+
+type pooledCellRuntime struct {
+	rt     *cells.Runtime
+	refs   int
+	closed bool
+}
+
+var (
+	cellPoolMu sync.Mutex
+	cellPool   = make(map[string]*pooledCellRuntime)
+)
+
+func acquirePooledCellRuntime(absRoot, cacheDir, stateDir string) (*cells.Runtime, func(), error) {
+	key := absRoot + "\x00" + cacheDir
+	cellPoolMu.Lock()
+	if entry, ok := cellPool[key]; ok && !entry.closed {
+		entry.refs++
+		rt := entry.rt
+		cellPoolMu.Unlock()
+		return rt, func() { releasePooledCellRuntime(key, entry) }, nil
+	}
+	cellPoolMu.Unlock()
+
+	rt, err := cells.New(
+		cells.WithWorkDir(absRoot),
+		cells.WithStateDir(stateDir),
+		cells.WithCacheDir(cacheDir),
+		cells.WithZygoteWarmup(1),
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	entry := &pooledCellRuntime{rt: rt, refs: 1}
+	cellPoolMu.Lock()
+	if existing, ok := cellPool[key]; ok && !existing.closed {
+		existing.refs++
+		cellPoolMu.Unlock()
+		_ = rt.Close()
+		return existing.rt, func() { releasePooledCellRuntime(key, existing) }, nil
+	}
+	cellPool[key] = entry
+	cellPoolMu.Unlock()
+	return rt, func() { releasePooledCellRuntime(key, entry) }, nil
+}
+
+func releasePooledCellRuntime(key string, entry *pooledCellRuntime) {
+	cellPoolMu.Lock()
+	entry.refs--
+	var toClose *cells.Runtime
+	if entry.refs <= 0 && !entry.closed {
+		entry.closed = true
+		if cellPool[key] == entry {
+			delete(cellPool, key)
+		}
+		toClose = entry.rt
+	}
+	cellPoolMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
 // PrepareCellSessionWithSeed creates an isolated Cells CoW session rooted at
 // workDir using TierHardened (user/mount/pid/net namespaces + Landlock + overlayfs)
 // when available, or TierWorkspace otherwise, seeding any prior FileChanges.
 func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChange) (*Session, error) {
+	return PrepareCellSessionWithOptions(workDir, claims, seed, CellSessionOptions{})
+}
+
+// PrepareCellSessionWithOptions creates an isolated Cells CoW session with optional gateway egress.
+func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileChange, opts CellSessionOptions) (*Session, error) {
 	s, err := initBaseSession(workDir, claims, seed)
 	if err != nil {
 		return nil, err
@@ -34,12 +107,8 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 	if err != nil {
 		return fail(fmt.Errorf("overlay: prepare cells cache: %w", err))
 	}
-	rt, err := cells.New(
-		cells.WithWorkDir(s.absRoot),
-		cells.WithStateDir(filepath.Join(s.scratchDir, "cell-state")),
-		cells.WithCacheDir(cellCache),
-		cells.WithZygoteWarmup(1),
-	)
+	stateDir := filepath.Join(filepath.Dir(cellCache), "cells-state")
+	rt, releaseRT, err := acquirePooledCellRuntime(s.absRoot, cellCache, stateDir)
 	if err != nil {
 		return fail(fmt.Errorf("overlay: init cells runtime: %w", err))
 	}
@@ -47,29 +116,37 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 	ctx := context.Background()
 	caps, err := rt.Probe(ctx)
 	if err != nil {
-		_ = rt.Close()
+		releaseRT()
 		return fail(fmt.Errorf("overlay: probe cells runtime: %w", err))
 	}
 	tier := cells.TierWorkspace
 	if caps.MaxTier >= uint8(cells.TierHardened) {
 		tier = cells.TierHardened
 	}
+	netPolicy := cells.NetworkPolicy{Mode: "none"}
+	if strings.TrimSpace(opts.GatewaySocket) != "" {
+		netPolicy = cells.NetworkPolicy{
+			Mode:          "gateway",
+			GatewaySocket: strings.TrimSpace(opts.GatewaySocket),
+			Allowlist:     append([]string(nil), opts.Allowlist...),
+		}
+	}
 	resolved, err := rt.Resolve(ctx, cells.Spec{
 		Workspace:   s.absRoot,
 		MinimumTier: tier,
-		Network:     cells.NetworkPolicy{Mode: "none"},
+		Network:     netPolicy,
 		Caches: []cells.CacheMount{
 			{Name: "gocache", Mode: cells.CacheShared},
 		},
 	})
 	if err != nil {
-		_ = rt.Close()
+		releaseRT()
 		return fail(fmt.Errorf("overlay: resolve cell spec: %w", err))
 	}
 
 	inst, err := rt.Instantiate(ctx, resolved, resolved.RootTree)
 	if err != nil {
-		_ = rt.Close()
+		releaseRT()
 		return fail(fmt.Errorf("overlay: instantiate cell: %w", err))
 	}
 
@@ -78,14 +155,14 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 		if sc.Deleted {
 			if _, eerr := inst.Exec(ctx, cells.Command{Argv: []string{"rm", "-f", "--", rel}}, cells.Streams{}); eerr != nil {
 				_ = inst.Destroy(context.Background())
-				_ = rt.Close()
+				releaseRT()
 				return fail(fmt.Errorf("overlay: seed delete %q in cell: %w", rel, eerr))
 			}
 			continue
 		}
 		if werr := inst.WriteFile(rel, sc.After, sc.AfterMode); werr != nil {
 			_ = inst.Destroy(context.Background())
-			_ = rt.Close()
+			releaseRT()
 			return fail(fmt.Errorf("overlay: seed write %q in cell: %w", rel, werr))
 		}
 	}
@@ -93,6 +170,7 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 	s.backend = BackendCells
 	s.cellRT = rt
 	s.cellInst = inst
+	s.cellRelease = releaseRT
 	return s, nil
 }
 
@@ -264,7 +342,21 @@ func (s *Session) cellChanges() ([]FileChange, error) {
 			})
 			continue
 		}
-		data, rerr := os.ReadFile(joinRel(upperDir, rel))
+		upperPath := joinRel(upperDir, rel)
+		if err := ensureConfinedHostTarget(upperDir, upperPath); err != nil {
+			return nil, fmt.Errorf("overlay: unsafe cell changed path %q: %w", rel, err)
+		}
+		info, lerr := os.Lstat(upperPath)
+		if lerr != nil {
+			return nil, fmt.Errorf("overlay: stat cell changed file %q: %w", rel, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("overlay: refusing symlink cell changed file %q", rel)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		data, rerr := os.ReadFile(upperPath)
 		if rerr != nil {
 			return nil, fmt.Errorf("overlay: read cell changed file %q: %w", rel, rerr)
 		}
@@ -297,9 +389,10 @@ func (s *Session) cellChanges() ([]FileChange, error) {
 func (s *Session) cellClose() error {
 	// Caller (Session.Close) holds s.mu.
 	inst := s.cellInst
-	rt := s.cellRT
+	release := s.cellRelease
 	s.cellInst = nil
 	s.cellRT = nil
+	s.cellRelease = nil
 
 	var err error
 	if inst != nil {
@@ -307,10 +400,8 @@ func (s *Session) cellClose() error {
 		err = inst.Destroy(ctx)
 		cancel()
 	}
-	if rt != nil {
-		if cerr := rt.Close(); cerr != nil && err == nil {
-			err = cerr
-		}
+	if release != nil {
+		release()
 	}
 	if s.scratchDir != "" {
 		if rerr := workspace.RemoveTree(s.scratchDir); rerr != nil && err == nil {

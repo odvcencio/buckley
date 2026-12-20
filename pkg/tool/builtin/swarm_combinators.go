@@ -587,12 +587,12 @@ func reconcileAndVerifyAdversarial(
 	if vc == "" || strings.EqualFold(vc, "auto") {
 		vc = strings.TrimSpace(defaultVC)
 	}
-	if len(combinedChanges) > 0 && vc == "" {
+	if len(combinedChanges) > 0 && (vc == "" || strings.TrimSpace(workDir) == "") {
 		reconciler.DiscardWorker(redRunID)
 		reconciler.DiscardWorker(blueRunID)
-		return 0, 0, fmt.Errorf("adversarial combined verification requires a non-empty verification command")
+		return 0, 0, fmt.Errorf("adversarial combined verification requires a non-empty verification command and workDir")
 	}
-	if vc != "" && len(combinedChanges) > 0 && strings.TrimSpace(workDir) != "" {
+	if vc != "" && len(combinedChanges) > 0 {
 		combinedSess, err := overlay.PrepareCombinedSession(workDir, combinedChanges)
 		if err != nil {
 			reconciler.DiscardWorker(redRunID)

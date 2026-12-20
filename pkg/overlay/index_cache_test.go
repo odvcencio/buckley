@@ -19,6 +19,7 @@ func resetIndexCacheForTest() {
 	indexCache.entries = make(map[string]cachedFileSummary)
 	indexCache.elems = make(map[string]*list.Element)
 	indexCache.lru = list.New()
+	indexCache.diskLoaded = make(map[string]bool)
 	indexCache.mu.Unlock()
 	pathBuildFlights.mu.Lock()
 	pathBuildFlights.calls = make(map[string]*pathBuildCall)

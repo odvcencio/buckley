@@ -64,6 +64,8 @@ func BuckleyDialect() eusocia.Dialect {
 		attrs["context_fold_tool_calls"] = spec(intType)
 		attrs["fold_tool_calls"] = spec(intType)
 		attrs["on_scope_fault"] = onScopeFaultSpec
+		attrs["egress"] = spec(strType)
+		attrs["gateway_rules"] = spec(mapListType)
 	}
 
 	swarmAttrs := map[string]eusocia.AttrSpec{

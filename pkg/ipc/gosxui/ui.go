@@ -304,10 +304,14 @@ func NewHandler(backend Backend) http.Handler {
 			gosx.Attr("rel", "stylesheet"),
 			gosx.Attr("href", "/assets/mission-control.css"),
 		)))
-		ctx.AddHead(gosx.El("script", gosx.Attrs(
+		scriptAttrs := []any{
 			gosx.Attr("src", "/assets/mission-control.js"),
 			gosx.BoolAttr("defer"),
-		)))
+		}
+		if nonce := server.RequestNonce(ctx.Request); nonce != "" {
+			scriptAttrs = append(scriptAttrs, gosx.Attr("nonce", nonce))
+		}
+		ctx.AddHead(gosx.El("script", gosx.Attrs(scriptAttrs...)))
 		if IsPartialRequest(ctx.Request) && data.Authenticated && data.Error == "" {
 			return renderLiveRegions(data)
 		}

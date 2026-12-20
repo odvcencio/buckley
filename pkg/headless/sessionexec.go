@@ -564,6 +564,8 @@ func (r *Runner) beginDurableTranscript(command sessionexec.Command) error {
 	r.mu.Lock()
 	r.conv = conv
 	r.durableBuffer = nil
+	r.durableBufferBytes = 0
+	r.durableBufferTokens = 0
 	r.durableBufferNext = command.NextTranscriptOrdinal
 	r.durableBufferErr = nil
 	r.durableBuffering = true
@@ -585,6 +587,8 @@ func (r *Runner) finishDurableTranscript(enabled bool) ([]sessionexec.Transcript
 	entries := append([]sessionexec.TranscriptEntry(nil), r.durableBuffer...)
 	err := r.durableBufferErr
 	r.durableBuffer = nil
+	r.durableBufferBytes = 0
+	r.durableBufferTokens = 0
 	r.durableBufferErr = nil
 	r.durableBuffering = false
 	r.mu.Unlock()
@@ -623,15 +627,22 @@ func (r *Runner) bufferDurableConversationMessage(message conversation.Message) 
 		IsSummary:        stored.IsSummary,
 		IsTruncated:      stored.IsTruncated,
 	}
-	candidate := append(append([]sessionexec.TranscriptEntry(nil), r.durableBuffer...), entry)
-	canonical, err := sessionexec.ValidateTranscriptEntries(candidate, r.durableBufferNext)
+	canonical, nextBytes, nextTokens, err := sessionexec.ValidateTranscriptEntryAppend(
+		entry,
+		entry.Ordinal,
+		len(r.durableBuffer),
+		r.durableBufferBytes,
+		r.durableBufferTokens,
+	)
 	if err != nil {
 		if r.durableBufferErr == nil {
 			r.durableBufferErr = err
 		}
 		return true, err
 	}
-	r.durableBuffer = canonical
+	r.durableBuffer = append(r.durableBuffer, canonical)
+	r.durableBufferBytes = nextBytes
+	r.durableBufferTokens = nextTokens
 	return true, nil
 }
 

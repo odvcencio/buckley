@@ -173,6 +173,9 @@ func cloneMessage(msg Message) Message {
 	if len(msg.ToolCalls) > 0 {
 		msg.ToolCalls = append([]ToolCall(nil), msg.ToolCalls...)
 	}
+	if parts, ok := msg.Content.([]ContentPart); ok && len(parts) > 0 {
+		msg.Content = append([]ContentPart(nil), parts...)
+	}
 	return msg
 }
 

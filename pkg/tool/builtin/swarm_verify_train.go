@@ -372,6 +372,17 @@ func runCombinedVerification(ctx context.Context, cmd *exec.Cmd) (string, int, e
 	return output, 0, nil
 }
 
+var goTestBoolFlags = map[string]bool{
+	"-v":        true,
+	"-race":     true,
+	"-short":    true,
+	"-failfast": true,
+	"-json":     true,
+	"-cover":    true,
+	"-benchmem": true,
+	"-fullpath": true,
+}
+
 var goTestValueFlags = map[string]bool{
 	"-count":        true,
 	"-timeout":      true,
@@ -383,18 +394,12 @@ var goTestValueFlags = map[string]bool{
 	"-benchtime":    true,
 	"-fuzz":         true,
 	"-fuzztime":     true,
-	"-coverpkg":     true,
 	"-covermode":    true,
 	"-coverprofile": true,
-	"-cpuprofile":   true,
-	"-memprofile":   true,
-	"-blockprofile": true,
-	"-mutexprofile": true,
-	"-trace":        true,
-	"-outputdir":    true,
-	"-mod":          true,
-	"-ldflags":      true,
-	"-gcflags":      true,
+	"-shuffle":      true,
+	"-vet":          true,
+	"-skip":         true,
+	"-list":         true,
 }
 
 func tokenizeTrainCommand(raw string) ([]string, bool) {
@@ -514,6 +519,10 @@ func parseGoTestTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
 				return goTestTrainCmd{}, false
 			}
 			if eq := strings.IndexByte(tok, '='); eq > 0 {
+				flagName := tok[:eq]
+				if !goTestValueFlags[flagName] && !goTestBoolFlags[flagName] {
+					return goTestTrainCmd{}, false
+				}
 				out.flags = append(out.flags, tok)
 				continue
 			}
@@ -524,6 +533,9 @@ func parseGoTestTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
 				out.flags = append(out.flags, tok+"="+tokens[i+1])
 				i++
 				continue
+			}
+			if !goTestBoolFlags[tok] {
+				return goTestTrainCmd{}, false
 			}
 			out.flags = append(out.flags, tok)
 			continue

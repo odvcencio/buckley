@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +47,7 @@ type EgressGateway struct {
 	timeout      time.Duration
 	maxBodyBytes int64
 	listener     net.Listener
+	socketPath   string
 	server       *http.Server
 	baseURL      string
 	client       *http.Client
@@ -64,6 +67,30 @@ var gatewayStripHeaders = []string{
 	"Proxy-Connection",
 	"TE",
 	"Trailer",
+}
+
+var gatewayHopByHopHeaders = map[string]bool{
+	"connection":          true,
+	"keep-alive":          true,
+	"proxy-authenticate":  true,
+	"proxy-authorization": true,
+	"te":                  true,
+	"trailer":             true,
+	"transfer-encoding":   true,
+	"upgrade":             true,
+	"proxy-connection":    true,
+}
+
+func gatewayNominatedHeaders(h http.Header) map[string]bool {
+	out := make(map[string]bool)
+	for _, val := range h.Values("Connection") {
+		for _, tok := range strings.Split(val, ",") {
+			if name := strings.ToLower(strings.TrimSpace(tok)); name != "" {
+				out[name] = true
+			}
+		}
+	}
+	return out
 }
 
 var gatewayCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
@@ -100,7 +127,14 @@ func NewEgressGateway(cfg GatewayConfig) (*EgressGateway, error) {
 		}
 		copiedHeaders := make(map[string]string, len(r.InjectHeaders))
 		for k, v := range r.InjectHeaders {
-			copiedHeaders[k] = v
+			name := strings.TrimSpace(k)
+			if name == "" || strings.ContainsAny(name, " \t\r\n:") || gatewayHopByHopHeaders[strings.ToLower(name)] {
+				return nil, fmt.Errorf("sandbox gateway: invalid or hop-by-hop injected header %q", k)
+			}
+			if strings.ContainsAny(v, "\r\n") {
+				return nil, fmt.Errorf("sandbox gateway: invalid value for injected header %q", k)
+			}
+			copiedHeaders[name] = v
 		}
 		copiedPrefixes := make([]string, 0, len(r.PathPrefixes))
 		for _, p := range r.PathPrefixes {
@@ -294,6 +328,50 @@ func (g *EgressGateway) Env(serviceBaseEnv map[string]string, placeholderSecretV
 	return out
 }
 
+// StartUnix binds the gateway on a mode-0600 Unix domain socket for CLONE_NEWNET cells.
+func (g *EgressGateway) StartUnix(socketPath string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return errors.New("sandbox gateway: already closed")
+	}
+	if g.listener != nil {
+		return nil
+	}
+	clean := filepath.Clean(socketPath)
+	_ = os.Remove(clean)
+	if err := os.MkdirAll(filepath.Dir(clean), 0o700); err != nil {
+		return fmt.Errorf("sandbox gateway: mkdir socket dir: %w", err)
+	}
+	ln, err := net.Listen("unix", clean)
+	if err != nil {
+		return fmt.Errorf("sandbox gateway: listen unix %q: %w", clean, err)
+	}
+	if err := os.Chmod(clean, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(clean)
+		return fmt.Errorf("sandbox gateway: chmod unix socket: %w", err)
+	}
+	g.listener = ln
+	g.socketPath = clean
+	g.baseURL = "http://unix"
+	g.server = &http.Server{
+		Handler:           http.HandlerFunc(g.serveHTTP),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		_ = g.server.Serve(ln)
+	}()
+	return nil
+}
+
+// SocketPath returns the bound Unix socket path when started with StartUnix.
+func (g *EgressGateway) SocketPath() string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.socketPath
+}
+
 // Close gracefully shuts down the gateway listener and idle connections.
 func (g *EgressGateway) Close(ctx context.Context) error {
 	g.mu.Lock()
@@ -303,17 +381,22 @@ func (g *EgressGateway) Close(ctx context.Context) error {
 	}
 	g.closed = true
 	srv := g.server
+	sock := g.socketPath
 	g.mu.Unlock()
 	if g.client != nil {
 		g.client.CloseIdleConnections()
 	}
-	if srv == nil {
-		return nil
+	var err error
+	if srv != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		err = srv.Shutdown(ctx)
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if sock != "" {
+		_ = os.Remove(sock)
 	}
-	return srv.Shutdown(ctx)
+	return err
 }
 
 func (g *EgressGateway) matchRule(host, reqPath string) (GatewayRule, bool) {
@@ -328,7 +411,11 @@ func (g *EgressGateway) matchRule(host, reqPath string) (GatewayRule, bool) {
 		return rule, true
 	}
 	for _, prefix := range rule.PathPrefixes {
-		if strings.HasPrefix(reqPath, prefix) {
+		if strings.HasSuffix(prefix, "/") {
+			if strings.HasPrefix(reqPath, prefix) {
+				return rule, true
+			}
+		} else if reqPath == prefix || strings.HasPrefix(reqPath, prefix+"/") {
 			return rule, true
 		}
 	}
@@ -361,14 +448,32 @@ func (g *EgressGateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var body io.Reader
 	if r.Body != nil {
-		body = io.LimitReader(r.Body, g.maxBodyBytes)
+		limited := http.MaxBytesReader(w, r.Body, g.maxBodyBytes)
+		buf, rerr := io.ReadAll(limited)
+		if rerr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(rerr, &maxErr) {
+				http.Error(w, "request entity too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "bad request body", http.StatusBadRequest)
+			return
+		}
+		if len(buf) > 0 {
+			body = strings.NewReader(string(buf))
+		}
 	}
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), body)
 	if err != nil {
 		http.Error(w, "bad gateway request", http.StatusBadRequest)
 		return
 	}
+	nominated := gatewayNominatedHeaders(r.Header)
 	for k, vals := range r.Header {
+		lk := strings.ToLower(k)
+		if gatewayHopByHopHeaders[lk] || nominated[lk] {
+			continue
+		}
 		for _, v := range vals {
 			outReq.Header.Add(k, v)
 		}
@@ -392,7 +497,12 @@ func (g *EgressGateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	respNominated := gatewayNominatedHeaders(resp.Header)
 	for k, vals := range resp.Header {
+		lk := strings.ToLower(k)
+		if gatewayHopByHopHeaders[lk] || respNominated[lk] {
+			continue
+		}
 		if strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Content-Length") {
 			continue
 		}

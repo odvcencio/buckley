@@ -137,7 +137,7 @@ func TestNewHandlerRendersGoSXDocumentAndAsset(t *testing.T) {
 		t.Fatalf("dynamic page cache control = %q", resp.Header().Get("Cache-Control"))
 	}
 	body := resp.Body.String()
-	for _, want := range []string{"Mission Control", "run-1", "/assets/mission-control.css", "data-gosx-navigation"} {
+	for _, want := range []string{"Mission Control", "run-1", "/assets/mission-control.css", "/assets/mission-control.js", `data-gosx-document="true"`, `data-gosx-enhancement-layer="html"`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("rendered GoSX document missing %q: %s", want, body)
 		}

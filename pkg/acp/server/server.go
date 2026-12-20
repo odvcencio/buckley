@@ -366,25 +366,49 @@ func (s *Server) UpdateSessionContext(_ context.Context, req *acppb.ContextDelta
 		s.sessionContexts[req.SessionId] = ctx
 	}
 
-	// Apply added files
-	for _, file := range req.AddedFiles {
-		if strings.TrimSpace(file) != "" {
-			ctx.Files[file] = true
-		}
-	}
+	const (
+		maxSessionContextFiles    = 4096
+		maxSessionContextMeta     = 256
+		maxSessionContextValueLen = 4096
+	)
 
-	// Apply removed files
+	// Apply removed files before adding so replacements fit within bounds.
 	for _, file := range req.RemovedFiles {
 		delete(ctx.Files, file)
+	}
+
+	// Apply added files
+	for _, file := range req.AddedFiles {
+		if strings.TrimSpace(file) == "" {
+			continue
+		}
+		if len(file) > maxSessionContextValueLen {
+			return nil, statusError(codes.InvalidArgument, "added file path exceeds size limit")
+		}
+		if _, ok := ctx.Files[file]; !ok && len(ctx.Files) >= maxSessionContextFiles {
+			return nil, statusError(codes.ResourceExhausted, "session context file limit exceeded")
+		}
+		ctx.Files[file] = true
+	}
+
+	// Apply metadata bounds (check before caller loop below if any)
+	if len(ctx.Metadata) > maxSessionContextMeta {
+		return nil, statusError(codes.ResourceExhausted, "session context metadata limit exceeded")
 	}
 
 	// Apply metadata updates
 	for k, v := range req.Metadata {
 		if v == "" {
 			delete(ctx.Metadata, k)
-		} else {
-			ctx.Metadata[k] = v
+			continue
 		}
+		if len(k) > maxSessionContextValueLen || len(v) > maxSessionContextValueLen {
+			return nil, statusError(codes.InvalidArgument, "session context metadata entry exceeds size limit")
+		}
+		if _, ok := ctx.Metadata[k]; !ok && len(ctx.Metadata) >= maxSessionContextMeta {
+			return nil, statusError(codes.ResourceExhausted, "session context metadata limit exceeded")
+		}
+		ctx.Metadata[k] = v
 	}
 
 	ctx.UpdatedAt = time.Now()

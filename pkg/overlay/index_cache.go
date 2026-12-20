@@ -3,10 +3,15 @@ package overlay
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"hash/fnv"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,7 +19,12 @@ import (
 	"m31labs.dev/canopy/pkg/model"
 )
 
-const maxCachedFileSummaries = 2048
+const (
+	maxCachedFileSummaries    = 2048
+	maxDiskHydrateCacheBytes  = 16 << 20
+	maxDiskHydrateCacheFiles  = 64
+	disableHydrateDiskCacheEv = "BUCKLEY_DISABLE_HYDRATE_DISK_CACHE"
+)
 
 type cachedFileSummary struct {
 	size            int64
@@ -30,14 +40,16 @@ type fileSummaryCache struct {
 	// elems maps a key to its element in lru (front = most recently
 	// used, back = eviction candidate). Values stored in the list are
 	// the cache keys (string).
-	elems map[string]*list.Element
-	lru   *list.List
+	elems      map[string]*list.Element
+	lru        *list.List
+	diskLoaded map[string]bool
 }
 
 var indexCache = &fileSummaryCache{
-	entries: make(map[string]cachedFileSummary),
-	elems:   make(map[string]*list.Element),
-	lru:     list.New(),
+	entries:    make(map[string]cachedFileSummary),
+	elems:      make(map[string]*list.Element),
+	lru:        list.New(),
+	diskLoaded: make(map[string]bool),
 }
 
 // initLocked lazily (re)initialises the LRU structures. It tolerates a
@@ -52,6 +64,9 @@ func (c *fileSummaryCache) initLocked() {
 	}
 	if c.lru == nil {
 		c.lru = list.New()
+	}
+	if c.diskLoaded == nil {
+		c.diskLoaded = make(map[string]bool)
 	}
 	if len(c.elems) != len(c.entries) || len(c.elems) != c.lru.Len() {
 		// Structures disagree (e.g. entries was replaced externally):
@@ -207,6 +222,211 @@ func finishPathBuild(key string, call *pathBuildCall) {
 	close(call.done)
 }
 
+type diskHydrateCacheEntry struct {
+	Path            string            `json:"path"`
+	Size            int64             `json:"size"`
+	ModTimeUnixNano int64             `json:"mod_time_unix_nano"`
+	ContentHash     uint64            `json:"content_hash,omitempty"`
+	HasHash         bool              `json:"has_hash,omitempty"`
+	Summary         model.FileSummary `json:"summary"`
+}
+
+type diskHydrateCacheFile struct {
+	Version int                     `json:"version"`
+	Root    string                  `json:"root"`
+	Entries []diskHydrateCacheEntry `json:"entries"`
+}
+
+func hydrateDiskCacheDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(disableHydrateDiskCacheEv))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+func hydrateDiskCacheDir() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(base) == "" {
+		return "", err
+	}
+	return filepath.Join(base, "buckley", "hydrate-cache"), nil
+}
+
+func hydrateDiskCachePath(absRoot string) (string, string, bool) {
+	if hydrateDiskCacheDisabled() || strings.TrimSpace(absRoot) == "" {
+		return "", "", false
+	}
+	dir, err := hydrateDiskCacheDir()
+	if err != nil || dir == "" {
+		return "", "", false
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(absRoot)))
+	name := hex.EncodeToString(sum[:])[:24] + ".json"
+	return dir, filepath.Join(dir, name), true
+}
+
+func (c *fileSummaryCache) ensureWorkspaceLoaded(absRoot string) {
+	if c == nil || hydrateDiskCacheDisabled() {
+		return
+	}
+	cleanRoot := filepath.Clean(absRoot)
+	c.mu.Lock()
+	c.initLocked()
+	if c.diskLoaded[cleanRoot] {
+		c.mu.Unlock()
+		return
+	}
+	c.diskLoaded[cleanRoot] = true
+	c.mu.Unlock()
+
+	_, path, ok := hydrateDiskCachePath(cleanRoot)
+	if !ok {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxDiskHydrateCacheBytes {
+		return
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var payload diskHydrateCacheFile
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return
+	}
+	if payload.Version != 1 || filepath.Clean(payload.Root) != cleanRoot || len(payload.Entries) == 0 {
+		return
+	}
+	limit := len(payload.Entries)
+	if limit > maxCachedFileSummaries {
+		limit = maxCachedFileSummaries
+	}
+	for _, item := range payload.Entries[:limit] {
+		if item.Path == "" {
+			continue
+		}
+		if _, exists := c.get(item.Path); exists {
+			continue
+		}
+		c.store(item.Path, cachedFileSummary{
+			size:            item.Size,
+			modTimeUnixNano: item.ModTimeUnixNano,
+			contentHash:     item.ContentHash,
+			hasHash:         item.HasHash,
+			summary:         item.Summary,
+		})
+	}
+}
+
+func (c *fileSummaryCache) saveWorkspaceToDisk(absRoot string) {
+	if c == nil || hydrateDiskCacheDisabled() {
+		return
+	}
+	cleanRoot := filepath.Clean(absRoot)
+	dir, path, ok := hydrateDiskCachePath(cleanRoot)
+	if !ok {
+		return
+	}
+	prefix := cleanRoot + string(filepath.Separator)
+
+	c.mu.Lock()
+	c.initLocked()
+	entries := make([]diskHydrateCacheEntry, 0)
+	for el := c.lru.Front(); el != nil && len(entries) < maxCachedFileSummaries; el = el.Next() {
+		key, _ := el.Value.(string)
+		if key != cleanRoot && !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		entry, ok := c.entries[key]
+		if !ok {
+			continue
+		}
+		entries = append(entries, diskHydrateCacheEntry{
+			Path:            key,
+			Size:            entry.size,
+			ModTimeUnixNano: entry.modTimeUnixNano,
+			ContentHash:     entry.contentHash,
+			HasHash:         entry.hasHash,
+			Summary:         entry.summary,
+		})
+	}
+	c.mu.Unlock()
+
+	if len(entries) == 0 {
+		return
+	}
+	data, err := json.Marshal(diskHydrateCacheFile{
+		Version: 1,
+		Root:    cleanRoot,
+		Entries: entries,
+	})
+	if err != nil || len(data) > maxDiskHydrateCacheBytes {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(dir, "hydrate-*.tmp")
+	if err != nil {
+		return
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return
+	}
+	pruneHydrateDiskCacheDir(dir, maxDiskHydrateCacheFiles)
+}
+
+func pruneHydrateDiskCacheDir(dir string, maxFiles int) {
+	if maxFiles <= 0 {
+		return
+	}
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil || len(dirEntries) <= maxFiles {
+		return
+	}
+	type cacheFile struct {
+		path    string
+		modTime time.Time
+	}
+	var files []cacheFile
+	for _, de := range dirEntries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, cacheFile{
+			path:    filepath.Join(dir, de.Name()),
+			modTime: info.ModTime(),
+		})
+	}
+	if len(files) <= maxFiles {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	for i := 0; i < len(files)-maxFiles; i++ {
+		_ = os.Remove(files[i].path)
+	}
+}
+
 // cachedBuildPaths returns an index for relPaths, reusing cached
 // FileSummary entries for unchanged files and invoking
 // builder.BuildPaths only for cache misses.
@@ -217,6 +437,7 @@ func cachedBuildPaths(ctx context.Context, builder *index.Builder, absRoot strin
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	indexCache.ensureWorkspaceLoaded(absRoot)
 
 	seen := make(map[string]bool, len(relPaths))
 	orderedClean := make([]string, 0, len(relPaths))
@@ -437,5 +658,6 @@ func cachedBuildPaths(ctx context.Context, builder *index.Builder, absRoot strin
 		combined = append(combined, builtByClean[cleanRel])
 	}
 
+	indexCache.saveWorkspaceToDisk(absRoot)
 	return &model.Index{Root: absRoot, Files: combined}, nil
 }

@@ -592,20 +592,38 @@ func authSessionGaugeValue(t *testing.T) float64 {
 func assertGoSXNavigationCSP(t *testing.T, response *httptest.ResponseRecorder) {
 	t.Helper()
 	body := response.Body.String()
-	marker := `data-gosx-navigation="true" nonce="`
-	start := strings.Index(body, marker)
-	if start < 0 {
-		t.Fatal("GoSX progressive navigation script or nonce missing")
+	if !strings.Contains(body, `data-gosx-document="true"`) || !strings.Contains(body, `data-gosx-enhancement-layer="html"`) {
+		t.Fatalf("GoSX document metadata missing from response: %s", body)
 	}
-	start += len(marker)
-	end := strings.Index(body[start:], `"`)
-	if end <= 0 {
-		t.Fatal("GoSX navigation nonce is malformed")
+	marker := `data-gosx-navigation="true"`
+	idx := strings.Index(body, marker)
+	if idx < 0 {
+		marker = `src="/assets/mission-control.js"`
+		idx = strings.Index(body, marker)
 	}
-	nonce := body[start : start+end]
+	if idx < 0 {
+		t.Fatal("GoSX navigation or Mission Control script missing")
+	}
+	tagStart := strings.LastIndex(body[:idx], "<script")
+	tagEnd := strings.Index(body[idx:], ">")
+	if tagStart < 0 || tagEnd < 0 {
+		t.Fatal("enclosing <script> tag is malformed")
+	}
+	scriptTag := body[tagStart : idx+tagEnd+1]
+	nonceMarker := `nonce="`
+	nStart := strings.Index(scriptTag, nonceMarker)
+	if nStart < 0 {
+		t.Fatalf("script tag %q missing nonce attribute", scriptTag)
+	}
+	nStart += len(nonceMarker)
+	nEnd := strings.Index(scriptTag[nStart:], `"`)
+	if nEnd <= 0 {
+		t.Fatalf("script tag %q nonce is malformed", scriptTag)
+	}
+	nonce := scriptTag[nStart : nStart+nEnd]
 	csp := response.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "'nonce-"+nonce+"'") || !strings.Contains(csp, "form-action 'self'") {
-		t.Fatalf("CSP %q does not authorize the exact navigation nonce", csp)
+		t.Fatalf("CSP %q does not authorize the exact script nonce %q", csp, nonce)
 	}
 	if response.Header().Get("X-Frame-Options") != "DENY" || response.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("security headers missing: %+v", response.Header())

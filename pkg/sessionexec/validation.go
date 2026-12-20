@@ -377,6 +377,37 @@ func ValidateTranscriptEntries(entries []TranscriptEntry, nextOrdinal int) ([]Tr
 	return canonical, nil
 }
 
+// ValidateTranscriptEntryAppend validates appending a single transcript entry
+// in O(1) time against the running entry count, byte total, and token total.
+func ValidateTranscriptEntryAppend(entry TranscriptEntry, expectedOrdinal, currentCount int, currentBytes, currentTokens int64) (TranscriptEntry, int64, int64, error) {
+	if expectedOrdinal < 0 || expectedOrdinal > MaxTranscriptOrdinal {
+		return TranscriptEntry{}, 0, 0, validationError("transcript next ordinal out of range")
+	}
+	if currentCount < 0 || currentCount+1 > MaxTranscriptEntries {
+		return TranscriptEntry{}, 0, 0, validationError("too many transcript entries")
+	}
+	if entry.Ordinal != expectedOrdinal {
+		return TranscriptEntry{}, 0, 0, validationError("transcript ordinals must be contiguous")
+	}
+	canonical, err := ValidateTranscriptEntries([]TranscriptEntry{entry}, expectedOrdinal)
+	if err != nil {
+		return TranscriptEntry{}, 0, 0, err
+	}
+	c := canonical[0]
+	entryBytes := int64(len(c.Content)) +
+		int64(len(c.ContentJSON)) +
+		int64(len(c.ToolCalls)) +
+		int64(len(c.Reasoning)) +
+		int64(len(c.ReasoningDetails))
+	if currentBytes < 0 || currentBytes > int64(MaxTranscriptTotalBytes)-entryBytes {
+		return TranscriptEntry{}, 0, 0, validationError("transcript payload too large")
+	}
+	if currentTokens < 0 || currentTokens > MaxCompletionTokens-c.Tokens {
+		return TranscriptEntry{}, 0, 0, validationError("completion tokens out of range")
+	}
+	return c, currentBytes + entryBytes, currentTokens + c.Tokens, nil
+}
+
 func TranscriptEntryDigest(entry TranscriptEntry) (string, error) {
 	_, _, digest, err := TranscriptEntryPayload(entry)
 	return digest, err

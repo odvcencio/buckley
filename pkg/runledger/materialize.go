@@ -118,6 +118,7 @@ func buildRunNode(run AgentRun, byParent map[string][]AgentRun, eventsByRun map[
 		return nil, fmt.Errorf("runledger: run %s appears in its own ancestry; parent links form a cycle", run.RunID)
 	}
 	visited[run.RunID] = true
+	defer delete(visited, run.RunID)
 	state, err := MaterializeRun(run.RunID, eventsByRun[run.RunID])
 	if err != nil {
 		return nil, err

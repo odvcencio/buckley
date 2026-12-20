@@ -88,7 +88,7 @@ func printEusociaUsage(w io.Writer) {
 Subcommands:
   check [--dir DIR] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
   fmt [--check|-w] <file.eus|@template>
-  emit [--target eusocia-ir-json|github-actions|slurm] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus|@template>
+  emit [--target eusocia-ir-json|github-actions|slurm|ax] [--allow-sunset] [--param K=V]... [-o FILE] <file.eus|@template>
   explain [--dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--allow-sunset] [--param K=V]... [--format text|json] <file.eus|@template>
   templates [--format text|json]
   history [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] [--env HASH] [--format text|json]
@@ -514,7 +514,7 @@ func runEusociaEmit(args []string, stdout, stderr io.Writer) error {
 
 	var outData []byte
 	switch target {
-	case "eusocia-ir-json", "github-actions", "slurm":
+	case "eusocia-ir-json", "github-actions", "slurm", "ax":
 		ir, diags, cerr := compile.Source(srcName, src, compile.Options{
 			Dialects:    []eusocia.Dialect{pkgeusocia.BuckleyDialect()},
 			AllowSunset: pf.bools["allow-sunset"],
@@ -539,7 +539,7 @@ func runEusociaEmit(args []string, stdout, stderr io.Writer) error {
 		}
 		outData = buf.Bytes()
 	default:
-		return fmt.Errorf("unknown emit target %q: expected eusocia-ir-json, github-actions, or slurm", target)
+		return fmt.Errorf("unknown emit target %q: expected eusocia-ir-json, github-actions, slurm, or ax", target)
 	}
 
 	if outPath := pf.get("output"); outPath != "" {
@@ -605,10 +605,15 @@ func runEusociaExplain(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if len(advisories) > 0 {
+		if len(advisories) > 0 || len(diags) > 0 {
 			var doc map[string]any
 			if uerr := json.Unmarshal(data, &doc); uerr == nil && doc != nil {
-				doc["sizing_advisories"] = advisories
+				if len(advisories) > 0 {
+					doc["sizing_advisories"] = advisories
+				}
+				if len(diags) > 0 {
+					doc["diagnostics"] = diags
+				}
 				if patched, merr := json.MarshalIndent(doc, "", "  "); merr == nil {
 					data = patched
 				}
@@ -649,7 +654,11 @@ func explainSizingAdvisories(ir *eusocia.IR, params map[string]eusocia.Value, wo
 	var runs []eusocia.RunDiagnostic
 	if info, err := os.Stat(hDir); err == nil && info.IsDir() {
 		if store, serr := history.NewStoreWithBackend(hDir, history.BackendKind(strings.TrimSpace(backend))); serr == nil {
-			if q, lerr := store.Query(history.QueryFilter{}); lerr == nil {
+			filter := history.QueryFilter{}
+			if ir != nil && strings.TrimSpace(ir.Metadata.Name) != "" {
+				filter.PipelineID = strings.TrimSpace(ir.Metadata.Name)
+			}
+			if q, lerr := store.Query(filter); lerr == nil {
 				runs = q.DetailedRuns
 			}
 		}

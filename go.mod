@@ -18,8 +18,8 @@ require (
 	github.com/mattn/go-runewidth v0.0.19
 	github.com/muesli/termenv v0.16.0
 	github.com/nats-io/nats.go v1.37.0
-	github.com/odvcencio/cells v0.2.1
-	github.com/odvcencio/eusocia v0.8.0
+	github.com/odvcencio/cells v0.3.0
+	github.com/odvcencio/eusocia v0.10.1
 	github.com/oklog/ulid/v2 v2.1.1
 	github.com/pkoukk/tiktoken-go v0.1.8
 	github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2
@@ -41,7 +41,7 @@ require (
 	m31labs.dev/canopy v0.19.0
 	m31labs.dev/corkscrewdb v0.8.0
 	m31labs.dev/fluffyui v0.6.3
-	m31labs.dev/gosx v0.37.1
+	m31labs.dev/gosx v0.64.0
 	m31labs.dev/mdpp v0.5.0
 	modernc.org/sqlite v1.34.5
 	nhooyr.io/websocket v1.8.17
@@ -56,13 +56,12 @@ require (
 
 require (
 	cloud.google.com/go/compute/metadata v0.9.0 // indirect
+	github.com/andybalholm/brotli v1.2.2 // indirect
 	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
 	github.com/dapr/kit v0.18.0 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/google/pprof v0.0.0-20240424215950-a892ee059fd6 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
-	github.com/odvcencio/corkscrewdb v0.2.0 // indirect
-	github.com/odvcencio/turboquant v0.1.3 // indirect
 	github.com/onsi/ginkgo/v2 v2.19.0 // indirect
 	github.com/onsi/gomega v1.34.1 // indirect
 	github.com/spiffe/go-spiffe/v2 v2.7.0 // indirect
@@ -126,7 +125,7 @@ require (
 	github.com/nats-io/nkeys v0.4.7 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/ncruces/go-strftime v0.1.9 // indirect
-	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261205080254-2553da83c08e
+	github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261206233540-b2a69f5a301a
 	github.com/odvcencio/graft v0.13.2
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/prometheus/client_model v0.6.2

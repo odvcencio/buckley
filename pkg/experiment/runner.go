@@ -46,6 +46,7 @@ type Runner struct {
 	projectCtx   *projectcontext.ProjectContext
 	telemetry    *telemetry.Hub
 	notify       *notify.Manager
+	newParallel  func() *parallel.Orchestrator
 	parallel     *parallel.Orchestrator
 	store        *Store
 }
@@ -87,8 +88,11 @@ func NewRunner(cfg RunnerConfig, deps Dependencies) (*Runner, error) {
 		projectCtx:   deps.ProjectContext,
 		telemetry:    deps.Telemetry,
 		notify:       deps.Notify,
-		parallel:     parallel.NewOrchestrator(deps.Worktree, executor, parallelCfg),
-		store:        deps.Store,
+		newParallel: func() *parallel.Orchestrator {
+			return parallel.NewOrchestrator(deps.Worktree, executor, parallelCfg)
+		},
+		parallel: parallel.NewOrchestrator(deps.Worktree, executor, parallelCfg),
+		store:    deps.Store,
 	}, nil
 }
 
@@ -190,11 +194,16 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 		}
 	}
 
-	r.parallel.Start()
+	orch := r.parallel
+	if r.newParallel != nil {
+		orch = r.newParallel()
+		r.parallel = orch
+	}
+	orch.Start()
 	defer func() {
-		r.parallel.Stop()
+		orch.Stop()
 		if r.cfg.CleanupOnDone {
-			if err := r.parallel.Cleanup(); err != nil {
+			if err := orch.Cleanup(); err != nil {
 				r.reportCleanupWarning(ctx, runExp, err)
 			}
 		}
@@ -205,7 +214,7 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 
 		r.publishVariantEvent(telemetry.EventExperimentVariantStarted, runExp, &preparedRun.variant, nil)
 		r.notifyVariantStart(ctx, runExp, &preparedRun.variant)
-		if err := r.parallel.Submit(preparedRun.task); err != nil {
+		if err := orch.Submit(preparedRun.task); err != nil {
 			return nil, err
 		}
 	}

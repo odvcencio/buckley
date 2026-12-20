@@ -365,6 +365,11 @@ func (c *Client) effectiveFreeCooldown(p *openRouterFreePacer) time.Time {
 	c.freePacerMu.Lock()
 	accountUntil := c.freeAccountCooldownUntil
 	c.freePacerMu.Unlock()
+	if !c.forceFreePacer && c.baseURL != "" {
+		if shared := readSharedCooldown(c.baseURL); shared.After(accountUntil) {
+			accountUntil = shared
+		}
+	}
 	if accountUntil.After(until) {
 		return accountUntil
 	}
@@ -564,6 +569,9 @@ func (c *Client) observeFreeResponse(modelID string, statusCode int, hdr http.He
 			c.freeAccountCooldownUntil = until
 		}
 		c.freePacerMu.Unlock()
+		if !c.forceFreePacer && c.baseURL != "" {
+			writeSharedCooldown(c.baseURL, until)
+		}
 		p.qps = max(minFreeQPS, p.qps*0.7)
 		if p.limiter != nil {
 			p.limiter.SetLimit(rate.Limit(p.qps))

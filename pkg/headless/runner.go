@@ -137,8 +137,10 @@ type Runner struct {
 	durableTiming      DurableTiming
 	transcriptLoader   DurableTranscriptLoader
 	durableWG          sync.WaitGroup
-	durableBuffer      []sessionexec.TranscriptEntry
-	durableBufferNext  int
+	durableBuffer       []sessionexec.TranscriptEntry
+	durableBufferBytes  int64
+	durableBufferTokens int64
+	durableBufferNext   int
 	durableBufferErr   error
 	durableBuffering   bool
 	durableEffects     int
