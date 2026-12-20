@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1346,6 +1347,7 @@ func runAgentSwarm(args []string) error {
 	}
 	var journal *swarmJournal
 	var journalErr error
+	var journalErrMu sync.Mutex
 	if recordSet {
 		var err error
 		journal, err = openSwarmJournal(recordSwarm)
@@ -1354,6 +1356,8 @@ func runAgentSwarm(args []string) error {
 		}
 		defer journal.Close()
 		ctx = builtin.WithSwarmReceipt(ctx, func(data json.RawMessage) {
+			journalErrMu.Lock()
+			defer journalErrMu.Unlock()
 			if err := journal.emit("worker", data); err != nil && journalErr == nil {
 				journalErr = err
 			}
@@ -1442,8 +1446,11 @@ func runAgentSwarm(args []string) error {
 		if err := journal.emit("final", finalData); err != nil {
 			return fmt.Errorf("record swarm final: %w", err)
 		}
-		if journalErr != nil {
-			return fmt.Errorf("record swarm receipt: %w", journalErr)
+		journalErrMu.Lock()
+		receiptErr := journalErr
+		journalErrMu.Unlock()
+		if receiptErr != nil {
+			return fmt.Errorf("record swarm receipt: %w", receiptErr)
 		}
 		return execErr
 	}

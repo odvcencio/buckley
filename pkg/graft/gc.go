@@ -305,8 +305,12 @@ func resetOrRemoveIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir st
 	}
 
 	if removeIdle {
+		tombstoneDir, rerr := moveRepoToTombstone(repoDir)
+		if rerr != nil {
+			return false, false, feedDeleted, fmt.Errorf("moving idle coord repo %q aside: %w", repoDir, rerr)
+		}
 		unlock()
-		if rerr := os.RemoveAll(repoDir); rerr != nil {
+		if rerr := os.RemoveAll(tombstoneDir); rerr != nil {
 			return false, false, feedDeleted, fmt.Errorf("removing idle coord repo %q: %w", repoDir, rerr)
 		}
 		return true, false, feedDeleted, nil
@@ -328,6 +332,25 @@ func resetOrRemoveIdleBackingRepo(r *repo.Repo, c *coord.Coordinator, repoDir st
 	_ = os.RemoveAll(filepath.Join(objRoot, "info"))
 	_ = os.MkdirAll(filepath.Join(objRoot, "pack"), 0o755)
 	return false, true, feedDeleted, nil
+}
+
+// moveRepoToTombstone atomically detaches a repo from its live path. The
+// temporary sibling keeps the tombstone name unique without replacing an
+// existing path, and the returned directory can be removed after releasing
+// the repo lock.
+func moveRepoToTombstone(repoDir string) (string, error) {
+	repoDir = filepath.Clean(repoDir)
+	parent := filepath.Dir(repoDir)
+	tombstoneDir, err := os.MkdirTemp(parent, ".graft-gc-tombstone-")
+	if err != nil {
+		return "", err
+	}
+	tombstonePath := filepath.Join(tombstoneDir, filepath.Base(repoDir))
+	if err := os.Rename(repoDir, tombstonePath); err != nil {
+		_ = os.Remove(tombstoneDir)
+		return "", err
+	}
+	return tombstoneDir, nil
 }
 
 func hasNonFeedRefs(r *repo.Repo) bool {

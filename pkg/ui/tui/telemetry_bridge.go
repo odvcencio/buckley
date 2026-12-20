@@ -217,13 +217,13 @@ func (b *TelemetryUIBridge) handleTaskStarted(event telemetry.Event) {
 	b.currentTask = name
 	b.taskProgress = 0
 	b.updateTaskStatus(event.TaskID, widgets.TaskInProgress)
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) handleTaskCompleted(event telemetry.Event) {
 	b.taskProgress = 100
 	b.updateTaskStatus(event.TaskID, widgets.TaskCompleted)
-	b.updateSidebar()
+	b.updateSidebarLocked()
 
 	// Clear current task after a brief delay
 	go func() {
@@ -242,7 +242,7 @@ func (b *TelemetryUIBridge) handleTaskFailed(event telemetry.Event) {
 	b.updateTaskStatus(event.TaskID, widgets.TaskFailed)
 	b.currentTask = ""
 	b.taskProgress = 0
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) handlePlanUpdate(event telemetry.Event) {
@@ -269,7 +269,7 @@ func (b *TelemetryUIBridge) handlePlanUpdate(event telemetry.Event) {
 			}
 		}
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) updateTaskStatus(taskID string, status widgets.TaskStatus) {
@@ -287,12 +287,12 @@ func (b *TelemetryUIBridge) addRunningTool(id, toolType, desc string) {
 		Name:    toolType,
 		Command: desc,
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) removeRunningTool(id string) {
 	delete(b.runningTools, id)
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) addRecentFile(path string) {
@@ -309,7 +309,7 @@ func (b *TelemetryUIBridge) addRecentFile(path string) {
 	if len(b.recentFiles) > 5 {
 		b.recentFiles = b.recentFiles[:5]
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) handleToolStarted(event telemetry.Event) {
@@ -344,7 +344,7 @@ func (b *TelemetryUIBridge) handleToolStarted(event telemetry.Event) {
 		}
 		b.addRunningTool(event.TaskID, firstNonEmpty(toolName, summary.Operation, "tool"), truncate(desc, 30))
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) handleToolFinished(event telemetry.Event) {
@@ -357,14 +357,17 @@ func (b *TelemetryUIBridge) handleToolFinished(event telemetry.Event) {
 			delete(b.activeTouches, summary.Path+":"+summary.Operation)
 		}
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) updateSidebar() {
-	if b.app == nil {
-		return
-	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.updateSidebarLocked()
+}
 
+// updateSidebarLocked publishes the current bridge state while b.mu is held.
+func (b *TelemetryUIBridge) updateSidebarLocked() {
 	// Convert running tools map to slice
 	tools := make([]widgets.RunningTool, 0, len(b.runningTools))
 	for _, t := range b.runningTools {
@@ -373,6 +376,11 @@ func (b *TelemetryUIBridge) updateSidebar() {
 
 	touches := b.collectTouches()
 	experimentVariants := b.collectExperimentVariants()
+	activities := b.collectActivities()
+
+	if b.app == nil {
+		return
+	}
 
 	// Post updates to app (thread-safe)
 	b.app.SetCurrentTask(b.currentTask, b.taskProgress)
@@ -380,7 +388,7 @@ func (b *TelemetryUIBridge) updateSidebar() {
 	b.app.SetRunningTools(tools)
 	b.app.SetActiveTouches(touches)
 	b.app.SetRLMStatus(b.rlmStatus, b.rlmScratchpad)
-	b.app.SetActivities(b.collectActivities())
+	b.app.SetActivities(activities)
 	b.app.sidebar.SetExperiment(b.experiment, b.experimentStatus, experimentVariants)
 	b.app.sidebar.SetRecentFiles(b.recentFiles)
 	b.app.Refresh()
@@ -401,7 +409,7 @@ func (b *TelemetryUIBridge) handleRLMIteration(event telemetry.Event) {
 	if len(b.rlmScratchpad) > maxRLMScratchpadEntries {
 		b.rlmScratchpad = b.rlmScratchpad[:maxRLMScratchpadEntries]
 	}
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 // SetPlanTasks allows external code to set plan tasks directly.
@@ -430,7 +438,7 @@ func (b *TelemetryUIBridge) handleExperimentStarted(event telemetry.Event) {
 	b.applyExperimentIdentity(event.Data)
 	b.experimentStatus = experimentStatusFromData(event.Data, "running")
 	b.experimentVariants = experimentVariantsFromData(event.Data["variants"])
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) applyExperimentIdentity(data map[string]any) {
@@ -500,7 +508,7 @@ func (b *TelemetryUIBridge) handleExperimentCompleted(event telemetry.Event) {
 		return
 	}
 	b.experimentStatus = experimentStatusFromData(event.Data, experimentCompletionStatus(event.Type))
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func experimentCompletionStatus(eventType telemetry.EventType) string {
@@ -544,7 +552,7 @@ func (b *TelemetryUIBridge) handleExperimentVariant(event telemetry.Event, statu
 		current.CompletionTokens = tokens
 	}
 	b.experimentVariants[variantID] = current
-	b.updateSidebar()
+	b.updateSidebarLocked()
 }
 
 func (b *TelemetryUIBridge) collectExperimentVariants() []widgets.ExperimentVariant {

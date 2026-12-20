@@ -730,7 +730,7 @@ func (d *BatchDispatcher) applyRolePermissions(toolTier string, allowedTools []s
 		Tier: toolTier,
 	})
 	if err != nil || len(matched) == 0 {
-		return allowedTools
+		return nil
 	}
 	params := matched[0].Params
 

@@ -110,6 +110,14 @@ func (t *BrowserStartTool) ExecuteWithContext(ctx context.Context, params map[st
 	if err != nil {
 		return toolError(err), nil
 	}
+	closeOnError := true
+	defer func() {
+		if closeOnError {
+			if cerr := manager.CloseSession(cfg.SessionID); cerr != nil {
+				_ = sess.Close()
+			}
+		}
+	}()
 	obs, err := sess.Observe(ctx, browser.ObserveOptions{
 		IncludeDOMSnapshot:   true,
 		IncludeAccessibility: true,
@@ -121,6 +129,7 @@ func (t *BrowserStartTool) ExecuteWithContext(ctx context.Context, params map[st
 	if err != nil {
 		return toolError(err), nil
 	}
+	closeOnError = false
 	return &Result{
 		Success: true,
 		Data: map[string]any{

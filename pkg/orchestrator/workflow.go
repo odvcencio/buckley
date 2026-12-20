@@ -683,6 +683,12 @@ func (w *WorkflowManager) pauseWorkflow(reason, question string) error {
 }
 
 func isSafeCommand(cmd string) bool {
+	// Check the raw input before trimming so even a trailing newline cannot
+	// hide shell command composition at a safe-command prefix.
+	if strings.ContainsAny(cmd, "|&`;\n\r<>") || strings.Contains(cmd, "$(") {
+		return false
+	}
+
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return true

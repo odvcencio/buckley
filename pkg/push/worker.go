@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -53,10 +57,12 @@ type Worker struct {
 	mu       sync.RWMutex
 	vapidKey *VAPIDKeyPair
 	subject  string // mailto: or https:// URL
-	running  bool
-	done     chan struct{}
-	stopOnce sync.Once
-	sendFn   func(context.Context, *storage.PushSubscription, []byte) error
+	running       bool
+	generation    uint64
+	done          chan struct{}
+	stopOnce      sync.Once
+	sendFn        func(context.Context, *storage.PushSubscription, []byte) error
+	httpClient    *http.Client // injectable for tests; production defaults to the SSRF-safe client
 }
 
 // Config holds configuration for the push worker.
@@ -143,11 +149,14 @@ func (w *Worker) Start(ctx context.Context) error {
 		return nil
 	}
 	w.running = true
+	w.generation++
+	generation := w.generation
 	w.mu.Unlock()
 
-	// Register as observer for storage events
+	// Register as observer for storage events. Old observers may remain
+	// registered, so each callback is tied to the generation that created it.
 	w.store.AddObserver(storage.ObserverFunc(func(event storage.Event) {
-		w.handleEvent(ctx, event)
+		w.handleEventGeneration(ctx, event, generation)
 	}))
 
 	// Monitor for shutdown
@@ -157,7 +166,9 @@ func (w *Worker) Start(ctx context.Context) error {
 		case <-w.done:
 		}
 		w.mu.Lock()
-		w.running = false
+		if w.generation == generation {
+			w.running = false
+		}
 		w.mu.Unlock()
 	}()
 
@@ -167,12 +178,36 @@ func (w *Worker) Start(ctx context.Context) error {
 // Stop stops the push worker.
 func (w *Worker) Stop() {
 	w.stopOnce.Do(func() {
+		w.mu.Lock()
+		w.running = false
+		w.generation++
+		w.mu.Unlock()
 		close(w.done)
 	})
 }
 
 // handleEvent processes storage events and sends notifications.
 func (w *Worker) handleEvent(ctx context.Context, event storage.Event) {
+	w.mu.RLock()
+	running := w.running
+	w.mu.RUnlock()
+	if !running || ctx.Err() != nil {
+		return
+	}
+	w.dispatchEvent(ctx, event)
+}
+
+func (w *Worker) handleEventGeneration(ctx context.Context, event storage.Event, generation uint64) {
+	w.mu.RLock()
+	active := w.running && w.generation == generation
+	w.mu.RUnlock()
+	if !active || ctx.Err() != nil {
+		return
+	}
+	w.handleEvent(ctx, event)
+}
+
+func (w *Worker) dispatchEvent(ctx context.Context, event storage.Event) {
 	switch event.Type {
 	case storage.EventApprovalCreated:
 		w.handleApprovalCreated(ctx, event)
@@ -338,6 +373,13 @@ func (w *Worker) send(ctx context.Context, sub *storage.PushSubscription, payloa
 	subject := w.subject
 	w.mu.RUnlock()
 
+	endpointURL, err := url.Parse(sub.Endpoint)
+	if err != nil || endpointURL == nil {
+		return fmt.Errorf("invalid push endpoint")
+	}
+	if !strings.EqualFold(endpointURL.Scheme, "https") || endpointURL.Hostname() == "" {
+		return fmt.Errorf("push endpoint must use https")
+	}
 	if vapidKey == nil {
 		return fmt.Errorf("no VAPID keys configured")
 	}
@@ -350,12 +392,19 @@ func (w *Worker) send(ctx context.Context, sub *storage.PushSubscription, payloa
 		},
 	}
 
+	w.mu.RLock()
+	httpClient := w.httpClient
+	w.mu.RUnlock()
+	if httpClient == nil {
+		httpClient = ssrfSafeHTTPClient()
+	}
 	options := &webpush.Options{
 		Subscriber:      subject,
 		VAPIDPublicKey:  vapidKey.PublicKey,
 		VAPIDPrivateKey: vapidKey.PrivateKey,
 		TTL:             300, // 5 minutes
 		Urgency:         webpush.UrgencyHigh,
+		HTTPClient:      httpClient,
 	}
 
 	resp, err := webpush.SendNotificationWithContext(ctx, payload, subscription, options)
@@ -369,6 +418,61 @@ func (w *Worker) send(ctx context.Context, sub *storage.PushSubscription, payloa
 	}
 
 	return nil
+}
+
+func ssrfSafeHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, candidate := range ips {
+			ip, ok := netip.AddrFromSlice(candidate.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			if !isSafePublicIP(ip) {
+				lastErr = fmt.Errorf("refusing connection to non-public address")
+				continue
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
+		return nil, fmt.Errorf("endpoint hostname resolved to no addresses")
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("push redirect must use https")
+			}
+			if len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+}
+
+func isSafePublicIP(ip netip.Addr) bool {
+	return ip.IsValid() && ip.IsGlobalUnicast() && !ip.IsLoopback() && !ip.IsPrivate() &&
+		!ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() && !ip.IsUnspecified() && !ip.IsMulticast()
 }
 
 func redactedEndpointID(endpoint string) string {

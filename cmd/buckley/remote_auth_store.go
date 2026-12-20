@@ -37,6 +37,9 @@ func newRemoteAuthStore() *remoteAuthStore {
 	if data, err := os.ReadFile(path); err == nil {
 		_ = json.Unmarshal(data, &entries)
 	}
+	if entries == nil {
+		entries = make(map[string]storedCookie)
+	}
 	return &remoteAuthStore{path: path, entries: entries}
 }
 
@@ -73,6 +76,9 @@ func (s *remoteAuthStore) Save(u *url.URL, cookies []*http.Cookie) error {
 	key := hostKey(u)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.entries == nil {
+		s.entries = make(map[string]storedCookie)
+	}
 	for _, ck := range cookies {
 		if ck == nil || ck.Name != remoteSessionCookieName || strings.TrimSpace(ck.Value) == "" {
 			continue

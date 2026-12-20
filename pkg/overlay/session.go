@@ -1148,13 +1148,6 @@ func materializeSnapshotFile(src, dest string, e snapshotManifestEntry, claimed 
 	if mode == 0 {
 		mode = 0o644
 	}
-	readOnly := e.mode.Perm()&0o222 == 0
-	if !claimed && readOnly && os.Geteuid() != 0 {
-		if err := os.Link(src, dest); err == nil {
-			return e.hash, nil
-		}
-		// Fall through to the streaming copy below.
-	}
 	return copySnapshotFile(src, dest, e, mode)
 }
 

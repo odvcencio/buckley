@@ -1074,7 +1074,12 @@ func ensurePrivateSQLiteFile(path string) error {
 	if path == "" {
 		return fmt.Errorf("db path cannot be empty")
 	}
-	if _, err := os.Stat(path); err == nil {
+	if info, err := os.Stat(path); err == nil {
+		if info.Mode().IsRegular() && info.Mode().Perm()&0o077 != 0 {
+			if err := os.Chmod(path, 0o600); err != nil {
+				return fmt.Errorf("chmod db file: %w", err)
+			}
+		}
 		return nil
 	} else if !os.IsNotExist(err) {
 		return fmt.Errorf("stat db path: %w", err)

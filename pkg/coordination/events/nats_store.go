@@ -476,14 +476,24 @@ func (s *NATSEventStore) subscribeJetStream(ctx context.Context, js nats.JetStre
 			Metadata:  stored.Metadata,
 			Timestamp: stored.Timestamp,
 		}
-		_ = handler(ctx, event)
-		_ = msg.Ack()
+		ackOrNakJetStreamMsg(msg, handler(ctx, event))
 	}, nats.DeliverNew(), nats.ManualAck())
 	if err != nil {
 		return nil, fmt.Errorf("subscribe: %w", err)
 	}
 
 	return &natsSubscription{sub: sub}, nil
+}
+
+func ackOrNakJetStreamMsg(msg interface {
+	Ack(...nats.AckOpt) error
+	Nak(...nats.AckOpt) error
+}, handlerErr error) {
+	if handlerErr != nil {
+		_ = msg.Nak()
+		return
+	}
+	_ = msg.Ack()
 }
 
 func (s *NATSEventStore) subscribeMock(ctx context.Context, streamID string, handler EventHandler) (Subscription, error) {

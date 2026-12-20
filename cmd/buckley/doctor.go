@@ -1168,7 +1168,10 @@ func loadDoctorChatRunDetail(root, id string, includeTranscript bool) (doctorCha
 		if strings.TrimSpace(result.Transcript) == "" {
 			continue
 		}
-		path := filepath.Join(runPath, filepath.FromSlash(result.Transcript))
+		path, err := resolveDoctorChatTranscriptPath(runPath, result.Transcript)
+		if err != nil {
+			return doctorChatRunDetail{}, fmt.Errorf("invalid transcript path for %s: %w", result.Name, err)
+		}
 		view := doctorChatTranscriptView{
 			Name: result.Name,
 			Path: path,
@@ -1183,6 +1186,44 @@ func loadDoctorChatRunDetail(root, id string, includeTranscript bool) (doctorCha
 		detail.Transcripts = append(detail.Transcripts, view)
 	}
 	return detail, nil
+}
+
+func resolveDoctorChatTranscriptPath(runPath, transcript string) (string, error) {
+	transcript = strings.TrimSpace(transcript)
+	if transcript == "" {
+		return "", fmt.Errorf("empty transcript path")
+	}
+	if filepath.IsAbs(transcript) || strings.HasPrefix(transcript, "/") || strings.HasPrefix(transcript, "\\") {
+		return "", fmt.Errorf("transcript path must be relative: %s", transcript)
+	}
+	absRunPath, err := filepath.Abs(runPath)
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(absRunPath, filepath.FromSlash(transcript))
+	absCandidate, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(absRunPath, absCandidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("transcript path escapes run directory: %s", transcript)
+	}
+	resolvedRun, err := filepath.EvalSymlinks(absRunPath)
+	if err == nil {
+		resolvedCandidate, cerr := filepath.EvalSymlinks(absCandidate)
+		if cerr == nil {
+			rrel, rerr := filepath.Rel(resolvedRun, resolvedCandidate)
+			if rerr != nil || rrel == "." || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("transcript path resolves outside run directory: %s", transcript)
+			}
+			return resolvedCandidate, nil
+		}
+		if !os.IsNotExist(cerr) {
+			return "", cerr
+		}
+	}
+	return absCandidate, nil
 }
 
 func resolveDoctorChatRunID(root, id string) (string, error) {

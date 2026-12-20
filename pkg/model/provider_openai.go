@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,7 +16,8 @@ const openAIBaseURL = "https://api.openai.com/v1"
 type OpenAIProvider struct {
 	apiKey     string
 	baseURL    string
-	httpClient *http.Client
+	httpClientMu sync.RWMutex
+	httpClient   *http.Client
 	transport  *ProviderTransport
 	overrides  catalogOverrides
 }
@@ -191,9 +193,22 @@ func (p *OpenAIProvider) ChatCompletionStream(ctx context.Context, req ChatReque
 
 // SetTimeout updates the OpenAI client timeout (0 disables timeout).
 func (p *OpenAIProvider) SetTimeout(timeout time.Duration) {
+	p.httpClientMu.Lock()
+	defer p.httpClientMu.Unlock()
 	if p.httpClient != nil {
-		p.httpClient.Timeout = timeout
+		p.httpClient = &http.Client{
+			Transport:     p.httpClient.Transport,
+			CheckRedirect: p.httpClient.CheckRedirect,
+			Jar:           p.httpClient.Jar,
+			Timeout:       timeout,
+		}
 	}
+}
+
+func (p *OpenAIProvider) client() *http.Client {
+	p.httpClientMu.RLock()
+	defer p.httpClientMu.RUnlock()
+	return p.httpClient
 }
 
 // SetRateLimit updates the OpenAI transport rate limit (QPS) and burst size.
@@ -265,7 +280,7 @@ func openAIChatPayload(req ChatRequest) openAIChatRequest {
 
 func (p *OpenAIProvider) invoke(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	ctx = withRequestRetryMode(ctx, req.RetryMode)
-	data, err := p.transport.Do(ctx, p.httpClient, "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders)
+	data, err := p.transport.Do(ctx, p.client(), "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +300,7 @@ func (p *OpenAIProvider) invokeStream(ctx context.Context, req ChatRequest, chun
 	// Without include_usage the stream reports no tokens, so cost and cache
 	// accounting would be blind.
 	req.StreamOptions = &StreamOptions{IncludeUsage: true}
-	return p.transport.Stream(ctx, p.httpClient, "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders, chunkChan)
+	return p.transport.Stream(ctx, p.client(), "POST", p.baseURL+"/chat/completions", openAIChatPayload(req), p.setAuthHeaders, chunkChan)
 }
 
 // openAIReasoningModel reports whether an OpenAI model takes

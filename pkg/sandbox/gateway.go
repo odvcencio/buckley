@@ -217,6 +217,13 @@ func (g *EgressGateway) newUpstreamClient() *http.Client {
 			if strings.EqualFold(orig.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
 				return fmt.Errorf("sandbox gateway: refusing insecure redirect downgrade from %s to %s", orig.Scheme, req.URL.Scheme)
 			}
+			rule, allowed := g.matchRule(req.URL.Host, req.URL.Path)
+			if !allowed {
+				return fmt.Errorf("sandbox gateway: refusing redirect to unallowlisted host %q", req.URL.Host)
+			}
+			if !strings.EqualFold(req.URL.Scheme, rule.Scheme) {
+				return fmt.Errorf("sandbox gateway: refusing redirect to disallowed scheme %q for host %q", req.URL.Scheme, req.URL.Host)
+			}
 			if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
 				req.Header.Del("Authorization")
 				req.Header.Del("PRIVATE-TOKEN")

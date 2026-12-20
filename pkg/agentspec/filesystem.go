@@ -279,6 +279,33 @@ func firstExistingFile(paths ...string) (string, bool, error) {
 func readFilesystemInstructionBundle(root string, paths []string) (string, error) {
 	parts := []string{}
 	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", fmt.Errorf("inspecting filesystem subagent instructions %s: %w", path, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("reading filesystem subagent instructions %s: symlinks are not allowed", path)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("reading filesystem subagent instructions %s: not a regular file", path)
+		}
+
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return "", fmt.Errorf("resolving filesystem subagent instruction root %s: %w", root, err)
+		}
+		resolvedPath, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return "", fmt.Errorf("resolving filesystem subagent instructions %s: %w", path, err)
+		}
+		rel, err := filepath.Rel(resolvedRoot, resolvedPath)
+		if err != nil {
+			return "", fmt.Errorf("checking filesystem subagent instruction path %s: %w", path, err)
+		}
+		if rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("reading filesystem subagent instructions %s: path resolves outside root %s", path, root)
+		}
+
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return "", fmt.Errorf("reading filesystem subagent instructions %s: %w", path, err)

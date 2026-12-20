@@ -293,6 +293,10 @@ func (s *Sandbox) checkWorkspaceBounds(command string) error {
 	paths := extractPaths(command)
 
 	for _, path := range paths {
+		if strings.ContainsAny(path, "$`") {
+			return fmt.Errorf("shell expansion is not allowed in workspace paths: %s", path)
+		}
+
 		resolved := path
 		if !filepath.IsAbs(resolved) && strings.TrimSpace(s.config.WorkspacePath) != "" {
 			resolved = filepath.Join(s.config.WorkspacePath, resolved)
@@ -457,7 +461,8 @@ func extractPaths(command string) []string {
 			strings.HasPrefix(part, "./") ||
 			strings.HasPrefix(part, "../") ||
 			strings.HasPrefix(part, "~/") ||
-			strings.Contains(part, "/") {
+			strings.Contains(part, "/") ||
+			strings.ContainsAny(part, "$`") {
 			// Expand ~
 			if strings.HasPrefix(part, "~/") {
 				if home, err := os.UserHomeDir(); err == nil {

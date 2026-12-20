@@ -488,10 +488,48 @@ func pathWithinTrustedDir(base, target string) bool {
 	if err != nil {
 		return false
 	}
-	rel, err := filepath.Rel(filepath.Clean(absBase), filepath.Clean(target))
+	resolvedBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return false
+	}
+	resolvedTarget, err := resolvePathSymlinks(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(resolvedBase), filepath.Clean(resolvedTarget))
 	if err != nil {
 		return false
 	}
 	rel = filepath.Clean(rel)
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// resolvePathSymlinks resolves existing path components while preserving any
+// non-existent suffix. This lets callers safely check paths that may be created
+// later without overlooking symlinks in their existing ancestors.
+func resolvePathSymlinks(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	current := filepath.Clean(absPath)
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(suffix) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, suffix[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(current))
+		current = parent
+	}
 }

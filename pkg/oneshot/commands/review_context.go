@@ -1448,7 +1448,7 @@ func readTrackedWorktreeSnapshotFile(root, path string, maxBytes int) (string, b
 		}
 		return reviewGitOutputLimitedAt(root, maxBytes, "show", "HEAD:"+path)
 	}
-	return reviewReadFileLimited(filepath.Join(root, filepath.FromSlash(path)), maxBytes)
+	return reviewReadFileLimited(root, filepath.Join(root, filepath.FromSlash(path)), maxBytes)
 }
 
 func reviewGitPathChanged(root, path string) (bool, error) {
@@ -1521,7 +1521,7 @@ func reviewGitOutputLimitedAt(root string, maxBytes int, args ...string) (string
 	return strings.TrimSpace(string(output)), false, nil
 }
 
-func reviewReadFileLimited(path string, maxBytes int) (string, bool, error) {
+func reviewReadFileLimited(root, path string, maxBytes int) (string, bool, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return "", false, err
@@ -1532,6 +1532,23 @@ func reviewReadFileLimited(path string, maxBytes int) (string, bool, error) {
 	if !info.Mode().IsRegular() {
 		return "", false, fmt.Errorf("review context path %q is not a regular file", path)
 	}
+
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", false, err
+	}
+	resolvedPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false, err
+	}
+	relative, err := filepath.Rel(resolvedRoot, resolvedPath)
+	if err != nil {
+		return "", false, err
+	}
+	if relative == ".." || filepath.IsAbs(relative) || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", false, fmt.Errorf("refusing to read review context path %q outside repository root %q", path, root)
+	}
+
 	file, err := os.Open(path)
 	if err != nil {
 		return "", false, err

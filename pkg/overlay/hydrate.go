@@ -148,6 +148,9 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 				continue
 			}
 		}
+		if err := ensureConfinedHostTarget(absRoot, joinRel(absRoot, rel)); err != nil {
+			continue
+		}
 		if info, err := os.Stat(joinRel(absRoot, rel)); err == nil && info.Mode().IsRegular() {
 			seedSet[rel] = true
 		}
@@ -188,10 +191,13 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 			exists = !sc.Deleted
 			content = sc.After
 		} else {
-			data, err := os.ReadFile(joinRel(absRoot, rel))
-			if err == nil && len(data) <= 1<<20 && bytes.IndexByte(data, 0) < 0 {
-				exists = true
-				content = data
+			hostTarget := joinRel(absRoot, rel)
+			if err := ensureConfinedHostTarget(absRoot, hostTarget); err == nil {
+				data, err := os.ReadFile(hostTarget)
+				if err == nil && len(data) <= 1<<20 && bytes.IndexByte(data, 0) < 0 {
+					exists = true
+					content = data
+				}
 			}
 		}
 		if !exists {

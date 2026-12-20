@@ -137,6 +137,13 @@ func (e *experimentExecutor) Execute(ctx context.Context, task *parallel.AgentTa
 }
 
 func (e *experimentExecutor) buildRegistry(task *parallel.AgentTask, wtPath string) *tool.Registry {
+	workDir, err := resolveWorktreeWorkingDir(wtPath, task.Context["working_dir"])
+	if err != nil {
+		// Invalid requested directories must never escape the worktree. Keep the
+		// registry usable by falling back to the worktree root.
+		workDir = wtPath
+	}
+
 	allowedSet := parseToolAllowList(task.Context["tools_allowed"])
 	registry := tool.NewRegistry()
 	if len(allowedSet) > 0 {
@@ -153,12 +160,6 @@ func (e *experimentExecutor) buildRegistry(task *parallel.AgentTask, wtPath stri
 			return ok
 		})
 	}
-	workDir := strings.TrimSpace(task.Context["working_dir"])
-	if workDir == "" {
-		workDir = wtPath
-	} else {
-		workDir = filepath.Join(wtPath, workDir)
-	}
 	registry.SetWorkDir(workDir)
 	if e.telemetry != nil {
 		registry.EnableTelemetry(e.telemetry, ulid.Make().String())
@@ -174,6 +175,35 @@ func (e *experimentExecutor) buildRegistry(task *parallel.AgentTask, wtPath stri
 	}
 
 	return registry
+}
+
+func resolveWorktreeWorkingDir(wtPath, requested string) (string, error) {
+	root, err := filepath.Abs(wtPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree path: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve worktree path %q: %w", wtPath, err)
+	}
+
+	requested = strings.TrimSpace(requested)
+	candidate := requested
+	if !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	candidate, err = filepath.EvalSymlinks(filepath.Clean(candidate))
+	if err != nil {
+		return "", fmt.Errorf("resolve working directory %q: %w", requested, err)
+	}
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return "", fmt.Errorf("check working directory containment: %w", err)
+	}
+	if rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("working directory %q is outside worktree %q", requested, wtPath)
+	}
+	return candidate, nil
 }
 
 // runConversation drives one experiment run's turn loop through the shared

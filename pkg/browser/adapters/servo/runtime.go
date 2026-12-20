@@ -45,7 +45,7 @@ func (r *Runtime) NewSession(ctx context.Context, sessionCfg browser.SessionConf
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, r.cfg.BrowserdPath, "--socket", socketPath, "--session-id", normalized.SessionID)
+	cmd := exec.Command(r.cfg.BrowserdPath, "--socket", socketPath, "--session-id", normalized.SessionID)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start browserd: %w", err)
 	}

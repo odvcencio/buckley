@@ -1640,6 +1640,13 @@ func runEusociaPause(args []string, stdout io.Writer) error {
 	return nil
 }
 
+func signalEusociaProcessForStop(pid int, signalFn func(int) (bool, error)) (bool, error) {
+	if pid <= 0 || signalFn == nil {
+		return false, nil
+	}
+	return signalFn(pid)
+}
+
 func runEusociaStop(args []string, stdout io.Writer) error {
 	pf, err := parseEusFlags(args, []eusFlagSpec{
 		{name: "dir", hasValue: true},
@@ -1679,7 +1686,10 @@ func runEusociaStop(args []string, stdout io.Writer) error {
 			}
 			signaled := false
 			if prev.ActivePID > 0 {
-				signaled, _ = signalEusociaProcess(prev.ActivePID)
+				signaled, err = signalEusociaProcessForStop(prev.ActivePID, signalEusociaProcess)
+				if err != nil {
+					return fmt.Errorf("signal eusocia process %d: %w", prev.ActivePID, err)
+				}
 			}
 			if format == "json" {
 				payload := struct {

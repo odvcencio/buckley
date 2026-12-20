@@ -455,8 +455,12 @@ func mergeConfigEnvContent(existing string, updates map[string]string) string {
 }
 
 func formatEnvExport(key, value string) string {
-	escaped := strings.ReplaceAll(value, `\`, `\\`)
+	escaped := strings.ReplaceAll(value, "\r", "")
+	escaped = strings.ReplaceAll(escaped, "\n", "")
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
+	escaped = strings.ReplaceAll(escaped, "$", `\$`)
+	escaped = strings.ReplaceAll(escaped, "`", "\\`")
 	return fmt.Sprintf("export %s=\"%s\"", key, escaped)
 }
 

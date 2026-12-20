@@ -84,10 +84,21 @@ func runRemoteAttach(args []string) error {
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	done := make(chan struct{})
+	signalDone := make(chan struct{})
 	go func() {
-		<-sig
-		fmt.Println("\nInterrupted – closing remote session")
-		cancel()
+		defer close(signalDone)
+		select {
+		case <-sig:
+			fmt.Println("\nInterrupted – closing remote session")
+			cancel()
+		case <-done:
+		}
+	}()
+	defer func() {
+		signal.Stop(sig)
+		close(done)
+		<-signalDone
 	}()
 
 	sessionToken, err := client.issueSessionToken(ctx, opts.SessionID)

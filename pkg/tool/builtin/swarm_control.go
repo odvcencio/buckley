@@ -1611,6 +1611,10 @@ func readValidatedEnrichFiles(workDir string, specs []string, maxTotal int) (str
 		} else if eLine > 120 {
 			eLine = 120
 		}
+		if hasRange && sLine > len(lines) {
+			fmt.Fprintf(&b, "File %s [L%d-L%d]:\n  (requested range starts beyond EOF; file has %d lines)\n", rel, sLine, eLine, len(lines))
+			continue
+		}
 		if sLine > len(lines) {
 			sLine = len(lines)
 		}

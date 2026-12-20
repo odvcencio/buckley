@@ -29,6 +29,22 @@ func TestHeadlessBrowseBlocksSchemesAndPrivateIPs(t *testing.T) {
 	}
 }
 
+func TestSafeBrowseClientIgnoresEnvironmentProxies(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:8123")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8123")
+	t.Setenv("http_proxy", "http://127.0.0.1:8123")
+	t.Setenv("https_proxy", "http://127.0.0.1:8123")
+
+	client := newSafeBrowseClient()
+	transport, ok := client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected HTTP transport, got %T", client.Transport)
+	}
+	if transport.Proxy != nil {
+		t.Fatal("safe browse transport must not use environment-configured proxies")
+	}
+}
+
 func TestHeadlessBrowseBlocksRedirectToLoopback(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("secret"))

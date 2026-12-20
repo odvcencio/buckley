@@ -1434,6 +1434,14 @@ func (r *Registry) resolveProject(sessionID string, req CreateSessionRequest) (p
 			return "", "", "", fmt.Errorf("resolve project root: %w", err)
 		}
 		rootAbs = filepath.Clean(rootAbs)
+		rootAbs, err = resolveSymlinksWithMissingTail(rootAbs)
+		if err != nil {
+			return "", "", "", fmt.Errorf("resolve project root symlinks: %w", err)
+		}
+		projectAbs, err = resolveSymlinksWithMissingTail(projectAbs)
+		if err != nil {
+			return "", "", "", fmt.Errorf("resolve project path symlinks: %w", err)
+		}
 		if !isWithinDir(rootAbs, projectAbs) {
 			return "", "", "", fmt.Errorf("project path must be within %s", rootAbs)
 		}
@@ -1457,6 +1465,39 @@ func (r *Registry) resolveProject(sessionID string, req CreateSessionRequest) (p
 	}
 
 	return projectPath, gitRepo, gitBranch, nil
+}
+
+func resolveSymlinksWithMissingTail(path string) (string, error) {
+	path = filepath.Clean(path)
+	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	if !os.IsNotExist(err) {
+		return "", err
+	}
+
+	ancestor := path
+	var missing []string
+	for {
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			return "", err
+		}
+		missing = append([]string{filepath.Base(ancestor)}, missing...)
+		ancestor = parent
+
+		resolved, ancestorErr := filepath.EvalSymlinks(ancestor)
+		if ancestorErr == nil {
+			for _, component := range missing {
+				resolved = filepath.Join(resolved, component)
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(ancestorErr) {
+			return "", ancestorErr
+		}
+	}
 }
 
 func isWithinDir(base, target string) bool {

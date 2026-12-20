@@ -253,22 +253,6 @@ func (t *TodoTool) ExecuteWithContext(ctx context.Context, params map[string]any
 }
 
 func (t *TodoTool) handleCreate(sessionID string, params map[string]any) (*Result, error) {
-	// Ensure session exists (auto-create if needed for FK constraint)
-	if err := t.Store.EnsureSession(sessionID); err != nil {
-		return &Result{
-			Success: false,
-			Error:   fmt.Sprintf("failed to ensure session exists: %v", err),
-		}, nil
-	}
-
-	// Clear existing TODOs first (fresh plan)
-	if err := t.Store.DeleteTodos(sessionID); err != nil {
-		return &Result{
-			Success: false,
-			Error:   fmt.Sprintf("failed to clear existing TODOs: %v", err),
-		}, nil
-	}
-
 	todosRaw, ok := params["todos"]
 	if !ok {
 		return &Result{
@@ -277,7 +261,8 @@ func (t *TodoTool) handleCreate(sessionID string, params map[string]any) (*Resul
 		}, nil
 	}
 
-	// Parse todos array
+	// Parse todos array before clearing existing TODOs so invalid payloads
+	// never wipe the current plan.
 	todosJSON, err := json.Marshal(todosRaw)
 	if err != nil {
 		return &Result{
@@ -297,6 +282,22 @@ func (t *TodoTool) handleCreate(sessionID string, params map[string]any) (*Resul
 		return &Result{
 			Success: false,
 			Error:   fmt.Sprintf("failed to parse todos: %v", err),
+		}, nil
+	}
+
+	// Ensure session exists (auto-create if needed for FK constraint)
+	if err := t.Store.EnsureSession(sessionID); err != nil {
+		return &Result{
+			Success: false,
+			Error:   fmt.Sprintf("failed to ensure session exists: %v", err),
+		}, nil
+	}
+
+	// Clear existing TODOs only after replacement payload validates cleanly.
+	if err := t.Store.DeleteTodos(sessionID); err != nil {
+		return &Result{
+			Success: false,
+			Error:   fmt.Sprintf("failed to clear existing TODOs: %v", err),
 		}, nil
 	}
 

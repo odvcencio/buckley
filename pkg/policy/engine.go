@@ -2,6 +2,7 @@ package policy
 
 import (
 	"encoding/json"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -350,8 +351,13 @@ func matchesCondition(call ToolCall, inputJSON []byte, condition string) bool {
 				}
 			}
 		}
-		if url, ok := call.Input["url"].(string); ok {
-			if !strings.Contains(url, "localhost") && !strings.Contains(url, "127.0.0.1") {
+		if rawURL, ok := call.Input["url"].(string); ok {
+			parsedURL, err := url.Parse(rawURL)
+			if err != nil {
+				return true
+			}
+			hostname := strings.ToLower(parsedURL.Hostname())
+			if hostname != "localhost" && hostname != "127.0.0.1" && hostname != "::1" {
 				return true
 			}
 		}

@@ -400,6 +400,20 @@ func (s *Store) DecidePendingApproval(id, sessionID, status, decidedBy, reason s
 	var approval *PendingApproval
 	duplicate := false
 	err := s.withSessionExecWrite(context.Background(), func(db *sessionExecConn) error {
+		// Compare expiry in Go under BEGIN IMMEDIATE: SQLite TIMESTAMP text
+		// comparisons break when expires_at is stored with a non-UTC offset.
+		var currentStatus string
+		var rawExpiresAt sql.NullString
+		qerr := db.queryRow(`SELECT status, expires_at FROM pending_approvals WHERE id = ? AND session_id = ?`, id, sessionID).Scan(&currentStatus, &rawExpiresAt)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("read pending approval expiry: %w", qerr)
+		}
+		if qerr == nil && currentStatus == "pending" && rawExpiresAt.Valid && strings.TrimSpace(rawExpiresAt.String) != "" {
+			expiresAt := parseSQLiteTimestamp(rawExpiresAt.String)
+			if !expiresAt.IsZero() && !expiresAt.After(time.Now().UTC()) {
+				return ErrApprovalDecisionConflict
+			}
+		}
 		result, err := db.exec(`UPDATE pending_approvals
 			SET status = ?, decided_by = ?, decided_at = ?, decision_reason = ?
 			WHERE id = ? AND session_id = ? AND status = 'pending'`,

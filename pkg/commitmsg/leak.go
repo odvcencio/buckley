@@ -4,6 +4,7 @@ import (
 	"bufio"
 	_ "embed"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -194,37 +195,46 @@ func scanDiff(diff string) diffTokens {
 		removed: map[string]bool{}, added: map[string]bool{}, header: map[string]bool{},
 		removedW: map[string]bool{}, addedW: map[string]bool{},
 	}
-	sc := bufio.NewScanner(strings.NewReader(diff))
-	sc.Buffer(make([]byte, 1<<20), 16<<20)
-	for sc.Scan() {
-		line := sc.Text()
-		var ids, words map[string]bool
-		switch {
-		case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
-			ids = t.header
-		case strings.HasPrefix(line, "diff --git") || strings.HasPrefix(line, "rename ") ||
-			strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "index "):
-			ids = t.header
-		case strings.HasPrefix(line, "+"):
-			ids, words = t.added, t.addedW
-			line = line[1:]
-		case strings.HasPrefix(line, "-"):
-			ids, words = t.removed, t.removedW
-			line = line[1:]
-		default:
-			continue
-		}
-		for _, id := range identRe.FindAllString(line, -1) {
-			if n := normalizeToken(id); considerable(n) {
-				ids[n] = true
+	reader := bufio.NewReader(strings.NewReader(diff))
+	for {
+		line, err := reader.ReadString('\n')
+		if len(line) > 0 {
+			line = strings.TrimSuffix(line, "\n")
+			line = strings.TrimSuffix(line, "\r")
+			var ids, words map[string]bool
+			switch {
+			case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---"):
+				ids = t.header
+			case strings.HasPrefix(line, "diff --git") || strings.HasPrefix(line, "rename ") ||
+				strings.HasPrefix(line, "similarity ") || strings.HasPrefix(line, "index "):
+				ids = t.header
+			case strings.HasPrefix(line, "+"):
+				ids, words = t.added, t.addedW
+				line = line[1:]
+			case strings.HasPrefix(line, "-"):
+				ids, words = t.removed, t.removedW
+				line = line[1:]
 			}
-			if words != nil {
-				for _, w := range splitWords(id) {
-					if considerable(w) {
-						words[w] = true
+			if ids != nil {
+				for _, id := range identRe.FindAllString(line, -1) {
+					if n := normalizeToken(id); considerable(n) {
+						ids[n] = true
+					}
+					if words != nil {
+						for _, w := range splitWords(id) {
+							if considerable(w) {
+								words[w] = true
+							}
+						}
 					}
 				}
 			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			break
 		}
 	}
 	return t

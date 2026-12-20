@@ -249,7 +249,43 @@ func (g *inProcScopeGuard) normalizeRel(absPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("inproc scope: resolve %q: %w", absPath, err)
 	}
-	rel, err := filepath.Rel(g.workDir, absTarget)
+	resolvedWorkDir, err := filepath.EvalSymlinks(g.workDir)
+	if err != nil {
+		return "", fmt.Errorf("inproc scope: resolve workdir %q: %w", g.workDir, err)
+	}
+	resolvedWorkDir, err = filepath.Abs(resolvedWorkDir)
+	if err != nil {
+		return "", fmt.Errorf("inproc scope: resolve workdir %q: %w", g.workDir, err)
+	}
+
+	// Resolve the target itself, or the nearest existing ancestor for a new
+	// path. Keep the non-existent suffix so symlinked ancestors are still
+	// reflected in the final path check.
+	candidate := absTarget
+	var suffix []string
+	var resolvedTarget string
+	for {
+		resolvedTarget, err = filepath.EvalSymlinks(candidate)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inproc scope: resolve target %q: %w", absPath, err)
+		}
+		if info, lstatErr := os.Lstat(candidate); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("inproc scope: unresolved symlink in target %q", absPath)
+		}
+		parent := filepath.Dir(candidate)
+		if parent == candidate {
+			return "", fmt.Errorf("inproc scope: cannot resolve target %q", absPath)
+		}
+		suffix = append(suffix, filepath.Base(candidate))
+		candidate = parent
+	}
+	for i := len(suffix) - 1; i >= 0; i-- {
+		resolvedTarget = filepath.Join(resolvedTarget, suffix[i])
+	}
+	rel, err := filepath.Rel(resolvedWorkDir, resolvedTarget)
 	if err != nil {
 		return "", fmt.Errorf("inproc scope: rel %q: %w", absPath, err)
 	}

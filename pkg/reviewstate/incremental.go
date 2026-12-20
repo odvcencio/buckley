@@ -15,6 +15,9 @@ const (
 	// DefaultMaxInterdiffBytes caps the interdiff embedded in IncrementalScope.
 	DefaultMaxInterdiffBytes = 256 * 1024
 
+	// maxGitOutputBytes bounds output retained from a single git command.
+	maxGitOutputBytes = 16 * 1024 * 1024
+
 	FallbackNone             = ""
 	FallbackNoPriorReview    = "no_prior_review"
 	FallbackHistoryRewritten = "history_rewritten"
@@ -461,7 +464,9 @@ func gitIsAncestor(ctx context.Context, repoDir, ancestorSHA, descendantSHA stri
 func runGit(ctx context.Context, repoDir string, args ...string) (string, error) {
 	fullArgs := append([]string{"-C", repoDir}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	var stdout, stderr bytes.Buffer
+	var stdout cappedBuffer
+	stdout.limit = maxGitOutputBytes
+	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -472,4 +477,27 @@ func runGit(ctx context.Context, repoDir string, args ...string) (string, error)
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
 	return stdout.String(), nil
+}
+
+type cappedBuffer struct {
+	data  []byte
+	limit int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	inputLen := len(p)
+	remaining := b.limit - len(b.data)
+	if remaining > 0 {
+		if len(p) > remaining {
+			p = p[:remaining]
+		}
+		b.data = append(b.data, p...)
+	}
+	// Report all bytes consumed so the child process can finish even when
+	// its output exceeds the retained prefix.
+	return inputLen, nil
+}
+
+func (b *cappedBuffer) String() string {
+	return string(b.data)
 }

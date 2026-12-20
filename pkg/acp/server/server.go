@@ -1921,15 +1921,78 @@ func (s *Server) resolvePath(uri string) (string, error) {
 		}
 	}
 
+	root, err := filepath.Abs(s.projectRoot)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve project root symlinks: %w", err)
+	}
+	root = filepath.Clean(root)
+
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(s.projectRoot, path)
 	}
-	cleaned := filepath.Clean(path)
-	root := filepath.Clean(s.projectRoot)
-	if root != cleaned && !strings.HasPrefix(cleaned, root+string(filepath.Separator)) {
+	cleaned, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("resolve path: %w", err)
+	}
+
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve path symlinks: %w", err)
+		}
+
+		// The leaf may not exist yet (for example, a file being created).
+		// Find the nearest existing ancestor, resolve it, and append the
+		// remaining components while still detecting dangling symlinks.
+		ancestor := cleaned
+		var suffix []string
+		for {
+			_, statErr := os.Lstat(ancestor)
+			if statErr == nil {
+				resolved, err = filepath.EvalSymlinks(ancestor)
+				if err != nil {
+					return "", fmt.Errorf("resolve path ancestor symlinks: %w", err)
+				}
+				current := ancestor
+				for i := len(suffix) - 1; i >= 0; i-- {
+					current = filepath.Join(current, suffix[i])
+					if _, lstatErr := os.Lstat(current); lstatErr == nil {
+						resolved, err = filepath.EvalSymlinks(current)
+						if err != nil {
+							return "", fmt.Errorf("resolve path symlinks: %w", err)
+						}
+					} else if errors.Is(lstatErr, os.ErrNotExist) {
+						resolved = filepath.Join(resolved, suffix[i])
+					} else {
+						return "", fmt.Errorf("inspect path: %w", lstatErr)
+					}
+				}
+				break
+			}
+			if !errors.Is(statErr, os.ErrNotExist) {
+				return "", fmt.Errorf("inspect path ancestor: %w", statErr)
+			}
+			parent := filepath.Dir(ancestor)
+			if parent == ancestor {
+				return "", fmt.Errorf("resolve path ancestor for %q", uri)
+			}
+			suffix = append(suffix, filepath.Base(ancestor))
+			ancestor = parent
+		}
+	}
+	resolved = filepath.Clean(resolved)
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return "", fmt.Errorf("compare resolved path to project root: %w", err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path %q escapes project root", uri)
 	}
-	return cleaned, nil
+	return resolved, nil
 }
 
 func applyTextEdits(content string, edits []*acppb.TextEdit) (string, error) {

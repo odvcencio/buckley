@@ -558,7 +558,7 @@ func extractPathArg(params map[string]any) string {
 // imply a write).
 func filePathCategory(toolName string) string {
 	name := strings.ToLower(toolName)
-	writeMarkers := []string{"write", "edit", "delete", "insert", "patch", "rename", "extract", "create"}
+	writeMarkers := []string{"write", "edit", "delete", "remove", "insert", "patch", "rename", "extract", "create"}
 	for _, marker := range writeMarkers {
 		if strings.Contains(name, marker) {
 			return string(policy.CategoryFileWrite)
