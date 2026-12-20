@@ -263,6 +263,9 @@ func ValidWorkerProfileNames() []string {
 // given ProfileWriteScope. Empty or ProfileWriteCode permits all claimed paths.
 func CheckProfileWritePath(scope ProfileWriteScope, rel string) error {
 	norm := path.Clean(filepath.ToSlash(strings.TrimSpace(rel)))
+	if norm == "" || norm == "." || strings.HasPrefix(norm, "/") || norm == ".." || strings.HasPrefix(norm, "../") || (len(norm) >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) && norm[1] == ':') {
+		return fmt.Errorf("profile write path must be a non-empty relative path within the workspace (got %q)", norm)
+	}
 	switch scope {
 	case "", ProfileWriteCode:
 		return nil

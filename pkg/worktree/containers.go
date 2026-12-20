@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -319,9 +320,20 @@ func (wm *Manager) renderComposeTemplate(template string, wtPath string, spec *C
 	rendered := replacer.Replace(template)
 	for key, value := range spec.Env {
 		placeholder := fmt.Sprintf("{{ENV_%s}}", strings.ToUpper(key))
-		rendered = strings.ReplaceAll(rendered, placeholder, resolveEnvValue(value))
+		rendered = strings.ReplaceAll(rendered, placeholder, sanitizeComposeTemplateValue(resolveEnvValue(value)))
 	}
 	return rendered
+}
+
+func sanitizeComposeTemplateValue(v string) string {
+	v = strings.ReplaceAll(v, "\x00", "")
+	if strings.TrimSpace(v) != v || strings.ContainsAny(v, "\n\r\"':#{}[]") {
+		return strconv.Quote(v)
+	}
+	if v != "" && strings.ContainsRune("-?:,!&*|>'\"%@`", rune(v[0])) {
+		return strconv.Quote(v)
+	}
+	return v
 }
 
 func resolveEnvValue(raw string) string {

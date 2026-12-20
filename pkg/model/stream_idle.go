@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,11 +14,36 @@ import (
 // Providers send events or keep-alive comments well inside it, so it only
 // catches dead connections, which a whole-request deadline would otherwise
 // have to catch by also killing long healthy streams.
-const streamIdleTimeout = 5 * time.Minute
+var streamIdleTimeout = 2 * time.Minute
+
+// streamResponseHeaderTimeout bounds how long a streaming request waits for
+// HTTP response headers before cancelling and retrying the attempt.
+var streamResponseHeaderTimeout = 90 * time.Second
 
 // errStreamIdle is retryable: a stream that stalls before its first event
 // is replayed.
 var errStreamIdle = errors.New("provider stream idle timeout")
+
+// errStreamHeaderTimeout is retryable: a provider that never responds with
+// headers fails fast so the caller can retry or fail over instead of stalling
+// the entire worker budget.
+var errStreamHeaderTimeout = errors.New("provider stream response header timeout")
+
+type cancelOnCloseReadCloser struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (c *cancelOnCloseReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(func() {
+		if c.cancel != nil {
+			c.cancel()
+		}
+	})
+	return err
+}
 
 // streamingClient drops the whole-request deadline for streams, whose length
 // is bounded by the idle timeout and the caller's context instead.

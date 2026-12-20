@@ -279,6 +279,8 @@ func resolvePlanLogPath(plan *Plan, kind string) (string, error) {
 	return "", fmt.Errorf("log path not recorded for %s", kind)
 }
 
+const maxReadLogTailBytes = 4 << 20
+
 func readLogTail(path string, limit int) ([]string, error) {
 	if strings.TrimSpace(path) == "" {
 		return []string{}, nil
@@ -313,7 +315,16 @@ func readLogTail(path string, limit int) ([]string, error) {
 			}
 		}
 	}
-	data, err := io.ReadAll(file)
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode().IsRegular() && info.Size() > maxReadLogTailBytes {
+		if _, err := file.Seek(info.Size()-maxReadLogTailBytes, io.SeekStart); err != nil {
+			return nil, err
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxReadLogTailBytes))
 	if err != nil {
 		return nil, err
 	}

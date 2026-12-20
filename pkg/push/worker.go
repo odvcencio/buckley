@@ -3,6 +3,8 @@ package push
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -252,11 +254,7 @@ func (w *Worker) sendToSubscriptions(ctx context.Context, subs []*storage.PushSu
 					return
 				}
 				if err := sendFn(ctx, sub, payloadBytes); err != nil {
-					preview := sub.Endpoint
-					if len(preview) > 50 {
-						preview = preview[:50]
-					}
-					log.Printf("[push] Failed to send to %s: %v", preview, err)
+					log.Printf("[push] Failed to send endpoint_hash=%s: %v", redactedEndpointID(sub.Endpoint), err)
 					failureMu.Lock()
 					failures++
 					failureMu.Unlock()
@@ -371,6 +369,11 @@ func (w *Worker) send(ctx context.Context, sub *storage.PushSubscription, payloa
 	}
 
 	return nil
+}
+
+func redactedEndpointID(endpoint string) string {
+	hash := sha256.Sum256([]byte(endpoint))
+	return hex.EncodeToString(hash[:])[:12]
 }
 
 // isGone checks if the error indicates the subscription is no longer valid.

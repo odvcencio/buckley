@@ -50,7 +50,7 @@ func NewSpinnerWithOutput(out io.Writer, message string) *Spinner {
 	return &Spinner{
 		out:      out,
 		plain:    isFile && !term.IsTerminal(int(file.Fd())),
-		message:  message,
+		message:  sanitizeTerminalText(message),
 		frames:   SpinnerFrames,
 		done:     make(chan struct{}),
 		showTime: true, // Show elapsed time by default
@@ -67,7 +67,10 @@ func (s *Spinner) WithoutTime() *Spinner {
 
 // SetFrames sets custom animation frames.
 func (s *Spinner) SetFrames(frames []string) *Spinner {
-	s.frames = frames
+	s.frames = make([]string, len(frames))
+	for i, frame := range frames {
+		s.frames[i] = sanitizeTerminalText(frame)
+	}
 	return s
 }
 
@@ -75,7 +78,7 @@ func (s *Spinner) SetFrames(frames []string) *Spinner {
 func (s *Spinner) SetMessage(message string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.message = message
+	s.message = sanitizeTerminalText(message)
 }
 
 // SetNoColor overrides color output for this Spinner instance.
@@ -131,6 +134,8 @@ func (s *Spinner) run() {
 			s.current++
 			s.mu.Unlock()
 
+			frame = sanitizeTerminalText(frame)
+			msg = sanitizeTerminalText(msg)
 			renderedFrame := frame
 			if !noColor {
 				renderedFrame = s.style.Render(frame)
@@ -182,12 +187,14 @@ func (s *Spinner) Stop() {
 
 // StopWithMessage stops and prints a final message.
 func (s *Spinner) StopWithMessage(message string) {
+	message = sanitizeTerminalText(message)
 	s.stop()
 	fmt.Fprintf(s.out, "%s%s\n", s.clearLine(), message)
 }
 
 // StopWithSuccess stops and prints a success message.
 func (s *Spinner) StopWithSuccess(message string) {
+	message = sanitizeTerminalText(message)
 	elapsed := s.Elapsed().Round(time.Millisecond)
 	s.stop()
 	mark := "✓"
@@ -205,6 +212,7 @@ func (s *Spinner) StopWithSuccess(message string) {
 
 // StopWithError stops and prints an error message.
 func (s *Spinner) StopWithError(message string) {
+	message = sanitizeTerminalText(message)
 	elapsed := s.Elapsed().Round(time.Millisecond)
 	s.stop()
 	mark := "✗"

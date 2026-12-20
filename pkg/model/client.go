@@ -318,6 +318,8 @@ func (c *Client) SetRetryConfig(config RetryConfig) {
 	c.retryConfig = config
 }
 
+const maxFreeModelPacers = 64
+
 // freePacerForModel returns the pacer scoped to modelID (normalized
 // lower-case/trimmed; empty means "default"), lazily allocating it.
 // If the legacy singleton c.freePacer is set it wins for every model,
@@ -340,8 +342,14 @@ func (c *Client) freePacerForModel(modelID string) *openRouterFreePacer {
 	}
 	p, ok := c.freePacers[key]
 	if !ok {
-		p = newOpenRouterFreePacer()
-		c.freePacers[key] = p
+		if len(c.freePacers) >= maxFreeModelPacers {
+			key = "default"
+			p, ok = c.freePacers[key]
+		}
+		if !ok {
+			p = newOpenRouterFreePacer()
+			c.freePacers[key] = p
+		}
 	}
 	return p
 }
@@ -642,7 +650,14 @@ func isIdempotentMethod(method string) bool {
 // calculateBackoff calculates the delay for the next retry attempt using exponential backoff with jitter.
 func (c *Client) calculateBackoff(attempt int) time.Duration {
 	if attempt <= 0 {
-		return c.retryConfig.InitialInterval
+		d := c.retryConfig.InitialInterval
+		if d <= 0 {
+			return 0
+		}
+		if c.retryConfig.MaxInterval > 0 && d > c.retryConfig.MaxInterval {
+			return c.retryConfig.MaxInterval
+		}
+		return d
 	}
 
 	initial := float64(c.retryConfig.InitialInterval)

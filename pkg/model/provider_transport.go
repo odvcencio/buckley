@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -405,9 +406,35 @@ func (t *ProviderTransport) doProviderStreamRequest(ctx context.Context, httpCli
 	if err := t.waitForRateLimit(ctx); err != nil {
 		return nil, err, false
 	}
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	httpReq = httpReq.WithContext(reqCtx)
+	headerTimeout := streamResponseHeaderTimeout
+	var headerTimedOut atomic.Bool
+	var timer *time.Timer
+	if headerTimeout > 0 {
+		timer = time.AfterFunc(headerTimeout, func() {
+			headerTimedOut.Store(true)
+			cancelReq()
+		})
+	}
 	resp, err := httpClient.Do(httpReq)
+	if timer != nil {
+		timer.Stop()
+	}
 	if err == nil {
+		if resp != nil && resp.Body != nil {
+			resp.Body = &cancelOnCloseReadCloser{ReadCloser: resp.Body, cancel: cancelReq}
+		} else {
+			cancelReq()
+		}
 		return resp, nil, false
+	}
+	cancelReq()
+	if headerTimedOut.Load() && ctx.Err() == nil {
+		err = fmt.Errorf("%w after %s", errStreamHeaderTimeout, headerTimeout)
+	}
+	if ctx.Err() != nil {
+		return nil, err, false
 	}
 	if canRetryProviderRequest(ctx, t.retryConfigOrDefault(), attempt, err) {
 		return nil, err, true

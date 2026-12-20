@@ -385,6 +385,13 @@ func prepareMailboxMutation(request *agentcoord.MailboxAckRequest) error {
 
 // Ack implements the fenced compare-and-swap terminal transition.
 func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequest) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return retryMailboxBusy(ctx, func() error { return s.ackOnce(ctx, request) })
+}
+
+func (s *SQLiteStore) ackOnce(ctx context.Context, request agentcoord.MailboxAckRequest) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("runledger: mailbox store is unavailable")
 	}
@@ -427,6 +434,13 @@ func (s *SQLiteStore) Ack(ctx context.Context, request agentcoord.MailboxAckRequ
 
 // Nack requeues a claimed message or moves it to dead_letter.
 func (s *SQLiteStore) Nack(ctx context.Context, request agentcoord.MailboxNackRequest) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return retryMailboxBusy(ctx, func() error { return s.nackOnce(ctx, request) })
+}
+
+func (s *SQLiteStore) nackOnce(ctx context.Context, request agentcoord.MailboxNackRequest) error {
 	if s == nil || s.db == nil {
 		return fmt.Errorf("runledger: mailbox store is unavailable")
 	}

@@ -399,7 +399,7 @@ var goTestValueFlags = map[string]bool{
 
 func tokenizeTrainCommand(raw string) ([]string, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\n\r`\\") {
+	if trimmed == "" || strings.ContainsAny(trimmed, ";&><`\\\n\r") {
 		return nil, false
 	}
 	var tokens []string
@@ -415,6 +415,12 @@ func tokenizeTrainCommand(raw string) ([]string, bool) {
 			inToken = false
 		}
 	}
+	isRunRegexValue := func() bool {
+		if len(tokens) > 0 && tokens[len(tokens)-1] == "-run" {
+			return true
+		}
+		return strings.HasPrefix(cur.String(), "-run=")
+	}
 
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
@@ -422,17 +428,20 @@ func tokenizeTrainCommand(raw string) ([]string, bool) {
 			if c == '\'' {
 				inSingle = false
 			} else {
+				if strings.ContainsRune("|()$", rune(c)) && !isRunRegexValue() {
+					return nil, false
+				}
 				cur.WriteByte(c)
 			}
 			continue
 		}
 		if inDouble {
-			if c == '$' || c == '`' {
-				return nil, false
-			}
 			if c == '"' {
 				inDouble = false
 			} else {
+				if strings.ContainsRune("|()$", rune(c)) {
+					return nil, false
+				}
 				cur.WriteByte(c)
 			}
 			continue
@@ -446,7 +455,7 @@ func tokenizeTrainCommand(raw string) ([]string, bool) {
 		case '"':
 			inDouble = true
 			inToken = true
-		case '|', ';', '&', '>', '<', '(', ')', '$':
+		case '|', '(', ')', '$':
 			return nil, false
 		default:
 			inToken = true

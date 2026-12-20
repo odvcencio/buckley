@@ -62,7 +62,7 @@ func DetectBwrap() bool {
 			return
 		}
 		defer os.RemoveAll(tmp)
-		cmd := exec.Command(p, "--dev-bind", "/", "/", "--proc", "/proc", "--die-with-parent", "--ro-bind", tmp, tmp, "true")
+		cmd := exec.Command(p, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--die-with-parent", "--ro-bind", tmp, tmp, "true")
 		if err := cmd.Run(); err != nil {
 			return
 		}
@@ -1702,8 +1702,65 @@ func (s *Session) WriteFile(rel string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+func isSafeWritableCacheDir(dir string) bool {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return false
+	}
+	clean := filepath.Clean(dir)
+	switch clean {
+	case "/", "/etc", "/usr", "/bin", "/lib", "/lib64", "/sbin", "/var", "/dev", "/proc", "/sys", "/root":
+		return false
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		if clean == cleanHome {
+			return false
+		}
+		for _, sub := range []string{".ssh", ".aws", ".gnupg"} {
+			sens := filepath.Join(cleanHome, sub)
+			if clean == sens || strings.HasPrefix(clean, sens+string(filepath.Separator)) {
+				return false
+			}
+		}
+	}
+	return dirExists(clean)
+}
+
+func resolveWritableBuildCacheDirs() (goCache, cargoTarget string) {
+	if env := strings.TrimSpace(os.Getenv("GOCACHE")); env != "" && isSafeWritableCacheDir(env) {
+		goCache = filepath.Clean(env)
+	} else if ucd, err := os.UserCacheDir(); err == nil && ucd != "" {
+		cand := filepath.Join(ucd, "go-build")
+		if isSafeWritableCacheDir(cand) {
+			goCache = filepath.Clean(cand)
+		}
+	}
+	if env := strings.TrimSpace(os.Getenv("CARGO_TARGET_DIR")); env != "" && isSafeWritableCacheDir(env) {
+		cargoTarget = filepath.Clean(env)
+	}
+	return goCache, cargoTarget
+}
+
 func (s *Session) bwrapBaseArgs() []string {
-	return []string{"--dev-bind", "/", "/", "--proc", "/proc", "--die-with-parent"}
+	args := []string{
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--tmpfs", "/tmp",
+		"--setenv", "TMPDIR", "/tmp",
+		"--setenv", "GOTMPDIR", "/tmp",
+		"--die-with-parent",
+	}
+	goCache, cargoTarget := resolveWritableBuildCacheDirs()
+	if goCache != "" {
+		args = append(args, "--bind", goCache, goCache)
+	} else {
+		args = append(args, "--setenv", "GOCACHE", "/tmp/go-build")
+	}
+	if cargoTarget != "" {
+		args = append(args, "--bind", cargoTarget, cargoTarget)
+	}
+	return args
 }
 
 func (s *Session) credentialMaskArgs() []string {

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
@@ -779,18 +780,86 @@ func overlayChangePaths(changes []overlay.FileChange) []string {
 	return paths
 }
 
+const maxResumedPartialPreviewBytes = 4096
+
+func countLines(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	n := bytes.Count(b, []byte{'\n'})
+	if b[len(b)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+func describePartialChange(ch overlay.FileChange) string {
+	switch {
+	case len(ch.Base) == 0 && len(ch.After) > 0:
+		return fmt.Sprintf("created, +%d lines, %d bytes", countLines(ch.After), len(ch.After))
+	case len(ch.Base) > 0 && len(ch.After) == 0 && ch.Deleted:
+		return fmt.Sprintf("deleted, -%d lines", countLines(ch.Base))
+	case ch.Deleted:
+		return "deleted"
+	default:
+		return fmt.Sprintf("modified, +%d/-%d lines, %d bytes", countLines(ch.After), countLines(ch.Base), len(ch.After))
+	}
+}
+
 func buildResumedPartialBlock(changes []overlay.FileChange) string {
-	paths := overlayChangePaths(changes)
-	if len(paths) == 0 {
+	if len(changes) == 0 {
 		return ""
 	}
+	ordered := make([]overlay.FileChange, 0, len(changes))
+	seen := make(map[string]bool, len(changes))
+	for _, ch := range changes {
+		p := strings.TrimSpace(ch.RelPath)
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		ch.RelPath = p
+		ordered = append(ordered, ch)
+	}
+	if len(ordered) == 0 {
+		return ""
+	}
+	slices.SortFunc(ordered, func(a, b overlay.FileChange) int {
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
 	var b strings.Builder
 	b.WriteString("## Resumed Partial Overlay\n")
 	b.WriteString("Your workspace already contains partial edits preserved from the previous attempt:\n")
-	for _, p := range paths {
-		b.WriteString("- `")
-		b.WriteString(p)
-		b.WriteString("`\n")
+	for _, ch := range ordered {
+		fmt.Fprintf(&b, "- `%s` (%s)\n", ch.RelPath, describePartialChange(ch))
+	}
+	remaining := maxResumedPartialPreviewBytes
+	wrotePreviewHeader := false
+	for _, ch := range ordered {
+		if remaining <= 0 || ch.Deleted || len(ch.After) == 0 {
+			continue
+		}
+		snippet := string(ch.After)
+		if len(snippet) > remaining {
+			cut := remaining
+			for cut > 0 && !utf8.ValidString(snippet[:cut]) {
+				cut--
+			}
+			snippet = snippet[:cut]
+		}
+		if snippet == "" {
+			continue
+		}
+		if !wrotePreviewHeader {
+			b.WriteString("\nPreserved edit previews (bounded):\n")
+			wrotePreviewHeader = true
+		}
+		fmt.Fprintf(&b, "### `%s`\n```\n%s", ch.RelPath, snippet)
+		if !strings.HasSuffix(snippet, "\n") {
+			b.WriteByte('\n')
+		}
+		b.WriteString("```\n")
+		remaining -= len(snippet)
 	}
 	b.WriteString("Continue from these edits rather than starting over, finish remaining work, and run verification.")
 	return b.String()

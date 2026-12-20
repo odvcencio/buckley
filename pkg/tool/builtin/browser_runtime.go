@@ -289,7 +289,18 @@ func (t *BrowserObserveTool) ExecuteWithContext(ctx context.Context, params map[
 	}, nil
 }
 
-// BrowserStreamTool streams browser events for a short window.
+const maxBrowserStreamEvents = 1000
+
+func clampBrowserStreamEvents(maxEvents int) int {
+	if maxEvents <= 0 {
+		return 25
+	}
+	if maxEvents > maxBrowserStreamEvents {
+		return maxBrowserStreamEvents
+	}
+	return maxEvents
+}
+
 type BrowserStreamTool struct {
 	Manager *browser.Manager
 }
@@ -366,10 +377,7 @@ func (t *BrowserStreamTool) ExecuteWithContext(ctx context.Context, params map[s
 	if durationMs <= 0 {
 		durationMs = 1000
 	}
-	maxEvents := parseBrowserInt(params, "max_events", 25)
-	if maxEvents <= 0 {
-		maxEvents = 25
-	}
+	maxEvents := clampBrowserStreamEvents(parseBrowserInt(params, "max_events", 25))
 
 	includeFrames := parseBrowserBool(params, "include_frames", false)
 	includeDOMDiffs := parseBrowserBool(params, "include_dom_diffs", false)

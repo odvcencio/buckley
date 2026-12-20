@@ -56,15 +56,30 @@ func ensureGitExcludeHasBuckleyLogIgnore(gitDir string) error {
 		return nil
 	}
 
-	tmpPath := path + ".buckley.tmp"
-	if err := os.WriteFile(tmpPath, []byte(b.String()), 0o644); err != nil {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".buckley-exclude-*.tmp")
+	if err != nil {
+		return nil
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmp.Write([]byte(b.String())); err != nil {
+		_ = tmp.Close()
+		return nil
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return nil
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return nil
+	}
+	if err := tmp.Close(); err != nil {
 		return nil
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
-		// Windows cannot replace an existing file with os.Rename. Fall back to a
-		// non-atomic write and clean up the temporary file.
-		_ = os.WriteFile(path, []byte(b.String()), 0o644)
-		_ = os.Remove(tmpPath)
+		return nil
 	}
 	return nil
 }

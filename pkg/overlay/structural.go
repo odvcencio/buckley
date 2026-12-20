@@ -210,17 +210,29 @@ func AnalyzeChanges(workDir string, changes []FileChange) (StructuralDelta, erro
 	delta := StructuralDelta{ChangedFiles: structuralSortedKeys(changedSet)}
 	builder := sharedIndexBuilder()
 
+	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		resolvedRoot = absRoot
+	}
 	seedSet := map[string]bool{}
 	for dir := range parentDirs {
-		entries, err := os.ReadDir(dir)
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		relToRoot, err := filepath.Rel(resolvedRoot, resolvedDir)
+		if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+			continue
+		}
+		entries, err := os.ReadDir(resolvedDir)
 		if err != nil {
 			continue
 		}
 		for _, entry := range entries {
-			if !entry.Type().IsRegular() {
+			if entry.Type()&fs.ModeSymlink != 0 || !entry.Type().IsRegular() {
 				continue
 			}
-			relOS, err := filepath.Rel(absRoot, filepath.Join(dir, entry.Name()))
+			relOS, err := filepath.Rel(resolvedRoot, filepath.Join(resolvedDir, entry.Name()))
 			if err != nil {
 				continue
 			}
