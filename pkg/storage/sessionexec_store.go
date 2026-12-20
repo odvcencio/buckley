@@ -240,8 +240,10 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 		return ErrStoreClosed
 	}
 	delay := 10 * time.Millisecond
+	start := time.Now()
+	const maxSessionExecBusyAttempts = 64
 	var lastErr error
-	for attempt := 0; attempt < sqliteWALRetryLimit; attempt++ {
+	for attempt := 0; attempt < maxSessionExecBusyAttempts && (attempt < sqliteWALRetryLimit || time.Since(start) < sqliteWALBusyTimeout); attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -291,7 +293,7 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 				discard = true
 			}
 		}
-		if err != nil && !began && !IsSQLiteBusyError(err) {
+		if err != nil && !began && (!IsSQLiteBusyError(err) || IsSQLiteBusySnapshotError(err)) {
 			discard = true
 		}
 		if restoreBusyTimeout {
@@ -320,8 +322,11 @@ func (s *Store) withSessionExecWrite(ctx context.Context, fn func(*sessionExecCo
 			return ctx.Err()
 		case <-timer.C:
 		}
-		if delay < 250*time.Millisecond {
+		if delay < 100*time.Millisecond {
 			delay *= 2
+			if delay > 100*time.Millisecond {
+				delay = 100 * time.Millisecond
+			}
 		}
 	}
 	return fmt.Errorf("session command transaction remained busy: %w", lastErr)

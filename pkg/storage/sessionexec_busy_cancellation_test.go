@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 func TestWithSessionExecWrite_ContextDeadlineBoundsBusyWriter(t *testing.T) {
@@ -243,6 +245,37 @@ func TestWithSessionExecWrite_ConfigureBusyTimeoutErrorDiscardsConnection(t *tes
 	}
 }
 
+type fakeSQLiteBusyErr struct{ code int }
+
+func (e fakeSQLiteBusyErr) Error() string {
+	return fmt.Sprintf("database is locked (%d)", e.code)
+}
+func (e fakeSQLiteBusyErr) Code() int { return e.code }
+
+func TestWithSessionExecWrite_RetriesPastEightRapidBusySnapshots(t *testing.T) {
+	state := &sessionExecWriteDriverState{
+		failBeginsRemaining: 12,
+		failBeginErr:        fakeSQLiteBusyErr{code: sqlite3.SQLITE_BUSY_SNAPSHOT},
+	}
+	store := newSessionExecWriteDriverStore(t, state)
+	var called atomic.Bool
+	if err := store.withSessionExecWrite(context.Background(), func(*sessionExecConn) error {
+		called.Store(true)
+		return nil
+	}); err != nil {
+		t.Fatalf("expected retry budget to survive 12 rapid SQLITE_BUSY_SNAPSHOT errors, got: %v", err)
+	}
+	if !called.Load() {
+		t.Fatal("callback did not run after transient busy snapshots cleared")
+	}
+	if got := state.begins.Load(); got != 13 {
+		t.Fatalf("begin attempts = %d, want 13", got)
+	}
+	if got := state.connects.Load(); got < 2 {
+		t.Fatalf("SQLITE_BUSY_SNAPSHOT connection was reused; connects=%d, want at least 2", got)
+	}
+}
+
 func newSessionExecWriteDriverStore(t *testing.T, state *sessionExecWriteDriverState) *Store {
 	t.Helper()
 	db := sql.OpenDB(sessionExecWriteTestConnector{state: state})
@@ -253,12 +286,14 @@ func newSessionExecWriteDriverStore(t *testing.T, state *sessionExecWriteDriverS
 }
 
 type sessionExecWriteDriverState struct {
-	configureErr error
-	restoreErr   error
-	connects     atomic.Int32
-	begins       atomic.Int32
-	commits      atomic.Int32
-	rollbacks    atomic.Int32
+	configureErr        error
+	restoreErr          error
+	failBeginErr        error
+	failBeginsRemaining int32
+	connects            atomic.Int32
+	begins              atomic.Int32
+	commits             atomic.Int32
+	rollbacks           atomic.Int32
 }
 
 type sessionExecWriteTestConnector struct {
@@ -313,7 +348,10 @@ func (c *sessionExecWriteTestConn) ExecContext(_ context.Context, query string, 
 		}
 		return driver.RowsAffected(0), nil
 	case normalized == "BEGIN IMMEDIATE":
-		c.state.begins.Add(1)
+		attempt := c.state.begins.Add(1)
+		if c.state.failBeginErr != nil && attempt <= c.state.failBeginsRemaining {
+			return nil, c.state.failBeginErr
+		}
 		return driver.RowsAffected(0), nil
 	case normalized == "COMMIT":
 		c.state.commits.Add(1)

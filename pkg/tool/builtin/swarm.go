@@ -25,6 +25,7 @@ import (
 	"m31labs.dev/buckley/pkg/config"
 	pkgeusocia "m31labs.dev/buckley/pkg/eusocia"
 	"m31labs.dev/buckley/pkg/overlay"
+	"m31labs.dev/buckley/pkg/sandbox"
 	"m31labs.dev/buckley/pkg/scratch"
 )
 
@@ -119,6 +120,133 @@ func WithSwarmReceipt(ctx context.Context, callback func(json.RawMessage)) conte
 	return context.WithValue(ctx, swarmReceiptContextKey{}, callback)
 }
 
+func parseSwarmGatewayConfig(params map[string]any, rawWorkers []any) (egressMode string, allowlist []string, rules []sandbox.GatewayRule, err error) {
+	if v, ok := params["egress"]; ok && v != nil {
+		s, isStr := v.(string)
+		if !isStr {
+			return "", nil, nil, fmt.Errorf("egress must be a string")
+		}
+		egressMode = strings.ToLower(strings.TrimSpace(s))
+	}
+	switch egressMode {
+	case "", "none", "deny", "gateway", "host":
+	default:
+		return "", nil, nil, fmt.Errorf("egress must be one of none, deny, gateway, or host, got %q", egressMode)
+	}
+
+	hostSet := make(map[string]bool)
+	ruleByHost := make(map[string]sandbox.GatewayRule)
+	var ruleOrder []string
+	recordHost := func(h string) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" {
+			hostSet[h] = true
+		}
+	}
+	ingestMap := func(m map[string]any, label string) error {
+		if v, ok := m["egress"]; ok && v != nil {
+			s, isStr := v.(string)
+			if !isStr {
+				return fmt.Errorf("%s.egress must be a string", label)
+			}
+			em := strings.ToLower(strings.TrimSpace(s))
+			switch em {
+			case "", "none", "deny", "gateway", "host":
+			default:
+				return fmt.Errorf("%s.egress must be one of none, deny, gateway, or host, got %q", label, em)
+			}
+			if em == "gateway" && egressMode == "" {
+				egressMode = "gateway"
+			}
+		}
+		if v, ok := m["network_allowlist"]; ok && v != nil {
+			hosts, serr := swarmStringSlice(v, label+".network_allowlist")
+			if serr != nil {
+				return serr
+			}
+			for _, h := range hosts {
+				recordHost(h)
+			}
+		}
+		if v, ok := m["gateway_rules"]; ok && v != nil {
+			items, isList := v.([]any)
+			if !isList {
+				return fmt.Errorf("%s.gateway_rules must be an array of objects", label)
+			}
+			for i, item := range items {
+				rm, isMap := item.(map[string]any)
+				if !isMap || rm == nil {
+					return fmt.Errorf("%s.gateway_rules[%d] must be an object", label, i)
+				}
+				host, _ := rm["host"].(string)
+				host = strings.ToLower(strings.TrimSpace(host))
+				if host == "" {
+					return fmt.Errorf("%s.gateway_rules[%d].host is required", label, i)
+				}
+				rule := sandbox.GatewayRule{Host: host}
+				if s, ok := rm["scheme"].(string); ok {
+					rule.Scheme = strings.ToLower(strings.TrimSpace(s))
+				}
+				if pp, ok := rm["path_prefixes"]; ok && pp != nil {
+					prefixes, serr := swarmStringSlice(pp, fmt.Sprintf("%s.gateway_rules[%d].path_prefixes", label, i))
+					if serr != nil {
+						return serr
+					}
+					rule.PathPrefixes = prefixes
+				}
+				if hdrs, ok := rm["inject_headers"].(map[string]any); ok && len(hdrs) > 0 {
+					rule.InjectHeaders = make(map[string]string, len(hdrs))
+					for k, hv := range hdrs {
+						if hs, ok := hv.(string); ok {
+							rule.InjectHeaders[k] = hs
+						}
+					}
+				}
+				if al, ok := rm["allow_loopback"].(bool); ok {
+					rule.AllowLoopback = al
+				}
+				recordHost(host)
+				if _, exists := ruleByHost[host]; !exists {
+					ruleOrder = append(ruleOrder, host)
+				}
+				ruleByHost[host] = rule
+			}
+		}
+		return nil
+	}
+
+	if err := ingestMap(params, "swarm"); err != nil {
+		return "", nil, nil, err
+	}
+	for i, rw := range rawWorkers {
+		wm, ok := rw.(map[string]any)
+		if !ok || wm == nil {
+			continue
+		}
+		if err := ingestMap(wm, fmt.Sprintf("workers[%d]", i)); err != nil {
+			return "", nil, nil, err
+		}
+	}
+
+	allowlist = make([]string, 0, len(hostSet))
+	for h := range hostSet {
+		allowlist = append(allowlist, h)
+	}
+	sort.Strings(allowlist)
+
+	seenRule := make(map[string]bool, len(ruleOrder))
+	for _, h := range ruleOrder {
+		rules = append(rules, ruleByHost[h])
+		seenRule[h] = true
+	}
+	for _, h := range allowlist {
+		if !seenRule[h] {
+			rules = append(rules, sandbox.GatewayRule{Host: h, Scheme: "https"})
+		}
+	}
+	return egressMode, allowlist, rules, nil
+}
+
 func swarmReceiptCallback(ctx context.Context) func(json.RawMessage) {
 	if ctx == nil {
 		return nil
@@ -150,6 +278,7 @@ var swarmWorkerFields = map[string]bool{
 	"race_models": true, "strategy": true, "tournament_n": true,
 	"tournament_models": true, "verify_mode": true, "turn_window": true,
 	"context_fold_tool_calls": true, "fold_tool_calls": true, "on_scope_fault": true,
+	"egress": true, "network_allowlist": true, "gateway_rules": true, "secrets": true, "image": true,
 }
 
 var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
@@ -2072,9 +2201,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		return dispatchPeerWorkers(waitCtx, params, workers, concurrency, peers, send, allowWrites), nil
 	}
 	cargoEnabled := workspaceUsesCargo(workDir, workers)
+	egressMode, gatewayAllowlist, gatewayRules, gwCfgErr := parseSwarmGatewayConfig(params, rawWorkers)
+	if gwCfgErr != nil {
+		return swarmResult(nil, gwCfgErr.Error()), nil
+	}
+	wantGateway := egressMode != "none" && egressMode != "deny" && (egressMode == "gateway" || len(gatewayAllowlist) > 0 || len(gatewayRules) > 0)
 	var batch *swarmOverlayBatch
 	var batchOverlay *overlay.OverlayReceipt
-	if runner != nil && (overlayEnabled || cargoEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {
+	if runner != nil && (overlayEnabled || wantGateway || cargoEnabled || verificationWrapper != "" || hasDAG || autoRepair || executionMode != executionModeProcess || verifySem != nil) {
 		poolSize := max(2, min(4, concurrency))
 		if maxVerifyConcurrency > 0 {
 			poolSize = maxVerifyConcurrency
@@ -2091,10 +2225,39 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		if cargoEnabled {
 			batch.cargoTargetPool = make(chan string, poolSize)
 		}
+		if wantGateway {
+			gwDir, err := os.MkdirTemp("", "bky-gw-")
+			if err != nil {
+				return swarmResult(nil, fmt.Sprintf("create swarm egress gateway dir: %v", err)), nil
+			}
+			if len(filepath.Join(gwDir, "egress.sock")) > 96 {
+				_ = os.RemoveAll(gwDir)
+				gwDir, err = os.MkdirTemp("/tmp", "bky-gw-")
+				if err != nil {
+					return swarmResult(nil, fmt.Sprintf("create short swarm egress gateway dir: %v", err)), nil
+				}
+			}
+			gw, err := sandbox.NewEgressGateway(sandbox.GatewayConfig{Rules: gatewayRules})
+			if err != nil {
+				_ = os.RemoveAll(gwDir)
+				return swarmResult(nil, fmt.Sprintf("configure swarm egress gateway: %v", err)), nil
+			}
+			sockPath := filepath.Join(gwDir, "egress.sock")
+			if err := gw.StartUnix(sockPath); err != nil {
+				_ = gw.Close(context.Background())
+				_ = os.RemoveAll(gwDir)
+				return swarmResult(nil, fmt.Sprintf("start swarm egress gateway: %v", err)), nil
+			}
+			batch.egressGateway = gw
+			batch.egressGatewayDir = gwDir
+			batch.gatewaySocket = gw.SocketPath()
+			batch.gatewayAllowlist = gatewayAllowlist
+		}
 		batch.verifyTrain = newSwarmVerifyTrain(workDir, verificationWrapper, verifySem, batch.verifyChildGOMAXPROCS)
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {
+				batch.cleanupVerifyTmpDirs()
 				return swarmResult(nil, err.Error()), nil
 			}
 			batch.reconciler = rec

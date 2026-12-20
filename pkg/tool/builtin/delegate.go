@@ -27,6 +27,7 @@ import (
 	"m31labs.dev/buckley/pkg/overlay"
 	"m31labs.dev/buckley/pkg/persona"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/sandbox"
 	"m31labs.dev/buckley/pkg/scratch"
 	"m31labs.dev/buckley/pkg/subagent"
 	"m31labs.dev/buckley/pkg/telemetry"
@@ -1277,6 +1278,10 @@ type swarmOverlayBatch struct {
 	cargoTargetDirs       []string
 	verifySem             chan struct{}
 	verifyChildGOMAXPROCS int
+	egressGateway         *sandbox.EgressGateway
+	egressGatewayDir      string
+	gatewaySocket         string
+	gatewayAllowlist      []string
 	verifyTrain           *swarmVerifyTrain
 	batchVerifyUsed       bool
 	batchVerifyCmds       []string
@@ -1372,9 +1377,21 @@ func (b *swarmOverlayBatch) cleanupVerifyTmpDirs() {
 	dirs := append(append([]string(nil), b.verifyTmpDirs...), b.cargoTargetDirs...)
 	b.verifyTmpDirs = nil
 	b.cargoTargetDirs = nil
+	gw := b.egressGateway
+	gwDir := b.egressGatewayDir
+	b.egressGateway = nil
+	b.egressGatewayDir = ""
+	b.gatewaySocket = ""
+	b.gatewayAllowlist = nil
 	b.mu.Unlock()
 	for _, d := range dirs {
 		_ = os.RemoveAll(d)
+	}
+	if gw != nil {
+		_ = gw.Close(context.Background())
+	}
+	if gwDir != "" {
+		_ = os.RemoveAll(gwDir)
 	}
 }
 
@@ -1666,8 +1683,13 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	var sess *overlay.Session
 	var snapshotWorker *graft.Worker
 	if useCell {
+		var cellOpts overlay.CellSessionOptions
+		if batch != nil && strings.TrimSpace(batch.gatewaySocket) != "" {
+			cellOpts.GatewaySocket = strings.TrimSpace(batch.gatewaySocket)
+			cellOpts.Allowlist = append([]string(nil), batch.gatewayAllowlist...)
+		}
 		var err error
-		sess, err = overlay.PrepareCellSessionWithSeed(workDir, request.WorkspaceClaims, seedChanges)
+		sess, err = overlay.PrepareCellSessionWithOptions(workDir, request.WorkspaceClaims, seedChanges, cellOpts)
 		if err != nil {
 			return subagent.CapturedOutput{}, fmt.Errorf("prepare cell session: %w", err)
 		}

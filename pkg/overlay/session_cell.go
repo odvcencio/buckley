@@ -132,9 +132,10 @@ func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileC
 		}
 	}
 	resolved, err := rt.Resolve(ctx, cells.Spec{
-		Workspace:   s.absRoot,
-		MinimumTier: tier,
-		Network:     netPolicy,
+		Workspace:      s.absRoot,
+		MinimumTier:    tier,
+		Network:        netPolicy,
+		SkipTreeDigest: true,
 		Caches: []cells.CacheMount{
 			{Name: "gocache", Mode: cells.CacheShared},
 		},
@@ -177,7 +178,7 @@ func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileC
 func defaultCellCacheDir() (string, error) {
 	dir, err := os.UserCacheDir()
 	if err != nil {
-	dir := filepath.Join(os.TempDir(), fmt.Sprintf("buckley-cells-cache-%d", os.Getuid()))
+		dir := filepath.Join(os.TempDir(), fmt.Sprintf("buckley-cells-cache-%d", os.Getuid()))
 		_ = os.MkdirAll(dir, 0o700)
 		return dir, nil
 	}

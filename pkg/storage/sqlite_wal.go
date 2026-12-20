@@ -78,9 +78,7 @@ const (
 	sqliteErrorTraversalMaxNodes = 1024
 )
 
-// IsSQLiteBusyError reports whether any error in err's unwrap tree has a BUSY
-// or LOCKED primary SQLite result code.
-func IsSQLiteBusyError(root error) bool {
+func hasSQLiteErrorCode(root error, match func(int) bool) bool {
 	if root == nil {
 		return false
 	}
@@ -95,7 +93,7 @@ func IsSQLiteBusyError(root error) bool {
 		if node.err == nil || node.depth > sqliteErrorTraversalMaxDepth {
 			continue
 		}
-		if sqliteErr, ok := node.err.(sqliteCodeError); ok && isSQLiteBusyCode(sqliteErr.Code()) {
+		if sqliteErr, ok := node.err.(sqliteCodeError); ok && match(sqliteErr.Code()) {
 			return true
 		}
 		if node.depth == sqliteErrorTraversalMaxDepth {
@@ -117,7 +115,22 @@ func IsSQLiteBusyError(root error) bool {
 	return false
 }
 
+// IsSQLiteBusyError reports whether any error in err's unwrap tree has a BUSY
+// or LOCKED primary SQLite result code.
+func IsSQLiteBusyError(root error) bool {
+	return hasSQLiteErrorCode(root, isSQLiteBusyCode)
+}
+
 func isSQLiteBusyCode(code int) bool {
 	primaryCode := code & 0xff
 	return primaryCode == sqlite3.SQLITE_BUSY || primaryCode == sqlite3.SQLITE_LOCKED
+}
+
+// IsSQLiteBusySnapshotError reports whether any error in err's unwrap tree has
+// the extended SQLITE_BUSY_SNAPSHOT (517) code, indicating a stale connection
+// snapshot that should be discarded rather than reused for retry.
+func IsSQLiteBusySnapshotError(root error) bool {
+	return hasSQLiteErrorCode(root, func(code int) bool {
+		return code == sqlite3.SQLITE_BUSY_SNAPSHOT
+	})
 }
