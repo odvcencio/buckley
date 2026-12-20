@@ -47,5 +47,8 @@ func BuckleyLogsDir(identifier string) string {
 	if identifier == "" {
 		return base
 	}
+	if identifier == "." || identifier == ".." || strings.ContainsAny(identifier, "/\\\x00") || filepath.IsAbs(identifier) {
+		return base
+	}
 	return filepath.Join(base, identifier)
 }

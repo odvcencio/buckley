@@ -357,6 +357,18 @@ func (s *Store) SaveReview(ctx context.Context, rec ReviewRecord, findings []Fin
 
 	for i := range findings {
 		f := findings[i]
+		if repository := strings.TrimSpace(f.Repository); repository != "" && repository != rec.Repository {
+			return fmt.Errorf("reviewstate: finding %q repository %q does not match review repository %q", f.ID, repository, rec.Repository)
+		}
+		if f.PRNumber != 0 && f.PRNumber != rec.PRNumber {
+			return fmt.Errorf("reviewstate: finding %q PR number %d does not match review PR number %d", f.ID, f.PRNumber, rec.PRNumber)
+		}
+		if repository := strings.TrimSpace(f.Repository); repository != "" && repository != rec.Repository {
+			return fmt.Errorf("reviewstate: finding %q repository %q does not match review repository %q", f.ID, repository, rec.Repository)
+		}
+		if f.PRNumber != 0 && f.PRNumber != rec.PRNumber {
+			return fmt.Errorf("reviewstate: finding %q PR number %d does not match review PR number %d", f.ID, f.PRNumber, rec.PRNumber)
+		}
 		if strings.TrimSpace(f.ID) == "" {
 			f.ID = uuid.NewString()
 		}

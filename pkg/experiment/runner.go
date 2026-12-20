@@ -199,6 +199,24 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 		case <-ctx.Done():
 			if r.store != nil {
 				_ = r.store.UpdateExperimentStatus(exp.ID, ExperimentCancelled, nil)
+				completed := make(map[string]bool, len(results))
+				for _, result := range results {
+					if result != nil {
+						completed[result.TaskID] = true
+					}
+				}
+				for _, preparedRun := range prepared {
+					if completed[preparedRun.variant.ID] {
+						continue
+					}
+					run := preparedRun.run
+					run.Status = RunCancelled
+					now := time.Now()
+					run.CompletedAt = &now
+					errorText := ctx.Err().Error()
+					run.Error = &errorText
+					_ = r.store.SaveRun(&run)
+				}
 			}
 			return results, ctx.Err()
 		case result, ok := <-r.parallel.Results():

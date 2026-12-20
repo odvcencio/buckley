@@ -1643,7 +1643,7 @@ func fixFinding(ctx context.Context, finding *commands.Finding, mgr *model.Manag
 	if fixResult, ok := fwResult.Value.(*commands.FixResult); ok && fixResult.Summary != "" {
 		termOut.Newline()
 		termOut.Info("Changes made:")
-		termOut.Println(fixResult.Summary)
+		termOut.Println("%s", fixResult.Summary)
 	}
 
 	return nil

@@ -250,7 +250,7 @@ func (m *Manager) superviseServer(name string, state *serverState) {
 		}
 
 		m.mu.Lock()
-		if m.closed {
+		if m.closed || m.states[name] != state {
 			m.mu.Unlock()
 			newClient.Close()
 			return

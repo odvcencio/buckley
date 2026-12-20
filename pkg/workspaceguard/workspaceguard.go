@@ -569,7 +569,14 @@ func inspectTrackedFileWithHook(root *os.Root, path string, afterContentRead fun
 		}
 		scanner := newSecretStreamScanner()
 		scanner.Write(prefix)
-		buffer := make([]byte, 64<<10)
+		bufferSize := info.Size() - int64(len(prefix))
+		if bufferSize > 64<<10 {
+			bufferSize = 64 << 10
+		}
+		if bufferSize < 1 {
+			bufferSize = 1
+		}
+		buffer := make([]byte, int(bufferSize))
 		for {
 			n, streamErr := file.Read(buffer)
 			if n > 0 {

@@ -59,9 +59,18 @@ func loadOneShotContextFiles(cwd string, paths []string) ([]model.ContentPart, e
 		if !filepath.IsAbs(resolved) {
 			resolved = filepath.Join(cwd, resolved)
 		}
-		data, err := os.ReadFile(resolved)
+		file, err := os.Open(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("read --context-file %s: %w", path, err)
+		}
+		remaining := maxOneShotContextBytes - total
+		data, readErr := io.ReadAll(io.LimitReader(file, int64(remaining)+1))
+		closeErr := file.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("read --context-file %s: %w", path, readErr)
+		}
+		if closeErr != nil {
+			return nil, fmt.Errorf("read --context-file %s: %w", path, closeErr)
 		}
 		total += len(data)
 		if total > maxOneShotContextBytes {

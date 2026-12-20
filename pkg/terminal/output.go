@@ -103,14 +103,44 @@ func (w *Writer) isNoColorLocked() bool {
 func (w *Writer) Println(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	fmt.Fprintf(w.out, format+"\n", args...)
+	fmt.Fprintln(w.out, sanitizeTerminalText(fmt.Sprintf(format, args...)))
+}
+
+// sanitizeTerminalText removes terminal escapes and raw control bytes, while
+// preserving newline and tab formatting.
+func sanitizeTerminalText(s string) string {
+	var out strings.Builder
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b == 0x1b {
+			i++
+			if i == len(s) { break }
+			switch s[i] {
+			case '[':
+				i++
+				for i < len(s) { c := s[i]; i++; if c >= 0x40 && c <= 0x7e { break } }
+			case ']':
+				i++
+				for i < len(s) {
+					if s[i] == 0x07 { i++; break }
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' { i += 2; break }
+					i++
+				}
+			}
+			continue
+		}
+		if (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f { i++; continue }
+		out.WriteByte(b)
+		i++
+	}
+	return out.String()
 }
 
 // Error prints an error message in red.
 func (w *Writer) Error(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := "error: " + fmt.Sprintf(format, args...)
+	msg := "error: " + sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return
@@ -122,7 +152,7 @@ func (w *Writer) Error(format string, args ...interface{}) {
 func (w *Writer) Warn(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := "warning: " + fmt.Sprintf(format, args...)
+	msg := "warning: " + sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return
@@ -134,7 +164,7 @@ func (w *Writer) Warn(format string, args ...interface{}) {
 func (w *Writer) Success(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := "✓ " + fmt.Sprintf(format, args...)
+	msg := "✓ " + sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return
@@ -146,7 +176,7 @@ func (w *Writer) Success(format string, args ...interface{}) {
 func (w *Writer) Info(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
+	msg := sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return
@@ -158,7 +188,7 @@ func (w *Writer) Info(format string, args ...interface{}) {
 func (w *Writer) Dim(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
+	msg := sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return
@@ -170,7 +200,7 @@ func (w *Writer) Dim(format string, args ...interface{}) {
 func (w *Writer) Bold(format string, args ...interface{}) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	msg := fmt.Sprintf(format, args...)
+	msg := sanitizeTerminalText(fmt.Sprintf(format, args...))
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, msg)
 		return

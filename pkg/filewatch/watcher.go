@@ -101,7 +101,9 @@ func (fw *FileWatcher) Notify(change FileChange) {
 	fw.ensureHistoryLocked()
 	fw.recentChanges = append(fw.recentChanges, change)
 	if len(fw.recentChanges) > fw.maxHistory {
-		fw.recentChanges = fw.recentChanges[len(fw.recentChanges)-fw.maxHistory:]
+		retained := make([]FileChange, fw.maxHistory)
+		copy(retained, fw.recentChanges[len(fw.recentChanges)-fw.maxHistory:])
+		fw.recentChanges = retained
 	}
 	subs := make([]*Subscription, 0, len(fw.subscriptions))
 	for _, sub := range fw.subscriptions {

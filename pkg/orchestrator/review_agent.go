@@ -667,16 +667,6 @@ func convertImprovements(items []reviewImprovementPayload) []artifact.Improvemen
 }
 
 func determineApproval(resp reviewAgentResponse, allowNits bool) bool {
-	status := strings.ToLower(resp.Approval.Status)
-	switch status {
-	case "approved":
-		return true
-	case "approved_with_nits":
-		return allowNits
-	case "changes_requested":
-		return false
-	}
-
 	hasCritical := false
 	hasQuality := false
 	for _, issue := range resp.Issues {
@@ -687,8 +677,17 @@ func determineApproval(resp reviewAgentResponse, allowNits bool) bool {
 			hasQuality = true
 		}
 	}
-
 	if hasCritical || hasQuality {
+		return false
+	}
+
+	status := strings.ToLower(resp.Approval.Status)
+	switch status {
+	case "approved":
+		return true
+	case "approved_with_nits":
+		return allowNits
+	case "changes_requested":
 		return false
 	}
 

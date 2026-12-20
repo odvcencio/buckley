@@ -89,6 +89,17 @@ func (w *Worker) safePath(rel string) (string, string, error) {
 		return "", "", fmt.Errorf("evaluating root: %w", err)
 	}
 	full := filepath.Join(rootAbs, filepath.FromSlash(rel))
+	cur := rootAbs
+	for _, seg := range strings.Split(filepath.FromSlash(rel), string(filepath.Separator)) {
+		cur = filepath.Join(cur, seg)
+		component, err := os.Lstat(cur)
+		if err != nil {
+			return "", "", err
+		}
+		if component.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("%s contains symlink %s", rel, seg)
+		}
+	}
 	fi, err := os.Lstat(full)
 	if err != nil {
 		return "", "", err
@@ -103,6 +114,9 @@ func (w *Worker) safePath(rel string) (string, string, error) {
 	r, err := filepath.Rel(rootEval, eval)
 	if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("%s escapes workspace root", rel)
+	}
+	if filepath.ToSlash(r) != filepath.ToSlash(rel) {
+		return "", "", fmt.Errorf("%s resolves to %s", rel, filepath.ToSlash(r))
 	}
 	return full, filepath.ToSlash(r), nil
 }

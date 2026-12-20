@@ -99,7 +99,9 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 func defaultCellCacheDir() (string, error) {
 	dir, err := os.UserCacheDir()
 	if err != nil {
-		return filepath.Join(os.TempDir(), fmt.Sprintf("buckley-cells-cache-%d", os.Getuid())), nil
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("buckley-cells-cache-%d", os.Getuid()))
+		_ = os.MkdirAll(dir, 0o700)
+		return dir, nil
 	}
 	dir = filepath.Join(dir, "buckley", "cells-cache")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -1247,8 +1247,27 @@ func (s *Server) RequestToolExecution(req *acppb.ToolExecutionRequest, stream ac
 	return stream.Send(&acppb.ToolExecutionEvent{ExecutionId: req.Tool, Status: "completed", Output: out, Timestamp: timestamppb.Now()})
 }
 
+const (
+	maxContextHandles     = 1024
+	maxContextHandleBytes = 4 << 20
+)
+
+func checkPendingApprovalOwner(ctx context.Context, pending *PendingApproval) error {
+	if pending == nil || pending.AgentID == "" {
+		return nil
+	}
+	claims, ok := security.ClaimsFromContext(ctx)
+	if !ok || claims == nil {
+		return nil
+	}
+	if claims.AgentID == pending.AgentID {
+		return nil
+	}
+	return statusError(codes.PermissionDenied, "caller does not own this pending approval")
+}
+
 // ApproveToolExecution approves a pending tool execution request.
-func (s *Server) ApproveToolExecution(_ context.Context, req *acppb.ToolApproval) (*emptypb.Empty, error) {
+func (s *Server) ApproveToolExecution(ctx context.Context, req *acppb.ToolApproval) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, statusError(codes.InvalidArgument, "request required")
 	}
@@ -1259,6 +1278,10 @@ func (s *Server) ApproveToolExecution(_ context.Context, req *acppb.ToolApproval
 	s.pendingApprovalMux.Lock()
 	pending, exists := s.pendingApprovals[req.ExecutionId]
 	if exists {
+		if err := checkPendingApprovalOwner(ctx, pending); err != nil {
+			s.pendingApprovalMux.Unlock()
+			return nil, err
+		}
 		delete(s.pendingApprovals, req.ExecutionId)
 	}
 	s.pendingApprovalMux.Unlock()
@@ -1281,7 +1304,7 @@ func (s *Server) ApproveToolExecution(_ context.Context, req *acppb.ToolApproval
 }
 
 // RejectToolExecution rejects a pending tool execution request.
-func (s *Server) RejectToolExecution(_ context.Context, req *acppb.ToolRejection) (*emptypb.Empty, error) {
+func (s *Server) RejectToolExecution(ctx context.Context, req *acppb.ToolRejection) (*emptypb.Empty, error) {
 	if req == nil {
 		return nil, statusError(codes.InvalidArgument, "request required")
 	}
@@ -1292,6 +1315,10 @@ func (s *Server) RejectToolExecution(_ context.Context, req *acppb.ToolRejection
 	s.pendingApprovalMux.Lock()
 	pending, exists := s.pendingApprovals[req.ExecutionId]
 	if exists {
+		if err := checkPendingApprovalOwner(ctx, pending); err != nil {
+			s.pendingApprovalMux.Unlock()
+			return nil, err
+		}
 		delete(s.pendingApprovals, req.ExecutionId)
 	}
 	s.pendingApprovalMux.Unlock()
@@ -2118,11 +2145,28 @@ func (s *Server) CreateContextHandle(_ context.Context, req *acppb.ContextHandle
 		return nil, statusError(codes.InvalidArgument, "type required")
 	}
 
+	if len(req.Data) > maxContextHandleBytes {
+		return nil, statusError(codes.InvalidArgument, fmt.Sprintf("context data exceeds %d byte limit", maxContextHandleBytes))
+	}
+
 	handleID := ulid.Make().String()
 	now := time.Now()
 
 	// Store the context data
 	s.contextHandleMux.Lock()
+	if len(s.contextHandles) >= maxContextHandles {
+		var oldestID string
+		var oldestTime time.Time
+		for id, h := range s.contextHandles {
+			if oldestID == "" || h.CreatedAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = h.CreatedAt
+			}
+		}
+		if oldestID != "" {
+			delete(s.contextHandles, oldestID)
+		}
+	}
 	s.contextHandles[handleID] = &ContextHandleData{
 		HandleID:  handleID,
 		Type:      req.Type,

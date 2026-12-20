@@ -73,12 +73,9 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 		workers = append(workers, cw)
 	}
 
-	// Build adjacency matrix (dep -> worker) for transitive reachability.
+	// Build adjacency list (dep -> worker) for transitive reachability.
 	n := len(workers)
-	reach := make([][]bool, n)
-	for i := range reach {
-		reach[i] = make([]bool, n)
-	}
+	adj := make([][]int, n)
 	for i, cw := range workers {
 		for _, dep := range cw.dependsOn {
 			dep = strings.TrimSpace(dep)
@@ -94,25 +91,38 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 				})
 				continue
 			}
-			reach[depIdx][i] = true
+			adj[depIdx] = append(adj[depIdx], i)
 		}
 	}
-	// Floyd-Warshall transitive closure.
-	for k := 0; k < n; k++ {
-		for i := 0; i < n; i++ {
-			if !reach[i][k] {
-				continue
+	// Lazy BFS reachability cached per source node (O(V+E) per queried node).
+	reachCache := make([][]bool, n)
+	reachableFrom := func(src int) []bool {
+		if r := reachCache[src]; r != nil {
+			return r
+		}
+		visited := make([]bool, n)
+		queue := make([]int, 0, len(adj[src]))
+		for _, next := range adj[src] {
+			if !visited[next] {
+				visited[next] = true
+				queue = append(queue, next)
 			}
-			for j := 0; j < n; j++ {
-				if reach[k][j] {
-					reach[i][j] = true
+		}
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			for _, next := range adj[cur] {
+				if !visited[next] {
+					visited[next] = true
+					queue = append(queue, next)
 				}
 			}
 		}
+		reachCache[src] = visited
+		return visited
 	}
 
 	for i := 0; i < n; i++ {
-		if reach[i][i] {
+		if len(adj[i]) > 0 && reachableFrom(i)[i] {
 			diags = append(diags, eusocia.Diagnostic{
 				Code:     "BUC1003",
 				Severity: eusocia.SeverityError,
@@ -153,7 +163,7 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 
 	for i := 0; i < n; i++ {
 		for j := i + 1; j < n; j++ {
-			if reach[i][j] || reach[j][i] {
+			if (len(adj[i]) > 0 && reachableFrom(i)[j]) || (len(adj[j]) > 0 && reachableFrom(j)[i]) {
 				continue
 			}
 			nameI := workerDisplayName(workers[i])

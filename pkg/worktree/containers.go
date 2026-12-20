@@ -24,7 +24,8 @@ func (wm *Manager) CreateWithContainers(branchName string) (*Worktree, error) {
 
 	// Detect environment and generate compose file
 	if err := wm.setupContainers(wt.Path); err != nil {
-		// Clean up worktree if container setup fails
+		// Clean up any partially started containers before removing the worktree.
+		_ = wm.teardownContainers(wt.Path)
 		wm.Remove(branchName, true)
 		return nil, fmt.Errorf("failed to setup containers: %w", err)
 	}
@@ -104,6 +105,16 @@ func (wm *Manager) startContainers(composePath string) error {
 		return fmt.Errorf("docker compose failed: %w\nOutput: %s", err, string(output))
 	}
 
+	return nil
+}
+
+func (wm *Manager) teardownContainers(wtPath string) error {
+	composePath := filepath.Join(wtPath, "docker-compose.worktree.yml")
+	cmd := exec.Command("docker", "compose", "-f", composePath, "down")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to teardown containers: %w\\nOutput: %s", err, string(output))
+	}
 	return nil
 }
 

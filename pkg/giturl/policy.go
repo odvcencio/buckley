@@ -72,7 +72,7 @@ func ValidateCloneURLWithContext(ctx context.Context, policy ClonePolicy, raw st
 		}
 	}
 
-	if policy.DenyPrivateNetworks && len(allowedHosts) == 0 {
+	if policy.DenyPrivateNetworks && (len(allowedHosts) == 0 || net.ParseIP(parsed.Host) == nil) {
 		if err := denyPrivateNetworks(ctx, policy, parsed); err != nil {
 			return err
 		}
@@ -211,6 +211,10 @@ func hostMatchesPattern(pattern string, host string) bool {
 	return host == pattern
 }
 
+var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
 func denyPrivateNetworks(ctx context.Context, policy ClonePolicy, parsed parsedCloneURL) error {
 	host := strings.TrimSpace(parsed.Host)
 	if host == "" {
@@ -238,7 +242,7 @@ func denyPrivateNetworks(ctx context.Context, policy ClonePolicy, parsed parsedC
 	resolveCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	addrs, err := net.DefaultResolver.LookupIPAddr(resolveCtx, host)
+	addrs, err := lookupIPAddr(resolveCtx, host)
 	if err != nil {
 		return fmt.Errorf("failed to resolve git host %q: %w", host, err)
 	}

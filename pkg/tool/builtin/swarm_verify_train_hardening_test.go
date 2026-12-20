@@ -1,9 +1,13 @@
 package builtin
 
 import (
+	"context"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
+
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 func TestMergeGoTestTrainCmdsUnanchoredPatterns(t *testing.T) {
@@ -51,5 +55,43 @@ func TestMergeGoTestTrainCmdsUnionPackagesAndRunPatterns(t *testing.T) {
 	})
 	if !ok || !strings.Contains(cmd, "'^(?:") {
 		t.Fatalf("expected anchored union, got %q (ok=%v)", cmd, ok)
+	}
+}
+
+func TestSwarmVerifyTrainExecuteGroupWatchesEveryTicketContext(t *testing.T) {
+	ctx0, cancel0 := context.WithCancel(context.Background())
+	defer cancel0()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	started := make(chan struct{})
+	train := &swarmVerifyTrain{
+		execCombined: func(ctx context.Context, _ string, _ []overlay.FileChange) (string, int, error) {
+			close(started)
+			<-ctx.Done()
+			return "", -1, ctx.Err()
+		},
+	}
+	group := []*swarmVerifyTrainTicket{
+		{ctx: ctx0, cmd: goTestTrainCmd{packages: []string{"."}}, done: make(chan swarmVerifyTrainResult, 1)},
+		{ctx: ctx1, cmd: goTestTrainCmd{packages: []string{"."}}, done: make(chan swarmVerifyTrainResult, 1)},
+	}
+	finished := make(chan struct{})
+	go func() {
+		train.executeGroup(group)
+		close(finished)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("combined verification did not start")
+	}
+	cancel1()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("cancelling ticket 1 did not immediately cancel the group")
+	}
+	if ctx0.Err() != nil {
+		t.Fatal("ticket 0 unexpectedly cancelled")
 	}
 }

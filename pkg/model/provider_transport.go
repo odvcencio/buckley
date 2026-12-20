@@ -266,10 +266,12 @@ func (t *ProviderTransport) waitBeforeProviderRetry(ctx context.Context, attempt
 		return nil
 	}
 	delay := t.retryConfigOrDefault().retryDelay(attempt, lastErr)
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	select {
 	case <-ctx.Done():
 		return errors.Join(ctx.Err(), lastErr)
-	case <-time.After(delay):
+	case <-timer.C:
 	}
 	return nil
 }

@@ -256,18 +256,16 @@ func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
 
 	groupCtx, cancelGroup := context.WithCancel(context.Background())
 	defer cancelGroup()
-	go func() {
-		for _, tk := range group {
-			if tk.ctx == nil {
-				return
-			}
-			select {
-			case <-tk.ctx.Done():
-			case <-groupCtx.Done():
-				return
-			}
+	stopWatchers := make([]func() bool, 0, len(group))
+	for _, tk := range group {
+		if tk.ctx != nil {
+			stopWatchers = append(stopWatchers, context.AfterFunc(tk.ctx, cancelGroup))
 		}
-		cancelGroup()
+	}
+	defer func() {
+		for _, stop := range stopWatchers {
+			stop()
+		}
 	}()
 
 	if t.verifySem != nil {

@@ -76,6 +76,10 @@ func (b *MemoryBus) Subscribe(ctx context.Context, subject string, handler Messa
 	}
 
 	b.mu.Lock()
+	if b.closed.Load() {
+		b.mu.Unlock()
+		return nil, ErrClosed
+	}
 	b.subscriptions[subject] = append(b.subscriptions[subject], sub)
 	b.mu.Unlock()
 
@@ -170,12 +174,11 @@ func (b *MemoryBus) Queue(name string) TaskQueue {
 }
 
 func (b *MemoryBus) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.closed.Swap(true) {
 		return ErrClosed
 	}
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
 
 	// Close all subscriptions
 	for _, subs := range b.subscriptions {

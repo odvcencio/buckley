@@ -39,6 +39,7 @@ type BackendTurnEngine struct {
 // the queue retries it — Ralph's rate-limit parking, re-expressed as the
 // goal loop's retry-after unparking.
 const backendRetryDelay = 15 * time.Minute
+const maxIterationEntries = 1024
 
 // NewBackendTurnEngine wires a backend as a goal task executor.
 func NewBackendTurnEngine(backend Backend, ev evidence.Store, sandbox string) (*BackendTurnEngine, error) {
@@ -72,6 +73,14 @@ func (e *BackendTurnEngine) RunTurn(ctx context.Context, task goalloop.TaskConte
 	e.mu.Lock()
 	e.iterations[task.TaskID]++
 	iteration := e.iterations[task.TaskID]
+	if len(e.iterations) > maxIterationEntries {
+		for taskID := range e.iterations {
+			if taskID != task.TaskID {
+				delete(e.iterations, taskID)
+				break
+			}
+		}
+	}
 	e.mu.Unlock()
 
 	beforeFingerprint, beforeErr := workspaceevidence.GitStateFingerprint(ctx, e.sandbox)

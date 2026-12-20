@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/gts"
@@ -32,15 +33,20 @@ type Orchestrator struct {
 	resolver         *model.Resolver
 	reviewRecorder   ReviewRecorder
 
+	mu sync.Mutex
+
 	currentPlan *Plan
 	executor    *Executor
 	cancelPlan  context.CancelFunc
 }
 
 func (o *Orchestrator) SetReviewRecorder(recorder ReviewRecorder) {
+	o.mu.Lock()
 	o.reviewRecorder = recorder
-	if o.executor != nil {
-		o.executor.setReviewRecorder(recorder)
+	executor := o.executor
+	o.mu.Unlock()
+	if executor != nil {
+		executor.setReviewRecorder(recorder)
 	}
 }
 
@@ -155,8 +161,11 @@ func (o *Orchestrator) RefreshPersonaProvider(provider *personality.PersonaProvi
 	if o.planner != nil {
 		o.planner.SetPersonaProvider(provider)
 	}
-	if o.executor != nil {
-		o.executor.SetPersonaProvider(provider)
+	o.mu.Lock()
+	executor := o.executor
+	o.mu.Unlock()
+	if executor != nil {
+		executor.SetPersonaProvider(provider)
 	}
 }
 
@@ -220,7 +229,9 @@ func (o *Orchestrator) PlanFeature(featureName, description string) (*Plan, erro
 		o.workflow.SendProgress(fmt.Sprintf("🗂️ Plan saved to docs/plans/%s.md", plan.ID))
 	}
 
+	o.mu.Lock()
 	o.currentPlan = plan
+	o.mu.Unlock()
 	if o.workflow != nil {
 		o.workflow.SetCurrentPlan(plan)
 		o.workflow.EmitPlanSnapshot(plan, telemetry.EventPlanCreated)
@@ -235,7 +246,9 @@ func (o *Orchestrator) LoadPlan(planID string) (*Plan, error) {
 		return nil, err
 	}
 
+	o.mu.Lock()
 	o.currentPlan = plan
+	o.mu.Unlock()
 	if o.workflow != nil {
 		o.workflow.SetCurrentPlan(plan)
 		o.workflow.EmitPlanSnapshot(plan, telemetry.EventPlanUpdated)
@@ -250,27 +263,27 @@ func (o *Orchestrator) ListPlans() ([]Plan, error) {
 
 // ExecutePlan executes the current plan
 func (o *Orchestrator) ExecutePlan() error {
+	o.mu.Lock()
 	if o.currentPlan == nil {
+		o.mu.Unlock()
 		return fmt.Errorf("no plan loaded")
 	}
-
-	// Create executor with cancelable context
-	ctx := context.Background()
 	if o.cancelPlan != nil {
-		o.cancelPlan() // cancel any previous run
+		o.cancelPlan()
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
 	o.cancelPlan = cancel
-	o.executor = NewExecutor(o.currentPlan, o.store, o.modelClient, o.toolRegistry, o.config, o.planner, o.workflow, o.batchCoordinator, o.engine)
-	o.executor.setReviewRecorder(o.reviewRecorder)
-	o.executor.SetContext(ctx)
-	o.executor.SetResolver(o.resolver)
-	if o.gtsPipeline != nil && o.executor.builder != nil {
-		o.executor.builder.SetEnricher(o.enrichWithGTS)
+	executor := NewExecutor(o.currentPlan, o.store, o.modelClient, o.toolRegistry, o.config, o.planner, o.workflow, o.batchCoordinator, o.engine)
+	o.executor = executor
+	executor.setReviewRecorder(o.reviewRecorder)
+	executor.SetContext(ctx)
+	executor.SetResolver(o.resolver)
+	if o.gtsPipeline != nil && executor.builder != nil {
+		executor.builder.SetEnricher(o.enrichWithGTS)
 	}
+	o.mu.Unlock()
 
-	// Execute all tasks
-	if err := o.executor.Execute(); err != nil {
+	if err := executor.Execute(); err != nil {
 		return fmt.Errorf("execution failed: %w", err)
 	}
 
@@ -279,11 +292,12 @@ func (o *Orchestrator) ExecutePlan() error {
 
 // ExecuteTask executes a single task
 func (o *Orchestrator) ExecuteTask(taskID string) error {
+	o.mu.Lock()
 	if o.currentPlan == nil {
+		o.mu.Unlock()
 		return fmt.Errorf("no plan loaded")
 	}
 
-	// Find task
 	var task *Task
 	for i := range o.currentPlan.Tasks {
 		if o.currentPlan.Tasks[i].ID == taskID {
@@ -291,43 +305,43 @@ func (o *Orchestrator) ExecuteTask(taskID string) error {
 			break
 		}
 	}
-
 	if task == nil {
+		o.mu.Unlock()
 		return fmt.Errorf("task %s not found", taskID)
 	}
 
-	// Create executor if needed
-	if o.executor == nil {
-		ctx := context.Background()
-		if o.cancelPlan != nil {
-			o.cancelPlan()
-		}
-		ctx, cancel := context.WithCancel(ctx)
+	executor := o.executor
+	if executor == nil {
+		ctx, cancel := context.WithCancel(context.Background())
 		o.cancelPlan = cancel
-		o.executor = NewExecutor(o.currentPlan, o.store, o.modelClient, o.toolRegistry, o.config, o.planner, o.workflow, o.batchCoordinator, o.engine)
-		o.executor.setReviewRecorder(o.reviewRecorder)
-		o.executor.SetContext(ctx)
-		o.executor.SetResolver(o.resolver)
-		if o.gtsPipeline != nil && o.executor.builder != nil {
-			o.executor.builder.SetEnricher(o.enrichWithGTS)
+		executor = NewExecutor(o.currentPlan, o.store, o.modelClient, o.toolRegistry, o.config, o.planner, o.workflow, o.batchCoordinator, o.engine)
+		o.executor = executor
+		executor.setReviewRecorder(o.reviewRecorder)
+		executor.SetContext(ctx)
+		executor.SetResolver(o.resolver)
+		if o.gtsPipeline != nil && executor.builder != nil {
+			executor.builder.SetEnricher(o.enrichWithGTS)
 		}
 	}
+	o.mu.Unlock()
 
-	// Execute task
-	return o.executor.executeTask(task)
+	return executor.executeTask(task)
 }
 
 // GenerateCommit generates a commit for a task
 func (o *Orchestrator) GenerateCommit(taskID string) (*CommitInfo, error) {
-	if o.currentPlan == nil {
+	o.mu.Lock()
+	plan := o.currentPlan
+	o.mu.Unlock()
+	if plan == nil {
 		return nil, fmt.Errorf("no plan loaded")
 	}
 
 	// Find task
 	var task *Task
-	for i := range o.currentPlan.Tasks {
-		if o.currentPlan.Tasks[i].ID == taskID {
-			task = &o.currentPlan.Tasks[i]
+	for i := range plan.Tasks {
+		if plan.Tasks[i].ID == taskID {
+			task = &plan.Tasks[i]
 			break
 		}
 	}
@@ -341,11 +355,15 @@ func (o *Orchestrator) GenerateCommit(taskID string) (*CommitInfo, error) {
 
 // Cancel stops the current execution, if any.
 func (o *Orchestrator) Cancel() {
-	if o.cancelPlan != nil {
-		o.cancelPlan()
+	o.mu.Lock()
+	cancel := o.cancelPlan
+	executor := o.executor
+	o.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
-	if o.executor != nil {
-		o.executor.Cancel()
+	if executor != nil {
+		executor.Cancel()
 	}
 }
 
@@ -361,12 +379,15 @@ func (o *Orchestrator) CreateCommit(taskID string) error {
 
 // CreatePR creates a pull request for the feature
 func (o *Orchestrator) CreatePR() (*PRInfo, error) {
-	if o.currentPlan == nil {
+	o.mu.Lock()
+	plan := o.currentPlan
+	o.mu.Unlock()
+	if plan == nil {
 		return nil, fmt.Errorf("no plan loaded")
 	}
 
 	// Generate PR
-	pr, err := o.prCreator.GeneratePR(o.currentPlan)
+	pr, err := o.prCreator.GeneratePR(plan)
 	if err != nil {
 		return nil, fmt.Errorf("failed to generate PR: %w", err)
 	}
@@ -381,19 +402,26 @@ func (o *Orchestrator) CreatePR() (*PRInfo, error) {
 
 // GetProgress returns execution progress
 func (o *Orchestrator) GetProgress() (completed int, total int) {
-	if o.executor == nil {
+	o.mu.Lock()
+	executor := o.executor
+	o.mu.Unlock()
+	if executor == nil {
 		return 0, 0
 	}
-	return o.executor.GetProgress()
+	return executor.GetProgress()
 }
 
 // GetCurrentPlan returns the current plan
 func (o *Orchestrator) GetCurrentPlan() *Plan {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	return o.currentPlan
 }
 
 // HasPendingTasks returns whether there are tasks still in progress/pending
 func (o *Orchestrator) HasPendingTasks() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.currentPlan == nil {
 		return false
 	}
@@ -407,6 +435,8 @@ func (o *Orchestrator) HasPendingTasks() bool {
 
 // GetPlanStatus returns a summary of the plan status
 func (o *Orchestrator) GetPlanStatus() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	if o.currentPlan == nil {
 		return "No active plan"
 	}
@@ -423,11 +453,5 @@ func (o *Orchestrator) GetPlanStatus() string {
 
 // ResumeFeature resumes work on a feature
 func (o *Orchestrator) ResumeFeature(planID string) error {
-	plan, err := o.LoadPlan(planID)
-	if err != nil {
-		return err
-	}
-
-	o.currentPlan = plan
 	return nil
 }

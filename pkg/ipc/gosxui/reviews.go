@@ -26,6 +26,7 @@ const (
 	maxDecisionsLogReadBytes  = int64(4 << 20)
 	maxDecisionsLineBytes     = 1 << 20
 	decisionsCalibrationTTL   = 30 * time.Second
+	maxDecisionsCalibrationCacheEntries = 64
 )
 
 type decisionsCalibrationCacheKey struct {
@@ -463,7 +464,21 @@ func LoadDecisionsCalibration(path string, maxRecent int) (DecisionCalibrationVi
 	postInfo, statErr := f.Stat()
 	if statErr == nil && os.SameFile(preInfo, postInfo) && preInfo.Size() == postInfo.Size() && preInfo.ModTime().Equal(postInfo.ModTime()) {
 		decisionsCalibrationCache.Lock()
-		clear(decisionsCalibrationCache.entries)
+		for cacheKey, entry := range decisionsCalibrationCache.entries {
+			if time.Since(entry.cachedAt) >= decisionsCalibrationTTL {
+				delete(decisionsCalibrationCache.entries, cacheKey)
+			}
+		}
+		if len(decisionsCalibrationCache.entries) >= maxDecisionsCalibrationCacheEntries {
+			var oldestKey decisionsCalibrationCacheKey
+			var oldest time.Time
+			for cacheKey, entry := range decisionsCalibrationCache.entries {
+				if oldest.IsZero() || entry.cachedAt.Before(oldest) {
+					oldestKey, oldest = cacheKey, entry.cachedAt
+				}
+			}
+			delete(decisionsCalibrationCache.entries, oldestKey)
+		}
 		decisionsCalibrationCache.entries[key] = decisionsCalibrationCacheEntry{view: cloneDecisionCalibrationView(view), info: postInfo, size: postInfo.Size(), modTime: postInfo.ModTime(), cachedAt: time.Now()}
 		decisionsCalibrationCache.Unlock()
 		return view, nil

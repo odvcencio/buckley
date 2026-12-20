@@ -21,17 +21,26 @@ type State struct {
 	TrackedChanged bool
 }
 
+const maxGitStateOutputBytes = 8 << 20
+
 func git(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.Output()
+	var stdout, stderr limitedBuffer
+	stdout.max = maxGitStateOutputBytes + 1
+	stderr.max = maxGitStateOutputBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if stdout.buf.Len() > maxGitStateOutputBytes {
+		return "", fmt.Errorf("git %s: stdout exceeds %d-byte limit", strings.Join(args, " "), maxGitStateOutputBytes)
+	}
 	if err != nil {
-		var exitErr *exec.ExitError
-		if asExit(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(exitErr.Stderr)))
+		if stderr.buf.Len() > 0 {
+			return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), strings.TrimSpace(string(stderr.Bytes())))
 		}
 		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return strings.TrimSpace(string(stdout.Bytes())), nil
 }
 
 func asExit(err error, target **exec.ExitError) bool {

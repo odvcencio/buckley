@@ -12,6 +12,8 @@ import (
 )
 
 const maxRecentFiles = 5
+const maxRuntimeSessions = 128
+const maxTerminalAgentRuns = 256
 
 // RuntimeStateTracker maintains real-time session state from telemetry events.
 // It provides runtime state that complements the storage-based state in the assembler.
@@ -31,6 +33,7 @@ type sessionRuntime struct {
 	recentFiles   []FileTouch
 	activeTouches map[string]CodeTouch
 	agentRuns     map[string]AgentRun
+	lastAccessed  time.Time
 }
 
 // NewRuntimeStateTracker creates a tracker that subscribes to telemetry events.
@@ -355,6 +358,21 @@ func (t *RuntimeStateTracker) getOrCreateSession(sessionID string) *sessionRunti
 	}
 	sess := t.sessions[sessionID]
 	if sess == nil {
+		if len(t.sessions) >= maxRuntimeSessions {
+			var oldestID string
+			var oldest time.Time
+			for id, candidate := range t.sessions {
+				if candidate.isStreaming {
+					continue
+				}
+				if oldestID == "" || candidate.lastAccessed.Before(oldest) {
+					oldestID, oldest = id, candidate.lastAccessed
+				}
+			}
+			if oldestID != "" {
+				delete(t.sessions, oldestID)
+			}
+		}
 		sess = &sessionRuntime{
 			runningTools:  make(map[string]ToolCall),
 			activeTouches: make(map[string]CodeTouch),
@@ -362,6 +380,7 @@ func (t *RuntimeStateTracker) getOrCreateSession(sessionID string) *sessionRunti
 		}
 		t.sessions[sessionID] = sess
 	}
+	sess.lastAccessed = time.Now()
 	return sess
 }
 
@@ -416,6 +435,20 @@ func (t *RuntimeStateTracker) updateAgentRun(sess *sessionRuntime, event telemet
 	run.UpdatedAt = updatedAt
 	run.Children = nil
 	sess.agentRuns[id] = run
+	terminalIDs := make([]AgentRun, 0)
+	for _, candidate := range sess.agentRuns {
+		if isTerminalAgentStatus(candidate.Status) {
+			terminalIDs = append(terminalIDs, candidate)
+		}
+	}
+	if len(terminalIDs) > maxTerminalAgentRuns {
+		sort.Slice(terminalIDs, func(i, j int) bool {
+			return terminalIDs[i].UpdatedAt.Before(terminalIDs[j].UpdatedAt)
+		})
+		for _, candidate := range terminalIDs[:len(terminalIDs)-maxTerminalAgentRuns] {
+			delete(sess.agentRuns, candidate.ID)
+		}
+	}
 }
 
 func buildAgentRunTree(source map[string]AgentRun) []AgentRun {

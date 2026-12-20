@@ -13,6 +13,7 @@ import (
 )
 
 const maxTelegramBodyBytes = 4 << 20
+const maxTelegramPending = 1024
 
 // TelegramAdapter sends notifications via Telegram.
 type TelegramAdapter struct {
@@ -115,13 +116,31 @@ func (t *TelegramAdapter) Send(ctx context.Context, event *Event) error {
 			"inline_keyboard": buttons,
 		}
 
-		// Track pending event
+		// Track pending event, evicting the oldest event if the map is full.
 		t.mu.Lock()
+		if _, exists := t.pending[event.ID]; !exists && len(t.pending) >= maxTelegramPending {
+			var oldestID string
+			var oldest *Event
+			for id, pending := range t.pending {
+				if oldest == nil || pending.Timestamp.Before(oldest.Timestamp) {
+					oldestID, oldest = id, pending
+				}
+			}
+			delete(t.pending, oldestID)
+		}
 		t.pending[event.ID] = event
 		t.mu.Unlock()
 	}
 
-	return t.sendRequest("sendMessage", payload)
+	if err := t.sendRequest("sendMessage", payload); err != nil {
+		if len(event.Options) > 0 {
+			t.mu.Lock()
+			delete(t.pending, event.ID)
+			t.mu.Unlock()
+		}
+		return err
+	}
+	return nil
 }
 
 // ReceiveResponses returns a channel of responses from Telegram.

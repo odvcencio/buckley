@@ -146,14 +146,26 @@ func WriteMessage(writer io.Writer, msg *JSONRPCMessage) error {
 
 	// Write headers and body
 	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))
-	if _, err := writer.Write([]byte(header)); err != nil {
+	if err := writeAll(writer, []byte(header)); err != nil {
 		return err
 	}
 
-	if _, err := writer.Write(body); err != nil {
-		return err
-	}
+	return writeAll(writer, body)
+}
 
+func writeAll(writer io.Writer, p []byte) error {
+	for len(p) > 0 {
+		n, err := writer.Write(p)
+		if n > 0 {
+			p = p[n:]
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+	}
 	return nil
 }
 
