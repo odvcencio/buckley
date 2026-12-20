@@ -113,6 +113,23 @@ type PendingApproval struct {
 	Parameters  map[string]string
 	CreatedAt   time.Time
 	ResultChan  chan ApprovalResult
+	resolveOnce sync.Once
+}
+
+func (p *PendingApproval) resolve(res ApprovalResult) {
+	if p == nil {
+		return
+	}
+	p.resolveOnce.Do(func() {
+		if p.ResultChan == nil {
+			return
+		}
+		select {
+		case p.ResultChan <- res:
+		default:
+		}
+		close(p.ResultChan)
+	})
 }
 
 // ApprovalResult is the outcome of an approval decision.
@@ -1258,7 +1275,7 @@ func checkPendingApprovalOwner(ctx context.Context, pending *PendingApproval) er
 	}
 	claims, ok := security.ClaimsFromContext(ctx)
 	if !ok || claims == nil {
-		return nil
+		return statusError(codes.Unauthenticated, "missing client identity")
 	}
 	if claims.AgentID == pending.AgentID {
 		return nil
@@ -1291,14 +1308,7 @@ func (s *Server) ApproveToolExecution(ctx context.Context, req *acppb.ToolApprov
 	}
 
 	// Send approval result to waiting goroutine
-	if pending.ResultChan != nil {
-		select {
-		case pending.ResultChan <- ApprovalResult{Approved: true, Remember: req.Remember}:
-		default:
-			// Channel might be closed or full, continue anyway
-		}
-		close(pending.ResultChan)
-	}
+	pending.resolve(ApprovalResult{Approved: true, Remember: req.Remember})
 
 	return &emptypb.Empty{}, nil
 }
@@ -1328,14 +1338,7 @@ func (s *Server) RejectToolExecution(ctx context.Context, req *acppb.ToolRejecti
 	}
 
 	// Send rejection result to waiting goroutine
-	if pending.ResultChan != nil {
-		select {
-		case pending.ResultChan <- ApprovalResult{Approved: false, Reason: req.Reason}:
-		default:
-			// Channel might be closed or full, continue anyway
-		}
-		close(pending.ResultChan)
-	}
+	pending.resolve(ApprovalResult{Approved: false, Reason: req.Reason})
 
 	return &emptypb.Empty{}, nil
 }

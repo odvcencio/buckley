@@ -72,10 +72,13 @@ func NewInMemoryTaskHistory() *InMemoryTaskHistory {
 }
 
 func (h *InMemoryTaskHistory) Save(ctx context.Context, result *TaskResult) error {
+	if result == nil {
+		return nil
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	h.tasks[result.TaskID] = result
+	h.tasks[result.TaskID] = cloneTaskResult(result)
 	return nil
 }
 
@@ -84,7 +87,7 @@ func (h *InMemoryTaskHistory) Get(ctx context.Context, taskID string) (*TaskResu
 	defer h.mu.RUnlock()
 
 	if result, ok := h.tasks[taskID]; ok {
-		return result, nil
+		return cloneTaskResult(result), nil
 	}
 	return nil, fmt.Errorf("task not found: %s", taskID)
 }
@@ -98,7 +101,7 @@ func (h *InMemoryTaskHistory) List(ctx context.Context, filter TaskFilter) ([]*T
 		if filter.Success != nil && result.Success != *filter.Success {
 			continue
 		}
-		results = append(results, result)
+		results = append(results, cloneTaskResult(result))
 	}
 
 	limit := filter.Limit
@@ -120,7 +123,7 @@ func (h *InMemoryTaskHistory) Search(ctx context.Context, query string, limit in
 	var results []*TaskResult
 	for _, result := range h.tasks {
 		if contains(result.Output, query) || contains(result.Error, query) {
-			results = append(results, result)
+			results = append(results, cloneTaskResult(result))
 			if limit > 0 && len(results) >= limit {
 				break
 			}
@@ -130,6 +133,9 @@ func (h *InMemoryTaskHistory) Search(ctx context.Context, query string, limit in
 }
 
 func (h *InMemoryTaskHistory) Stats(ctx context.Context) (*HistoryStats, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	stats := &HistoryStats{}
 	for _, result := range h.tasks {
 		stats.TotalTasks++
@@ -145,6 +151,17 @@ func (h *InMemoryTaskHistory) Stats(ctx context.Context) (*HistoryStats, error) 
 		stats.AvgDuration = stats.TotalDuration / time.Duration(stats.TotalTasks)
 	}
 	return stats, nil
+}
+
+// cloneTaskResult returns an independent copy of a task result.
+func cloneTaskResult(r *TaskResult) *TaskResult {
+	if r == nil {
+		return nil
+	}
+	clone := *r
+	clone.Artifacts = append([]Artifact(nil), r.Artifacts...)
+	clone.ToolCalls = append([]ToolCall(nil), r.ToolCalls...)
+	return &clone
 }
 
 func contains(s, substr string) bool {

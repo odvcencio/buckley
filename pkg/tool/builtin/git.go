@@ -14,7 +14,10 @@ import (
 )
 
 // GitDiffTool shows git diff
-type GitDiffTool struct{ workDirAware }
+type GitDiffTool struct {
+	workDirAware
+	maxScanBytes int64
+}
 
 func (t *GitDiffTool) Name() string {
 	return "git_diff"
@@ -25,8 +28,9 @@ func (t *GitDiffTool) Description() string {
 }
 
 const (
-	defaultDiffPageBytes = 4096
-	maxDiffPageBytes     = 8192
+	defaultDiffPageBytes       = 4096
+	maxDiffPageBytes           = 8192
+	defaultMaxGitDiffScanBytes = 32 << 20
 	// JSON numbers remain exact through this offset on the model tool path.
 	maxDiffByteOffset = 1<<53 - 1
 )
@@ -127,13 +131,24 @@ func (t *GitDiffTool) Execute(params map[string]any) (*Result, error) {
 		cmd.Dir = strings.TrimSpace(dir)
 	}
 	cmd.Env = mergeEnv(cmd.Env, t.env)
-	stdout := &diffPageWriter{offset: offset, limit: int(pageBytes)}
+	maxScan := t.maxScanBytes
+	if maxScan <= 0 {
+		maxScan = defaultMaxGitDiffScanBytes
+	}
+	stdout := &diffPageWriter{offset: offset, limit: int(pageBytes), maxScanBytes: maxScan, onExceed: cancel}
 	digest := sha256.New()
 	stderr := newLimitedBuffer(t.maxOutputBytes)
 	cmd.Stdout = io.MultiWriter(stdout, digest)
 	cmd.Stderr = stderr
 
 	err = cmd.Run()
+
+	if stdout.exceeded {
+		return &Result{
+			Success: false,
+			Error:   fmt.Sprintf("git diff exceeds maximum scan limit of %d bytes; narrow with file or commit range", maxScan),
+		}, nil
+	}
 
 	if ctx.Err() != nil {
 		return &Result{
@@ -193,15 +208,28 @@ func (t *GitDiffTool) Execute(params map[string]any) (*Result, error) {
 }
 
 type diffPageWriter struct {
-	buf    bytes.Buffer
-	offset int64
-	limit  int
-	total  int64
+	buf          bytes.Buffer
+	offset       int64
+	limit        int
+	total        int64
+	maxScanBytes int64
+	exceeded     bool
+	onExceed     func()
 }
 
 func (w *diffPageWriter) Write(p []byte) (int, error) {
+	if w.exceeded {
+		return len(p), nil
+	}
 	start := w.total
 	w.total += int64(len(p))
+	if w.maxScanBytes > 0 && w.total > w.maxScanBytes {
+		w.exceeded = true
+		if w.onExceed != nil {
+			w.onExceed()
+		}
+		return len(p), nil
+	}
 	from := max(w.offset-start, 0)
 	to := min(w.offset+int64(w.limit)-start, int64(len(p)))
 	if from < to {

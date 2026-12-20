@@ -92,36 +92,12 @@ func (sm *SecretsManager) filterSecrets(env map[string]string) map[string]string
 		"AUTH",
 	}
 
-	// List of safe key patterns to always include
-	safePatterns := []string{
-		"PATH",
-		"HOME",
-		"USER",
-		"SHELL",
-		"LANG",
-		"TERM",
-	}
-
 	filtered := make(map[string]string)
 
 	for key, value := range env {
 		upperKey := strings.ToUpper(key)
 
-		// Check if key is in safe list
-		isSafe := false
-		for _, pattern := range safePatterns {
-			if strings.Contains(upperKey, pattern) {
-				isSafe = true
-				break
-			}
-		}
-
-		if isSafe {
-			filtered[key] = value
-			continue
-		}
-
-		// Check if key contains sensitive patterns
+		// Sensitive patterns take precedence over safe patterns.
 		isSensitive := false
 		for _, pattern := range sensitivePatterns {
 			if strings.Contains(upperKey, pattern) {
@@ -129,11 +105,12 @@ func (sm *SecretsManager) filterSecrets(env map[string]string) map[string]string
 				break
 			}
 		}
-
-		// Only include if not sensitive
-		if !isSensitive {
-			filtered[key] = value
+		if isSensitive {
+			continue
 		}
+
+		// Include every key that does not match a sensitive pattern.
+		filtered[key] = value
 	}
 
 	return filtered

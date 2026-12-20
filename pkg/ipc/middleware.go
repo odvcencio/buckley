@@ -271,6 +271,12 @@ func defaultPortForScheme(scheme string) string {
 func (s *Server) isWebSocketOriginAllowed(r *http.Request) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
+		if _, err := r.Cookie(sessionCookieName); err == nil {
+			return false
+		}
+		if strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")) != "" || strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")) != "" {
+			return false
+		}
 		return true
 	}
 	parsed, err := url.Parse(origin)

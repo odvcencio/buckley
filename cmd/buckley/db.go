@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -164,6 +165,7 @@ func runDBRestore(args []string) error {
 	}
 
 	backupPath := ""
+	var movedSidecars []string
 	if destExists {
 		if err := ensureSQLiteDBNotInUse(dbPath); err != nil {
 			return err
@@ -178,8 +180,9 @@ func runDBRestore(args []string) error {
 			}
 			backupPath = fmt.Sprintf("%s.bak.%s.%d", dbPath, stamp, suffix)
 		}
-		if err := os.Rename(dbPath, backupPath); err != nil {
-			return fmt.Errorf("backup existing db: %w", err)
+		movedSidecars, err = moveDBWithSidecars(dbPath, backupPath)
+		if err != nil {
+			return err
 		}
 		fmt.Printf("Moved existing DB to %s\n", backupPath)
 	}
@@ -187,7 +190,7 @@ func runDBRestore(args []string) error {
 	if err := os.Rename(tmpPath, dbPath); err != nil {
 		promotionErr := err
 		if backupPath != "" {
-			if restoreErr := os.Rename(backupPath, dbPath); restoreErr != nil {
+			if restoreErr := restoreDBWithSidecars(dbPath, backupPath, movedSidecars); restoreErr != nil {
 				return fmt.Errorf("finalize restore: %w (failed to restore backup %s: %v)", promotionErr, backupPath, restoreErr)
 			}
 			return fmt.Errorf("finalize restore: %w (restored backup %s)", promotionErr, backupPath)
@@ -202,6 +205,41 @@ func runDBRestore(args []string) error {
 	fmt.Printf("✅ Restored %s -> %s\n", inPath, dbPath)
 	fmt.Println("Next: run `buckley migrate` before starting the server if you upgraded versions.")
 	return nil
+}
+
+func moveDBWithSidecars(dbPath, backupPath string) ([]string, error) {
+	if err := os.Rename(dbPath, backupPath); err != nil {
+		return nil, fmt.Errorf("backup existing db: %w", err)
+	}
+	var moved []string
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Rename(dbPath+suffix, backupPath+suffix); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			if restoreErr := restoreDBWithSidecars(dbPath, backupPath, moved); restoreErr != nil {
+				return nil, fmt.Errorf("backup existing db sidecar %s: %w (rollback failed: %v)", suffix, err, restoreErr)
+			}
+			return nil, fmt.Errorf("backup existing db sidecar %s: %w (restored backup %s)", suffix, err, backupPath)
+		}
+		moved = append(moved, suffix)
+	}
+	return moved, nil
+}
+
+func restoreDBWithSidecars(dbPath, backupPath string, movedSidecars []string) error {
+	var errs []error
+	if backupPath != "" {
+		if restoreErr := os.Rename(backupPath, dbPath); restoreErr != nil {
+			errs = append(errs, fmt.Errorf("restore backup %s: %w", backupPath, restoreErr))
+		}
+	}
+	for _, suffix := range movedSidecars {
+		if restoreErr := os.Rename(backupPath+suffix, dbPath+suffix); restoreErr != nil {
+			errs = append(errs, fmt.Errorf("restore sidecar %s: %w", backupPath+suffix, restoreErr))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // ensureSQLiteDBNotInUse rejects restore when another connection holds a lock

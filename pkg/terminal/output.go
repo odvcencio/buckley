@@ -212,6 +212,7 @@ func (w *Writer) Bold(format string, args ...interface{}) {
 func (w *Writer) Header(title string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	title = sanitizeTerminalText(title)
 	if w.isNoColorLocked() {
 		fmt.Fprintln(w.out, title)
 		if len(title) > 0 {
@@ -245,6 +246,8 @@ func (w *Writer) Divider() {
 func (w *Writer) Box(title, content string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	title = sanitizeTerminalText(title)
+	content = sanitizeTerminalText(content)
 
 	width := getTerminalWidth()
 	boxWidth := min(width-4, 80) // Max 80, leave margin
@@ -284,6 +287,7 @@ func (w *Writer) Box(title, content string) {
 func (w *Writer) CommitMessage(message string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	message = sanitizeTerminalText(message)
 
 	width := getTerminalWidth()
 	contentWidth := min(width-8, 76) // Conservative for commit messages
@@ -367,7 +371,7 @@ func (w *Writer) List(items []string) {
 	defer w.mu.Unlock()
 
 	for _, item := range items {
-		fmt.Fprintln(w.out, "  • "+item)
+		fmt.Fprintln(w.out, "  • "+sanitizeTerminalText(item))
 	}
 }
 
@@ -386,6 +390,7 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 	defer w.mu.Unlock()
 
 	noColor := w.isNoColorLocked()
+	title = sanitizeTerminalText(title)
 
 	// Print title
 	fmt.Fprintln(w.out)
@@ -404,10 +409,13 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 		Foreground(lipgloss.AdaptiveColor{Light: "#999999", Dark: "#666666"})
 
 	for _, item := range items {
+		displayKey := sanitizeTerminalText(item.Key)
+		label := sanitizeTerminalText(item.Label)
+		description := sanitizeTerminalText(item.Description)
 		if item.Disabled {
-			line := fmt.Sprintf("  [%s] %s", item.Key, item.Label)
-			if item.Description != "" {
-				line += " - " + item.Description
+			line := fmt.Sprintf("  [%s] %s", displayKey, label)
+			if description != "" {
+				line += " - " + description
 			}
 			if noColor {
 				fmt.Fprintln(w.out, line)
@@ -415,13 +423,13 @@ func (w *Writer) Menu(title string, items []MenuItem) string {
 				fmt.Fprintln(w.out, disabledStyle.Render(line))
 			}
 		} else {
-			key := fmt.Sprintf("[%s]", item.Key)
+			key := fmt.Sprintf("[%s]", displayKey)
 			if !noColor {
 				key = keyStyle.Render(key)
 			}
-			line := fmt.Sprintf("  %s %s", key, item.Label)
-			if item.Description != "" {
-				desc := " - " + item.Description
+			line := fmt.Sprintf("  %s %s", key, label)
+			if description != "" {
+				desc := " - " + description
 				if noColor {
 					line += desc
 				} else {

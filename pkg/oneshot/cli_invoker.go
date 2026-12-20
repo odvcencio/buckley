@@ -503,23 +503,58 @@ func containsSchemaValue(values []any, want any) bool {
 	return false
 }
 
+const maxCLICommandOutputBytes = 8 << 20
+
+type limitedCLIOutputBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedCLIOutputBuffer) Write(p []byte) (int, error) {
+	if b.limit <= 0 {
+		b.truncated = b.truncated || len(p) > 0
+		return len(p), nil
+	}
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.truncated = true
+		_, _ = b.buf.Write(p[:remaining])
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
 func runCLICommand(ctx context.Context, req CLICommand) (CLICommandResult, error) {
+	return runCLICommandWithLimit(ctx, req, maxCLICommandOutputBytes)
+}
+
+func runCLICommandWithLimit(ctx context.Context, req CLICommand, limit int) (CLICommandResult, error) {
 	cmd := exec.CommandContext(ctx, req.Name, req.Args...)
 	if req.Dir != "" {
 		cmd.Dir = req.Dir
 	}
 	cmd.Stdin = strings.NewReader(req.Stdin)
 
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedCLIOutputBuffer{limit: limit}
+	stderr := &limitedCLIOutputBuffer{limit: limit}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	err := cmd.Run()
-	return CLICommandResult{
-		Stdout: stdout.Bytes(),
-		Stderr: stderr.Bytes(),
-	}, err
+	res := CLICommandResult{
+		Stdout: stdout.buf.Bytes(),
+		Stderr: stderr.buf.Bytes(),
+	}
+	if err == nil && stdout.truncated {
+		return res, fmt.Errorf("CLI command %q stdout exceeded %d-byte limit", req.Name, limit)
+	}
+	return res, err
 }
 
 func formatCLIError(backend, command string, err error, output CLICommandResult) error {

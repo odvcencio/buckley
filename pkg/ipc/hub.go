@@ -110,11 +110,17 @@ func (h *Hub) Broadcast(event Event) {
 	// spawning a goroutine per failed enqueue would pile up unboundedly
 	// under a broadcast flood (each one blocked on that write lock).
 	h.mu.RLock()
-	clients := make([]*client, 0, len(h.clients))
-	for c := range h.clients {
-		clients = append(clients, c)
+	var clients []*client
+	if len(h.clients) > 0 {
+		clients = make([]*client, 0, len(h.clients))
+		for c := range h.clients {
+			clients = append(clients, c)
+		}
 	}
-	forwarders := append([]EventForwarder(nil), h.forwarders...)
+	var forwarders []EventForwarder
+	if len(h.forwarders) > 0 {
+		forwarders = append([]EventForwarder(nil), h.forwarders...)
+	}
 	h.mu.RUnlock()
 
 	// Forward to WebSocket clients, evicting slow/full consumers

@@ -15,6 +15,7 @@ import (
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/coordination/coordinator"
 	"m31labs.dev/buckley/pkg/coordination/events"
+	"m31labs.dev/buckley/pkg/coordination/security"
 	"m31labs.dev/buckley/pkg/storage"
 )
 
@@ -405,7 +406,7 @@ func TestApproveToolExecution(t *testing.T) {
 
 	t.Run("successful approval with pending execution", func(t *testing.T) {
 		srv, _ := newTestServer(t)
-		ctx := context.Background()
+		ctx := security.ContextWithClaims(context.Background(), &security.Claims{AgentID: "agent-1"})
 
 		// Create a pending approval
 		resultChan := srv.CreatePendingApproval("exec-1", "agent-1", "shell", map[string]string{"cmd": "ls"})
@@ -455,7 +456,7 @@ func TestRejectToolExecution(t *testing.T) {
 
 	t.Run("successful rejection with pending execution", func(t *testing.T) {
 		srv, _ := newTestServer(t)
-		ctx := context.Background()
+		ctx := security.ContextWithClaims(context.Background(), &security.Claims{AgentID: "agent-1"})
 
 		// Create a pending approval
 		resultChan := srv.CreatePendingApproval("exec-2", "agent-1", "shell", nil)

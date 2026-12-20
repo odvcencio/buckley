@@ -120,6 +120,39 @@ func (t *ExcelTool) Execute(params map[string]any) (*Result, error) {
 	}
 }
 
+const (
+	maxExcelRows  = 50000
+	maxExcelCells = 100000
+)
+
+func checkExcelSize(rows [][]string) error {
+	if len(rows) > maxExcelRows {
+		return fmt.Errorf("excel data exceeds maximum of %d rows (got %d)", maxExcelRows, len(rows))
+	}
+	cells := 0
+	for _, row := range rows {
+		cells += len(row)
+		if cells > maxExcelCells {
+			return fmt.Errorf("excel data exceeds maximum of %d cells", maxExcelCells)
+		}
+	}
+	return nil
+}
+
+func checkExcelWriteSize(rows [][]any) error {
+	if len(rows) > maxExcelRows {
+		return fmt.Errorf("excel data exceeds maximum of %d rows (got %d)", maxExcelRows, len(rows))
+	}
+	cells := 0
+	for _, row := range rows {
+		cells += len(row)
+		if cells > maxExcelCells {
+			return fmt.Errorf("excel data exceeds maximum of %d cells", maxExcelCells)
+		}
+	}
+	return nil
+}
+
 func (t *ExcelTool) readExcel(filePath string, params map[string]any) (*Result, error) {
 	f, err := excelize.OpenFile(filePath)
 	if err != nil {
@@ -141,6 +174,13 @@ func (t *ExcelTool) readExcel(filePath string, params map[string]any) (*Result, 
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("failed to parse range: %v", err)}, nil
 		}
+		if err := checkExcelSize(data); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
+		}
+		cols := 0
+		if len(data) > 0 {
+			cols = len(data[0])
+		}
 
 		return &Result{
 			Success: true,
@@ -150,7 +190,7 @@ func (t *ExcelTool) readExcel(filePath string, params map[string]any) (*Result, 
 				"range": cellRange,
 				"data":  data,
 				"rows":  len(data),
-				"cols":  len(data[0]),
+				"cols":  cols,
 			},
 		}, nil
 	}
@@ -162,6 +202,9 @@ func (t *ExcelTool) readExcel(filePath string, params map[string]any) (*Result, 
 		rows, err := f.GetRows(sheet)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("failed to read sheet: %v", err)}, nil
+		}
+		if err := checkExcelSize(rows); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
 		}
 
 		return &Result{
@@ -215,6 +258,9 @@ func (t *ExcelTool) writeExcel(filePath string, params map[string]any) (*Result,
 		data, err := t.parseDataArray(dataParam)
 		if err != nil {
 			return &Result{Success: false, Error: fmt.Sprintf("invalid data format: %v", err)}, nil
+		}
+		if err := checkExcelWriteSize(data); err != nil {
+			return &Result{Success: false, Error: err.Error()}, nil
 		}
 
 		// Parse start cell to get row/col

@@ -2,13 +2,14 @@ package server
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"m31labs.dev/buckley/pkg/coordination/security"
 	acppb "m31labs.dev/buckley/pkg/acp/proto"
+	"m31labs.dev/buckley/pkg/coordination/security"
 )
 
 func TestApproveAndRejectToolExecution_ChecksOwnerAndPreservesPending(t *testing.T) {
@@ -42,6 +43,50 @@ func TestApproveAndRejectToolExecution_ChecksOwnerAndPreservesPending(t *testing
 	if _, err := srv.ApproveToolExecution(ownerCtx, &acppb.ToolApproval{ExecutionId: "exec-1"}); err != nil {
 		t.Fatalf("expected owner approval to succeed, got %v", err)
 	}
+}
+
+func TestApproveAndRejectToolExecution_MissingClaimsAndConcurrentResolve(t *testing.T) {
+	srv := &Server{
+		pendingApprovals: make(map[string]*PendingApproval),
+		contextHandles:   make(map[string]*ContextHandleData),
+	}
+	ch := make(chan ApprovalResult, 1)
+	pending := &PendingApproval{
+		ExecutionID: "exec-unauth",
+		AgentID:     "agent-owner",
+		ResultChan:  ch,
+	}
+	srv.pendingApprovals["exec-unauth"] = pending
+
+	if _, err := srv.ApproveToolExecution(context.Background(), &acppb.ToolApproval{ExecutionId: "exec-unauth"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated without claims on approve, got %v", err)
+	}
+	if _, err := srv.RejectToolExecution(context.Background(), &acppb.ToolRejection{ExecutionId: "exec-unauth"}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated without claims on reject, got %v", err)
+	}
+	srv.pendingApprovalMux.RLock()
+	_, stillPresent := srv.pendingApprovals["exec-unauth"]
+	srv.pendingApprovalMux.RUnlock()
+	if !stillPresent {
+		t.Fatal("unauthenticated attempt must preserve pending approval")
+	}
+
+	ownerCtx := security.ContextWithClaims(context.Background(), &security.Claims{AgentID: "agent-owner"})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = srv.ApproveToolExecution(ownerCtx, &acppb.ToolApproval{ExecutionId: "exec-unauth"})
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = srv.RejectToolExecution(ownerCtx, &acppb.ToolRejection{ExecutionId: "exec-unauth", Reason: "nope"})
+	}()
+	wg.Wait()
+
+	// Direct double resolve must never panic.
+	pending.resolve(ApprovalResult{Approved: true})
+	pending.resolve(ApprovalResult{Approved: false})
 }
 
 func TestCreateContextHandle_EnforcesBounds(t *testing.T) {

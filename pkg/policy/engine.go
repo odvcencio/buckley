@@ -284,21 +284,30 @@ func hasUnsafeShellOperators(cmd string) bool {
 // matchPathPattern matches a path against a pattern
 // Supports patterns like "*.log", "/tmp/*", etc.
 func matchPathPattern(pattern, path string) bool {
+	if path == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+
 	// Check basename match first (for patterns like "*.log")
-	if matched, _ := filepath.Match(pattern, filepath.Base(path)); matched {
+	if matched, _ := filepath.Match(pattern, filepath.Base(cleanPath)); matched {
 		return true
 	}
 
 	// Check if path starts with directory pattern (for patterns like "/tmp/*")
 	if strings.HasSuffix(pattern, "/*") {
-		dir := strings.TrimSuffix(pattern, "/*")
-		if strings.HasPrefix(path, dir+"/") {
+		dir := filepath.Clean(strings.TrimSuffix(pattern, "/*"))
+		if dir == string(filepath.Separator) {
+			if strings.HasPrefix(cleanPath, string(filepath.Separator)) {
+				return true
+			}
+		} else if strings.HasPrefix(cleanPath, dir+string(filepath.Separator)) {
 			return true
 		}
 	}
 
 	// Full path match
-	if matched, _ := filepath.Match(pattern, path); matched {
+	if matched, _ := filepath.Match(pattern, cleanPath); matched {
 		return true
 	}
 

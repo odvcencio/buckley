@@ -53,6 +53,8 @@ func (t *SemanticSearchTool) Execute(params map[string]any) (*Result, error) {
 	return t.ExecuteWithContext(context.Background(), params)
 }
 
+const maxSemanticSearchQueryBytes = 8192
+
 func (t *SemanticSearchTool) ExecuteWithContext(ctx context.Context, params map[string]any) (*Result, error) {
 	if t.searcher == nil {
 		return &Result{
@@ -67,6 +69,12 @@ func (t *SemanticSearchTool) ExecuteWithContext(ctx context.Context, params map[
 		return &Result{
 			Success: false,
 			Error:   "query parameter is required and must be a string",
+		}, nil
+	}
+	if len(query) > maxSemanticSearchQueryBytes {
+		return &Result{
+			Success: false,
+			Error:   fmt.Sprintf("query exceeds maximum length of %d bytes", maxSemanticSearchQueryBytes),
 		}, nil
 	}
 

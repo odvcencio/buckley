@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"m31labs.dev/buckley/pkg/orchestrator"
@@ -37,6 +38,62 @@ func (l *Ledger) backfillReviewRuns(ctx context.Context, filename string) (int, 
 	}
 	if exists == 0 {
 		return 0, nil
+	}
+	// Resolve evidence references before opening the history cursor. SQLite
+	// cannot safely service nested queries while that cursor is being scanned.
+	runRows, err := db.QueryContext(ctx, `SELECT run_id FROM agent_runs WHERE backend='review-code-mode' AND ended_at IS NOT NULL ORDER BY run_id`)
+	if err != nil {
+		return 0, err
+	}
+	var runIDs []string
+	for runRows.Next() {
+		var id string
+		if err := runRows.Scan(&id); err != nil {
+			runRows.Close()
+			return 0, err
+		}
+		runIDs = append(runIDs, id)
+	}
+	if err := runRows.Err(); err != nil {
+		runRows.Close()
+		return 0, err
+	}
+	runRows.Close()
+	evidenceByRun := make(map[string][]string, len(runIDs))
+	for offset := 0; offset < len(runIDs); offset += 400 {
+		end := offset + 400
+		if end > len(runIDs) {
+			end = len(runIDs)
+		}
+		batch := runIDs[offset:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch)*2)
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i], args[i+len(batch)] = id, id
+		}
+		query := `SELECT DISTINCT run_id, content_sha256 FROM (
+ SELECT json_extract(metadata_json,'$.run_id') AS run_id, content_sha256 FROM evidence_objects WHERE json_extract(metadata_json,'$.run_id') IN (` + strings.Join(placeholders, ",") + `)
+ UNION
+ SELECT re.run_id, eo.content_sha256 FROM run_events re JOIN json_each(re.evidence_ids_json) j JOIN evidence_objects eo ON eo.evidence_id=j.value WHERE re.run_id IN (` + strings.Join(placeholders, ",") + `)
+) ORDER BY run_id, content_sha256`
+		evidenceRows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return 0, err
+		}
+		for evidenceRows.Next() {
+			var id, hash string
+			if err := evidenceRows.Scan(&id, &hash); err != nil {
+				evidenceRows.Close()
+				return 0, err
+			}
+			evidenceByRun[id] = append(evidenceByRun[id], hash)
+		}
+		err = evidenceRows.Err()
+		evidenceRows.Close()
+		if err != nil {
+			return 0, err
+		}
 	}
 	rows, err := db.QueryContext(ctx, `SELECT ar.run_id, coalesce(ar.model_id,''), ar.started_at, ar.ended_at,
  json_object('run_id',ar.run_id,'session_id',ar.session_id,'task_id',ar.task_id,'agent_id',ar.agent_id,'model_id',ar.model_id,'provider_id',ar.provider_id,'backend',ar.backend,'status',ar.status,'started_at',ar.started_at,'ended_at',ar.ended_at,'outcome_json',ar.outcome_json),
@@ -74,24 +131,8 @@ func (l *Ledger) backfillReviewRuns(ctx context.Context, filename string) (int, 
 			record.EndedAt = record.StartedAt
 			record.Error += " End time unknown; start time is used as the lower bound."
 		}
-		// Preserve the stored evidence references and upload their bodies through Backfill's existing evidence path.
-		evidenceRows, err := db.QueryContext(ctx, `SELECT DISTINCT content_sha256 FROM evidence_objects WHERE json_extract(metadata_json,'$.run_id')=? OR evidence_id IN (SELECT value FROM run_events,json_each(run_events.evidence_ids_json) WHERE run_events.run_id=?) ORDER BY content_sha256`, currentID, currentID)
-		if err != nil {
-			return err
-		}
-		for evidenceRows.Next() {
-			var evidenceHash string
-			if err := evidenceRows.Scan(&evidenceHash); err != nil {
-				evidenceRows.Close()
-				return err
-			}
-			record.Evidence = append(record.Evidence, evidenceHash)
-		}
-		err = evidenceRows.Err()
-		evidenceRows.Close()
-		if err != nil {
-			return err
-		}
+		// Preserve stored references in the same sorted, deduplicated order.
+		record.Evidence = append(record.Evidence, evidenceByRun[currentID]...)
 		key, err := ManifestKey(record)
 		if err != nil {
 			return err

@@ -96,6 +96,11 @@ type hookResult struct {
 	err  error
 }
 
+type hookWriteReq struct {
+	data  []byte
+	errCh chan error
+}
+
 // VetoDecision is the outcome of a single pre-tool veto request.
 type VetoDecision struct {
 	Denied bool
@@ -123,12 +128,15 @@ type HookProcess struct {
 	// response) without failing the caller. A nil onWarn discards them.
 	onWarn func(format string, args ...any)
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	stdin   io.WriteCloser
-	closing bool
-	dead    bool
-	deadErr error
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	closing       bool
+	dead          bool
+	deadErr       error
+	writeCh       chan hookWriteReq
+	writeStop     chan struct{}
+	writeStopOnce sync.Once
 
 	pendingMu sync.Mutex
 	pending   map[string]chan hookResult
@@ -151,6 +159,8 @@ func NewHookProcess(pluginName, executablePath, workDir string, env map[string]s
 		workDir:    workDir,
 		env:        env,
 		pending:    make(map[string]chan hookResult),
+		writeCh:    make(chan hookWriteReq, 64),
+		writeStop:  make(chan struct{}),
 	}
 }
 
@@ -200,8 +210,9 @@ func (p *HookProcess) Start() error {
 	p.cmd = cmd
 	p.stdin = stdin
 
-	p.waitDone.Add(1)
+	p.waitDone.Add(2)
 	go p.readLoop(stdout)
+	go p.writeLoop(stdin)
 	go p.drainStderr(stderr)
 	go p.waitLoop()
 
@@ -323,26 +334,51 @@ func (p *HookProcess) nextRequestID() string {
 
 // writeLine marshals msg and writes it, newline-terminated, to the
 // process's stdin.
+func (p *HookProcess) writeLoop(stdin io.WriteCloser) {
+	defer p.waitDone.Done()
+	defer stdin.Close()
+	for {
+		select {
+		case <-p.writeStop:
+			return
+		case req := <-p.writeCh:
+			_, err := stdin.Write(req.data)
+			if err != nil {
+				err = fmt.Errorf("plugin %s: writing to hook stdin: %w", p.pluginName, err)
+			}
+			if req.errCh != nil {
+				req.errCh <- err
+			}
+		}
+	}
+}
+
+func (p *HookProcess) stopWriter() { p.writeStopOnce.Do(func() { close(p.writeStop) }) }
+
+func (p *HookProcess) enqueue(req hookWriteReq) error {
+	p.mu.Lock()
+	dead, deadErr, started := p.dead, p.deadErr, p.stdin != nil
+	p.mu.Unlock()
+	if dead {
+		return fmt.Errorf("plugin %s hook process is not running: %w", p.pluginName, deadErr)
+	}
+	if !started {
+		return fmt.Errorf("plugin %s hook process has not been started", p.pluginName)
+	}
+	select {
+	case p.writeCh <- req:
+		return nil
+	case <-p.writeStop:
+		return fmt.Errorf("plugin %s hook process is closing", p.pluginName)
+	}
+}
+
 func (p *HookProcess) writeLine(msg hookMessage) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("plugin %s: marshaling hook message: %w", p.pluginName, err)
 	}
-	data = append(data, '\n')
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.dead {
-		return fmt.Errorf("plugin %s hook process is not running: %w", p.pluginName, p.deadErr)
-	}
-	if p.stdin == nil {
-		return fmt.Errorf("plugin %s hook process has not been started", p.pluginName)
-	}
-	_, err = p.stdin.Write(data)
-	if err != nil {
-		return fmt.Errorf("plugin %s: writing to hook stdin: %w", p.pluginName, err)
-	}
-	return nil
+	return p.enqueue(hookWriteReq{data: append(data, '\n')})
 }
 
 // SendEvent forwards event to the plugin's hook process as a "kind":
@@ -351,7 +387,28 @@ func (p *HookProcess) writeLine(msg hookMessage) error {
 // continue) rather than fatal -- a dead hook process must never break the
 // tool call or telemetry path it's merely observing.
 func (p *HookProcess) SendEvent(event telemetry.Event) error {
-	return p.writeLine(hookMessage{Kind: hookMessageEvent, Event: &event})
+	data, err := json.Marshal(hookMessage{Kind: hookMessageEvent, Event: &event})
+	if err != nil {
+		return fmt.Errorf("plugin %s: marshaling hook message: %w", p.pluginName, err)
+	}
+	data = append(data, '\n')
+	p.mu.Lock()
+	dead, deadErr, started := p.dead, p.deadErr, p.stdin != nil
+	p.mu.Unlock()
+	if dead {
+		return fmt.Errorf("plugin %s hook process is not running: %w", p.pluginName, deadErr)
+	}
+	if !started {
+		return fmt.Errorf("plugin %s hook process has not been started", p.pluginName)
+	}
+	select {
+	case p.writeCh <- hookWriteReq{data: data}:
+		return nil
+	case <-p.writeStop:
+		return fmt.Errorf("plugin %s hook process is closing", p.pluginName)
+	default:
+		return fmt.Errorf("plugin %s: hook stdin queue full", p.pluginName)
+	}
 }
 
 // RequestVeto sends a "kind":"pre_tool" request for tool/args and waits
@@ -361,42 +418,73 @@ func (p *HookProcess) SendEvent(event telemetry.Event) error {
 // field isn't "allow" or "deny". Callers (HookRunner.Veto) decide whether
 // that maps to advisory-allow or enforcing-deny.
 func (p *HookProcess) RequestVeto(ctx context.Context, tool string, args map[string]any, timeout time.Duration) (VetoDecision, error) {
-	id := p.nextRequestID()
-	ch := make(chan hookResult, 1)
-
-	p.pendingMu.Lock()
-	p.pending[id] = ch
-	p.pendingMu.Unlock()
-	defer func() {
-		p.pendingMu.Lock()
-		delete(p.pending, id)
-		p.pendingMu.Unlock()
-	}()
-
-	if err := p.writeLine(hookMessage{Kind: hookMessagePreTool, ID: id, Tool: tool, Args: args}); err != nil {
-		return VetoDecision{}, err
-	}
-
 	if timeout <= 0 {
 		timeout = DefaultPreToolTimeoutMs * time.Millisecond
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	id := p.nextRequestID()
+	ch := make(chan hookResult, 1)
+	p.pendingMu.Lock()
+	p.pending[id] = ch
+	p.pendingMu.Unlock()
+	defer func() { p.pendingMu.Lock(); delete(p.pending, id); p.pendingMu.Unlock() }()
+	data, err := json.Marshal(hookMessage{Kind: hookMessagePreTool, ID: id, Tool: tool, Args: args})
+	if err != nil {
+		return VetoDecision{}, fmt.Errorf("plugin %s: marshaling hook message: %w", p.pluginName, err)
+	}
+	writeErr := make(chan error, 1)
+	req := hookWriteReq{data: append(data, '\n'), errCh: writeErr}
+	p.mu.Lock()
+	dead, deadErr, started := p.dead, p.deadErr, p.stdin != nil
+	p.mu.Unlock()
+	if dead {
+		return VetoDecision{}, fmt.Errorf("plugin %s hook process is not running: %w", p.pluginName, deadErr)
+	}
+	if !started {
+		return VetoDecision{}, fmt.Errorf("plugin %s hook process has not been started", p.pluginName)
+	}
+	select {
+	case p.writeCh <- req:
+	case <-p.writeStop:
+		return VetoDecision{}, fmt.Errorf("plugin %s hook process is closing", p.pluginName)
+	case <-ctx.Done():
+		return VetoDecision{}, ctx.Err()
+	case <-timer.C:
+		return VetoDecision{}, fmt.Errorf("plugin %s: timed out after %s waiting for pre-tool hook response for %q", p.pluginName, timeout, tool)
+	}
+	select {
+	case err := <-writeErr:
+		if err != nil {
+			return VetoDecision{}, err
+		}
+	case result := <-ch:
+		if result.err != nil {
+			return VetoDecision{}, result.err
+		}
+		return decisionFromResponse(p.pluginName, result.resp)
+	case <-p.writeStop:
+		return VetoDecision{}, fmt.Errorf("plugin %s hook process is closing", p.pluginName)
+	case <-ctx.Done():
+		return VetoDecision{}, ctx.Err()
+	case <-timer.C:
+		return VetoDecision{}, fmt.Errorf("plugin %s: timed out after %s waiting for pre-tool hook response for %q", p.pluginName, timeout, tool)
+	}
 	select {
 	case result := <-ch:
 		if result.err != nil {
 			return VetoDecision{}, result.err
 		}
 		return decisionFromResponse(p.pluginName, result.resp)
-	case <-timer.C:
-		return VetoDecision{}, fmt.Errorf("plugin %s: timed out after %s waiting for pre-tool hook response for %q", p.pluginName, timeout, tool)
 	case <-ctx.Done():
 		return VetoDecision{}, ctx.Err()
+	case <-timer.C:
+		return VetoDecision{}, fmt.Errorf("plugin %s: timed out after %s waiting for pre-tool hook response for %q", p.pluginName, timeout, tool)
+	case <-p.writeStop:
+		return VetoDecision{}, fmt.Errorf("plugin %s hook process is closing", p.pluginName)
 	}
 }
 
@@ -430,13 +518,9 @@ func (p *HookProcess) Close() error {
 		return nil
 	}
 	p.closing = true
-	stdin := p.stdin
 	cmd := p.cmd
 	p.mu.Unlock()
-
-	if stdin != nil {
-		_ = stdin.Close()
-	}
+	p.stopWriter()
 
 	done := make(chan struct{})
 	go func() {

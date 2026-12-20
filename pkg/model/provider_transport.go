@@ -78,12 +78,14 @@ func parseRetryAfterHint(text string) time.Duration {
 	if d <= 0 {
 		return 0
 	}
-	const maxHint = 60 * time.Second
+	const maxHint = maxRateLimitCooldown
 	if d > maxHint {
 		return maxHint
 	}
 	return d
 }
+
+const maxRateLimitCooldown = 60 * time.Second
 
 func (t *ProviderTransport) recordRateLimitCooldown(retryAfter time.Duration) {
 	if t == nil {
@@ -100,6 +102,9 @@ func (t *ProviderTransport) recordRateLimitCooldown(retryAfter time.Duration) {
 	var delay time.Duration
 	if retryAfter > 0 {
 		delay = retryAfter
+		if delay > maxRateLimitCooldown {
+			delay = maxRateLimitCooldown
+		}
 	} else {
 		floor := 500 * time.Millisecond
 		if maxBackoff > 0 && maxBackoff < floor {
@@ -554,6 +559,9 @@ func parseRateLimitReset(header string) time.Duration {
 		return 0
 	}
 	var reset time.Time
+	if epoch > 1e16 {
+		return maxRateLimitCooldown
+	}
 	switch {
 	case epoch > 1e12:
 		reset = time.UnixMilli(int64(epoch))
@@ -565,6 +573,9 @@ func parseRateLimitReset(header string) time.Duration {
 	delay := time.Until(reset)
 	if delay <= 0 {
 		return 0
+	}
+	if delay > maxRateLimitCooldown {
+		return maxRateLimitCooldown
 	}
 	return delay
 }

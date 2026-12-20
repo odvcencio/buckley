@@ -107,10 +107,28 @@ func (r *Runner) RunExperiment(ctx context.Context, exp *Experiment) ([]*paralle
 		exp.ID = ulid.Make().String()
 	}
 
+	seenVariantIDs := make(map[string]struct{}, len(exp.Variants))
+	for i := range exp.Variants {
+		id := exp.Variants[i].ID
+		if id == "" {
+			continue
+		}
+		if _, dup := seenVariantIDs[id]; dup {
+			return nil, fmt.Errorf("duplicate variant ID %q", id)
+		}
+		seenVariantIDs[id] = struct{}{}
+	}
 	for i := range exp.Variants {
 		variant := &exp.Variants[i]
 		if variant.ID == "" {
-			variant.ID = ulid.Make().String()
+			for {
+				candidate := ulid.Make().String()
+				if _, dup := seenVariantIDs[candidate]; !dup {
+					variant.ID = candidate
+					seenVariantIDs[candidate] = struct{}{}
+					break
+				}
+			}
 		}
 	}
 

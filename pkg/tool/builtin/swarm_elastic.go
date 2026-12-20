@@ -49,6 +49,7 @@ type swarmElasticScaler struct {
 	minFreeMemMB   int
 	nowFn          func() time.Time
 	readPressure   func() swarmPressure
+	sampling       bool
 	sampledAt      time.Time
 	pressure       swarmPressure
 	cpuThrottled   bool
@@ -208,16 +209,26 @@ func verifierCPUShare(concurrency int) int {
 	return computeVerifyChildGOMAXPROCS(concurrency, readSwarmPressure().cpus)
 }
 
-func (s *swarmElasticScaler) updatePressureLocked(now time.Time) {
-	if !s.sampledAt.IsZero() && now.Sub(s.sampledAt) < time.Second {
+func (s *swarmElasticScaler) refreshPressure(now time.Time) {
+	s.mu.Lock()
+	if !s.enabled || s.sampling || (!s.sampledAt.IsZero() && now.Sub(s.sampledAt) < time.Second) {
+		s.mu.Unlock()
 		return
 	}
+	s.sampling = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.sampling = false
+		s.mu.Unlock()
+	}()
+
 	next := s.readPressure()
-	// Hold recovery for a sample after the group is throttled. Existing
-	// workers may be waiting on network I/O and do not need to be canceled.
+	s.mu.Lock()
 	s.cpuThrottled = !s.sampledAt.IsZero() && next.throttled > s.pressure.throttled
 	s.pressure = next
 	s.sampledAt = now
+	s.mu.Unlock()
 }
 
 func (s *swarmElasticScaler) now() time.Time {
@@ -233,6 +244,7 @@ func (s *swarmElasticScaler) EffectiveLimit() int {
 	if s == nil {
 		return maxSwarmConcurrency
 	}
+	s.refreshPressure(s.now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.effectiveLimitLocked()
@@ -242,7 +254,6 @@ func (s *swarmElasticScaler) effectiveLimitLocked() int {
 	if !s.enabled {
 		return s.maxLimit
 	}
-	s.updatePressureLocked(s.now())
 	if s.minFreeMemMB > 0 && s.pressure.memKnown {
 		if s.pressure.freeMB < s.minFreeMemMB/2 {
 			return s.minLimit
@@ -266,6 +277,7 @@ func (s *swarmElasticScaler) RecordCompletion(ok, rateLimited, timedOut bool, du
 	if s == nil {
 		return false, "", 0, ""
 	}
+	s.refreshPressure(s.now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -315,7 +327,6 @@ func (s *swarmElasticScaler) RecordCompletion(ok, rateLimited, timedOut bool, du
 	// Healthy completion: additive increase under queue pressure unless host memory is tight.
 	s.failStreak = 0
 	s.healthyStreak++
-	s.updatePressureLocked(now)
 	if s.cpuThrottled || (s.pressure.memKnown && s.pressure.freeMB < s.minFreeMemMB) {
 		return false, "", s.limit, ""
 	}
@@ -345,6 +356,7 @@ func (s *swarmElasticScaler) Snapshot() swarmElasticSnapshot {
 	if s == nil {
 		return swarmElasticSnapshot{}
 	}
+	s.refreshPressure(s.now())
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return swarmElasticSnapshot{

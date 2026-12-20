@@ -95,11 +95,17 @@ func ReadMessage(reader *bufio.Reader) (*JSONRPCMessage, error) {
 			return nil, fmt.Errorf("invalid header: %s", line)
 		}
 
-		headers[strings.TrimSpace(parts[0])] = strings.TrimSpace(parts[1])
+		headerKey := strings.ToLower(strings.TrimSpace(parts[0]))
+		if headerKey == "content-length" {
+			if _, exists := headers[headerKey]; exists {
+				return nil, fmt.Errorf("duplicate Content-Length header")
+			}
+		}
+		headers[headerKey] = strings.TrimSpace(parts[1])
 	}
 
 	// Get content length
-	contentLengthStr, ok := headers["Content-Length"]
+	contentLengthStr, ok := headers["content-length"]
 	if !ok {
 		return nil, fmt.Errorf("missing Content-Length header")
 	}

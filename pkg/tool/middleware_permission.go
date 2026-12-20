@@ -267,7 +267,7 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 		raw, _ := params["uri"].(string)
 		uri, err := builtin.ParseResourceURI(raw)
 		if err != nil {
-			return nil
+			return []policy.PermissionRequest{{Tool: toolName, Category: string(policy.CategoryNetwork), Arg: strings.TrimSpace(raw), Posture: posture, WorkspaceRelative: false}}
 		}
 		category := policy.CategoryFileRead
 		if uri.Scheme == "pr" || uri.Scheme == "hypha" {
@@ -316,7 +316,7 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 		rawCmd, err := builtin.DynamicCodeCommand(params)
 		cmd := strings.TrimSpace(rawCmd)
 		if err != nil || cmd == "" {
-			return nil
+			return []policy.PermissionRequest{{Tool: toolName, Category: "shell", Arg: strings.TrimSpace(fmt.Sprintf("%v %v", params["language"], params["code"])), Posture: posture, WorkspaceRelative: false}}
 		}
 		return []policy.PermissionRequest{{
 			Tool:              toolName,
@@ -328,6 +328,10 @@ func derivePermissionRequests(toolName string, params map[string]any, workspaceR
 	case "apply_patch":
 		paths := extractPatchTargetPaths(params)
 		if len(paths) == 0 {
+			rawPatch, _ := params["patch"].(string)
+			if strings.TrimSpace(rawPatch) != "" {
+				return []policy.PermissionRequest{{Tool: toolName, Category: string(policy.CategoryFileWrite), Arg: "<unparsed-patch>", Posture: posture, WorkspaceRelative: false}}
+			}
 			return nil
 		}
 		reqs := make([]policy.PermissionRequest, 0, len(paths))

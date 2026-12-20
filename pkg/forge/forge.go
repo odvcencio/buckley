@@ -376,18 +376,43 @@ func newAPITransport(kind Kind, baseURL string, cfg ClientConfig, applyHeaders f
 		return nil, fmt.Errorf("forge %s: invalid base URL %q", kind, baseURL)
 	}
 
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
+	var copied http.Client
+	if cfg.HTTPClient == nil {
 		timeout := cfg.Timeout
 		if timeout <= 0 {
 			timeout = DefaultTimeout
 		}
-		httpClient = &http.Client{Timeout: timeout}
-	} else if cfg.Timeout > 0 && httpClient.Timeout == 0 {
-		copied := *httpClient
-		copied.Timeout = cfg.Timeout
-		httpClient = &copied
+		copied = http.Client{Timeout: timeout}
+	} else {
+		copied = *cfg.HTTPClient
+		if cfg.Timeout > 0 && copied.Timeout == 0 {
+			copied.Timeout = cfg.Timeout
+		}
 	}
+	origRedirect := copied.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if origRedirect != nil {
+			if err := origRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			orig := via[0].URL
+			if strings.EqualFold(orig.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+				return fmt.Errorf("forge %s: refusing insecure redirect downgrade from %s to %s", kind, orig.Scheme, req.URL.Scheme)
+			}
+			if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("PRIVATE-TOKEN")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+			}
+		}
+		return nil
+	}
+	httpClient := &copied
 
 	return &apiTransport{
 		kind:         kind,

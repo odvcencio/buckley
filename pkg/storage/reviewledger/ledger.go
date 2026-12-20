@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"m31labs.dev/buckley/pkg/orchestrator"
@@ -293,17 +294,23 @@ func (l *Ledger) UploadBlob(ctx context.Context, hash string, body []byte) error
 	return l.uploadVerifiedBlob(ctx, hash, body)
 }
 
+var blobEncoderPool = sync.Pool{New: func() any {
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		panic(err)
+	}
+	return enc
+}}
+
 func (l *Ledger) uploadVerifiedBlob(ctx context.Context, hash string, body []byte) error {
 	key, err := BlobKey(hash)
 	if err != nil {
 		return err
 	}
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		return err
-	}
-	defer enc.Close()
-	err = l.objects.Create(ctx, l.key(key), enc.EncodeAll(body, nil), "application/zstd")
+	enc := blobEncoderPool.Get().(*zstd.Encoder)
+	compressed := enc.EncodeAll(body, nil)
+	blobEncoderPool.Put(enc)
+	err = l.objects.Create(ctx, l.key(key), compressed, "application/zstd")
 	if errors.Is(err, ErrExists) {
 		return nil
 	}
@@ -324,6 +331,9 @@ func (l *Ledger) List(ctx context.Context, repo string, pr int) ([]orchestrator.
 	}
 	records := make([]orchestrator.ReviewRecord, 0, len(keys))
 	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !strings.HasSuffix(key, ".json") {
 			continue
 		}

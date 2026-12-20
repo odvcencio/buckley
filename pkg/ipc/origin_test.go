@@ -98,3 +98,35 @@ func TestWebSocketOriginAllowed_DisallowedOriginRejected(t *testing.T) {
 		t.Fatalf("expected websocket origin to be rejected")
 	}
 }
+
+func TestWebSocketOriginAllowed_MissingOriginRules(t *testing.T) {
+	s := &Server{cfg: Config{AllowedOrigins: []string{"http://good.test"}}}
+
+	t.Run("non-browser allowed", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://buckley.example.com/ws", nil)
+		if !s.isWebSocketOriginAllowed(req) {
+			t.Fatal("expected non-browser missing-Origin request to be allowed")
+		}
+	})
+	t.Run("session cookie rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://buckley.example.com/ws", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: "sess-1"})
+		if s.isWebSocketOriginAllowed(req) {
+			t.Fatal("expected missing-Origin request with session cookie to be rejected")
+		}
+	})
+	t.Run("sec-fetch-mode rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://buckley.example.com/ws", nil)
+		req.Header.Set("Sec-Fetch-Mode", "websocket")
+		if s.isWebSocketOriginAllowed(req) {
+			t.Fatal("expected missing-Origin request with Sec-Fetch-Mode to be rejected")
+		}
+	})
+	t.Run("sec-fetch-site rejected", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://buckley.example.com/ws", nil)
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		if s.isWebSocketOriginAllowed(req) {
+			t.Fatal("expected missing-Origin request with Sec-Fetch-Site to be rejected")
+		}
+	})
+}

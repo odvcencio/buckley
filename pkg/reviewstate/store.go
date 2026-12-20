@@ -453,13 +453,20 @@ func (s *Store) SaveReview(ctx context.Context, rec ReviewRecord, findings []Fin
 		if err != nil {
 			return fmt.Errorf("reviewstate: transition finding %q: %w", transition.FindingID, err)
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE review_findings
+		res, err := tx.ExecContext(ctx, `UPDATE review_findings
 			SET status = ?, resolved_in_sha = ?, updated_at = ?
 			WHERE id = ? AND repository = ? AND pr_number = ? AND status = ?`,
 			status, transition.ResolvedInSHA, formatTimestamp(rec.CreatedAt), transition.FindingID,
 			rec.Repository, rec.PRNumber, transition.OldStatus)
 		if err != nil {
 			return fmt.Errorf("reviewstate: transition finding %q: %w", transition.FindingID, err)
+		}
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("reviewstate: count rows affected transitioning finding %q: %w", transition.FindingID, err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("reviewstate: transition finding %q from %q to %q affected 0 rows", transition.FindingID, transition.OldStatus, status)
 		}
 	}
 	if err := tx.Commit(); err != nil {

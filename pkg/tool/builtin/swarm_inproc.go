@@ -448,12 +448,17 @@ func inProcPromptCacheKey(swarmID, roleLabel string, entityMode bool) string {
 	return "swarm:" + scope + ":" + role + ":" + modeTag
 }
 
+type localPathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
 type inProcOverlayGuard struct {
 	root         string
 	worker       *graft.Worker
 	sess         *overlay.Session
 	pathMu       sync.Mutex
-	pathLocks    map[string]*sync.Mutex
+	pathLocks    map[string]*localPathLock
 	pathFilter   func(rel string) error
 	onScopeFault func(rel, msg string)
 }
@@ -474,7 +479,7 @@ func newInProcOverlayGuard(workDir string, worker, snapshotWorker *graft.Worker,
 		root:      root,
 		worker:    active,
 		sess:      sess,
-		pathLocks: make(map[string]*sync.Mutex),
+		pathLocks: make(map[string]*localPathLock),
 	}
 }
 
@@ -499,19 +504,28 @@ func (g *inProcOverlayGuard) mapTarget(absPath string) (string, string, error) {
 	return live, rel, nil
 }
 
-func (g *inProcOverlayGuard) lockLocalPath(key string) *sync.Mutex {
+func (g *inProcOverlayGuard) lockLocalPath(key string) func() {
 	g.pathMu.Lock()
 	if g.pathLocks == nil {
-		g.pathLocks = make(map[string]*sync.Mutex)
+		g.pathLocks = make(map[string]*localPathLock)
 	}
-	mu := g.pathLocks[key]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		g.pathLocks[key] = mu
+	entry := g.pathLocks[key]
+	if entry == nil {
+		entry = &localPathLock{}
+		g.pathLocks[key] = entry
 	}
+	entry.refs++
 	g.pathMu.Unlock()
-	mu.Lock()
-	return mu
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		g.pathMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(g.pathLocks, key)
+		}
+		g.pathMu.Unlock()
+	}
 }
 
 func (g *inProcOverlayGuard) notifyFaultIfOutOfScope(rel string, err error) {
@@ -538,9 +552,9 @@ func (g *inProcOverlayGuard) LockEdit(absPath string) (func() error, error) {
 			g.notifyFaultIfOutOfScope(rel, verr)
 			return nil, verr
 		}
-		mu := g.lockLocalPath(mapped)
+		unlock := g.lockLocalPath(mapped)
 		return sync.OnceValue(func() error {
-			mu.Unlock()
+			unlock()
 			return nil
 		}), nil
 	}
@@ -579,7 +593,7 @@ func (g *inProcOverlayGuard) LockFiles(paths []string) (func() error, error) {
 		}
 		sorted := slices.Clone(mapped)
 		sort.Strings(sorted)
-		var locked []*sync.Mutex
+		var locked []func()
 		var prev string
 		for _, m := range sorted {
 			if m == prev && len(locked) > 0 {
@@ -590,7 +604,7 @@ func (g *inProcOverlayGuard) LockFiles(paths []string) (func() error, error) {
 		}
 		return sync.OnceValue(func() error {
 			for i := len(locked) - 1; i >= 0; i-- {
-				locked[i].Unlock()
+				locked[i]()
 			}
 			return nil
 		}), nil

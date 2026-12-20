@@ -107,6 +107,10 @@ func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (plan
 		opts.MaxConcurrency = 64
 	}
 
+	resolvedRoot, rerr := filepath.EvalSymlinks(absRoot)
+	if rerr != nil {
+		resolvedRoot = absRoot
+	}
 	builder := sharedIndexBuilder()
 	fileSet := map[string]bool{}
 	for _, rawTarget := range targets {
@@ -121,7 +125,18 @@ func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (plan
 		if rel == "." {
 			absTarget = absRoot
 		}
-		info, serr := os.Stat(absTarget)
+		if _, lerr := os.Lstat(absTarget); lerr != nil {
+			return planTopology{}, fmt.Errorf("plan swarm: lstat %q: %w", rel, lerr)
+		}
+		resolvedTarget, eerr := filepath.EvalSymlinks(absTarget)
+		if eerr != nil {
+			return planTopology{}, fmt.Errorf("plan swarm: resolve %q: %w", rel, eerr)
+		}
+		relToRoot, rerr := filepath.Rel(resolvedRoot, resolvedTarget)
+		if rerr != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) || filepath.IsAbs(relToRoot) {
+			return planTopology{}, fmt.Errorf("plan swarm: target %q escapes workspace root", rel)
+		}
+		info, serr := os.Stat(resolvedTarget)
 		if serr != nil {
 			return planTopology{}, fmt.Errorf("plan swarm: stat %q: %w", rel, serr)
 		}
@@ -137,14 +152,17 @@ func buildPlanTopology(workDir string, targets []string, opts PlanOptions) (plan
 			fileSet[rel] = true
 			continue
 		}
-		_ = filepath.WalkDir(absTarget, func(p string, d fs.DirEntry, werr error) error {
+		_ = filepath.WalkDir(resolvedTarget, func(p string, d fs.DirEntry, werr error) error {
 			if werr != nil {
 				if d != nil && d.IsDir() {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			relOS, rerr := filepath.Rel(absRoot, p)
+			if d.Type()&fs.ModeSymlink != 0 {
+				return nil
+			}
+			relOS, rerr := filepath.Rel(resolvedRoot, p)
 			if rerr != nil {
 				return nil
 			}

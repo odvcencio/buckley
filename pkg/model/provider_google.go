@@ -271,6 +271,9 @@ func parseGoogleSSEStream(ctx context.Context, r io.Reader, modelName string, ch
 			continue
 		}
 		if data == "[DONE]" {
+			if events == 0 {
+				return fmt.Errorf("google: empty SSE stream")
+			}
 			return nil
 		}
 

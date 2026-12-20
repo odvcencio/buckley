@@ -167,6 +167,7 @@ func (b *MemoryBus) Queue(name string) TaskQueue {
 	q := &memoryQueue{
 		name:     name,
 		pending:  make(chan *Task, 10000),
+		done:     make(chan struct{}),
 		inflight: make(map[string]*Task),
 	}
 	b.queues[name] = q
@@ -189,9 +190,9 @@ func (b *MemoryBus) Close() error {
 		}
 	}
 
-	// Close all queues
+	// Close all queues without closing q.pending so concurrent Push/Nack cannot panic.
 	for _, q := range b.queues {
-		close(q.pending)
+		q.close()
 	}
 
 	return nil
@@ -253,11 +254,28 @@ func (s *memorySubscription) run(ctx context.Context) {
 type memoryQueue struct {
 	name     string
 	pending  chan *Task
+	done     chan struct{}
 	mu       sync.Mutex
+	closed   bool
 	inflight map[string]*Task
 }
 
+func (q *memoryQueue) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.done)
+	}
+	q.mu.Unlock()
+}
+
 func (q *memoryQueue) Push(ctx context.Context, data []byte) error {
+	select {
+	case <-q.done:
+		return ErrClosed
+	default:
+	}
+
 	task := &Task{
 		ID:   ulid.Make().String(),
 		Data: data,
@@ -266,6 +284,8 @@ func (q *memoryQueue) Push(ctx context.Context, data []byte) error {
 	select {
 	case q.pending <- task:
 		return nil
+	case <-q.done:
+		return ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -273,14 +293,21 @@ func (q *memoryQueue) Push(ctx context.Context, data []byte) error {
 
 func (q *memoryQueue) Pull(ctx context.Context) (*Task, error) {
 	select {
-	case task, ok := <-q.pending:
-		if !ok {
-			return nil, ErrClosed
-		}
+	case task := <-q.pending:
 		q.mu.Lock()
 		q.inflight[task.ID] = task
 		q.mu.Unlock()
 		return task, nil
+	case <-q.done:
+		select {
+		case task := <-q.pending:
+			q.mu.Lock()
+			q.inflight[task.ID] = task
+			q.mu.Unlock()
+			return task, nil
+		default:
+			return nil, ErrClosed
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -303,7 +330,14 @@ func (q *memoryQueue) Nack(ctx context.Context, taskID string) error {
 
 	if ok {
 		select {
+		case <-q.done:
+			return ErrClosed
+		default:
+		}
+		select {
 		case q.pending <- task:
+		case <-q.done:
+			return ErrClosed
 		case <-ctx.Done():
 			return ctx.Err()
 		}

@@ -96,3 +96,38 @@ func TestProviderTransport_WaitCancellationIsPreDispatchAdmission(t *testing.T) 
 		t.Fatalf("expected pre-dispatch admission error on cooldown cancel, got %v", err)
 	}
 }
+
+func TestParseRateLimitReset_CappedAtMaxCooldown(t *testing.T) {
+	farFutureSec := "4102444800"    // 2100-01-01
+	farFutureMs := "4102444800000"  // 2100-01-01 in ms
+	overflowEpoch := "99999999999999999"
+
+	for _, tc := range []struct {
+		name   string
+		header string
+	}{
+		{"far_future_seconds", farFutureSec},
+		{"far_future_millis", farFutureMs},
+		{"overflow_epoch", overflowEpoch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseRateLimitReset(tc.header)
+			if got != maxRateLimitCooldown {
+				t.Fatalf("parseRateLimitReset(%q) = %v, want %v", tc.header, got, maxRateLimitCooldown)
+			}
+		})
+	}
+}
+
+func TestProviderTransport_RecordRateLimitCooldownCapped(t *testing.T) {
+	tr := NewProviderTransport(ProviderTransportOptions{RateLimit: 1000, BurstSize: 1000})
+	before := time.Now()
+	tr.recordRateLimitCooldown(24 * time.Hour)
+	tr.cooldownMu.Lock()
+	until := tr.cooldownUntil
+	tr.cooldownMu.Unlock()
+	delay := until.Sub(before)
+	if delay > maxRateLimitCooldown+2*time.Second || delay < maxRateLimitCooldown-2*time.Second {
+		t.Fatalf("cooldown delay = %v, want ~%v", delay, maxRateLimitCooldown)
+	}
+}
