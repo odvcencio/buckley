@@ -189,8 +189,8 @@ github.com/ncruces/go-strftime v0.1.9 h1:bY0MQC28UADQmHmaF5dgpLmImcShSi2kHU9XLdh
 github.com/ncruces/go-strftime v0.1.9/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
 github.com/odvcencio/cells v0.3.0 h1:d8IyicssjTiOLf7x4l99nyyTzowCwX3WPZbExDshNqI=
 github.com/odvcencio/cells v0.3.0/go.mod h1:1CPfps5ySNw1F8rxqnT5I8i8Jg/byB/dnALBKcgXFyo=
-github.com/odvcencio/eusocia v0.10.1 h1:DKU8ltiNFgYciQbD26FDc5nC9v3cbSga33o02s2l0sQ=
-github.com/odvcencio/eusocia v0.10.1/go.mod h1:UVKk72O0M+eOlKkSLYXZ/UBKgz7Z5LhSg6OMOaWyjpE=
+github.com/odvcencio/eusocia v0.10.2 h1:3eiPusYAKf5ZFG7DX4PA979rlVgYqsKWxvfGGLYNuKw=
+github.com/odvcencio/eusocia v0.10.2/go.mod h1:UVKk72O0M+eOlKkSLYXZ/UBKgz7Z5LhSg6OMOaWyjpE=
 github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261206233540-b2a69f5a301a h1:k8JyGpUXAYchEEa3my9Hlx7NhL4JM14hm8mKiyOWmy8=
 github.com/odvcencio/gotreesitter v1.0.0-rc.2.0.20261206233540-b2a69f5a301a/go.mod h1:hBVkghd0paaYAVwd2087vfwdeU984bQbMo9LvpE0moo=
 github.com/odvcencio/graft v0.13.2 h1:hCONcZcLAb3esYaPX7YWTpDKReqzzN1x8FHrWvNmw7M=

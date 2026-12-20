@@ -66,6 +66,9 @@ func BuckleyDialect() eusocia.Dialect {
 		attrs["on_scope_fault"] = onScopeFaultSpec
 		attrs["egress"] = spec(strType)
 		attrs["gateway_rules"] = spec(mapListType)
+		attrs["network_allowlist"] = spec(stringListType)
+		attrs["image"] = spec(strType)
+		attrs["secrets"] = spec(stringListType)
 	}
 
 	swarmAttrs := map[string]eusocia.AttrSpec{

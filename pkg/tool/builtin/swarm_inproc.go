@@ -1529,11 +1529,35 @@ func (r *buckleySubagentRunner) runInProcess(
 			}
 			return capture, fmt.Errorf("inproc worker incomplete: %w", cErr)
 		}
+		if stopErr := inProcAbnormalStopError(res); stopErr != nil {
+			return capture, stopErr
+		}
 	}
 	if !isReadOnlyProfile {
+		if status, incomplete := detectDeclaredIncompleteStatus(answerText); incomplete {
+			return capture, fmt.Errorf("inproc worker declared incomplete status (%s)", status)
+		}
 		return capture, stallTracker.checkWrites()
 	}
 	return capture, nil
+}
+
+func inProcAbnormalStopError(res *agentloop.Result) error {
+	if res == nil {
+		return nil
+	}
+	abnormal := res.FinishReason == agentloop.FinishReasonLoopGuard ||
+		res.FinishReason == agentloop.FinishReasonStepCap ||
+		res.FinishReason == agentloop.FinishReasonEmptyChoices ||
+		res.FinishReason == agentloop.FinishReasonInvalidCompletion ||
+		res.GuardDecision.Stop ||
+		strings.TrimSpace(res.Termination.Kind) != ""
+	if !abnormal {
+		return nil
+	}
+	kind := firstNonEmptyStr(res.Termination.Kind, res.GuardDecision.Kind, res.FinishReason, "stopped")
+	reason := firstNonEmptyStr(res.Termination.Reason, res.GuardDecision.Reason, "worker stopped before completing task")
+	return fmt.Errorf("inproc worker incomplete (%s): %s", kind, reason)
 }
 
 func dispatchInProcToolCall(ctx context.Context, tools map[string]inProcTool, tc model.ToolCall) agentloop.ToolOutcome {

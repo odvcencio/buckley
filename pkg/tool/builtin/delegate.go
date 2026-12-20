@@ -1714,6 +1714,11 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		capture, runErr = r.runSubprocessCaptured(ctx, request, resolved, command, workDir, sess, batch, workerEnv, started, commands)
 	}
 
+	if runErr == nil && sess != nil {
+		if status, incomplete := detectDeclaredIncompleteStatus(capturedAnswerPrefix(capture)); incomplete {
+			runErr = fmt.Errorf("worker declared incomplete status (%s); refusing to promote overlay", status)
+		}
+	}
 	if runErr != nil {
 		if sess != nil && batch != nil && strings.TrimSpace(request.TaskID) != "" {
 			if partial, chErr := sess.Changes(); chErr == nil {
@@ -1763,6 +1768,73 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 		}
 	}
 	return capture, nil
+}
+
+var declaredIncompleteStatuses = map[string]bool{
+	"incomplete": true,
+	"failed":     true,
+	"blocked":    true,
+	"aborted":    true,
+	"partial":    true,
+	"unfinished": true,
+}
+
+func detectDeclaredIncompleteStatus(answer string) (string, bool) {
+	lines := strings.Split(answer, "\n")
+	checked := 0
+	for _, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			break
+		}
+		checked++
+		if checked > 5 {
+			break
+		}
+		cleaned := strings.TrimLeft(trimmed, "#*_-> \t")
+		if len(cleaned) < len("status:") || !strings.EqualFold(cleaned[:len("status:")], "status:") {
+			continue
+		}
+		rest := strings.TrimSpace(cleaned[len("status:"):])
+		rest = strings.TrimLeft(rest, "*_`[: \t")
+		if rest == "" {
+			continue
+		}
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		word := strings.ToLower(strings.Trim(fields[0], "*_`[]:,.;—- \t"))
+		if declaredIncompleteStatuses[word] {
+			return word, true
+		}
+	}
+	return "", false
+}
+
+func capturedAnswerPrefix(capture subagent.CapturedOutput) string {
+	if capture.Answer != nil && strings.TrimSpace(*capture.Answer) != "" {
+		return *capture.Answer
+	}
+	if strings.TrimSpace(capture.Preview) != "" {
+		return capture.Preview
+	}
+	if capture.SpoolPath != "" {
+		f, err := os.Open(capture.SpoolPath)
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		var buf [2048]byte
+		n, _ := f.Read(buf[:])
+		if n > 0 {
+			return string(buf[:n])
+		}
+	}
+	return ""
 }
 
 func (r *buckleySubagentRunner) runSubprocessCaptured(
