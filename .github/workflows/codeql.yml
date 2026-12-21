@@ -1,8 +1,12 @@
 name: "CodeQL"
 
-# Temporarily manual-only while GitHub Actions minutes are exhausted.
-# Re-enable push/pull_request/schedule triggers for the OSS launch gate.
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
   workflow_dispatch:
 
 permissions:

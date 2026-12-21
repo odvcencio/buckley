@@ -790,9 +790,6 @@ func TestTelemetryUIBridge_StartStop(t *testing.T) {
 	ctx := context.Background()
 	bridge.Start(ctx)
 
-	// Give the goroutine time to start
-	time.Sleep(10 * time.Millisecond)
-
 	// Stop the bridge
 	bridge.Stop()
 
@@ -814,9 +811,6 @@ func TestTelemetryUIBridge_StartWithCancelledContext(t *testing.T) {
 
 	// Cancel the context
 	cancel()
-
-	// Give time for the goroutine to notice the cancellation
-	time.Sleep(10 * time.Millisecond)
 
 	// Stop should complete quickly since context is cancelled
 	bridge.Stop()
@@ -840,7 +834,18 @@ func TestTelemetryUIBridge_ForwardLoopProcessesEvents(t *testing.T) {
 	})
 
 	// Give time for the event to be processed
-	time.Sleep(50 * time.Millisecond)
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+waitForEvent:
+	for bridge.CurrentTask() != "Test Task" {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			break waitForEvent
+		}
+	}
 
 	// Verify the event was processed
 	bridge.mu.Lock()
@@ -885,14 +890,8 @@ func TestTelemetryUIBridge_ForwardLoopHandlesChannelClose(t *testing.T) {
 	ctx := context.Background()
 	bridge.Start(ctx)
 
-	// Give time for the goroutine to start
-	time.Sleep(10 * time.Millisecond)
-
 	// Close the hub (which should close the event channel)
 	hub.Close()
-
-	// Give time for the goroutine to notice the channel close
-	time.Sleep(10 * time.Millisecond)
 
 	// Stop should complete quickly since channel is closed
 	bridge.Stop()

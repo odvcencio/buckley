@@ -37,9 +37,9 @@ require (
 	k8s.io/api v0.30.3
 	k8s.io/apimachinery v0.30.3
 	k8s.io/client-go v0.30.3
-	m31labs.dev/arbiter v1.14.0
+	m31labs.dev/arbiter v1.18.0
 	m31labs.dev/canopy v0.19.0
-	m31labs.dev/corkscrewdb v0.8.0
+	m31labs.dev/corkscrewdb v0.9.0
 	m31labs.dev/fluffyui v0.6.3
 	m31labs.dev/gosx v0.64.0
 	m31labs.dev/mdpp v0.5.0
@@ -61,6 +61,10 @@ require (
 	github.com/dapr/kit v0.18.0 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/google/pprof v0.0.0-20240424215950-a892ee059fd6 // indirect
+	github.com/jackc/pgpassfile v1.0.0 // indirect
+	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
+	github.com/jackc/pgx/v5 v5.9.2 // indirect
+	github.com/jackc/puddle/v2 v2.2.2 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
 	github.com/onsi/ginkgo/v2 v2.19.0 // indirect
 	github.com/onsi/gomega v1.34.1 // indirect

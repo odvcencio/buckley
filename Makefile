@@ -31,7 +31,7 @@ web-install:
 .PHONY: build-cli
 build-cli:
 	@echo "Building buckley (CLI only)..."
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o buckley ./cmd/buckley
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o buckley ./cmd/buckley
 
 .PHONY: build
 build: build-cli
@@ -42,17 +42,17 @@ build: build-cli
 .PHONY: build-batch
 build-batch:
 	@echo "Building buckley (with Kubernetes batch support)..."
-	CGO_ENABLED=0 go build -tags batch_k8s -ldflags="-s -w" -o buckley ./cmd/buckley
+	CGO_ENABLED=0 go build -trimpath -tags batch_k8s -ldflags="-s -w" -o buckley ./cmd/buckley
 
 .PHONY: build-mission-control
 build-mission-control:
 	@echo "Building buckley (with GoSX Mission Control)..."
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o buckley ./cmd/buckley
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o buckley ./cmd/buckley
 
 .PHONY: dev
 dev:
 	@echo "Building and running buckley..."
-	CGO_ENABLED=0 go build -ldflags="-s -w" -o buckley ./cmd/buckley && ./buckley
+	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o buckley ./cmd/buckley && ./buckley
 
 .PHONY: test
 test:
@@ -103,7 +103,7 @@ clean:
 agent-test-build:
 	@echo "Building agent test driver..."
 	mkdir -p scripts/agent-tests/.bin
-	go build -o scripts/agent-tests/.bin/agent-test-driver scripts/agent-tests/*.go
+	go build -trimpath -o scripts/agent-tests/.bin/agent-test-driver scripts/agent-tests/*.go
 
 .PHONY: agent-test-list
 agent-test-list: agent-test-build

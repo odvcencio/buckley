@@ -143,12 +143,20 @@ func TestSwarmCtlLiveControlRoundTrip(t *testing.T) {
 		t.Fatal("timed out waiting for worker start")
 	}
 
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+waitForSwarmDir:
+	for {
 		if _, err := builtin.ResolveSwarmDir(dir, "cli_live"); err == nil {
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			break waitForSwarmDir
+		}
 	}
 
 	if err := runSwarmCtlPause(dir, []string{"cli_live", "--reason", "inspect"}); err != nil {

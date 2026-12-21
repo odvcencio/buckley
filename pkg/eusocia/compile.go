@@ -343,6 +343,10 @@ func compileEUSInternal(filename string, src []byte, opts CompileOptions) (Compi
 	if ir == nil {
 		return res, nil, fmt.Errorf("compile eus: compiler returned nil IR")
 	}
+	if invalidAttrs := swarmWorkerOnlyAttributeDiagnostics(ir); len(invalidAttrs) > 0 {
+		res.Diagnostics = append(res.Diagnostics, invalidAttrs...)
+		return res, nil, fmt.Errorf("compile eus: %s", formatDiagnosticsSummary(invalidAttrs))
+	}
 
 	paramEnv := buildParamEnv(ir, opts.Params)
 	swarmObj, workers, foundSwarm, err := extractSwarmAndWorkers(ir, paramEnv, opts)
@@ -429,6 +433,32 @@ func extractSwarmAndWorkers(ir *eusocia.IR, paramEnv map[string]eusocia.Value, o
 		return nil, nil, foundSwarm, err
 	}
 	return swarmObj, workers, foundSwarm, nil
+}
+
+func swarmWorkerOnlyAttributeDiagnostics(ir *eusocia.IR) []eusocia.Diagnostic {
+	config, _, found := findFirstSwarmEnvelope(ir)
+	if !found {
+		return nil
+	}
+	workerOnly := map[string]bool{
+		"max_tool_calls": true, "max_model_requests": true, "max_cost_usd": true,
+		"allowed_tools": true, "resources": true, "depends_on": true,
+		"race_models": true, "pause_before": true,
+		"gate": true, "initiative": true,
+	}
+	var diags []eusocia.Diagnostic
+	for _, attr := range config {
+		if !workerOnly[attr.Name] {
+			continue
+		}
+		message := fmt.Sprintf("move %q into worker_defaults = { %s = ... } or inside a worker block", attr.Name, attr.Name)
+		diags = append(diags, eusocia.Diagnostic{
+			Severity: eusocia.SeverityError,
+			Code:     "BUC1106",
+			Message:  message,
+		})
+	}
+	return diags
 }
 
 func ensureSingleTopLevelSwarm(ir *eusocia.IR) error {

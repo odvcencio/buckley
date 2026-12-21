@@ -1,4 +1,4 @@
-FROM node:20-alpine
+FROM node:20.19-alpine
 
 # Install development tools
 RUN apk add --no-cache \
@@ -12,24 +12,29 @@ RUN apk add --no-cache \
     bash \
     openssh-client
 
-# Install Bun (for JS/TS workflows)
-RUN curl -fsSL https://bun.sh/install | bash
-ENV PATH="/root/.bun/bin:${PATH}"
+ENV BUN_INSTALL=/usr/local
+ENV BUN_VERSION=1.2.15
+RUN curl -fsSL https://bun.sh/install | bash -s "bun-v${BUN_VERSION}"
+ENV PATH="/usr/local/bin:${PATH}"
 
 # Install global npm packages
 RUN npm install -g \
-    typescript \
-    ts-node \
-    eslint \
-    prettier \
-    jest \
-    nodemon
+    typescript@5.8.3 \
+    ts-node@10.9.2 \
+    eslint@9.24.0 \
+    prettier@3.5.3 \
+    jest@29.7.0 \
+    nodemon@3.1.9
 
 # Set working directory
 WORKDIR /workspace
 
 # Configure git for safer directory operations
-RUN git config --global --add safe.directory /workspace
+RUN git config --system --add safe.directory /workspace
+
+# Run as the non-root node user
+RUN chown -R node:node /workspace
+USER node
 
 # Default command
 CMD ["sleep", "infinity"]

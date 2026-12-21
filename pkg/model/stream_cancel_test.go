@@ -36,8 +36,12 @@ func TestStreamCancellation_ChannelsClose(t *testing.T) {
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			// Delay between chunks
-			time.Sleep(50 * time.Millisecond)
+			// Delay between chunks unless the client already cancelled.
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 	}))
 	defer server.Close()

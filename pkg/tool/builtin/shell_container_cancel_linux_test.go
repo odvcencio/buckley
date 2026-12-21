@@ -46,25 +46,26 @@ func TestShellCommandTool_ContainerCancellationStopsDescendants(t *testing.T) {
 			tool := containerShellFixture(t, "")
 			marker := filepath.Join(tool.workDir, "late.txt")
 			pidPath := filepath.Join(tool.workDir, "child.pid")
-			command := fmt.Sprintf("printf '%%s' \"$$\" > '%s'; printf started; sleep 2; printf late > '%s'", pidPath, marker)
+			command := fmt.Sprintf("printf '%%s' \"$$\" > '%s'; printf started; sleep 1; printf late > '%s'", pidPath, marker)
 			ctx, cancel := context.WithCancel(context.Background())
 			if deadline {
-				ctx, cancel = context.WithTimeout(context.Background(), time.Second)
+				ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
 			}
 			t.Cleanup(cancel)
-			ready := make(chan struct{}, 1)
+			ready := make(chan time.Time, 1)
 			ctx = WithShellOutputSink(ctx, func(stream, text string) {
 				if stream == "stdout" && strings.Contains(text, "started") {
 					select {
-					case ready <- struct{}{}:
+					case ready <- time.Now():
 					default:
 					}
 				}
 			})
 			done := make(chan *Result, 1)
 			go func() { res, _ := tool.ExecuteWithContext(ctx, map[string]any{"command": command}); done <- res }()
+			var startedAt time.Time
 			select {
-			case <-ready:
+			case startedAt = <-ready:
 			case <-time.After(3 * time.Second):
 				t.Fatal("remote command did not start")
 			}
@@ -96,7 +97,22 @@ func TestShellCommandTool_ContainerCancellationStopsDescendants(t *testing.T) {
 			if cancellationProbeRunning(pid) {
 				t.Fatalf("descendant still running: %d", pid)
 			}
-			time.Sleep(1200 * time.Millisecond)
+			// Poll through the command's expected completion time, with room for scheduling delay.
+			pollTimer := time.NewTimer(time.Until(startedAt.Add(1100 * time.Millisecond)))
+			pollTicker := time.NewTicker(10 * time.Millisecond)
+			for polling := true; polling; {
+				select {
+				case <-pollTimer.C:
+					polling = false
+				case <-pollTicker.C:
+					if _, err := os.Stat(marker); !os.IsNotExist(err) {
+						pollTimer.Stop()
+						pollTicker.Stop()
+						t.Fatalf("command wrote after cancellation: %v", err)
+					}
+				}
+			}
+			pollTicker.Stop()
 			if _, err := os.Stat(marker); !os.IsNotExist(err) {
 				t.Fatalf("command wrote after cancellation: %v", err)
 			}

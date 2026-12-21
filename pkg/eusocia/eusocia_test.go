@@ -389,6 +389,45 @@ worker "extra_b" {
 	}
 }
 
+func TestCompileSwarmRejectsWorkerOnlyAttributesAtSwarmLevel(t *testing.T) {
+	invalid := `swarm {
+  max_tool_calls = 16
+}`
+	res, err := CompileSwarm("invalid.eus", []byte(invalid), CompileOptions{})
+	if err == nil {
+		t.Fatal("expected swarm-level worker attribute to fail")
+	}
+	if !strings.Contains(err.Error(), "BUC1106") || !strings.Contains(err.Error(), "worker_defaults") {
+		t.Fatalf("expected BUC1106 guidance, got %v", err)
+	}
+	found := false
+	for _, d := range res.Diagnostics {
+		if d.Code == "BUC1106" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected BUC1106 diagnostic, got %#v", res.Diagnostics)
+	}
+
+	validDefaults := `swarm {
+  worker_defaults = { max_tool_calls = 16 }
+}`
+	if _, err := CompileSwarm("defaults.eus", []byte(validDefaults), CompileOptions{}); err != nil {
+		t.Fatalf("worker_defaults max_tool_calls should be valid: %v", err)
+	}
+
+	validWorker := `swarm {
+  worker "impl" {
+    max_tool_calls = 16
+  }
+}`
+	if _, err := CompileSwarm("worker.eus", []byte(validWorker), CompileOptions{}); err != nil {
+		t.Fatalf("worker max_tool_calls should be valid: %v", err)
+	}
+}
+
 func TestCompileSwarmVerifyTimeoutAndPromoteIncremental(t *testing.T) {
 	src := `
 swarm "attributes" {

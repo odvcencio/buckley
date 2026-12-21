@@ -12,6 +12,8 @@ builds:
     binary: buckley
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     goos:
       - linux
       - darwin
@@ -45,6 +47,9 @@ archives:
       - README.md
       - LICENSE
       - CHANGELOG.md
+
+sboms:
+  - artifacts: archive
 
 nfpms:
   - id: buckley

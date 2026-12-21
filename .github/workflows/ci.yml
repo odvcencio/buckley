@@ -28,7 +28,7 @@ jobs:
       - name: Build Buckley
         env:
           CGO_ENABLED: "0"
-        run: go build -o /dev/null ./cmd/buckley
+        run: go build -trimpath -ldflags="-s -w" -o /dev/null ./cmd/buckley
 
   lint:
     name: Lint

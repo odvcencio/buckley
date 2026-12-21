@@ -84,5 +84,7 @@ ENV PATH="/opt/tinygo/bin:/usr/local/go/bin:${PATH}" \
     GOSUMDB=off \
     GOMODCACHE=/opt/buckley/modcache
 WORKDIR /workspace
+RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin buckley && chown -R buckley:buckley /workspace
+USER buckley
 ENTRYPOINT ["/bin/sleep"]
 CMD ["infinity"]

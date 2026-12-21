@@ -89,7 +89,7 @@ echo "==> go vet"
 go vet ./...
 
 echo "==> go build"
-CGO_ENABLED=0 go build -o buckley ./cmd/buckley
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o buckley ./cmd/buckley
 
 if [[ "$skip_ui" == "0" ]]; then
   echo "==> GoSX Mission Control UI"
