@@ -750,6 +750,27 @@ func (batch *swarmOverlayBatch) inProcToolNames(request subagent.Request, env ma
 	return sorted
 }
 
+func applyPolyglotVerifyCacheEnv(env map[string]string, slotTmpDir string) map[string]string {
+	if strings.TrimSpace(slotTmpDir) == "" {
+		return env
+	}
+	cacheDirs := map[string]string{
+		"TMPDIR":         slotTmpDir,
+		"RUFF_CACHE_DIR": filepath.Join(slotTmpDir, "ruff-cache"),
+		"MYPY_CACHE_DIR": filepath.Join(slotTmpDir, "mypy-cache"),
+	}
+	for key, value := range cacheDirs {
+		if strings.TrimSpace(env[key]) != "" || strings.TrimSpace(os.Getenv(key)) != "" {
+			continue
+		}
+		if env == nil {
+			env = make(map[string]string, len(cacheDirs))
+		}
+		env[key] = value
+	}
+	return env
+}
+
 func buildInProcTools(
 	workDir string,
 	sess *overlay.Session,
@@ -885,6 +906,7 @@ func buildInProcTools(
 					verifyEnv = make(map[string]string, 1)
 				}
 				verifyEnv["GOTMPDIR"] = goTmpDir
+				verifyEnv = applyPolyglotVerifyCacheEnv(verifyEnv, goTmpDir)
 				concrete.SetEnv(verifyEnv)
 			} else if len(verifyEnv) > 0 {
 				concrete.SetEnv(verifyEnv)

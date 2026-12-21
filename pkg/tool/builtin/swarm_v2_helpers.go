@@ -318,6 +318,12 @@ func buildCombinedVerifyFn(workDir, defaultVerifyCmd, verificationWrapper string
 			cmd.Dir = verifyDir
 			if goTmpDir != "" {
 				cmd.Env = replaceEnvironmentValue(os.Environ(), "GOTMPDIR", goTmpDir)
+				if strings.TrimSpace(os.Getenv("RUFF_CACHE_DIR")) == "" {
+					cmd.Env = replaceEnvironmentValue(cmd.Env, "RUFF_CACHE_DIR", filepath.Join(goTmpDir, "ruff-cache"))
+				}
+				if strings.TrimSpace(os.Getenv("MYPY_CACHE_DIR")) == "" {
+					cmd.Env = replaceEnvironmentValue(cmd.Env, "MYPY_CACHE_DIR", filepath.Join(goTmpDir, "mypy-cache"))
+				}
 			}
 			if cargoTargetDir != "" {
 				if cmd.Env == nil {

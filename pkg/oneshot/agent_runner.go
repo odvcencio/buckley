@@ -603,11 +603,6 @@ func collectAgentEvidenceRequest(ctx context.Context, registry *tool.Registry, i
 	return call
 }
 
-func convertAgentToolCalls(calls []rlm.SubAgentToolCall) []AgentToolCall {
-	converted, _ := convertAgentToolCallsWithNames(calls)
-	return converted
-}
-
 func convertAgentToolCallsWithNames(calls []rlm.SubAgentToolCall) ([]AgentToolCall, []string) {
 	if len(calls) == 0 {
 		return nil, nil

@@ -542,6 +542,63 @@ func TestValidateSwarmEnvelope_MinConcurrencyAndElastic(t *testing.T) {
 	}
 }
 
+func TestCompileSwarmRequest_VerificationTimeoutAndIncrementalPromotion(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value string
+		want  float64
+		valid bool
+	}{
+		"zero":      {"0", 0, true},
+		"positive":  {"300", 300, true},
+		"negative":  {"-1", 0, false},
+		"nan":       {"NaN", 0, false},
+		"string":    {`"300"`, 0, false},
+	} {
+		t.Run("verify_timeout_seconds_"+name, func(t *testing.T) {
+			src := "swarm {\n  verify_timeout_seconds = " + tc.value + "\n  worker {\n    model = \"m\"\n    initial_task = \"t\"\n  }\n}\n"
+			params, err := compileTestSwarm(t, src)
+			if !tc.valid {
+				if err == nil {
+					t.Fatalf("expected verify_timeout_seconds=%s to be rejected", tc.value)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("compile verify_timeout_seconds=%s: %v", tc.value, err)
+			}
+			if params["verify_timeout_seconds"] != tc.want {
+				t.Fatalf("verify_timeout_seconds = %#v, want %v", params["verify_timeout_seconds"], tc.want)
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		value string
+		want  bool
+		valid bool
+	}{
+		"true":     {"true", true, true},
+		"false":    {"false", false, true},
+		"non_bool": {"1", false, false},
+	} {
+		t.Run("promote_incremental_"+name, func(t *testing.T) {
+			src := "swarm {\n  promote_incremental = " + tc.value + "\n  worker {\n    model = \"m\"\n    initial_task = \"t\"\n  }\n}\n"
+			params, err := compileTestSwarm(t, src)
+			if !tc.valid {
+				if err == nil {
+					t.Fatalf("expected promote_incremental=%s to be rejected", tc.value)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("compile promote_incremental=%s: %v", tc.value, err)
+			}
+			if params["promote_incremental"] != tc.want {
+				t.Fatalf("promote_incremental = %#v, want %v", params["promote_incremental"], tc.want)
+			}
+		})
+	}
+}
+
 func TestAgentSwarm_ElasticMinConcurrencyFlagConflicts(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
@@ -552,6 +609,8 @@ func TestAgentSwarm_ElasticMinConcurrencyFlagConflicts(t *testing.T) {
 		"elastic_invalid":             {[]string{"--elastic=bogus"}, []string{"invalid --elastic"}},
 		"entities_and_elastic":        {[]string{"--entities", "foo.go", "--elastic"}, []string{"--entities", "--elastic"}},
 		"entities_and_min":            {[]string{"--entities", "foo.go", "--min-concurrency", "2"}, []string{"--entities"}},
+		"entities_and_verify_timeout": {[]string{"--entities", "foo.go", "--verify-timeout-seconds", "300"}, []string{"--entities"}},
+		"entities_and_promote_incremental": {[]string{"--entities", "foo.go", "--promote-incremental"}, []string{"--entities"}},
 		"recover_and_elastic":         {[]string{"--recover-swarm=x", "--elastic"}, []string{"--recover-swarm"}},
 		"min_zero":                    {[]string{"--min-concurrency", "0"}, []string{"--min-concurrency"}},
 		"min_negative_equals":         {[]string{"--min-concurrency=-1"}, []string{"--min-concurrency"}},

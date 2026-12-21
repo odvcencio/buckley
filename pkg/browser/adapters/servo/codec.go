@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"time"
 
-	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"m31labs.dev/buckley/pkg/browser"
 	browserdpb "m31labs.dev/buckley/pkg/browser/adapters/servo/proto"
@@ -320,13 +319,6 @@ func cloneRaw(data []byte) json.RawMessage {
 	return out
 }
 
-func timeToProto(t time.Time) *timestamppb.Timestamp {
-	if t.IsZero() {
-		return nil
-	}
-	return timestamppb.New(t)
-}
-
 func timeFromProto(ts *timestamppb.Timestamp) time.Time {
 	if ts == nil {
 		return time.Time{}
@@ -334,13 +326,4 @@ func timeFromProto(ts *timestamppb.Timestamp) time.Time {
 	return ts.AsTime()
 }
 
-func toProtoMetadata(meta map[string]any) *structpb.Struct {
-	if len(meta) == 0 {
-		return nil
-	}
-	structVal, err := structpb.NewStruct(meta)
-	if err != nil {
-		return nil
-	}
-	return structVal
-}
+

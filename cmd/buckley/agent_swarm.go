@@ -93,9 +93,9 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 	}
 	for k := range envelope {
 		switch k {
-		case "action", "workers", "timeout_seconds", "max_concurrency", "economy", "model", "effort", "profile", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
+		case "action", "workers", "timeout_seconds", "verify_timeout_seconds", "max_concurrency", "economy", "model", "effort", "profile", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
 			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
-			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "auto_context",
+			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "promote_incremental", "auto_context",
 			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
 			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "min_free_mem_mb", "elastic",
 			"egress", "gateway_rules", "network_allowlist", "image", "secrets":
@@ -144,6 +144,13 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 			return nil, fmt.Errorf("parse swarm request timeout_seconds: timeout_seconds must be a finite non-negative number")
 		}
 		params["timeout_seconds"] = timeout
+	}
+	if v, present := envelope["verify_timeout_seconds"]; present {
+		timeout, ok := swarmEnvelopeNumber(v)
+		if !ok || math.IsNaN(timeout) || math.IsInf(timeout, 0) || timeout < 0 {
+			return nil, fmt.Errorf("parse swarm request verify_timeout_seconds: verify_timeout_seconds must be a finite non-negative number")
+		}
+		params["verify_timeout_seconds"] = timeout
 	}
 	if v, present := envelope["max_concurrency"]; present {
 		maxConcurrency, ok := swarmEnvelopeInt(v)
@@ -360,7 +367,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 		}
 		params["worker_defaults"] = m
 	}
-	for _, bKey := range []string{"dry_run", "scratch", "promote_by_initiative", "bisect_on_verify_failure", "allow_self_spawn"} {
+	for _, bKey := range []string{"dry_run", "scratch", "promote_by_initiative", "promote_incremental", "bisect_on_verify_failure", "allow_self_spawn"} {
 		if v, present := envelope[bKey]; present {
 			b, ok := v.(bool)
 			if !ok {
@@ -619,6 +626,9 @@ func runAgentSwarm(args []string) error {
 	maxVerifyConcurrency := 0
 	maxVerifyConcurrencySet := false
 	promoteByInitiativeSet := false
+	verifyTimeoutSeconds := float64(0)
+	verifyTimeoutSecondsSet := false
+	promoteIncrementalSet := false
 
 	receiveHead := ""
 	receiveSet := false
@@ -966,6 +976,27 @@ func runAgentSwarm(args []string) error {
 			minConcurrencySet = true
 		case args[i] == "--promote-by-initiative":
 			promoteByInitiativeSet = true
+		case args[i] == "--promote-incremental":
+			promoteIncrementalSet = true
+		case args[i] == "--verify-timeout-seconds":
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --verify-timeout-seconds N")
+			}
+			i++
+			n, perr := strconv.ParseFloat(strings.TrimSpace(args[i]), 64)
+			if perr != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+				return fmt.Errorf("invalid --verify-timeout-seconds %q: must be a finite number >= 0", args[i])
+			}
+			verifyTimeoutSeconds = n
+			verifyTimeoutSecondsSet = true
+		case strings.HasPrefix(args[i], "--verify-timeout-seconds="):
+			raw := strings.TrimSpace(strings.TrimPrefix(args[i], "--verify-timeout-seconds="))
+			n, perr := strconv.ParseFloat(raw, 64)
+			if perr != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+				return fmt.Errorf("invalid --verify-timeout-seconds %q: must be a finite number >= 0", raw)
+			}
+			verifyTimeoutSeconds = n
+			verifyTimeoutSecondsSet = true
 		case args[i] == "--max-verify-concurrency":
 			if i+1 >= len(args) {
 				return fmt.Errorf("usage: buckley agent swarm --max-verify-concurrency N")
@@ -1071,12 +1102,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset) {
+	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || len(rawParams) > 0 || allowSunset {
+			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -1168,6 +1199,12 @@ func runAgentSwarm(args []string) error {
 		}
 		if verificationWrapperSet {
 			overrides["verification_wrapper"] = verificationWrapper
+		}
+		if verifyTimeoutSecondsSet {
+			overrides["verify_timeout_seconds"] = verifyTimeoutSeconds
+		}
+		if promoteIncrementalSet {
+			overrides["promote_incremental"] = true
 		}
 		if progressSet {
 			overrides["progress"] = true
@@ -1272,6 +1309,12 @@ func runAgentSwarm(args []string) error {
 		}
 		if verificationWrapperSet {
 			params["verification_wrapper"] = verificationWrapper
+		}
+		if verifyTimeoutSecondsSet {
+			params["verify_timeout_seconds"] = verifyTimeoutSeconds
+		}
+		if promoteIncrementalSet {
+			params["promote_incremental"] = true
 		}
 		if progressSet {
 			params["progress"] = true

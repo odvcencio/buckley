@@ -663,6 +663,96 @@ func (t *SubagentTool) executeSwarmControlActionV3(ctx context.Context, action s
 	}
 }
 
+func maybePromoteReadyWorker(
+	ctx context.Context,
+	workDir string,
+	ctrl *swarmController,
+	batch *swarmOverlayBatch,
+	verifySem chan struct{},
+	economy bool,
+	defaultVC string,
+	verificationWrapper string,
+	idx int,
+	batchOverlay *overlay.OverlayReceipt,
+) *overlay.OverlayReceipt {
+	if ctrl == nil || batch == nil || batch.reconciler == nil {
+		return batchOverlay
+	}
+	ctrl.mu.Lock()
+	if idx < 0 || idx >= len(ctrl.workers) || idx >= len(ctrl.records) || idx >= len(ctrl.done) || idx >= len(ctrl.succeeded) {
+		ctrl.mu.Unlock()
+		return batchOverlay
+	}
+	w := ctrl.workers[idx]
+	if !workerIsWritable(w, economy) || ctrl.recalled[idx] || !ctrl.done[idx] || !ctrl.succeeded[idx] || ctrl.records[idx].Promoted {
+		ctrl.mu.Unlock()
+		return batchOverlay
+	}
+	runID := ctrl.records[idx].RunID
+	if runID == "" {
+		ctrl.mu.Unlock()
+		return batchOverlay
+	}
+	if idx < len(ctrl.depIndices) {
+		for _, dep := range ctrl.depIndices[idx] {
+			if dep < 0 || dep >= len(ctrl.done) || !ctrl.done[dep] || !ctrl.succeeded[dep] {
+				ctrl.mu.Unlock()
+				return batchOverlay
+			}
+		}
+	}
+	myPaths := make(map[string]bool, len(w.resources))
+	for _, r := range w.resources {
+		rel := strings.TrimSpace(r)
+		if cut := strings.Index(rel, "::decl:"); cut >= 0 {
+			rel = rel[:cut]
+		}
+		if rel != "" {
+			myPaths[filepath.ToSlash(rel)] = true
+		}
+	}
+	for otherIdx, other := range ctrl.workers {
+		if otherIdx == idx || ctrl.recalled[otherIdx] || ctrl.done[otherIdx] || !workerIsWritable(other, economy) {
+			continue
+		}
+		for _, r := range other.resources {
+			rel := strings.TrimSpace(r)
+			if cut := strings.Index(rel, "::decl:"); cut >= 0 {
+				rel = rel[:cut]
+			}
+			if myPaths[filepath.ToSlash(rel)] {
+				ctrl.mu.Unlock()
+				return batchOverlay
+			}
+		}
+	}
+	label := w.id
+	if label == "" {
+		label = fmt.Sprintf("worker-%d", idx)
+	}
+	verifyCmd := strings.TrimSpace(w.verificationCommand)
+	if verifyCmd == "" {
+		verifyCmd = batch.resolvedCombinedVerifyCommand(defaultVC)
+	}
+	ctrl.mu.Unlock()
+
+	verifyFn := wrapVerifyFnWithSemaphore(verifySem, buildCombinedVerifyFn(workDir, verifyCmd, verificationWrapper, 1, batch.verifyChildGOMAXPROCS))
+	receiptVal, err := batch.reconciler.CommitSelected(ctx, map[string]bool{runID: true}, verifyFn)
+	batchOverlay = mergeOverlayReceipts(batchOverlay, receiptVal)
+	if err != nil {
+		ctrl.emitEvent("worker.promote_failed", label, idx, runID, err.Error(), nil)
+		return batchOverlay
+	}
+	batch.reconciler.DiscardWorker(runID)
+	ctrl.mu.Lock()
+	ctrl.records[idx].Promoted = true
+	snap := ctrl.snapshotLocked()
+	ctrl.mu.Unlock()
+	ctrl.emitEvent("worker.promoted", label, idx, runID, fmt.Sprintf("promoted %d files", len(receiptVal.PromotedFiles)), map[string]any{"files": receiptVal.PromotedFiles})
+	ctrl.writeSnapshot(snap)
+	return batchOverlay
+}
+
 func maybePromoteReadyInitiative(
 	ctx context.Context,
 	workDir string,

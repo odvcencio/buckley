@@ -728,6 +728,10 @@ func (c *Controller) handleCommand(text string) {
 		c.handleAnnotation(strings.TrimSpace(trimmed[commandEnd:]))
 		return
 	}
+	if command == "/swarm" {
+		c.handleSwarmCommand(subagentCommandArgs(trimmed[commandEnd:]))
+		return
+	}
 	if command == "/agent" || command == "/agents" {
 		c.handleSubagentCommand(subagentCommandArgs(trimmed[commandEnd:]))
 		return
@@ -846,6 +850,7 @@ func (c *Controller) handleCommand(text string) {
 - /queue \<message\> — Run a follow-up after the active response
 - /task \<intent\> \<request\> — Run with unknown, read_only, or mutation intent
 - /agents — List active subagents
+- /swarm — Plan, check, run, and manage Eusocia swarms
 - /agent spawn [@name] [--model id] [--effort level] [--budget usd] \<task\> — Start a subagent
 - /consult \<model\> [--effort level] [--budget usd] \<question\> — Bring a second opinion into the chat
 - /agent send \<target\> \<message\> — Send a message to one, a group, or all subagents

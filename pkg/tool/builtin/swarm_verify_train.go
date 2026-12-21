@@ -26,9 +26,12 @@ import (
 const defaultVerifyTrainWindow = 250 * time.Millisecond
 
 type goTestTrainCmd struct {
+	kind       string
+	runner     string
 	flags      []string
 	runPattern string
 	packages   []string
+	targets    []string
 	flagSig    string
 }
 
@@ -98,7 +101,7 @@ func (t *swarmVerifyTrain) Submit(ctx context.Context, cmdStr string, changes []
 	if t == nil || len(changes) == 0 {
 		return agentloop.ToolOutcome{}, false
 	}
-	parsed, ok := parseGoTestTrainCmd(cmdStr)
+	parsed, ok := parseVerificationTrainCmd(cmdStr)
 	if !ok {
 		return agentloop.ToolOutcome{}, false
 	}
@@ -183,7 +186,7 @@ func (t *swarmVerifyTrain) dispatchBatch(tickets []*swarmVerifyTrainTicket) {
 		if tk.cmd.runPattern != "" {
 			runMode = "run"
 		}
-		sig := tk.cmd.flagSig + "\x01" + runMode
+		sig := tk.cmd.kind + "\x01" + tk.cmd.runner + "\x01" + tk.cmd.flagSig + "\x01" + runMode
 		if _, exists := buckets[sig]; !exists {
 			bucketOrder = append(bucketOrder, sig)
 		}
@@ -255,7 +258,13 @@ func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
 		cmds[i] = tk.cmd
 		combinedChanges = append(combinedChanges, tk.changes...)
 	}
-	mergedCmd, ok := mergeGoTestTrainCmds(cmds)
+	var mergedCmd string
+	var ok bool
+	if len(cmds) > 0 && cmds[0].kind == "polyglot" {
+		mergedCmd, ok = mergePolyglotTrainCmds(cmds)
+	} else {
+		mergedCmd, ok = mergeGoTestTrainCmds(cmds)
+	}
 	if !ok || strings.TrimSpace(mergedCmd) == "" {
 		sendAllSolo()
 		return
@@ -287,7 +296,7 @@ func (t *swarmVerifyTrain) executeGroup(group []*swarmVerifyTrainTicket) {
 
 	out, exitCode, err := t.runCombined(groupCtx, mergedCmd, combinedChanges)
 	if err != nil || exitCode != 0 {
-		if groupCtx.Err() == nil && exitCode != 0 && strings.TrimSpace(out) != "" {
+		if group[0].cmd.kind != "polyglot" && groupCtx.Err() == nil && exitCode != 0 && strings.TrimSpace(out) != "" {
 			credited, retry := creditPartialTrainPasses(group, t.goModulePath(), out)
 			if len(credited) > 0 {
 				t.coalescedRuns.Add(1)
@@ -602,9 +611,144 @@ func parseGoTestTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
 	sort.Strings(out.packages)
 	sort.Strings(out.flags)
 	out.flagSig = strings.Join(out.flags, "\x00")
+	return goTestTrainCmd{kind: "go", runner: "go test", flags: out.flags, runPattern: out.runPattern, packages: out.packages, flagSig: out.flagSig}, true
+}
+
+func parseVerificationTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
+	if cmd, ok := parseGoTestTrainCmd(cmdStr); ok {
+		return cmd, true
+	}
+	return parsePolyglotTrainCmd(cmdStr)
+}
+
+func parsePolyglotTrainCmd(cmdStr string) (goTestTrainCmd, bool) {
+	tokens, ok := tokenizeTrainCommand(cmdStr)
+	if !ok || len(tokens) == 0 {
+		return goTestTrainCmd{}, false
+	}
+	out := goTestTrainCmd{kind: "polyglot"}
+	i := 0
+	switch {
+	case tokens[0] == "pytest":
+		out.runner = "pytest"
+		i = 1
+	case len(tokens) >= 3 && tokens[0] == "uv" && tokens[1] == "run" && tokens[2] == "pytest":
+		out.runner = "uv run pytest"
+		i = 3
+	case len(tokens) >= 2 && tokens[0] == "vitest" && tokens[1] == "run":
+		out.runner = "vitest run"
+		i = 2
+	case len(tokens) >= 3 && tokens[0] == "npx" && tokens[1] == "vitest" && tokens[2] == "run":
+		out.runner = "npx vitest run"
+		i = 3
+	case len(tokens) >= 4 && tokens[0] == "pnpm" && tokens[1] == "exec" && tokens[2] == "vitest" && tokens[3] == "run":
+		out.runner = "pnpm exec vitest run"
+		i = 4
+	case len(tokens) >= 3 && tokens[0] == "bunx" && tokens[1] == "vitest" && tokens[2] == "run":
+		out.runner = "bunx vitest run"
+		i = 3
+	case len(tokens) >= 2 && tokens[0] == "bun" && tokens[1] == "test":
+		out.runner = "bun test"
+		i = 2
+	default:
+		return goTestTrainCmd{}, false
+	}
+	python := out.runner == "pytest" || out.runner == "uv run pytest"
+	for i < len(tokens) {
+		tok := tokens[i]
+		if tok == "--" || strings.ContainsAny(tok, "\t\n\r") {
+			return goTestTrainCmd{}, false
+		}
+		if strings.HasPrefix(tok, "-") {
+			flag := tok
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				name, value := tok[:eq], tok[eq+1:]
+				if python {
+					if name != "--maxfail" && name != "--tb" || value == "" || name == "--tb" && value != "short" && value != "line" && value != "no" {
+						return goTestTrainCmd{}, false
+					}
+					if name == "--maxfail" {
+						n, err := strconv.Atoi(value)
+						if err != nil || n < 1 {
+							return goTestTrainCmd{}, false
+						}
+					}
+				} else if name != "--reporter" || value == "" {
+					return goTestTrainCmd{}, false
+				}
+			} else if tok == "--maxfail" || tok == "--tb" || tok == "--reporter" {
+				if i+1 >= len(tokens) || strings.HasPrefix(tokens[i+1], "-") {
+					return goTestTrainCmd{}, false
+				}
+				i++
+				value := tokens[i]
+				if tok == "--maxfail" {
+					n, err := strconv.Atoi(value)
+					if err != nil || n < 1 {
+						return goTestTrainCmd{}, false
+					}
+				}
+				if tok == "--tb" && value != "short" && value != "line" && value != "no" {
+					return goTestTrainCmd{}, false
+				}
+				flag += "=" + value
+			} else if python && (tok == "-q" || tok == "-v" || tok == "-vv" || tok == "-x" || tok == "--no-header") {
+			} else if !python && (tok == "--bail" || tok == "--silent") {
+			} else {
+				return goTestTrainCmd{}, false
+			}
+			out.flags = append(out.flags, flag)
+			i++
+			continue
+		}
+		if strings.ContainsAny(tok, " \t\n\r") || strings.HasPrefix(tok, "-") {
+			return goTestTrainCmd{}, false
+		}
+		ext := strings.ToLower(filepath.Ext(tok))
+		if python {
+			if ext != ".py" {
+				return goTestTrainCmd{}, false
+			}
+		} else if !slices.Contains([]string{".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"}, ext) {
+			return goTestTrainCmd{}, false
+		}
+		out.targets = append(out.targets, tok)
+		i++
+	}
+	if len(out.targets) == 0 {
+		return goTestTrainCmd{}, false
+	}
+	sort.Strings(out.flags)
+	sort.Strings(out.targets)
+	out.targets = slices.Compact(out.targets)
+	out.flagSig = strings.Join(out.flags, "\x00")
 	return out, true
 }
 
+func mergePolyglotTrainCmds(cmds []goTestTrainCmd) (string, bool) {
+	if len(cmds) == 0 || cmds[0].kind != "polyglot" {
+		return "", false
+	}
+	flagSig := cmds[0].flagSig
+	targetSet := make(map[string]bool)
+	for _, cmd := range cmds {
+		if cmd.kind != "polyglot" || cmd.runner != cmds[0].runner || cmd.flagSig != flagSig {
+			return "", false
+		}
+		for _, target := range cmd.targets {
+			targetSet[target] = true
+		}
+	}
+	targets := make([]string, 0, len(targetSet))
+	for target := range targetSet {
+		targets = append(targets, target)
+	}
+	sort.Strings(targets)
+	parts := strings.Fields(cmds[0].runner)
+	parts = append(parts, cmds[0].flags...)
+	parts = append(parts, targets...)
+	return strings.Join(parts, " "), true
+}
 func mergeGoTestTrainCmds(cmds []goTestTrainCmd) (string, bool) {
 	if len(cmds) == 0 {
 		return "", false

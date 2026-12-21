@@ -392,10 +392,6 @@ func runDoctorChatRunsCommand(args []string) error {
 	return runDoctorChatRunsCommandWithOptions(args, findProjectChatCheckScenarioDir, doctorChatDisplayLabels)
 }
 
-func runDoctorChatRunsCommandWithResolver(args []string, resolver doctorChatProjectResolver) error {
-	return runDoctorChatRunsCommandWithOptions(args, resolver, doctorChatDisplayLabels)
-}
-
 func runDoctorChatRunsCommandWithOptions(args []string, resolver doctorChatProjectResolver, display doctorChatDisplay) error {
 	if len(args) > 0 && strings.TrimSpace(args[0]) == "show" {
 		return runDoctorChatRunShowCommandWithOptions(args[1:], resolver, display)
@@ -439,14 +435,6 @@ func runDoctorChatRunsCommandWithOptions(args []string, resolver doctorChatProje
 	}
 	printDoctorChatRunsInventoryWithHeading(os.Stdout, inventory, display.RunsHeading)
 	return nil
-}
-
-func runDoctorChatRunShowCommand(args []string) error {
-	return runDoctorChatRunShowCommandWithOptions(args, findProjectChatCheckScenarioDir, doctorChatDisplayLabels)
-}
-
-func runDoctorChatRunShowCommandWithResolver(args []string, resolver doctorChatProjectResolver) error {
-	return runDoctorChatRunShowCommandWithOptions(args, resolver, doctorChatDisplayLabels)
 }
 
 func runDoctorChatRunShowCommandWithOptions(args []string, resolver doctorChatProjectResolver, display doctorChatDisplay) error {
@@ -493,10 +481,6 @@ func runDoctorChatRunShowCommandWithOptions(args []string, resolver doctorChatPr
 
 func runDoctorChatCommand(args []string) error {
 	return runDoctorChatCommandWithOptions(args, findProjectChatCheckScenarioDir, doctorChatDisplayLabels)
-}
-
-func runDoctorChatCommandWithResolver(args []string, resolver doctorChatProjectResolver) error {
-	return runDoctorChatCommandWithOptions(args, resolver, doctorChatDisplayLabels)
 }
 
 func runDoctorChatCommandWithOptions(args []string, resolver doctorChatProjectResolver, display doctorChatDisplay) error {
@@ -956,10 +940,6 @@ func resolveChatCheckArtifactRoot(configured string, useProject bool, scenarioPa
 	return filepath.Join(scenarioPath, "runs")
 }
 
-func resolveDoctorChatRunsRoot(path string, project bool) (string, error) {
-	return resolveDoctorChatRunsRootWithResolver(path, project, findProjectChatCheckScenarioDir)
-}
-
 func resolveDoctorChatRunsRootWithResolver(path string, project bool, resolver doctorChatProjectResolver) (string, error) {
 	path = strings.TrimSpace(path)
 	if project {
@@ -1244,10 +1224,6 @@ func resolveDoctorChatRunID(root, id string) (string, error) {
 	return id, nil
 }
 
-func printDoctorChatRunsInventory(w io.Writer, inventory doctorChatRunsInventory) {
-	printDoctorChatRunsInventoryWithHeading(w, inventory, doctorChatDisplayLabels.RunsHeading)
-}
-
 func printDoctorChatRunsInventoryWithHeading(w io.Writer, inventory doctorChatRunsInventory, heading string) {
 	heading = strings.TrimSpace(heading)
 	if heading == "" {
@@ -1279,10 +1255,6 @@ func printDoctorChatRunsInventoryWithHeading(w io.Writer, inventory doctorChatRu
 		}
 		fmt.Fprintln(w)
 	}
-}
-
-func printDoctorChatRunDetail(w io.Writer, detail doctorChatRunDetail, includeTranscript bool) {
-	printDoctorChatRunDetailWithHeading(w, detail, includeTranscript, doctorChatDisplayLabels.RunHeading)
 }
 
 func printDoctorChatRunDetailWithHeading(w io.Writer, detail doctorChatRunDetail, includeTranscript bool, heading string) {
@@ -1571,10 +1543,6 @@ func printChatCheckStart(w io.Writer, scenarios []chatcheck.Scenario, display do
 		return
 	}
 	fmt.Fprintf(w, display.StartSuite, len(scenarios))
-}
-
-func printDoctorChatScenarioInventory(w io.Writer, inventory doctorChatScenarioInventory) {
-	printDoctorChatScenarioInventoryWithHeading(w, inventory, doctorChatDisplayLabels.ScenarioHeading)
 }
 
 func printDoctorChatScenarioInventoryWithHeading(w io.Writer, inventory doctorChatScenarioInventory, heading string) {

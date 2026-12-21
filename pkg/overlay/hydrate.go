@@ -706,17 +706,27 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 	for _, ch := range seedChanges {
 		collect(ch.RelPath)
 	}
-	if len(goFileSet) == 0 {
+	combineCommands := func(goCommand string) string {
+		commands := []string{goCommand}
 		if len(rsFileSet) > 0 {
-			return suggestRustVerificationCommand(absRoot, structuralSortedKeys(rsFileSet), claimedSymbolsByFile)
+			commands = append(commands, suggestRustVerificationCommand(absRoot, structuralSortedKeys(rsFileSet), claimedSymbolsByFile))
 		}
 		if len(pyFileSet) > 0 {
-			return suggestPythonVerificationCommand(absRoot, structuralSortedKeys(pyFileSet), seedChanges, claimedSymbolsByFile)
+			commands = append(commands, suggestPythonVerificationCommand(absRoot, structuralSortedKeys(pyFileSet), seedChanges, claimedSymbolsByFile))
 		}
 		if len(tsFileSet) > 0 {
-			return suggestNodeVerificationCommand(absRoot, structuralSortedKeys(tsFileSet), seedChanges)
+			commands = append(commands, suggestNodeVerificationCommand(absRoot, structuralSortedKeys(tsFileSet), seedChanges))
 		}
-		return ""
+		nonEmpty := commands[:0]
+		for _, command := range commands {
+			if command != "" {
+				nonEmpty = append(nonEmpty, command)
+			}
+		}
+		return strings.Join(nonEmpty, " && ")
+	}
+	if len(goFileSet) == 0 {
+		return combineCommands("")
 	}
 
 	goFiles := structuralSortedKeys(goFileSet)
@@ -748,7 +758,7 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 	}
 	pkgs := structuralSortedKeys(pkgSet)
 	if len(pkgs) == 0 {
-		return ""
+		return combineCommands("")
 	}
 
 	builder := sharedIndexBuilder()
@@ -844,12 +854,12 @@ func SuggestVerificationCommand(workDir string, resources []string, seedChanges 
 					for i, name := range tests {
 						escaped[i] = regexp.QuoteMeta(name)
 					}
-					return "go test " + strings.Join(pkgs, " ") + " -run '^(" + strings.Join(escaped, "|") + ")$'"
+					return combineCommands("go test " + strings.Join(pkgs, " ") + " -run '^(" + strings.Join(escaped, "|") + ")$'")
 				}
 			}
 		}
 	}
-	return "go test " + strings.Join(pkgs, " ")
+	return combineCommands("go test " + strings.Join(pkgs, " "))
 }
 
 func findNearestManifestUpToRoot(absRoot, startDir, filename string) string {
@@ -1221,6 +1231,11 @@ func suggestNodeVerificationCommand(absRoot string, tsFiles []string, seedChange
 			return "bun test " + strings.Join(testFiles, " ")
 		}
 		return "bun test"
+	case strings.Contains(testScript, "node --test"):
+		if len(testFiles) > 0 && len(testFiles) <= 12 {
+			return "node --test " + strings.Join(testFiles, " ")
+		}
+		return "node --test"
 	case testScript != "" && !strings.Contains(strings.ToLower(testScript), "no test specified"):
 		return pm + " test"
 	case tsconfigDir != "" && (hasDep("typescript") || pkgDir == ""):

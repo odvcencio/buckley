@@ -389,6 +389,62 @@ worker "extra_b" {
 	}
 }
 
+func TestCompileSwarmVerifyTimeoutAndPromoteIncremental(t *testing.T) {
+	src := `
+swarm "attributes" {
+  timeout_seconds = 600
+  verify_timeout_seconds = 300
+  promote_by_initiative = true
+  promote_incremental = true
+  worker "w" {
+    resources = ["a.go"]
+    initial_task = "test"
+  }
+}
+`
+	res, err := CompileSwarm("attributes.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm: %v", err)
+	}
+	if res.Params["verify_timeout_seconds"] != int64(300) || res.Params["promote_incremental"] != true {
+		t.Fatalf("new swarm attributes lowered incorrectly: verify_timeout_seconds=%#v promote_incremental=%#v", res.Params["verify_timeout_seconds"], res.Params["promote_incremental"])
+	}
+
+	rendered, err := RenderSwarmEUS("attributes", res.Params)
+	if err != nil {
+		t.Fatalf("RenderSwarmEUS: %v", err)
+	}
+	renderedText := string(rendered)
+	if strings.Index(renderedText, "timeout_seconds = 600") >= strings.Index(renderedText, "verify_timeout_seconds = 300") {
+		t.Errorf("canonical rendering should place verify_timeout_seconds after timeout_seconds:\n%s", renderedText)
+	}
+	if !strings.Contains(renderedText, "promote_incremental = true") {
+		t.Errorf("canonical rendering missing promote_incremental:\n%s", renderedText)
+	}
+	roundTrip, err := CompileSwarm("attributes_roundtrip.eus", rendered, CompileOptions{})
+	if err != nil {
+		t.Fatalf("CompileSwarm rendered attributes: %v\n%s", err, renderedText)
+	}
+	if roundTrip.Params["verify_timeout_seconds"] != int64(300) || roundTrip.Params["promote_incremental"] != true {
+		t.Fatalf("new swarm attributes did not round-trip: verify_timeout_seconds=%#v promote_incremental=%#v", roundTrip.Params["verify_timeout_seconds"], roundTrip.Params["promote_incremental"])
+	}
+
+	for _, invalid := range []struct {
+		name string
+		attr string
+	}{
+		{name: "verify timeout", attr: `verify_timeout_seconds = "300"`},
+		{name: "incremental promotion", attr: `promote_incremental = 1`},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			bad := []byte("swarm \"bad\" {\n  " + invalid.attr + "\n}")
+			if _, err := CompileSwarm("bad_attribute.eus", bad, CompileOptions{}); err == nil {
+				t.Fatalf("expected invalid type to be rejected for %s", invalid.name)
+			}
+		})
+	}
+}
+
 func TestCompileIdiomaticControlsParamsAndDefaults(t *testing.T) {
 	src := `
 param target_pkg: string = "pkg/a/x.go"

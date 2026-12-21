@@ -1723,10 +1723,6 @@ func isStrictDescendant(root, candidate string) bool {
 	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
-func gitOutputWithEnvironment(ctx context.Context, environment []string, dir string, args ...string) ([]byte, error) {
-	return gitOutputWithExecutable(ctx, environment, "git", dir, args...)
-}
-
 func gitOutputWithExecutable(ctx context.Context, environment []string, executable, dir string, args ...string) ([]byte, error) {
 	if len(args) == 0 {
 		return nil, fmt.Errorf("git command is required")
@@ -1932,19 +1928,6 @@ func minimalProcessEnvironment() []string {
 		if _, keep := allowed[strings.ToUpper(key)]; keep {
 			environment = append(environment, entry)
 		}
-	}
-	return environment
-}
-
-func scrubbedGitEnvironment() []string {
-	environment := make([]string, 0, len(os.Environ()))
-	for _, entry := range os.Environ() {
-		key, _, ok := strings.Cut(entry, "=")
-		upperKey := strings.ToUpper(key)
-		if ok && (strings.HasPrefix(upperKey, "GIT_") || strings.HasPrefix(upperKey, "GCM_") || upperKey == "SSH_ASKPASS") {
-			continue
-		}
-		environment = append(environment, entry)
 	}
 	return environment
 }

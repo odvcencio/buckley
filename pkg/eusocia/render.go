@@ -63,7 +63,9 @@ var swarmAttrPreferredOrder = []string{
 	"elastic",
 	"min_free_mem_mb",
 	"timeout_seconds",
+	"verify_timeout_seconds",
 	"economy",
+	"promote_incremental",
 	"verification_command",
 	"verification_wrapper",
 }

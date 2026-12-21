@@ -305,9 +305,9 @@ var toolMetadataOverrides = map[string]ToolMetadata{
 		Category:     CategoryDelegation,
 		Impact:       ImpactModifying,
 		Cost:         CostExpensive,
-		Intent:       "Managing Eusocia workflow",
-		Summary:      "Eusocia action completed",
-		ExampleUsage: `eusocia {"action": "templates"}`,
+		Intent:       "Planning, checking, and running Eusocia swarms",
+		Summary:      "Eusocia swarm workflow completed",
+		ExampleUsage: `eusocia {"action":"plan","targets":["pkg/foo"],"goal":"..."} -> {"action":"check","path":"plan.eus"} -> {"action":"run","path":"plan.eus"}`,
 	},
 	"verify_receipt": {
 		Category:     CategoryTesting,

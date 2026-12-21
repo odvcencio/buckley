@@ -43,14 +43,6 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(string(stdout.Bytes())), nil
 }
 
-func asExit(err error, target **exec.ExitError) bool {
-	e, ok := err.(*exec.ExitError)
-	if ok {
-		*target = e
-	}
-	return ok
-}
-
 // StateOf reads the repository root, commit, tree hash and cleanliness for the
 // work tree containing dir.
 func StateOf(ctx context.Context, dir string) (State, error) {

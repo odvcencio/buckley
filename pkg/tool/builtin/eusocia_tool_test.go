@@ -307,6 +307,133 @@ func TestEusociaTool_SubprocessArgsAndValidation(t *testing.T) {
 	}
 }
 
+func TestEusociaTool_Plan(t *testing.T) {
+	workDir := t.TempDir()
+	pkgDir := filepath.Join(workDir, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "a.go"), []byte("package pkg\n\nfunc A() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tool := &EusociaTool{}
+	tool.SetWorkDir(workDir)
+	planParams := map[string]any{
+		"action":  "plan",
+		"targets": []string{"pkg/a.go"},
+		"goal":    "Improve package behavior",
+	}
+
+	t.Run("in memory", func(t *testing.T) {
+		res, err := tool.Execute(planParams)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Success {
+			t.Fatalf("plan failed: %s", res.Error)
+		}
+		if eus, _ := res.Data["eus"].(string); eus == "" {
+			t.Fatal("expected generated Eusocia source")
+		}
+		if _, ok := res.Data["workers"].(int); !ok {
+			t.Fatalf("workers has unexpected type: %T", res.Data["workers"])
+		}
+		if _, ok := res.Data["waves"]; !ok {
+			t.Fatal("expected waves in result")
+		}
+	})
+
+	t.Run("write_to", func(t *testing.T) {
+		params := map[string]any{}
+		for key, value := range planParams {
+			params[key] = value
+		}
+		params["write_to"] = "generated/nested/plan.eus"
+		res, err := tool.Execute(params)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Success {
+			t.Fatalf("plan failed: %s", res.Error)
+		}
+		writtenPath := filepath.Join(workDir, "generated", "nested", "plan.eus")
+		written, err := os.ReadFile(writtenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(written) != res.Data["eus"].(string) {
+			t.Fatal("written plan differs from returned Eusocia source")
+		}
+		if got := res.Data["path"]; got != "generated/nested/plan.eus" {
+			t.Fatalf("path = %v, want workspace-relative write_to", got)
+		}
+		info, err := os.Stat(writtenPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("plan permissions = %o, want 644", info.Mode().Perm())
+		}
+	})
+
+	for _, writeTo := range []string{"../escape.eus", "invalid.txt"} {
+		t.Run("reject "+writeTo, func(t *testing.T) {
+			params := map[string]any{}
+			for key, value := range planParams {
+				params[key] = value
+			}
+			params["write_to"] = writeTo
+			res, err := tool.Execute(params)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Success {
+				t.Fatalf("expected write_to %q to fail", writeTo)
+			}
+		})
+	}
+
+	t.Run("reject symlink escape", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("directory symlink setup is not portable on Windows")
+		}
+		external := t.TempDir()
+		linkPath := filepath.Join(workDir, "outside")
+		if err := os.Symlink(external, linkPath); err != nil {
+			t.Skipf("cannot create symlink: %v", err)
+		}
+		params := map[string]any{}
+		for key, value := range planParams {
+			params[key] = value
+		}
+		params["write_to"] = "outside/escape.eus"
+		res, err := tool.Execute(params)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Success {
+			t.Fatal("expected symlink escape to fail")
+		}
+		if _, err := os.Stat(filepath.Join(external, "escape.eus")); !os.IsNotExist(err) {
+			t.Fatalf("unexpected escaped output: stat error = %v", err)
+		}
+	})
+
+	for _, params := range []map[string]any{
+		{"action": "plan", "goal": "missing targets"},
+		{"action": "plan", "targets": []string{"pkg/a.go"}},
+	} {
+		res, err := tool.Execute(params)
+		if err != nil {
+			t.Fatalf("unexpected error for missing plan input: %v", err)
+		}
+		if res.Success || strings.TrimSpace(res.Error) == "" {
+			t.Fatalf("expected clean missing-input failure, got %#v", res)
+		}
+	}
+}
+
 func TestEusociaTool_RealExecSmoke(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell stub requires POSIX sh")

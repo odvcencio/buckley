@@ -143,10 +143,6 @@ func New(cfg config.DockerSandboxConfig, opts ...Option) *DockerSandbox {
 	return s
 }
 
-func defaultRunner(ctx context.Context, name string, args ...string) (string, string, error) {
-	return boundedCommandRunner(0, false)(ctx, name, args...)
-}
-
 func boundedCommandRunner(maxOutputBytes int64, isolated bool) CommandRunner {
 	return func(ctx context.Context, name string, args ...string) (string, string, error) {
 		cmd := exec.CommandContext(ctx, name, args...)

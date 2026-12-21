@@ -314,6 +314,39 @@ func swarmIntValue(value any, name string) (int, bool, error) {
 	}
 }
 
+func swarmFloatValue(value any, name string) (float64, error) {
+	var f float64
+	switch v := value.(type) {
+	case int:
+		f = float64(v)
+	case int64:
+		f = float64(v)
+	case float64:
+		f = v
+	default:
+		return 0, fmt.Errorf("%s must be a finite non-negative number", name)
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+		return 0, fmt.Errorf("%s must be a finite non-negative number", name)
+	}
+	return f, nil
+}
+
+// commitVerifyTimeout returns the budget for final or incremental overlay verification.
+func commitVerifyTimeout(verifyTimeoutSeconds float64, stagedCount int) time.Duration {
+	if verifyTimeoutSeconds > 0 && !math.IsNaN(verifyTimeoutSeconds) && !math.IsInf(verifyTimeoutSeconds, 0) {
+		return time.Duration(verifyTimeoutSeconds * float64(time.Second))
+	}
+	d := time.Duration(max(stagedCount, 0)) * 30 * time.Second
+	if d < 3*time.Minute {
+		return 3 * time.Minute
+	}
+	if d > 10*time.Minute {
+		return 10 * time.Minute
+	}
+	return d
+}
+
 func swarmStringSlice(value any, name string) ([]string, error) {
 	if value == nil {
 		return nil, nil
@@ -1948,6 +1981,22 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		promoteByInitiative = b
 	}
+	promoteIncremental := false
+	if v, present := params["promote_incremental"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "promote_incremental must be a bool"), nil
+		}
+		promoteIncremental = b
+	}
+	verifyTimeoutSeconds := 0.0
+	if v, present := params["verify_timeout_seconds"]; present {
+		f, err := swarmFloatValue(v, "verify_timeout_seconds")
+		if err != nil {
+			return swarmResult(nil, err.Error()), nil
+		}
+		verifyTimeoutSeconds = f
+	}
 	maxVerifyConcurrency := 0
 	maxVerifyConcurrencyExplicit := false
 	if v, present := params["max_verify_concurrency"]; present {
@@ -1979,7 +2028,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if err != nil {
 		return swarmResult(nil, err.Error()), nil
 	}
-	bisectOnVerifyFailure := commitPolicy == "completed" && !(autoRepair && maxRepairAttempts > 0) && !promoteByInitiative
+	bisectOnVerifyFailure := commitPolicy == "completed" && !(autoRepair && maxRepairAttempts > 0) && !promoteByInitiative && !promoteIncremental
 	if v, present := params["bisect_on_verify_failure"]; present {
 		b, ok := v.(bool)
 		if !ok {
@@ -3133,6 +3182,16 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			}
 			if doneNow && runOK && overlayEnabled && promoteByInitiative && w.initiative != "" {
 				batchOverlay = maybePromoteReadyInitiative(waitCtx, workDir, ctrl, batch, verifySem, economy, defaults.verificationCommand, verificationWrapper, w.initiative, batchOverlay)
+			} else if doneNow && runOK && overlayEnabled && promoteIncremental && !promoteByInitiative {
+				promoteCtx := waitCtx
+				var cancelPromote context.CancelFunc
+				if operatorCtx.Err() == nil {
+					promoteCtx, cancelPromote = context.WithTimeout(operatorCtx, commitVerifyTimeout(verifyTimeoutSeconds, 1))
+				}
+				batchOverlay = maybePromoteReadyWorker(promoteCtx, workDir, ctrl, batch, verifySem, economy, defaults.verificationCommand, verificationWrapper, c.index, batchOverlay)
+				if cancelPromote != nil {
+					cancelPromote()
+				}
 			}
 
 			if werr != nil && !c.run.State.Terminal() {
@@ -3276,12 +3335,17 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	commitCtx := waitCtx
 	var cancelCommit context.CancelFunc
 	if operatorCtx.Err() == nil {
-		needFreshCommitCtx := waitCtx.Err() != nil
-		if dl, ok := waitCtx.Deadline(); ok && time.Until(dl) < 30*time.Second {
+		stagedForTimeout := 0
+		if batch != nil && batch.reconciler != nil {
+			stagedForTimeout = batch.reconciler.StagedWorkerCount()
+		}
+		vTimeout := commitVerifyTimeout(verifyTimeoutSeconds, stagedForTimeout)
+		needFreshCommitCtx := verifyTimeoutSeconds > 0 || waitCtx.Err() != nil
+		if dl, ok := waitCtx.Deadline(); ok && time.Until(dl) < vTimeout {
 			needFreshCommitCtx = true
 		}
 		if needFreshCommitCtx {
-			commitCtx, cancelCommit = context.WithTimeout(operatorCtx, 2*time.Minute)
+			commitCtx, cancelCommit = context.WithTimeout(operatorCtx, vTimeout)
 			defer cancelCommit()
 		}
 	}
