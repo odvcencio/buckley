@@ -150,6 +150,10 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 			activeView = gosxui.ViewAgents
 		case gosxui.ViewArbiter:
 			activeView = gosxui.ViewArbiter
+		case gosxui.ViewNew:
+			activeView = gosxui.ViewNew
+		case gosxui.ViewTerminal:
+			activeView = gosxui.ViewTerminal
 		}
 	}
 	data := gosxui.PageData{
@@ -166,6 +170,7 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 	if r != nil && r.URL != nil {
 		data.AgentFilter = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
 		data.ArbiterDomainFilter = strings.TrimSpace(r.URL.Query().Get("domain"))
+		data.SelectedHost = strings.TrimSpace(r.URL.Query().Get("host"))
 		data.Notice = strings.TrimSpace(r.URL.Query().Get("notice"))
 	}
 	if s.store == nil {
@@ -302,6 +307,8 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		b.populateAllAgentRuns(ctx, principal, &data)
 		b.populateWaterfall(ctx, &data)
 		data.Refresh = true
+	case gosxui.ViewNew, gosxui.ViewTerminal:
+		data.Refresh = false
 	}
 	return data, nil
 }
@@ -334,6 +341,15 @@ func (b gosxBackend) populateSwarms(ctx context.Context, r *http.Request, data *
 	swarms, err := provider.ListSwarms(ctx, 40)
 	if err == nil {
 		data.Swarms = swarms
+	}
+	if data.SelectedHost != "" {
+		if rp, ok := provider.(RemoteTelemetryProvider); ok {
+			if rSwarms, _, found := rp.RemoteTelemetry(data.SelectedHost); found {
+				data.Swarms = rSwarms
+				data.SelectedSwarm = nil
+				return
+			}
+		}
 	}
 	selected := ""
 	if r != nil && r.URL != nil {
@@ -384,6 +400,13 @@ func (b gosxBackend) populateArbiter(ctx context.Context, data *gosxui.PageData)
 	if err == nil {
 		data.ArbiterDomains = domains
 		data.ArbiterEvents = events
+	}
+	if data.SelectedHost != "" {
+		if rp, ok := provider.(RemoteTelemetryProvider); ok {
+			if _, rEvents, found := rp.RemoteTelemetry(data.SelectedHost); found {
+				data.ArbiterEvents = rEvents
+			}
+		}
 	}
 }
 
@@ -568,6 +591,62 @@ func (b gosxBackend) EvalArbiter(ctx context.Context, r *http.Request, domain, f
 		return gosxui.ArbiterEvalResultView{}, fmt.Errorf("arbiter evaluator unavailable")
 	}
 	return provider.EvalArbiter(ctx, domain, factsJSON)
+}
+
+func (b gosxBackend) LaunchSwarm(ctx context.Context, r *http.Request, req gosxui.SwarmLaunchRequest) (string, error) {
+	if _, err := b.member(r); err != nil {
+		return "", err
+	}
+	launcher, ok := b.server.systemTelemetryProvider().(SwarmLaunchProvider)
+	if !ok || launcher == nil {
+		return "", fmt.Errorf("swarm launch unavailable")
+	}
+	return launcher.LaunchSwarm(ctx, b.server.projectRoot, req.Target, req.Source, req.ParamsJSON)
+}
+
+func (b gosxBackend) ResolveSwarmFault(ctx context.Context, r *http.Request, req gosxui.SwarmFaultResolveRequest) (string, error) {
+	if _, err := b.member(r); err != nil {
+		return "", err
+	}
+	resolver, ok := b.server.systemTelemetryProvider().(SwarmFaultResolveProvider)
+	if !ok || resolver == nil {
+		return "", fmt.Errorf("fault resolution unavailable")
+	}
+	return resolver.ResolveSwarmFault(ctx, req.SwarmID, req.WorkerID, req.ApproveResources)
+}
+
+func (b gosxBackend) SaveArbiterOverride(ctx context.Context, r *http.Request, domain, source string) (string, error) {
+	principal := principalFromContext(r.Context())
+	if principal == nil {
+		return "", fmt.Errorf("unauthorized")
+	}
+	if !scopeAtLeast(principal.Scope, storage.TokenScopeOperator) {
+		return "", fmt.Errorf("operator scope required")
+	}
+	overrider, ok := b.server.systemTelemetryProvider().(ArbiterOverrideProvider)
+	if !ok || overrider == nil {
+		return "", fmt.Errorf("arbiter override unavailable")
+	}
+	return overrider.SaveArbiterOverride(ctx, domain, source)
+}
+
+func (b gosxBackend) IssuePTYToken(_ context.Context, r *http.Request, sessionID string) (string, error) {
+	principal, err := b.member(r)
+	if err != nil {
+		return "", err
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return "", fmt.Errorf("session id required")
+	}
+	if b.server == nil || b.server.store == nil {
+		return "", fmt.Errorf("storage unavailable")
+	}
+	session, err := b.server.store.GetSession(sessionID)
+	if err != nil || session == nil || !principalCanAccessSession(principal, session) {
+		return "", fmt.Errorf("session not found")
+	}
+	return b.server.issueSessionToken(sessionID)
 }
 
 func (b gosxBackend) resolveReviewHistoryProvider() ReviewHistoryProvider {

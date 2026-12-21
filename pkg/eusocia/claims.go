@@ -46,6 +46,15 @@ func CheckClaims(rawWorkers []any) []eusocia.Diagnostic {
 		if s, ok := w["id"].(string); ok {
 			cw.id = strings.TrimSpace(s)
 		}
+		if hostRaw, ok := w["host"].(string); ok {
+			if err := validateWorkerHost(hostRaw); err != nil {
+				diags = append(diags, eusocia.Diagnostic{
+					Code:     "BUC1107",
+					Severity: eusocia.SeverityError,
+					Message:  fmt.Sprintf("worker %q has invalid host %q: %v", workerDisplayName(cw), hostRaw, err),
+				})
+			}
+		}
 		cw.profile, _ = w["profile"].(string)
 		cw.role, _ = w["role"].(string)
 		if tools, ok := asStringSlice(w["allowed_tools"]); ok {
@@ -255,6 +264,26 @@ func hasWriteCapableTool(tools []string) bool {
 		}
 	}
 	return false
+}
+
+func validateWorkerHost(raw string) error {
+	h := strings.TrimSpace(raw)
+	switch {
+	case h == "", h == "local", h == "auto":
+		return nil
+	case strings.HasPrefix(h, "peer:"):
+		if strings.TrimSpace(strings.TrimPrefix(h, "peer:")) == "" {
+			return fmt.Errorf("peer: target cannot be empty")
+		}
+		return nil
+	case strings.HasPrefix(h, "remote:"):
+		if strings.TrimSpace(strings.TrimPrefix(h, "remote:")) == "" {
+			return fmt.Errorf("remote: target cannot be empty")
+		}
+		return nil
+	default:
+		return fmt.Errorf("expected local, auto, peer:<spec>, or remote:<name>")
+	}
 }
 
 func parseClaimResource(raw string) parsedResource {

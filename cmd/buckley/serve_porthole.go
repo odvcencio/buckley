@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -63,10 +64,16 @@ type systemTelemetryAdapter struct {
 	rulesMu     sync.Mutex
 	rulesEngine *rules.Engine
 
-	remoteMu   sync.Mutex
-	remoteAt   time.Time
-	remoteVal  []gosxui.InstanceView
-	remoteHave bool
+	remoteMu    sync.Mutex
+	remoteAt    time.Time
+	remoteVal   []gosxui.InstanceView
+	remoteCache map[string]remotePulseData
+	remoteHave  bool
+}
+
+type remotePulseData struct {
+	swarms []gosxui.SwarmSummaryView
+	events []gosxui.ArbiterEventView
 }
 
 func newSystemTelemetryAdapter(appCfg *config.Config, projectRoot string) *systemTelemetryAdapter {
@@ -222,6 +229,9 @@ func (a *systemTelemetryAdapter) cachedRemoteInstances(ctx context.Context) []go
 	}
 
 	results := make([]gosxui.InstanceView, len(candidates))
+	pulseCache := make(map[string]remotePulseData)
+	var pulseCacheMu sync.Mutex
+	authStore := newRemoteAuthStore()
 	var wg sync.WaitGroup
 	client := &http.Client{Timeout: portholeRemoteTimeout}
 	for i, cand := range candidates {
@@ -238,17 +248,38 @@ func (a *systemTelemetryAdapter) cachedRemoteInstances(ctx context.Context) []go
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			results[i] = probeRemoteInstance(ctx, client, cand)
+			view, data, hasData := probeRemoteInstance(ctx, client, authStore, cand)
+			results[i] = view
+			if hasData {
+				pulseCacheMu.Lock()
+				pulseCache[strings.ToLower(cand.name)] = data
+				pulseCacheMu.Unlock()
+			}
 		}()
 	}
 	wg.Wait()
 
 	a.remoteMu.Lock()
 	a.remoteVal = results
+	a.remoteCache = pulseCache
 	a.remoteAt = time.Now()
 	a.remoteHave = true
 	a.remoteMu.Unlock()
 	return append([]gosxui.InstanceView(nil), results...)
+}
+
+func (a *systemTelemetryAdapter) RemoteTelemetry(host string) ([]gosxui.SwarmSummaryView, []gosxui.ArbiterEventView, bool) {
+	key := strings.ToLower(strings.TrimSpace(host))
+	if key == "" {
+		return nil, nil, false
+	}
+	a.remoteMu.Lock()
+	defer a.remoteMu.Unlock()
+	entry, ok := a.remoteCache[key]
+	if !ok {
+		return nil, nil, false
+	}
+	return append([]gosxui.SwarmSummaryView(nil), entry.swarms...), append([]gosxui.ArbiterEventView(nil), entry.events...), true
 }
 
 func collectRemoteCandidates() []remoteCandidate {
@@ -333,24 +364,68 @@ func isLoopbackHost(host string) bool {
 	return false
 }
 
-func probeRemoteInstance(ctx context.Context, client *http.Client, cand remoteCandidate) gosxui.InstanceView {
+func probeRemoteInstance(ctx context.Context, client *http.Client, authStore *remoteAuthStore, cand remoteCandidate) (gosxui.InstanceView, remotePulseData, bool) {
 	view := gosxui.InstanceView{
 		Name:   cand.name,
 		URL:    cand.raw,
 		Kind:   "remote",
 		Status: "offline",
 	}
+	base := strings.TrimRight(cand.raw, "/")
+	if parsed, err := url.Parse(base); err == nil {
+		pctx, cancel := context.WithTimeout(ctx, portholeRemoteTimeout)
+		req, rerr := http.NewRequestWithContext(pctx, http.MethodGet, base+"/api/system/pulse", nil)
+		if rerr == nil {
+			if tok := strings.TrimSpace(os.Getenv("BUCKLEY_REMOTE_TOKEN")); tok != "" {
+				req.Header.Set("Authorization", "Bearer "+tok)
+			} else if authStore != nil {
+				for _, ck := range authStore.CookiesFor(parsed) {
+					req.AddCookie(ck)
+				}
+			}
+			start := time.Now()
+			resp, derr := client.Do(req)
+			elapsed := time.Since(start)
+			if derr == nil {
+				var env struct {
+					Pulse         *gosxui.SystemPulseView   `json:"pulse"`
+					Swarms        []gosxui.SwarmSummaryView `json:"swarms"`
+					ArbiterEvents []gosxui.ArbiterEventView `json:"arbiter_events"`
+				}
+				decodeErr := json.NewDecoder(resp.Body).Decode(&env)
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK && decodeErr == nil && env.Pulse != nil {
+					view.Status = "online"
+					view.LatencyMS = max(int64(1), elapsed.Milliseconds())
+					view.Workers = env.Pulse.TotalWorkers
+					view.ActiveSwarms = env.Pulse.ActiveSwarms
+					view.CacheHitRate = env.Pulse.MeanCacheHitRate
+					view.TotalCostUSD = env.Pulse.TotalSwarmCostUSD
+					if env.Pulse.IsolationBackend != "" {
+						view.Isolation = fmt.Sprintf("%s · Tier %d", env.Pulse.IsolationBackend, env.Pulse.IsolationTier)
+					}
+					for i := range env.ArbiterEvents {
+						env.ArbiterEvents[i].Instance = cand.name
+					}
+					cancel()
+					return view, remotePulseData{swarms: env.Swarms, events: env.ArbiterEvents}, true
+				}
+			}
+		}
+		cancel()
+	}
+
 	pctx, cancel := context.WithTimeout(ctx, portholeRemoteTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(pctx, http.MethodGet, strings.TrimRight(cand.raw, "/")+"/healthz", nil)
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, base+"/healthz", nil)
 	if err != nil {
-		return view
+		return view, remotePulseData{}, false
 	}
 	start := time.Now()
 	resp, err := client.Do(req)
 	elapsed := time.Since(start)
 	if err != nil {
-		return view
+		return view, remotePulseData{}, false
 	}
 	_ = resp.Body.Close()
 	view.LatencyMS = elapsed.Milliseconds()
@@ -360,7 +435,7 @@ func probeRemoteInstance(ctx context.Context, client *http.Client, cand remoteCa
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 		view.Status = "online"
 	}
-	return view
+	return view, remotePulseData{}, false
 }
 
 func (a *systemTelemetryAdapter) effectiveRoot(projectRoot string) string {
@@ -751,6 +826,18 @@ func (a *systemTelemetryAdapter) ListArbiter(_ context.Context, domainFilter str
 			HasRules:  st.HasRules,
 			HasStrats: st.HasStrats,
 		})
+		idx := len(domains) - 1
+		if filter := strings.TrimSpace(domainFilter); filter == "" || filter == st.Domain {
+			if st.Source == "override" || filter == st.Domain {
+				if emb, ov, hasOv, derr := eng.DomainSources(st.Domain); derr == nil {
+					domains[idx].EmbeddedSource = emb
+					if hasOv {
+						domains[idx].OverrideSource = ov
+						domains[idx].OverrideDiff = unifiedLineDiff(emb, ov)
+					}
+				}
+			}
+		}
 	}
 	rawEvents := rules.ReadAuditEvents(a.auditPath, max(limit, portholeMaxAuditLines))
 	filter := strings.TrimSpace(domainFilter)
@@ -848,6 +935,202 @@ func (a *systemTelemetryAdapter) EvalArbiter(_ context.Context, domain, factsJSO
 		})
 	}
 	return out, nil
+}
+
+func (a *systemTelemetryAdapter) LaunchSwarm(ctx context.Context, projectRoot, target, source, paramsJSON string) (string, error) {
+	root := a.effectiveRoot(projectRoot)
+	if root == "" {
+		root = "."
+	}
+	target = strings.TrimSpace(target)
+	srcBytes := []byte(source)
+	var filePath string
+	var cleanup bool
+
+	if strings.TrimSpace(source) != "" {
+		if _, err := pkgeusocia.CompileSwarm("launch.eus", srcBytes, pkgeusocia.CompileOptions{WorkDir: root}); err != nil {
+			return "", fmt.Errorf("compile .eus: %w", err)
+		}
+		tmp, err := os.CreateTemp("", "buckley-eus-*.eus")
+		if err != nil {
+			return "", fmt.Errorf("create temp .eus: %w", err)
+		}
+		filePath = tmp.Name()
+		if _, err := tmp.Write(srcBytes); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(filePath)
+			return "", err
+		}
+		_ = tmp.Close()
+		cleanup = true
+	} else if strings.HasPrefix(target, "@") {
+		tplName := strings.TrimPrefix(target, "@")
+		found := false
+		for _, tpl := range pkgeusocia.ListTemplates() {
+			if tpl.Name == tplName {
+				if _, err := pkgeusocia.CompileSwarm(target+".eus", tpl.Source, pkgeusocia.CompileOptions{WorkDir: root}); err != nil {
+					return "", fmt.Errorf("compile template %s: %w", target, err)
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return "", fmt.Errorf("unknown template %q", target)
+		}
+		filePath = target
+	} else if target != "" {
+		baseAbs, err := filepath.Abs(root)
+		if err != nil {
+			return "", err
+		}
+		candidate := filepath.Clean(filepath.Join(baseAbs, filepath.FromSlash(target)))
+		rel, rerr := filepath.Rel(baseAbs, candidate)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("pipeline path escapes workspace root")
+		}
+		raw, err := os.ReadFile(candidate)
+		if err != nil {
+			return "", err
+		}
+		if _, err := pkgeusocia.CompileSwarm(candidate, raw, pkgeusocia.CompileOptions{WorkDir: root}); err != nil {
+			return "", fmt.Errorf("compile %s: %w", target, err)
+		}
+		filePath = candidate
+	} else {
+		return "", fmt.Errorf("select a pipeline or provide .eus source")
+	}
+	if cleanup {
+		defer func() { _ = os.Remove(filePath) }()
+	}
+
+	args := []string{"agent", "swarm", "--file", filePath, "--detach"}
+	if strings.TrimSpace(paramsJSON) != "" {
+		var pm map[string]any
+		if err := json.Unmarshal([]byte(paramsJSON), &pm); err != nil {
+			return "", fmt.Errorf("invalid params JSON: %w", err)
+		}
+		for k, v := range pm {
+			args = append(args, "--param", fmt.Sprintf("%s=%v", k, v))
+		}
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, exe, args...)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("launch swarm: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	summary := strings.TrimSpace(string(out))
+	if summary == "" {
+		return "Swarm launched", nil
+	}
+	if len(summary) > 120 {
+		summary = summary[:120]
+	}
+	return "Launched: " + summary, nil
+}
+
+func (a *systemTelemetryAdapter) ResolveSwarmFault(ctx context.Context, swarmID, workerID string, approveResources []string) (string, error) {
+	dir, err := a.findSwarmControlDir(swarmID)
+	if err != nil {
+		return "", err
+	}
+	client, err := builtin.NewSwarmControlClient(dir)
+	if err != nil {
+		return "", err
+	}
+	res, err := client.ResolveFault(ctx, builtin.SwarmFaultResolveRequest{
+		WorkerID:         workerID,
+		ApproveResources: approveResources,
+		ResumeDependents: true,
+	})
+	if err != nil {
+		return "", err
+	}
+	if res.Message != "" {
+		return res.Message, nil
+	}
+	return "Fault resolved and dependents resumed", nil
+}
+
+func (a *systemTelemetryAdapter) SaveArbiterOverride(_ context.Context, domain, source string) (string, error) {
+	domain = strings.TrimSpace(domain)
+	if domain == "" {
+		return "", fmt.Errorf("domain is required")
+	}
+	eng, err := a.getRulesEngine()
+	if err != nil {
+		return "", err
+	}
+	found := false
+	for _, st := range eng.DomainStatuses() {
+		if st.Domain == domain {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("unknown domain %q", domain)
+	}
+	if _, err := rules.CompileSource([]byte(source)); err != nil {
+		return "", fmt.Errorf("compile override %q: %w", domain, err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("home directory unavailable")
+	}
+	overrideRoot := filepath.Join(home, ".buckley", "rules")
+	target := filepath.Clean(filepath.Join(overrideRoot, filepath.FromSlash(domain+".arb")))
+	rel, rerr := filepath.Rel(overrideRoot, target)
+	if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("override path escapes rules directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(target, []byte(source), 0o600); err != nil {
+		return "", err
+	}
+	a.rulesMu.Lock()
+	a.rulesEngine = nil
+	a.rulesMu.Unlock()
+	return fmt.Sprintf("Saved and reloaded override for %s", domain), nil
+}
+
+func unifiedLineDiff(base, override string) string {
+	bLines := strings.Split(base, "\n")
+	oLines := strings.Split(override, "\n")
+	var out []string
+	maxLen := max(len(bLines), len(oLines))
+	for i := 0; i < maxLen; i++ {
+		var bl, ol string
+		hasB := i < len(bLines)
+		hasO := i < len(oLines)
+		if hasB {
+			bl = bLines[i]
+		}
+		if hasO {
+			ol = oLines[i]
+		}
+		if hasB && hasO && bl == ol {
+			out = append(out, "  "+bl)
+			continue
+		}
+		if hasB {
+			out = append(out, "- "+bl)
+		}
+		if hasO {
+			out = append(out, "+ "+ol)
+		}
+	}
+	if len(out) > 120 {
+		out = append(out[:120], "... (truncated)")
+	}
+	return strings.Join(out, "\n")
 }
 
 func formatPortholeTime(t time.Time) string {

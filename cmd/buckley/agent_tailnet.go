@@ -77,6 +77,58 @@ func parseTailnetPeer(peer string) (string, string, string, error) {
 	return user, host, dir, nil
 }
 
+func extractDeclaredHostPeers(params map[string]any) []string {
+	if params == nil {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		h := strings.TrimSpace(raw)
+		if h == "" || h == "local" || h == "auto" {
+			return
+		}
+		target := ""
+		switch {
+		case strings.HasPrefix(h, "peer:"):
+			target = strings.TrimSpace(strings.TrimPrefix(h, "peer:"))
+		case strings.HasPrefix(h, "remote:"):
+			name := strings.TrimSpace(strings.TrimPrefix(h, "remote:"))
+			for _, entry := range strings.Split(os.Getenv("BUCKLEY_SWARM_PEERS"), ",") {
+				entry = strings.TrimSpace(entry)
+				if entry == "" {
+					continue
+				}
+				if strings.Contains(entry, name) {
+					target = entry
+					break
+				}
+			}
+		}
+		if target == "" {
+			return
+		}
+		if _, ok := seen[target]; ok {
+			return
+		}
+		seen[target] = struct{}{}
+		out = append(out, target)
+	}
+	if topHost, ok := params["host"].(string); ok {
+		add(topHost)
+	}
+	if rawWorkers, ok := params["workers"].([]any); ok {
+		for _, raw := range rawWorkers {
+			if wm, ok := raw.(map[string]any); ok {
+				if wh, ok := wm["host"].(string); ok {
+					add(wh)
+				}
+			}
+		}
+	}
+	return out
+}
+
 func validTailnetHead(head string) bool {
 	return tailnetHeadRe.MatchString(head)
 }

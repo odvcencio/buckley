@@ -22,6 +22,30 @@ type SystemTelemetryProvider interface {
 	EvalArbiter(ctx context.Context, domain, factsJSON string) (gosxui.ArbiterEvalResultView, error)
 }
 
+// SwarmLaunchProvider is an optional extension of SystemTelemetryProvider for
+// launching declarative .eus swarms from Mission Control.
+type SwarmLaunchProvider interface {
+	LaunchSwarm(ctx context.Context, projectRoot, target, source, paramsJSON string) (string, error)
+}
+
+// SwarmFaultResolveProvider is an optional extension of SystemTelemetryProvider
+// for approving scope expansions and resuming fault-paused subgraphs.
+type SwarmFaultResolveProvider interface {
+	ResolveSwarmFault(ctx context.Context, swarmID, workerID string, approveResources []string) (string, error)
+}
+
+// RemoteTelemetryProvider is an optional extension supplying federated telemetry
+// fetched from remote Buckley instances via /api/system/pulse.
+type RemoteTelemetryProvider interface {
+	RemoteTelemetry(host string) ([]gosxui.SwarmSummaryView, []gosxui.ArbiterEventView, bool)
+}
+
+// ArbiterOverrideProvider is an optional extension for validating and saving
+// user Arbiter policy overrides under ~/.buckley/rules.
+type ArbiterOverrideProvider interface {
+	SaveArbiterOverride(ctx context.Context, domain, source string) (string, error)
+}
+
 var (
 	systemTelemetryProvidersMu sync.RWMutex
 	systemTelemetryProviders   = make(map[*Server]SystemTelemetryProvider)

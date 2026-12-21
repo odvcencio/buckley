@@ -52,11 +52,11 @@ func renderArbiterView(data PageData) gosx.Node {
 
 	return gosx.El("section", gosx.Attrs(gosx.Attr("id", "mc-arbiter"), gosx.Attr("class", "detail porthole-detail")),
 		header,
-		renderFleetStrip(data.SystemPulse),
+		renderFleetStripForHost(data.SystemPulse, ViewArbiter, data.SelectedHost),
 		kpis,
 		renderArbiterEventsPanel(data.ArbiterEvents, data.ArbiterDomainFilter),
 		toolsGrid,
-		renderArbiterDomainsPanel(data.ArbiterDomains),
+		renderArbiterDomainsPanel(data),
 	)
 }
 
@@ -225,7 +225,8 @@ func renderArbiterEvalPanel(data PageData) gosx.Node {
 	return el("section", cls("panel"), parts...)
 }
 
-func renderArbiterDomainsPanel(domains []ArbiterDomainView) gosx.Node {
+func renderArbiterDomainsPanel(data PageData) gosx.Node {
+	domains := data.ArbiterDomains
 	head := gosx.El("div", cls("panel-head"),
 		gosx.El("h2", gosx.Text("Domain registry")),
 		gosx.El("span", cls("count tabular"), gosx.Text(strconv.Itoa(len(domains)))),
@@ -264,5 +265,62 @@ func renderArbiterDomainsPanel(domains []ArbiterDomainView) gosx.Node {
 				el("tbody", gosx.Attrs(), rows...),
 			),
 		),
+		renderArbiterOverridesSection(data),
+	)
+}
+
+func renderArbiterOverridesSection(data PageData) gosx.Node {
+	var items []gosx.Node
+	for _, d := range data.ArbiterDomains {
+		if d.OverrideDiff == "" && d.EmbeddedSource == "" && d.OverrideSource == "" {
+			continue
+		}
+		if data.ArbiterDomainFilter != "" && d.Domain != data.ArbiterDomainFilter {
+			continue
+		}
+		statusLabel := "embedded"
+		if d.Source == "override" {
+			statusLabel = "overridden (~/.buckley/rules)"
+		}
+		foldParts := []gosx.Node{
+			gosx.El("summary", gosx.Text(fmt.Sprintf("%s · %s", d.Domain, statusLabel))),
+		}
+		if d.OverrideDiff != "" {
+			foldParts = append(foldParts,
+				gosx.El("div", cls("muted tiny override-subhead"), gosx.Text("Embedded vs. override diff")),
+				gosx.El("pre", cls("source-pre"), gosx.Text(d.OverrideDiff)),
+			)
+		}
+		if data.CanOperate {
+			prefill := firstNonEmpty(d.OverrideSource, d.EmbeddedSource)
+			foldParts = append(foldParts, server.Form(
+				gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", arbiterOverrideActionPath), gosx.Attr("class", "start-form override-form")),
+				csrfInput(data.CSRFToken),
+				gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "domain"), gosx.Attr("value", d.Domain))),
+				gosx.El("label", cls("field"),
+					gosx.El("span", gosx.Text("Override policy (.arb)")),
+					gosx.El("textarea", gosx.Attrs(gosx.Attr("name", "source"), gosx.Attr("rows", "8"), gosx.Attr("class", "mono")), gosx.Text(prefill)),
+				),
+				gosx.El("div", cls("form-actions"),
+					gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Validate & save override")),
+				),
+			))
+		} else if d.EmbeddedSource != "" {
+			foldParts = append(foldParts, gosx.El("pre", cls("source-pre"), gosx.Text(firstNonEmpty(d.OverrideSource, d.EmbeddedSource))))
+		}
+		items = append(items, el("details", cls("inspector-fold override-fold"), foldParts...))
+		if len(items) >= 12 {
+			break
+		}
+	}
+	if len(items) == 0 {
+		return gosx.Text("")
+	}
+	return gosx.El("div", cls("override-section"),
+		gosx.El("div", cls("panel-head override-head"),
+			gosx.El("h3", cls("eyebrow"), gosx.Text("Policy source & override diff")),
+			gosx.El("span", cls("muted tiny"), gosx.Text("Validated with Arbiter compiler before saving")),
+		),
+		el("div", cls("override-list"), items...),
 	)
 }

@@ -104,6 +104,7 @@ func renderTopNav(data PageData) gosx.Node {
 		tab("/?view=eusocia", ".eus", active == ViewEusocia, pipelineCount),
 		tab("/?view=agents", "Agents", active == ViewAgents, agentCount),
 		tab("/?view=arbiter", "Arbiter", active == ViewArbiter, arbiterCount),
+		tab("/?view=terminal", "Terminal", active == ViewTerminal, 0),
 		tab("/?view=reviews", "Reviews & Decisions", active == ViewReviews, reviewCount),
 	)
 }

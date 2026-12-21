@@ -89,6 +89,33 @@ func (l *Loader) Load(domain string) ([]byte, error) {
 	return data, nil
 }
 
+// LoadEmbedded returns the embedded default .arb source for the domain.
+func (l *Loader) LoadEmbedded(domain string) ([]byte, error) {
+	if err := validateRuleDomain(domain); err != nil {
+		return nil, err
+	}
+	return defaultRules.ReadFile("rules/" + domain + ".arb")
+}
+
+// LoadOverride returns the user override .arb source if one exists.
+func (l *Loader) LoadOverride(domain string) ([]byte, bool, error) {
+	if err := validateRuleDomain(domain); err != nil {
+		return nil, false, err
+	}
+	if l == nil || strings.TrimSpace(l.overrideDir) == "" {
+		return nil, false, nil
+	}
+	path := filepath.Join(l.overrideDir, filepath.FromSlash(domain+".arb"))
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
 // Domains returns all available domain names from embedded defaults.
 // Subdirectory domains are returned as slash-separated paths (e.g. "permissions/escalation").
 func (l *Loader) Domains() ([]string, error) {

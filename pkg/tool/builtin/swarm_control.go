@@ -734,6 +734,7 @@ func (c *swarmController) startSocketServer() error {
 	mux.HandleFunc("/v1/scratch/query", c.handleScratchQuery)
 	mux.HandleFunc("/v1/worker_signal", c.handleWorkerSignal)
 	mux.HandleFunc("/v1/grant_scope", c.handleGrantScope)
+	mux.HandleFunc("/v1/resolve-fault", c.handleResolveFault)
 	mux.HandleFunc("/v1/wait", c.handleWaitUntil)
 
 	c.httpServer = &http.Server{

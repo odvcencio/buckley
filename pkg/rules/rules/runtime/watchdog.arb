@@ -1,0 +1,36 @@
+outcome WatchdogAction {
+    action: string
+    message: string
+}
+
+strategy on_round returns WatchdogAction {
+    when {
+        watchdog.repeated_reads >= 6
+        and watchdog.zero_diff_rounds >= 3
+    } then EscalateSpinLoop {
+        action: "escalate",
+        message: "Spin-loop watchdog escalated: repeated identical file reads without workspace changes.",
+    }
+
+    when {
+        watchdog.compactions >= 1
+        and watchdog.repeated_reads >= 3
+        and watchdog.has_diff == true
+    } then FoldContext {
+        action: "fold_context",
+        message: "Compaction watchdog: fold conversation into current overlay diff and latest failing diagnostic.",
+    }
+
+    when {
+        watchdog.repeated_reads >= 3
+        and watchdog.zero_diff_rounds >= 2
+    } then NudgeApplyEdit {
+        action: "nudge",
+        message: "Watchdog reminder: you have re-read the same file multiple times without making an edit. Apply your smallest concrete change now or report the blocker.",
+    }
+
+    else Allow {
+        action: "allow",
+        message: "",
+    }
+}

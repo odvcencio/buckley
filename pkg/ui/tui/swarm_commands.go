@@ -13,6 +13,7 @@ const swarmCommandUsage = `Usage: /swarm <command>
   /swarm plan [--model id] [--isolation overlay|cell|vm|none] [--file-slices] <targets...> -- <goal>
   /swarm check <path|@template>
   /swarm run <path|@template> [--param k=v ...]
+  /swarm list | inspect <id>
   /swarm status <id> | runs [status] | pause <id> [reason] | resume <id> | stop <id> [reason]
   /swarm profiles`
 
@@ -70,6 +71,11 @@ func parseSwarmCommand(args []string) (parsedSwarmCommand, error) {
 			i++
 		}
 		if len(values) > 0 { params["params"] = values }
+	case "list":
+		if len(args) != 1 { return usageErr() }
+	case "inspect":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" { return usageErr() }
+		params["run_id"] = args[1]
 	case "status", "resume":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" { return usageErr() }
 		params["run_id"] = args[1]
@@ -93,6 +99,14 @@ func (c *Controller) handleSwarmCommand(args []string) {
 	command, err := parseSwarmCommand(args)
 	if err != nil { c.app.AddMessage(err.Error(), "system"); return }
 	if command.action == "help" { c.app.AddMessage(swarmCommandUsage, "system"); return }
+	if command.action == "list" {
+		c.app.AddMessage(formatSwarmListDirect(20), "system")
+		return
+	}
+	if command.action == "inspect" {
+		c.app.AddMessage(formatSwarmInspectDirect(fmt.Sprint(command.params["run_id"])), "system")
+		return
+	}
 	sess := c.currentSessionState()
 	if sess == nil || sess.ToolRegistry == nil { c.app.AddMessage("Swarm controls are unavailable in this session.", "system"); return }
 	if command.action == "profiles" {

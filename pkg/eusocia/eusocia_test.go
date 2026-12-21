@@ -1342,9 +1342,35 @@ func TestCompileEUSDynamicForEachCanopyPlanAndTemplates(t *testing.T) {
 		if tpl.Name == "package-sweep" || tpl.Name == "plan-wave" {
 			params = map[string]eusocia.Value{"target_dir": {Kind: eusocia.ValueString, String: "pkg"}}
 		}
-		if _, err := CompileEUS(name, body, CompileOptions{WorkDir: ws, CheckClaims: true, Params: params}); err != nil {
+		res, err := CompileEUS(name, body, CompileOptions{WorkDir: ws, CheckClaims: true, Params: params})
+		if err != nil {
 			t.Fatalf("CompileEUS(template %q): %v", tpl.Name, err)
 		}
+		for _, d := range res.Diagnostics {
+			if d.Code == "EUS1304" {
+				t.Errorf("template %q emitted unexpected EUS1304: %s", tpl.Name, d.Format())
+			}
+		}
+	}
+}
+
+func TestCheckClaims_HostValidation(t *testing.T) {
+	okWorkers := []any{
+		map[string]any{"id": "w1", "host": "local"},
+		map[string]any{"id": "w2", "host": "auto"},
+		map[string]any{"id": "w3", "host": "peer:alice@box:/repo"},
+		map[string]any{"id": "w4", "host": "remote:gpu-1"},
+	}
+	if diags := CheckClaims(okWorkers); len(diags) != 0 {
+		t.Fatalf("valid hosts emitted diagnostics: %+v", diags)
+	}
+	badWorkers := []any{
+		map[string]any{"id": "w_bad", "host": "ssh://bad"},
+		map[string]any{"id": "w_empty", "host": "peer:"},
+	}
+	diags := CheckClaims(badWorkers)
+	if len(diags) != 2 || diags[0].Code != "BUC1107" || diags[1].Code != "BUC1107" {
+		t.Fatalf("expected 2 BUC1107 diagnostics, got %+v", diags)
 	}
 }
 

@@ -88,6 +88,28 @@ func NewEngine(opts ...Option) (*Engine, error) {
 	}, nil
 }
 
+// DomainSources returns the embedded default source and optional user override
+// source for a loaded domain.
+func (e *Engine) DomainSources(domain string) (embedded, override string, hasOverride bool, err error) {
+	if e == nil || e.loader == nil {
+		return "", "", false, fmt.Errorf("rules engine unavailable")
+	}
+	embBytes, eerr := e.loader.LoadEmbedded(domain)
+	if eerr != nil {
+		return "", "", false, eerr
+	}
+	ovBytes, ok, oerr := e.loader.LoadOverride(domain)
+	if oerr != nil {
+		return string(embBytes), "", false, oerr
+	}
+	return string(embBytes), string(ovBytes), ok, nil
+}
+
+// CompileSource validates candidate .arb source without mutating engine state.
+func CompileSource(src []byte) (*arbiter.Program, error) {
+	return compileArbiterProgram(src)
+}
+
 func (e *Engine) getProgram(domain string) (*arbiter.Program, error) {
 	if e == nil {
 		return nil, fmt.Errorf("rules engine unavailable")

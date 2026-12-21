@@ -89,6 +89,13 @@ func partialETag(data PageData, uri string) (string, error) {
 		data.Swarms, data.SelectedSwarm = nil, nil
 		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
 		data.AllAgentRuns = nil
+	case ViewNew, ViewTerminal:
+		data.Messages, data.Todos = nil, nil
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
+		data.AllAgentRuns = nil
+		data.ArbiterDomains, data.ArbiterEvents, data.ArbiterEval, data.Waterfall = nil, nil, nil, nil
 	default:
 		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
 		data.Swarms, data.SelectedSwarm = nil, nil
@@ -185,7 +192,9 @@ type PageData struct {
 	ArbiterEvents       []ArbiterEventView
 	ArbiterDomainFilter string
 	ArbiterEval         *ArbiterEvalResultView
+	ArbiterOverrideMsg  string
 	Waterfall           []WaterfallSpanView
+	SelectedHost        string
 	SystemPulse         SystemPulseView
 	Notice              string
 	Refresh             bool
@@ -473,6 +482,74 @@ func NewHandler(backend Backend) http.Handler {
 		clone.URL.RawQuery = "view=arbiter"
 		return builtHandler, clone, nil
 	}))
+	app.Mount(swarmLaunchActionPath, actionHandler(guard, func(ctx context.Context, r *http.Request, _ http.ResponseWriter, values url.Values) (string, error) {
+		launcher, ok := backend.(SwarmLauncher)
+		if !ok {
+			return "", fmt.Errorf("swarm launch unavailable")
+		}
+		msg, err := launcher.LaunchSwarm(ctx, r, SwarmLaunchRequest{
+			Target:     strings.TrimSpace(values.Get("target")),
+			Source:     values.Get("source"),
+			ParamsJSON: strings.TrimSpace(values.Get("params")),
+		})
+		if err != nil {
+			return "", err
+		}
+		dest := "/?view=swarms"
+		if msg != "" {
+			dest += "&notice=" + url.QueryEscape(msg)
+		}
+		return dest, nil
+	}))
+	app.Mount(swarmFaultResolveActionPath, actionHandler(guard, func(ctx context.Context, r *http.Request, _ http.ResponseWriter, values url.Values) (string, error) {
+		resolver, ok := backend.(SwarmFaultResolver)
+		if !ok {
+			return "", fmt.Errorf("fault resolution unavailable")
+		}
+		swarmID := strings.TrimSpace(values.Get("swarm_id"))
+		var approved []string
+		for _, part := range strings.Split(values.Get("resources"), ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				approved = append(approved, s)
+			}
+		}
+		msg, err := resolver.ResolveSwarmFault(ctx, r, SwarmFaultResolveRequest{
+			SwarmID:          swarmID,
+			WorkerID:         strings.TrimSpace(values.Get("worker_id")),
+			ApproveResources: approved,
+		})
+		if err != nil {
+			return "", err
+		}
+		dest := "/?view=swarms"
+		if swarmID != "" {
+			dest += "&swarm=" + url.QueryEscape(swarmID)
+		}
+		if msg != "" {
+			dest += "&notice=" + url.QueryEscape(msg)
+		}
+		return dest, nil
+	}))
+	app.Mount(arbiterOverrideActionPath, actionHandler(guard, func(ctx context.Context, r *http.Request, _ http.ResponseWriter, values url.Values) (string, error) {
+		overrider, ok := backend.(ArbiterOverrider)
+		if !ok {
+			return "", fmt.Errorf("arbiter override unavailable")
+		}
+		domain := strings.TrimSpace(values.Get("domain"))
+		msg, err := overrider.SaveArbiterOverride(ctx, r, domain, values.Get("source"))
+		if err != nil {
+			return "", err
+		}
+		dest := "/?view=arbiter"
+		if domain != "" {
+			dest += "&domain=" + url.QueryEscape(domain)
+		}
+		if msg != "" {
+			dest += "&notice=" + url.QueryEscape(msg)
+		}
+		return dest, nil
+	}))
+	app.Mount(ptyTokenActionPath, ptyTokenHandler(guard, backend))
 	handler := app.Build()
 	builtHandler = handler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -569,6 +646,42 @@ func inlineActionHandler(guard MutationGuard, fn func(context.Context, *http.Req
 			return
 		}
 		next.ServeHTTP(w, req)
+	})
+}
+
+func ptyTokenHandler(guard MutationGuard, backend Backend) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if r.Method != http.MethodPost {
+			http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxActionFormSize)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, `{"error":"invalid form"}`, http.StatusBadRequest)
+			return
+		}
+		csrfValues := r.PostForm[csrfFieldName]
+		if guard == nil || len(csrfValues) != 1 || len(r.Form[csrfFieldName]) != 1 || guard.ValidateMutation(r.Context(), r, csrfValues[0]) != nil {
+			http.Error(w, `{"error":"forbidden"}`, http.StatusForbidden)
+			return
+		}
+		issuer, ok := backend.(PTYTokenIssuer)
+		if !ok {
+			http.Error(w, `{"error":"pty unavailable"}`, http.StatusNotImplemented)
+			return
+		}
+		sessionID := strings.TrimSpace(r.PostForm.Get("session_id"))
+		token, err := issuer.IssuePTYToken(r.Context(), r, sessionID)
+		if err != nil {
+			http.Error(w, `{"error":"pty token denied"}`, http.StatusForbidden)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"token":      token,
+			"session_id": sessionID,
+		})
 	})
 }
 
@@ -691,6 +804,8 @@ func renderLiveRegions(data PageData) gosx.Node {
 		regions = append(regions, renderAgentsView(data))
 	case ViewArbiter:
 		regions = append(regions, renderArbiterView(data))
+	case ViewNew, ViewTerminal:
+		// Keep form inputs and active terminal sessions undisturbed during live polling.
 	default:
 		if data.Current != nil {
 			regions = append(regions, renderTranscript(data), renderEvidence(data))
@@ -711,7 +826,12 @@ func renderSidebar(data PageData) gosx.Node {
 		renderSideSection("agent-activity", "Agent activity", count, len(data.AgentRuns) > 0, "mc-sidebar-agents", agents),
 	)
 	return gosx.El("aside", cls("sidebar"),
-		gosx.El("div", cls("sidebar-head"), gosx.El("div", cls("eyebrow"), gosx.Text("WORKSPACE OPERATIONS")), gosx.El("h2", gosx.Text("Work in motion")), gosx.El("p", cls("muted"), gosx.Text("Directories are the control plane. Runs, agents, and evidence stay attached to the worktree."))),
+		gosx.El("div", cls("sidebar-head"),
+			gosx.El("div", cls("eyebrow"), gosx.Text("WORKSPACE OPERATIONS")),
+			gosx.El("h2", gosx.Text("Work in motion")),
+			gosx.El("p", cls("muted"), gosx.Text("Directories are the control plane. Runs, agents, and evidence stay attached to the worktree.")),
+			server.Link("/?view=new", cls("button button-primary new-conv-btn"), gosx.Text("+ Start a new conversation")),
+		),
 		el("div", cls("sidebar-scroll"), sections...),
 	)
 }
@@ -846,6 +966,10 @@ func renderDetail(data PageData) gosx.Node {
 		return renderAgentsView(data)
 	case ViewArbiter:
 		return renderArbiterView(data)
+	case ViewNew:
+		return renderNewConversationView(data)
+	case ViewTerminal:
+		return renderTerminalView(data)
 	}
 	if data.Current == nil {
 		return gosx.El("section", cls("detail empty-detail"),
@@ -858,11 +982,81 @@ func renderDetail(data PageData) gosx.Node {
 
 func renderSessionHeader(data PageData) gosx.Node {
 	session := data.Current
-	buttons := []gosx.Node{}
+	buttons := []gosx.Node{
+		server.Link("/?view=new", cls("button button-primary"), gosx.Text("+ Start a new conversation")),
+		server.Link("/?view=terminal&session="+url.QueryEscape(session.ID), cls("button button-quiet"), gosx.Text("Terminal")),
+	}
 	if data.CanWrite {
 		buttons = append(buttons, commandButton(data.CSRFToken, session.ID, "pause", "", "", "Pause", "button button-quiet"), commandButton(data.CSRFToken, session.ID, "resume", "", "", "Resume", "button button-quiet"), commandButton(data.CSRFToken, session.ID, "interrupt", "", "", "Interrupt", "button button-danger"))
 	}
 	return el("div", cls("session-header"), gosx.El("div", cls("session-title"), gosx.El("span", cls("eyebrow"), gosx.Text("RUN / "+session.ID)), gosx.El("h1", gosx.Text(sessionLabel(*session))), gosx.El("p", cls("mono muted"), gosx.Text(session.Project+branchSuffix(session.Branch)))), el("div", cls("session-actions"), buttons...))
+}
+
+func renderNewConversationView(data PageData) gosx.Node {
+	header := gosx.El("div", cls("session-header porthole-header"),
+		gosx.El("div", cls("session-title"),
+			gosx.El("h1", gosx.Text("Start a new conversation")),
+			gosx.El("p", cls("muted"), gosx.Text("Launch a durable Buckley session attached to any workspace with optional agent profile, model override, and initial instruction.")),
+		),
+	)
+	if !data.CanWrite {
+		return gosx.El("section", gosx.Attrs(gosx.Attr("id", "mc-new-conversation"), gosx.Attr("class", "detail porthole-detail")),
+			header,
+			gosx.El("section", cls("panel"),
+				gosx.El("div", cls("panel-head"), gosx.El("h2", gosx.Text("Read-only mode"))),
+				gosx.El("p", cls("muted empty"), gosx.Text("Sign in with a member token to start a new conversation.")),
+			),
+		)
+	}
+	defaultDir := firstNonEmpty(data.ProjectRoot, ".")
+	if data.Current != nil && strings.TrimSpace(data.Current.Project) != "" {
+		defaultDir = data.Current.Project
+	}
+	wsOpts := make([]gosx.Node, 0, len(data.Workspaces))
+	for _, ws := range data.Workspaces {
+		wsOpts = append(wsOpts, gosx.El("option", gosx.Attr("value", ws.Path), gosx.Text(ws.Label)))
+	}
+	agentOpts := []gosx.Node{gosx.El("option", gosx.Attr("value", ""), gosx.Text("Daemon default"))}
+	for _, spec := range data.AgentSpecs {
+		attrs := []any{gosx.Attr("value", firstNonEmpty(spec.Name, spec.Path))}
+		if !spec.Valid {
+			attrs = append(attrs, gosx.BoolAttr("disabled"))
+		}
+		agentOpts = append(agentOpts, gosx.El("option", gosx.Attrs(attrs...), gosx.Text(firstNonEmpty(spec.Name, spec.Path))))
+	}
+	modelOpts := []gosx.Node{gosx.El("option", gosx.Attr("value", ""), gosx.Text("Use agent/config selection"))}
+	for _, model := range data.Models {
+		modelOpts = append(modelOpts, gosx.El("option", gosx.Attr("value", model.ID), gosx.Text(firstNonEmpty(model.Name, model.ID))))
+	}
+	form := server.Form(
+		gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", startActionPath), gosx.Attr("class", "start-form")),
+		csrfInput(data.CSRFToken),
+		gosx.El("label", cls("field"),
+			gosx.El("span", gosx.Text("Workspace directory")),
+			gosx.El("input", gosx.Attrs(gosx.Attr("type", "text"), gosx.Attr("name", "project"), gosx.Attr("value", defaultDir), gosx.Attr("list", "mc-workspace-list"), gosx.Attr("placeholder", "/path/to/repository"))),
+			el("datalist", gosx.Attrs(gosx.Attr("id", "mc-workspace-list")), wsOpts...),
+		),
+		el("div", cls("form-grid"),
+			selectField("Agent profile", "agent", agentOpts...),
+			field("Subagent", "subagent", "text", "", "optional profile subagent"),
+		),
+		el("div", cls("form-grid"),
+			selectField("Model override", "model", modelOpts...),
+			completionSelect(),
+		),
+		gosx.El("label", cls("field"),
+			gosx.El("span", gosx.Text("Initial message")),
+			gosx.El("textarea", gosx.Attrs(gosx.Attr("name", "prompt"), gosx.Attr("rows", "6"), gosx.Attr("placeholder", "Describe what you want Buckley to inspect, build, or fix…"), gosx.BoolAttr("autofocus"))),
+		),
+		gosx.El("div", cls("form-actions"),
+			server.Link("/", cls("button button-quiet"), gosx.Text("Cancel")),
+			gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Start conversation")),
+		),
+	)
+	return gosx.El("section", gosx.Attrs(gosx.Attr("id", "mc-new-conversation"), gosx.Attr("class", "detail porthole-detail")),
+		header,
+		gosx.El("section", cls("panel new-conv-panel"), form),
+	)
 }
 
 func renderTranscript(data PageData) gosx.Node {
@@ -932,8 +1126,8 @@ func renderEvidence(data PageData) gosx.Node {
 		gosx.El("div", cls("metric-grid"), metric("status", data.Current.Status), metric("messages", strconv.Itoa(data.Current.MessageCount)), metric("tokens", strconv.Itoa(data.Current.TotalTokens)), metric("cost", fmt.Sprintf("$%.4f", data.Current.TotalCost))),
 		gosx.El("div", cls("terminal-card"),
 			gosx.El("div", cls("eyebrow"), gosx.Text("TERMINAL BRIDGE")),
-			gosx.El("p", cls("muted"), gosx.Text("PTY remains daemon-owned. Connect a terminal client to the authenticated /ws/pty endpoint for this run.")),
-			gosx.El("code", cls("mono"), gosx.Text("GET /ws/pty · session="+data.Current.ID)),
+			gosx.El("p", cls("muted"), gosx.Text("Open a daemon-owned shell or attach the full Buckley TUI over authenticated /ws/pty.")),
+			terminalLinkForSession(data.Current.ID),
 		),
 	}
 	columns = append(columns, el("div", cls("evidence-card"), telemetry...))

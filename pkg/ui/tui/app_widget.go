@@ -637,7 +637,7 @@ func (a *WidgetApp) showCommandPalette() {
 	// Default command items
 	items := []widgets.PaletteItem{
 		// Session commands
-		{ID: "new", Category: "Session", Label: "New Conversation", Shortcut: "/new"},
+		{ID: "new", Category: "Session", Label: "New Conversation", Shortcut: "Ctrl+N / /new"},
 		{ID: "clear", Category: "Session", Label: "Clear Messages", Shortcut: "/clear"},
 		{ID: "sessions", Category: "Session", Label: "List Saved Sessions", Shortcut: "/sessions"},
 		{ID: "resume", Category: "Session", Label: "Resume Saved Session", Shortcut: "/resume"},
@@ -676,6 +676,9 @@ func (a *WidgetApp) showCommandPalette() {
 		{ID: "status", Category: "Plan", Label: "Session Status", Shortcut: "/status"},
 
 		// System commands
+		{ID: "swarm", Category: "Swarm", Label: "Swarm Status & Controls", Shortcut: "/swarm list"},
+		{ID: "arbiter", Category: "Policy", Label: "Arbiter Policies & Audit", Shortcut: "/arbiter"},
+		{ID: "fleet", Category: "Fleet", Label: "Local & Remote Fleet Pulse", Shortcut: "/fleet"},
 		{ID: "help", Category: "System", Label: "Show Help", Shortcut: "/help"},
 		{ID: "config", Category: "System", Label: "View Config", Shortcut: "/config"},
 		{ID: "quit", Category: "System", Label: "Quit Buckley", Shortcut: "Ctrl+C×2"},
@@ -738,6 +741,9 @@ func (a *WidgetApp) showSlashCommandPalette() {
 		{ID: "/btw ", Label: "/btw", Description: "Ask a side question without changing the session"},
 		{ID: "/annotate ", Label: "/annotate", Description: "Flag an added line for review (path:line:note)"},
 		{ID: "/plans", Label: "/plans", Description: "List saved plans"},
+		{ID: "/swarm ", Label: "/swarm", Description: "List, inspect, check, run, or control swarms"},
+		{ID: "/arbiter", Label: "/arbiter", Description: "Inspect Arbiter domains, audit log, or evaluate rules"},
+		{ID: "/fleet", Label: "/fleet", Description: "Show local host isolation, swarms, and remote instances"},
 		{ID: "/config", Label: "/config", Description: "Show config summary"},
 		{ID: "/help", Label: "/help", Description: "Show available commands"},
 		{ID: "/quit", Label: "/quit", Description: "Exit Buckley"},

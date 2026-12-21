@@ -127,6 +127,7 @@ func BuckleyDialect() eusocia.Dialect {
 		"budget":                   spec(moneyType),
 		"concurrency":              spec(intType),
 		"description":              spec(strType),
+		"host":                     spec(strType),
 	}
 	combinatorAttrs(swarmAttrs)
 
@@ -165,6 +166,7 @@ func BuckleyDialect() eusocia.Dialect {
 		"retry":                spec(intType),
 		"budget":               spec(moneyType),
 		"description":          spec(strType),
+		"host":                 spec(strType),
 	}
 	combinatorAttrs(workerAttrs)
 

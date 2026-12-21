@@ -21,6 +21,7 @@ import (
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/model"
 	"m31labs.dev/buckley/pkg/runledger"
+	"m31labs.dev/buckley/pkg/types"
 )
 
 // Lifecycle aliases keep the controller API ergonomic while the contract
@@ -538,6 +539,8 @@ type DurableStepJournal interface {
 type ControllerConfig struct {
 	Intervention *ToolIntervention
 	Advisor      TurnAdvisor
+	Watchdog     *LoopWatchdog
+	FoldContext  func(ctx context.Context, reason string) error
 	// OnStop reports the original intervention before final synthesis starts.
 	OnStop func(Termination)
 	// Governor is consulted at the start of every round (BeginRound) and
@@ -1205,6 +1208,42 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 		}
 		if !stopDecision.Stop {
 			c.adviseAfterFailure(ctx, msg.ToolCalls, toolRound.outcomes)
+			if c.cfg.Watchdog != nil {
+				var eval types.RuleEvaluator
+				if c.cfg.Intervention != nil {
+					eval = c.cfg.Intervention.Rules
+				}
+				wd := c.cfg.Watchdog.ObserveRound(eval, msg.ToolCalls, result.Progress.StateChangedCalls > 0, result.ToolCalls)
+				switch wd.Action {
+				case "escalate":
+					reason := wd.Message
+					if reason == "" {
+						reason = "spin-loop watchdog escalated repeated reads without progress"
+					}
+					result.FinishReason = FinishReasonLoopGuard
+					result.GuardDecision = Decision{Stop: true, Kind: "watchdog_spin_loop", Reason: reason}
+					result.Content = GuardStopMessage(reason)
+					result.Termination = Termination{Kind: "watchdog_spin_loop", Reason: reason}
+					c.recordDecision(ctx, "watchdog_spin_loop", reason)
+					return c.finalizeStoppedTurn(ctx, result, result.Rounds)
+				case "fold_context":
+					if c.cfg.FoldContext != nil {
+						if ferr := c.cfg.FoldContext(ctx, wd.Message); ferr == nil {
+							c.recordDecision(ctx, "watchdog_fold_context", wd.Message)
+							break
+						}
+					}
+					if c.cfg.History != nil && wd.Message != "" {
+						c.cfg.History.Append(model.Message{Role: "user", Content: wd.Message})
+						c.recordDecision(ctx, "watchdog_nudge", wd.Message)
+					}
+				case "nudge":
+					if c.cfg.History != nil && wd.Message != "" {
+						c.cfg.History.Append(model.Message{Role: "user", Content: wd.Message})
+						c.recordDecision(ctx, "watchdog_nudge", wd.Message)
+					}
+				}
+			}
 		}
 		if !stopDecision.Stop && c.cfg.StopOnUnavailableVerification && contractEnabled && contract.MaxVerificationUnavailable > 0 && result.Progress.VerificationUnavailableStreak >= contract.MaxVerificationUnavailable {
 			var contractErr *CompletionContractError

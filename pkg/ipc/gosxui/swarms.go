@@ -62,7 +62,7 @@ func renderSwarmsView(data PageData) gosx.Node {
 
 	return gosx.El("section", gosx.Attrs(gosx.Attr("id", "mc-swarms"), gosx.Attr("class", "detail porthole-detail")),
 		header,
-		renderFleetStrip(data.SystemPulse),
+		renderFleetStripForHost(data.SystemPulse, ViewSwarms, data.SelectedHost),
 		kpis,
 		body,
 	)
@@ -152,11 +152,30 @@ func renderSwarmInspector(data PageData) gosx.Node {
 		faultItems := make([]gosx.Node, 0, len(sw.Faults))
 		for _, f := range sw.Faults {
 			line := fmt.Sprintf("%s (%s): %s", f.WorkerID, firstNonEmpty(f.Kind, "scope_fault"), f.Reason)
-			faultItems = append(faultItems, gosx.El("li", gosx.Text(line)))
+			itemParts := []gosx.Node{
+				gosx.El("div", cls("fault-item-main"), gosx.Text(line)),
+			}
+			if len(f.RequestedResources) > 0 {
+				itemParts = append(itemParts, gosx.El("div", cls("mono tiny muted"), gosx.Text("Requested: "+strings.Join(f.RequestedResources, ", "))))
+			}
+			if len(f.PausedDependents) > 0 {
+				itemParts = append(itemParts, gosx.El("div", cls("mono tiny muted"), gosx.Text("Paused dependents: "+strings.Join(f.PausedDependents, ", "))))
+			}
+			if data.CanWrite && (sw.State == "running" || sw.State == "starting" || sw.State == "paused") {
+				itemParts = append(itemParts, server.Form(
+					gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", swarmFaultResolveActionPath), gosx.Attr("class", "inline-form fault-resolve-form")),
+					csrfInput(data.CSRFToken),
+					gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "swarm_id"), gosx.Attr("value", sw.SwarmID))),
+					gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "worker_id"), gosx.Attr("value", f.WorkerID))),
+					gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "resources"), gosx.Attr("value", strings.Join(f.RequestedResources, ",")))),
+					gosx.El("button", cls("button button-primary fault-resolve-btn"), gosx.Attr("type", "submit"), gosx.Text("Approve & resume subgraph")),
+				))
+			}
+			faultItems = append(faultItems, el("li", cls("fault-item"), itemParts...))
 		}
 		parts = append(parts, gosx.El("div", cls("notice notice-warn"),
 			gosx.El("strong", gosx.Text("Escalated fault traps")),
-			el("ul", cls("compact-list"), faultItems...),
+			el("ul", cls("compact-list fault-list"), faultItems...),
 		))
 	}
 

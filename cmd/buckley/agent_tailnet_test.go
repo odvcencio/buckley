@@ -125,3 +125,20 @@ func TestTailnetSender_RoundtripAndFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestExtractDeclaredHostPeers(t *testing.T) {
+	t.Setenv("BUCKLEY_SWARM_PEERS", "alice@gpu-1:/srv/repo,bob@gpu-2:/srv/repo")
+	params := map[string]any{
+		"host": "local",
+		"workers": []any{
+			map[string]any{"id": "w1", "host": "auto"},
+			map[string]any{"id": "w2", "host": "peer:carol@box:/repo"},
+			map[string]any{"id": "w3", "host": "remote:gpu-2"},
+			map[string]any{"id": "w4", "host": "peer:carol@box:/repo"},
+		},
+	}
+	got := extractDeclaredHostPeers(params)
+	if len(got) != 2 || got[0] != "carol@box:/repo" || got[1] != "bob@gpu-2:/srv/repo" {
+		t.Fatalf("extractDeclaredHostPeers = %v, want [carol@box:/repo bob@gpu-2:/srv/repo]", got)
+	}
+}

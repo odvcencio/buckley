@@ -69,7 +69,7 @@ func renderAgentsView(data PageData) gosx.Node {
 
 	return gosx.El("section", gosx.Attrs(gosx.Attr("id", "mc-agents"), gosx.Attr("class", "detail porthole-detail")),
 		header,
-		renderFleetStrip(data.SystemPulse),
+		renderFleetStripForHost(data.SystemPulse, ViewAgents, data.SelectedHost),
 		mainGrid,
 		catalogPanel,
 	)

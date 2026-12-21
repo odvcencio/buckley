@@ -330,6 +330,7 @@ func compileEUSInternal(filename string, src []byte, opts CompileOptions) (Compi
 		AllowSunset: opts.AllowSunset,
 		Params:      opts.Params,
 	})
+	diags = filterNestedSwarmUnreachableWarnings(ir, diags)
 	res := CompileResult{
 		IR:          ir,
 		Diagnostics: diags,
@@ -394,6 +395,62 @@ func compileEUSInternal(filename string, src []byte, opts CompileOptions) (Compi
 	}
 
 	return res, workerMaps, nil
+}
+
+func filterNestedSwarmUnreachableWarnings(ir *eusocia.IR, diags []eusocia.Diagnostic) []eusocia.Diagnostic {
+	if ir == nil || len(diags) == 0 {
+		return diags
+	}
+	nestedSingleWorkers := make(map[string]bool)
+	var walk func(r *eusocia.Region)
+	walk = func(r *eusocia.Region) {
+		if r == nil {
+			return
+		}
+		// Buckley lowers workers inside a swarm region via its own scheduler;
+		// when a swarm region holds a single worker and no intra-region edges
+		// touch it, core Eusocia's generic EUS1304 warning is a false positive.
+		if strings.Contains(r.ID, ".") && len(r.Edges) == 0 {
+			for _, n := range r.Nodes {
+				if n.ID != "" {
+					nestedSingleWorkers[n.ID] = true
+				}
+			}
+		} else {
+			for _, n := range r.Nodes {
+				kindName := strings.ToLower(strings.TrimSpace(n.Kind.Name))
+				if strings.Contains(kindName, "worker") {
+					if r.ID != "" && r.ID != "root" {
+						nestedSingleWorkers[n.ID] = true
+					}
+				}
+			}
+		}
+		for i := range r.Children {
+			walk(&r.Children[i])
+		}
+	}
+	walk(&ir.Root)
+	if len(nestedSingleWorkers) == 0 {
+		return diags
+	}
+	out := make([]eusocia.Diagnostic, 0, len(diags))
+	for _, d := range diags {
+		if d.Code == "EUS1304" && d.Severity == eusocia.SeverityWarning {
+			matched := false
+			for id := range nestedSingleWorkers {
+				if strings.Contains(d.Message, fmt.Sprintf("%q", id)) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				continue
+			}
+		}
+		out = append(out, d)
+	}
+	return out
 }
 
 func defaultEUSFilename(filename string) string {

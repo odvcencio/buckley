@@ -131,6 +131,19 @@ func renderEusociaInspector(data PageData) gosx.Node {
 
 	parts = append(parts, renderEusociaDAGLanes(p.Workers))
 
+	if data.CanWrite && p.Valid {
+		parts = append(parts, server.Form(
+			gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", swarmLaunchActionPath), gosx.Attr("class", "launch-form")),
+			csrfInput(data.CSRFToken),
+			gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "target"), gosx.Attr("value", p.Name))),
+			gosx.El("label", cls("field launch-params-field"),
+				gosx.El("span", gosx.Text("Launch parameters (optional JSON)")),
+				gosx.El("input", gosx.Attrs(gosx.Attr("type", "text"), gosx.Attr("name", "params"), gosx.Attr("class", "mono"), gosx.Attr("placeholder", `{"target_dir":"pkg/foo"}`))),
+			),
+			gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Launch swarm")),
+		))
+	}
+
 	if p.Source != "" {
 		parts = append(parts, gosx.El("details", cls("inspector-fold"),
 			gosx.El("summary", gosx.Text("View .eus source")),
@@ -244,7 +257,8 @@ func renderEusociaWorkbench(data PageData) gosx.Node {
 				gosx.El("textarea", gosx.Attrs(gosx.Attr("name", "source"), gosx.Attr("rows", "8"), gosx.Attr("class", "mono"), gosx.Attr("placeholder", "swarm \"example\" {\n  model = \"openai/gpt-6-luna\"\n  ...\n}")), gosx.Text(prefill)),
 			),
 			gosx.El("div", cls("form-actions"),
-				gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Run check")),
+				gosx.El("button", cls("button button-quiet"), gosx.Attr("type", "submit"), gosx.Text("Run check")),
+				gosx.El("button", gosx.Attrs(gosx.Attr("class", "button button-primary"), gosx.Attr("type", "submit"), gosx.Attr("formaction", swarmLaunchActionPath)), gosx.Text("Launch swarm")),
 			),
 		))
 	}

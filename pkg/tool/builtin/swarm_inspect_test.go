@@ -90,3 +90,48 @@ func TestListAllSwarmsAndInspectSwarm(t *testing.T) {
 		t.Fatalf("unexpected events: %+v", detail.Events)
 	}
 }
+
+func TestSwarmController_ResolveFault(t *testing.T) {
+	ctrl := &swarmController{
+		swarmID: "sw_fault_test",
+		workers: []swarmWorker{
+			{id: "w1", resources: []string{"pkg/a.go"}},
+			{id: "w2", resources: []string{"pkg/b.go"}},
+		},
+		records:       make([]swarmRecord, 2),
+		done:          make([]bool, 2),
+		launched:      make([]bool, 2),
+		pausedByFault: map[int]string{1: "w1"},
+		faults:        []SwarmFaultDigest{{WorkerID: "w1", Kind: "scope_fault", Reason: "needs extra file", RequestedResources: []string{"pkg/c.go"}, PausedDependents: []string{"w2"}}},
+	}
+
+	// Reject traversal paths.
+	if _, err := ctrl.ResolveFault(t.Context(), SwarmFaultResolveRequest{
+		WorkerID:         "w1",
+		ApproveResources: []string{"../escape.go"},
+		ResumeDependents: true,
+	}); err == nil {
+		t.Fatal("expected traversal path to be rejected")
+	}
+
+	res, err := ctrl.ResolveFault(t.Context(), SwarmFaultResolveRequest{
+		WorkerID:         "w1",
+		ApproveResources: []string{"pkg/c.go"},
+		ResumeDependents: true,
+	})
+	if err != nil {
+		t.Fatalf("ResolveFault: %v", err)
+	}
+	if !res.Success || len(res.Added) != 1 || res.Added[0] != "pkg/c.go" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if len(ctrl.pausedByFault) != 0 {
+		t.Fatalf("pausedByFault not cleared: %+v", ctrl.pausedByFault)
+	}
+	if len(ctrl.faults) != 0 {
+		t.Fatalf("faults not cleared: %+v", ctrl.faults)
+	}
+	if len(ctrl.pending) != 1 || ctrl.pending[0] != 1 {
+		t.Fatalf("expected dependent w2 (idx 1) re-enqueued, got %+v", ctrl.pending)
+	}
+}

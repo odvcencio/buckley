@@ -36,6 +36,25 @@ func (b *portholeTestBackend) EvalArbiter(_ context.Context, _ *http.Request, do
 	return res, nil
 }
 
+func (b *portholeTestBackend) IssuePTYToken(_ context.Context, _ *http.Request, sessionID string) (string, error) {
+	if sessionID == "" {
+		return "", http.ErrMissingFile
+	}
+	return "pty-tok-" + sessionID, nil
+}
+
+func (b *portholeTestBackend) LaunchSwarm(_ context.Context, _ *http.Request, req SwarmLaunchRequest) (string, error) {
+	return "Launched " + req.Target, nil
+}
+
+func (b *portholeTestBackend) ResolveSwarmFault(_ context.Context, _ *http.Request, req SwarmFaultResolveRequest) (string, error) {
+	return "Resolved " + req.WorkerID, nil
+}
+
+func (b *portholeTestBackend) SaveArbiterOverride(_ context.Context, _ *http.Request, domain, _ string) (string, error) {
+	return "Saved " + domain, nil
+}
+
 func TestPortholeViews_PopulatedAndEmpty(t *testing.T) {
 	populated := PageData{
 		Authenticated: true,
@@ -205,6 +224,125 @@ func TestPortholeDualThemeCSSAndToggle(t *testing.T) {
 	h.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "http://localhost/assets/mission-control.js", nil))
 	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "buckley-mc-theme") {
 		t.Fatalf("js missing theme persistence (status=%d)", jsRec.Code)
+	}
+}
+
+func TestPortholeControlCenter_NewChatTerminalAndActions(t *testing.T) {
+	b := &portholeTestBackend{
+		testBackend: testBackend{
+			data: PageData{
+				Authenticated: true,
+				PrincipalName: "alice",
+				Scope:         "operator",
+				CanWrite:      true,
+				CanOperate:    true,
+				CSRFToken:     "csrf-ok",
+				ProjectRoot:   "/repo",
+				Workspaces:    []WorkspaceView{{Path: "/repo", Label: "repo"}},
+				Sessions:      []SessionView{{ID: "s_1", Project: "/repo", Status: "active"}},
+				ArbiterDomains: []ArbiterDomainView{{
+					Domain:         "approval",
+					Source:         "override",
+					EmbeddedSource: "rule A { when { true } then Ok {} }",
+					OverrideSource: "rule A { when { false } then Ok {} }",
+					OverrideDiff:   "- rule A { when { true } then Ok {} }\n+ rule A { when { false } then Ok {} }",
+				}},
+				SystemPulse: SystemPulseView{
+					Hostname: "chi-1",
+					Instances: []InstanceView{
+						{Name: "chi-1", Kind: "local", Status: "online"},
+						{Name: "gpu-2", Kind: "remote", Status: "online", LatencyMS: 12},
+					},
+				},
+			},
+		},
+	}
+	h := NewHandler(b)
+
+	// New conversation view + sidebar CTA.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/?view=new", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?view=new status=%d", rec.Code)
+	}
+	newBody := rec.Body.String()
+	for _, want := range []string{"mc-new-conversation", "Start a new conversation", "+ Start a new conversation", "mc-workspace-list"} {
+		if !strings.Contains(newBody, want) {
+			t.Errorf("view=new missing %q", want)
+		}
+	}
+
+	// Terminal view.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/?view=terminal", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /?view=terminal status=%d", rec.Code)
+	}
+	termBody := rec.Body.String()
+	for _, want := range []string{"mc-terminal", "Buckley TUI (attach)", "data-term-viewport", ptyTokenActionPath} {
+		if !strings.Contains(termBody, want) {
+			t.Errorf("view=terminal missing %q", want)
+		}
+	}
+
+	// Read-only notices on ViewNew and ViewTerminal.
+	roHandler := NewHandler(&testBackend{data: PageData{Authenticated: true, PrincipalName: "viewer", Scope: "viewer"}})
+	for _, v := range []string{ViewNew, ViewTerminal} {
+		r := httptest.NewRecorder()
+		roHandler.ServeHTTP(r, httptest.NewRequest(http.MethodGet, "http://localhost/?view="+v, nil))
+		if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), "Read-only mode") {
+			t.Errorf("read-only view=%s missing notice (status=%d)", v, r.Code)
+		}
+	}
+
+	// Arbiter override diff & clickable Fleet Strip.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://localhost/?view=arbiter&domain=approval", nil))
+	arbBody := rec.Body.String()
+	for _, want := range []string{"Policy source &amp; override diff", "Validate &amp; save override", "host=gpu-2"} {
+		if !strings.Contains(arbBody, want) {
+			t.Errorf("view=arbiter missing %q", want)
+		}
+	}
+
+	// CSRF enforcement on all new mutation endpoints.
+	for _, path := range []string{ptyTokenActionPath, swarmLaunchActionPath, swarmFaultResolveActionPath, arbiterOverrideActionPath} {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost"+path, strings.NewReader("a=b"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r := httptest.NewRecorder()
+		h.ServeHTTP(r, req)
+		if r.Code != http.StatusForbidden {
+			t.Errorf("POST %s without CSRF = %d, want 403", path, r.Code)
+		}
+	}
+
+	// Valid PTY token mint returns JSON token with no-store.
+	form := url.Values{"_csrf": {"csrf-ok"}, "session_id": {"s_1"}}
+	req := httptest.NewRequest(http.MethodPost, "http://localhost"+ptyTokenActionPath, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r := httptest.NewRecorder()
+	h.ServeHTTP(r, req)
+	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"pty-tok-s_1"`) {
+		t.Fatalf("POST pty-token = %d body=%q", r.Code, r.Body.String())
+	}
+
+	// Valid swarm-launch, swarm-fault-resolve, arbiter-override redirect with notice.
+	for _, tc := range []struct {
+		path string
+		vals url.Values
+		want string
+	}{
+		{swarmLaunchActionPath, url.Values{"_csrf": {"csrf-ok"}, "target": {"@package-sweep"}}, "view=swarms"},
+		{swarmFaultResolveActionPath, url.Values{"_csrf": {"csrf-ok"}, "swarm_id": {"sw_1"}, "worker_id": {"w1"}, "resources": {"pkg/a.go"}}, "swarm=sw_1"},
+		{arbiterOverrideActionPath, url.Values{"_csrf": {"csrf-ok"}, "domain": {"approval"}, "source": {"rule X { when { true } then Ok {} }"}}, "domain=approval"},
+	} {
+		post := httptest.NewRequest(http.MethodPost, "http://localhost"+tc.path, strings.NewReader(tc.vals.Encode()))
+		post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, post)
+		if rr.Code != http.StatusSeeOther || !strings.Contains(rr.Header().Get("Location"), tc.want) {
+			t.Errorf("POST %s = %d loc=%q, want %q", tc.path, rr.Code, rr.Header().Get("Location"), tc.want)
+		}
 	}
 }
 

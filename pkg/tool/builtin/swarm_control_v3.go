@@ -47,6 +47,14 @@ type SwarmGrantScopeRequest struct {
 	Message   string   `json:"message,omitempty"`
 }
 
+// SwarmFaultResolveRequest approves requested resources for a faulted worker and
+// resumes dependents paused by that worker's scope fault.
+type SwarmFaultResolveRequest struct {
+	WorkerID         string   `json:"worker_id"`
+	ApproveResources []string `json:"approve_resources,omitempty"`
+	ResumeDependents bool     `json:"resume_dependents,omitempty"`
+}
+
 // SwarmScratchPutResult is the JSON envelope returned by /v1/scratch/put.
 type SwarmScratchPutResult struct {
 	Entry   scratch.Entry `json:"entry"`
@@ -775,8 +783,109 @@ func (c *SwarmControlClient) WorkerSignal(ctx context.Context, req SwarmWorkerSi
 	return c.postAction(ctx, "/v1/worker_signal", req)
 }
 
+func (c *swarmController) ResolveFault(ctx context.Context, req SwarmFaultResolveRequest) (SwarmControlActionResult, error) {
+	_ = ctx
+	workerID := strings.TrimSpace(req.WorkerID)
+	if workerID == "" {
+		return SwarmControlActionResult{}, fmt.Errorf("worker_id is required")
+	}
+	var validated []string
+	for _, raw := range req.ApproveResources {
+		res, err := validateGrantScopeResource(raw)
+		if err != nil {
+			return SwarmControlActionResult{}, err
+		}
+		if !slices.Contains(validated, res) {
+			validated = append(validated, res)
+		}
+	}
+	c.mu.Lock()
+	targetIdx := -1
+	for i := range c.workers {
+		if c.workerIDOrIndex(i) == workerID {
+			targetIdx = i
+			break
+		}
+	}
+	var added []string
+	if targetIdx >= 0 && len(validated) > 0 {
+		for _, r := range validated {
+			if !slices.Contains(c.workers[targetIdx].resources, r) {
+				c.workers[targetIdx].resources = append(c.workers[targetIdx].resources, r)
+				added = append(added, r)
+			}
+		}
+		if c.rehydrateOnLaunch != nil && !c.launched[targetIdx] {
+			c.rehydrateOnLaunch[targetIdx] = true
+		}
+	}
+	resumedCount := 0
+	if req.ResumeDependents {
+		for depIdx, owner := range c.pausedByFault {
+			if owner != workerID {
+				continue
+			}
+			delete(c.pausedByFault, depIdx)
+			if depIdx >= 0 && depIdx < len(c.workers) && !c.done[depIdx] && !c.launched[depIdx] && !slices.Contains(c.pending, depIdx) {
+				c.pending = append(c.pending, depIdx)
+				resumedCount++
+			}
+		}
+	}
+	remaining := c.faults[:0]
+	resolvedCount := 0
+	for _, f := range c.faults {
+		if f.WorkerID == workerID {
+			resolvedCount++
+			continue
+		}
+		remaining = append(remaining, f)
+	}
+	c.faults = remaining
+	snap := c.snapshotLocked()
+	c.mu.Unlock()
+
+	msg := fmt.Sprintf("resolved %d fault(s) for %s; approved %d resource(s); resumed %d dependent(s)", resolvedCount, workerID, len(added), resumedCount)
+	c.writeSnapshot(snap)
+	c.emitEvent("swarm.fault_resolved", workerID, targetIdx, "", msg, map[string]any{
+		"approved_resources": added,
+		"resumed_dependents": resumedCount,
+	})
+	c.poke()
+	return SwarmControlActionResult{
+		Success:  true,
+		Action:   "resolve_fault",
+		SwarmID:  c.swarmID,
+		Added:    added,
+		Message:  msg,
+		Snapshot: snap,
+	}, nil
+}
+
+func (c *swarmController) handleResolveFault(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeHTTPJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
+	}
+	var req SwarmFaultResolveRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
+	res, err := c.ResolveFault(r.Context(), req)
+	if err != nil {
+		writeHTTPJSON(w, http.StatusBadRequest, SwarmControlActionResult{Success: false, Action: "resolve_fault", SwarmID: c.swarmID, Error: err.Error()})
+		return
+	}
+	writeHTTPJSON(w, http.StatusOK, res)
+}
+
 func (c *SwarmControlClient) GrantScope(ctx context.Context, req SwarmGrantScopeRequest) (SwarmControlActionResult, error) {
 	return c.postAction(ctx, "/v1/grant_scope", req)
+}
+
+func (c *SwarmControlClient) ResolveFault(ctx context.Context, req SwarmFaultResolveRequest) (SwarmControlActionResult, error) {
+	return c.postAction(ctx, "/v1/resolve-fault", req)
 }
 
 func (c *SwarmControlClient) WaitUntil(ctx context.Context, events []string) (SwarmWaitUntilResult, error) {

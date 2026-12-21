@@ -2,10 +2,12 @@ package gosxui
 
 import (
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"m31labs.dev/gosx"
+	"m31labs.dev/gosx/server"
 )
 
 func portholeKPI(className, label, value, caption string) gosx.Node {
@@ -123,7 +125,7 @@ func renderTopbarFleetPill(pulse SystemPulseView) (gosx.Node, bool) {
 	return el("div", cls("topbar-fleet-pill tabular"), parts...), true
 }
 
-func renderFleetStrip(pulse SystemPulseView) gosx.Node {
+func renderFleetStripForHost(pulse SystemPulseView, activeView, selectedHost string) gosx.Node {
 	instances := pulse.Instances
 	if len(instances) == 0 {
 		iso := "shared-host"
@@ -142,6 +144,7 @@ func renderFleetStrip(pulse SystemPulseView) gosx.Node {
 		}}
 	}
 	hasRemote := false
+	baseView := parseActiveView(activeView)
 	cards := make([]gosx.Node, 0, len(instances))
 	for _, inst := range instances {
 		if inst.Kind != "local" {
@@ -183,7 +186,16 @@ func renderFleetStrip(pulse SystemPulseView) gosx.Node {
 			metaParts = append(metaParts, firstNonEmpty(inst.Status, "online"))
 		}
 		statusText := firstNonEmpty(inst.Status, "online")
-		cards = append(cards, gosx.El("div", cls("fleet-card"),
+		isSelected := (selectedHost == "" && inst.Kind == "local") || (selectedHost != "" && strings.EqualFold(selectedHost, inst.Name))
+		cardCls := "fleet-card"
+		if isSelected {
+			cardCls += " selected"
+		}
+		href := "/?view=" + url.QueryEscape(baseView)
+		if inst.Kind != "local" {
+			href += "&host=" + url.QueryEscape(inst.Name)
+		}
+		cardInner := []gosx.Node{
 			gosx.El("div", cls("fleet-card-head"),
 				gosx.El("div", cls("fleet-card-title"),
 					gosx.El("span", gosx.Attrs(gosx.Attr("class", dotCls), gosx.Attr("aria-hidden", "true")), gosx.Text("")),
@@ -192,7 +204,17 @@ func renderFleetStrip(pulse SystemPulseView) gosx.Node {
 				gosx.El("span", cls(badgeCls), gosx.Text(statusText)),
 			),
 			gosx.El("div", cls("fleet-card-meta tabular"), gosx.Text(strings.Join(metaParts, " · "))),
-		))
+		}
+		if activeView == "" {
+			cards = append(cards, el("div", cls(cardCls), cardInner...))
+		} else {
+			linkArgs := make([]any, 0, len(cardInner)+1)
+			linkArgs = append(linkArgs, cls(cardCls))
+			for _, n := range cardInner {
+				linkArgs = append(linkArgs, n)
+			}
+			cards = append(cards, server.Link(href, linkArgs...))
+		}
 	}
 	strip := el("section", gosx.Attrs(gosx.Attr("class", "fleet-strip"), gosx.Attr("aria-label", "Fleet instances")), cards...)
 	if hasRemote {
@@ -275,6 +297,10 @@ func parseActiveView(raw string) string {
 		return ViewAgents
 	case ViewArbiter:
 		return ViewArbiter
+	case ViewNew:
+		return ViewNew
+	case ViewTerminal:
+		return ViewTerminal
 	default:
 		return ViewSessions
 	}

@@ -65,6 +65,21 @@ func (h *Hub) AddForwarder(f EventForwarder) {
 	h.mu.Unlock()
 }
 
+// RemoveForwarder unregisters a previously added EventForwarder.
+func (h *Hub) RemoveForwarder(f EventForwarder) {
+	if h == nil || f == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i, existing := range h.forwarders {
+		if existing == f {
+			h.forwarders = append(h.forwarders[:i], h.forwarders[i+1:]...)
+			return
+		}
+	}
+}
+
 func (h *Hub) hasEventInterest(event Event) bool {
 	if h == nil {
 		return false

@@ -732,6 +732,14 @@ func (c *Controller) handleCommand(text string) {
 		c.handleSwarmCommand(subagentCommandArgs(trimmed[commandEnd:]))
 		return
 	}
+	if command == "/arbiter" {
+		c.handleArbiterCommand(subagentCommandArgs(trimmed[commandEnd:]))
+		return
+	}
+	if command == "/fleet" {
+		c.handleFleetCommand()
+		return
+	}
 	if command == "/agent" || command == "/agents" {
 		c.handleSubagentCommand(subagentCommandArgs(trimmed[commandEnd:]))
 		return

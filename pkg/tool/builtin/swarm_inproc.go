@@ -1458,6 +1458,11 @@ func (r *buckleySubagentRunner) runInProcess(
 
 	ctrlCfg := agentloop.ControllerConfig{
 		Governor:               governor,
+		Watchdog:               agentloop.NewLoopWatchdog(),
+		FoldContext: func(_ context.Context, reason string) error {
+			folder.ForceFold(conv, sess, basePrefixLen, reason)
+			return nil
+		},
 		AllowParallelToolBatch: true,
 		StepCap:                resolved.StepCap,
 		FinalizeOnStop:         true,

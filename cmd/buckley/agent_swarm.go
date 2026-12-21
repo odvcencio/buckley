@@ -1412,6 +1412,9 @@ func runAgentSwarm(args []string) error {
 		}
 
 	}
+	if len(tailnetPeers) == 0 {
+		tailnetPeers = extractDeclaredHostPeers(params)
+	}
 	if len(tailnetPeers) > 0 {
 		for _, peer := range tailnetPeers {
 			_, _, _, err := parseTailnetPeer(peer)

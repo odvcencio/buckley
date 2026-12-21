@@ -336,6 +336,7 @@ func (s *Server) Start(ctx context.Context) error {
 	})
 	api.Get("/personas", s.handleListPersonas)
 	api.Post("/personas", s.handleSetPersona)
+	api.Get("/system/pulse", s.handleSystemPulse)
 	api.Post("/sessions/{sessionID}/commands", s.handleSessionCommand)
 	router.Route("/api", func(r chi.Router) {
 		r.Use(s.authMiddleware)
@@ -346,6 +347,7 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	router.Get("/healthz", s.handleHealthz)
+	router.With(s.authContextMiddleware).Get("/api/ui/events", s.handleUIEvents)
 	router.Get("/ws/pty", s.handlePTY) // Interactive terminal (WebSocket for PTY I/O)
 	router.Get("/cli/login/{ticket}", s.handleCliTicketPage)
 	router.Get("/auth/magic/{token}", s.handleRedeemMagicLink)

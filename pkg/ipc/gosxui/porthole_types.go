@@ -6,14 +6,20 @@ import (
 )
 
 const (
-	ViewSwarms  = "swarms"
-	ViewEusocia = "eusocia"
-	ViewAgents  = "agents"
-	ViewArbiter = "arbiter"
+	ViewSwarms   = "swarms"
+	ViewEusocia  = "eusocia"
+	ViewAgents   = "agents"
+	ViewArbiter  = "arbiter"
+	ViewNew      = "new"
+	ViewTerminal = "terminal"
 
-	swarmControlActionPath = "/__actions/swarm-control"
-	eusociaCheckActionPath = "/__actions/eusocia-check"
-	arbiterEvalActionPath  = "/__actions/arbiter-eval"
+	swarmControlActionPath      = "/__actions/swarm-control"
+	swarmLaunchActionPath       = "/__actions/swarm-launch"
+	swarmFaultResolveActionPath = "/__actions/swarm-fault-resolve"
+	eusociaCheckActionPath      = "/__actions/eusocia-check"
+	arbiterEvalActionPath       = "/__actions/arbiter-eval"
+	arbiterOverrideActionPath   = "/__actions/arbiter-override"
+	ptyTokenActionPath          = "/__actions/pty-token"
 )
 
 // SwarmControlRequest describes a live swarm control action submitted from Mission Control.
@@ -23,9 +29,43 @@ type SwarmControlRequest struct {
 	Reason  string
 }
 
+// SwarmLaunchRequest describes a declarative .eus swarm launch submitted from Mission Control.
+type SwarmLaunchRequest struct {
+	Target     string
+	Source     string
+	ParamsJSON string
+}
+
+// SwarmFaultResolveRequest approves requested resources and resumes a fault-paused subgraph.
+type SwarmFaultResolveRequest struct {
+	SwarmID          string
+	WorkerID         string
+	ApproveResources []string
+}
+
 // SwarmController is an optional narrow port for live swarm control actions.
 type SwarmController interface {
 	ControlSwarm(context.Context, *http.Request, SwarmControlRequest) (string, error)
+}
+
+// SwarmLauncher is an optional narrow port for launching .eus swarms from Mission Control.
+type SwarmLauncher interface {
+	LaunchSwarm(context.Context, *http.Request, SwarmLaunchRequest) (string, error)
+}
+
+// SwarmFaultResolver is an optional narrow port for resolving escalated scope faults.
+type SwarmFaultResolver interface {
+	ResolveSwarmFault(context.Context, *http.Request, SwarmFaultResolveRequest) (string, error)
+}
+
+// PTYTokenIssuer is an optional narrow port for minting short-lived /ws/pty auth tokens.
+type PTYTokenIssuer interface {
+	IssuePTYToken(context.Context, *http.Request, string) (string, error)
+}
+
+// ArbiterOverrider is an optional narrow port for validating and saving ~/.buckley/rules overrides.
+type ArbiterOverrider interface {
+	SaveArbiterOverride(context.Context, *http.Request, string, string) (string, error)
 }
 
 // EusociaChecker is an optional narrow port for live .eus compilation and explain checks.
@@ -182,13 +222,16 @@ type ArbiterFactView struct {
 }
 
 type ArbiterDomainView struct {
-	Domain    string
-	Purpose   string
-	Source    string
-	FactCount int
-	Facts     []ArbiterFactView
-	HasRules  bool
-	HasStrats bool
+	Domain         string
+	Purpose        string
+	Source         string
+	FactCount      int
+	Facts          []ArbiterFactView
+	HasRules       bool
+	HasStrats      bool
+	EmbeddedSource string
+	OverrideSource string
+	OverrideDiff   string
 }
 
 type ArbiterEventView struct {

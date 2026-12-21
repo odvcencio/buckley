@@ -86,6 +86,10 @@ func (a *WidgetApp) handleControlShortcut(m KeyMsg, key terminal.Key) bool {
 		a.toggleActivityPanel()
 	case key == terminal.KeyCtrlB || (m.Ctrl && (m.Rune == 'b' || m.Rune == 'B')):
 		a.toggleSidebar()
+	case key == terminal.KeyCtrlN || (m.Ctrl && (m.Rune == 'n' || m.Rune == 'N')):
+		if a.onSubmit != nil {
+			a.onSubmit("/new")
+		}
 	case key == terminal.KeyCtrlP || (m.Ctrl && m.Rune == 'p'):
 		a.showCommandPalette()
 	case key == terminal.KeyCtrlF || (m.Ctrl && m.Rune == 'f'):

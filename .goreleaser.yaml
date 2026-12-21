@@ -29,13 +29,58 @@ builds:
       - -X main.version={{.Version}}
       - -X main.commit={{.Commit}}
       - -X main.buildDate={{.Date}}
+  - id: buckley-slim
+    main: ./cmd/buckley
+    binary: buckley-slim
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    tags:
+      - grammar_set_core
+      - buckley_slim
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: windows
+        goarch: arm64
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+      - -X main.commit={{.Commit}}
+      - -X main.buildDate={{.Date}}
 
 archives:
   - id: default
+    ids:
+      - buckley
     formats:
       - tar.gz
     name_template: >-
       {{ .ProjectName }}_
+      {{- .Version }}_
+      {{- .Os }}_
+      {{- .Arch }}
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    files:
+      - README.md
+      - LICENSE
+      - CHANGELOG.md
+  - id: slim
+    ids:
+      - buckley-slim
+    formats:
+      - tar.gz
+    name_template: >-
+      buckley-slim_
       {{- .Version }}_
       {{- .Os }}_
       {{- .Arch }}
