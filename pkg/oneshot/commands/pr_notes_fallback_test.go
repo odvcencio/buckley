@@ -31,13 +31,18 @@ func TestNoTemplateLayoutKeepsMainsOutputAndWarnsOnTheWholeNoteFallback(t *testi
 		t.Errorf("warnings = %v, want none", ws)
 	}
 
-	// The review's input: on main this note supplies no carried section.
-	notes = read("> - [X] A")
+	// On mdpp v0.6.3, a leading blockquote now carries valid source ranges.
+	if d := readMarkdown("> - [X] A"); len(d.Problems) != 0 {
+		t.Fatalf("expected valid ranges for leading blockquote on mdpp v0.6.3, got problems %v", d.Problems)
+	}
+	// Trigger a real parser diagnostic (20 KB emphasis line) to exercise the whole-note fallback.
+	unreadable := "- [X] " + strings.Repeat("a*b_", 5000)
+	notes = read(unreadable)
 	if got := AuthorSections(notes); len(got) != 1 || got[0].problem == "" {
-		t.Fatalf("the reading problem is gone; sections = %v", got)
+		t.Fatalf("expected a reading problem for unreadable note; sections = %v", got)
 	}
 	body, ws = pr.BodyWithWarnings(PRBodyOptions{Sections: AuthorSections(notes)})
-	if !strings.Contains(body, "## Notes from n.md\n\n> - [X] A") {
+	if !strings.Contains(body, "## Notes from n.md\n\n"+unreadable) {
 		t.Errorf("body =\n%s", body)
 	}
 	if !hasWarning(ws, `the notes section "Notes from n.md" could not be split exactly`, false) {

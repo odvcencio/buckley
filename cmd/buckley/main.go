@@ -924,7 +924,8 @@ func printHelp() {
 	fmt.Println("  skills [init|list|show]          Create, list, or inspect workflow skills")
 	fmt.Println("  config [check|show|path]         Manage configuration")
 	fmt.Println("  trust [status|allow|deny|reset]  Inspect or change project trust")
-	fmt.Println("  doctor chat [init|runs|-project] Create, inspect, or run chat health checks")
+	fmt.Println("  init [--project] [--force] [--json] Bootstrap starter config and inspect isolation")
+	fmt.Println("  doctor [check|isolation|chat]    Validate config, sandbox/VM isolation, or chat health checks")
 	fmt.Println("  completion [bash|zsh|fish]       Generate shell completions")
 	fmt.Println("  worktree create [--container]    Create git worktree")
 	fmt.Println("  rules list                       List loaded rule domains (embedded vs user override)")
@@ -1700,6 +1701,8 @@ func dispatchSubcommand(args []string) (bool, int) {
 		return true, runCommand(runConfigCommand, args[1:])
 	case "trust":
 		return true, runCommand(runTrustCommand, args[1:])
+	case "init":
+		return true, runCommand(runInitCommand, args[1:])
 	case "doctor":
 		return true, runCommand(runDoctorCommand, args[1:])
 	case "rules":

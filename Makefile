@@ -44,6 +44,12 @@ build-batch:
 	@echo "Building buckley (with Kubernetes batch support)..."
 	CGO_ENABLED=0 go build -trimpath -tags batch_k8s -ldflags="-s -w" -o buckley ./cmd/buckley
 
+# Slim build profile omits non-core grammars plus Dapr, NATS, and Excelize.
+.PHONY: build-slim
+build-slim:
+	@echo "Building buckley (slim profile)..."
+	CGO_ENABLED=0 go build -trimpath -tags "grammar_set_core,buckley_slim" -ldflags="-s -w" -o buckley ./cmd/buckley
+
 .PHONY: build-mission-control
 build-mission-control:
 	@echo "Building buckley (with GoSX Mission Control)..."

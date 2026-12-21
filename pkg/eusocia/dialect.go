@@ -46,7 +46,7 @@ func BuckleyDialect() eusocia.Dialect {
 		return eusocia.AttrSpec{Type: t, Enum: append([]string{}, values...)}
 	}
 
-	isolationSpec := enumSpec(strType, "none", "shared", "overlay", "cell")
+	isolationSpec := enumSpec(strType, "none", "shared", "overlay", "cell", "vm")
 	executionModeSpec := enumSpec(strType, "auto", "inproc", "process", "AUTO", "INPROC", "PROCESS")
 	commitPolicySpec := enumSpec(strType, "all", "completed", "ALL", "COMPLETED")
 	strategySpec := enumSpec(strType, "default", "tournament")

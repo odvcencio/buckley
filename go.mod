@@ -41,8 +41,8 @@ require (
 	m31labs.dev/canopy v0.19.0
 	m31labs.dev/corkscrewdb v0.9.0
 	m31labs.dev/fluffyui v0.6.3
-	m31labs.dev/gosx v0.64.0
-	m31labs.dev/mdpp v0.5.0
+	m31labs.dev/gosx v0.65.0
+	m31labs.dev/mdpp v0.6.3
 	modernc.org/sqlite v1.34.5
 	nhooyr.io/websocket v1.8.17
 )

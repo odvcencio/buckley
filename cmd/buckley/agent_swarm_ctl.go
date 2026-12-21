@@ -961,7 +961,7 @@ func runSwarmCtlPlan(workDir string, args []string) error {
 	model := fs.String("model", "", "worker model")
 	effort := fs.String("effort", "", "reasoning effort level (for example off, minimal, low, medium, high)")
 	profileFlag := fs.String("profile", "", "worker profile (for example recon, planner, implementer, tester, auditor)")
-	isolation := fs.String("isolation", "", "worker workspace isolation mode (none, shared, overlay, cell)")
+	isolation := fs.String("isolation", "", "worker workspace isolation mode (none, shared, overlay, cell, vm)")
 	maxConc := fs.Int("max-concurrency", 0, "max concurrency (1..8)")
 	maxFiles := fs.Int("max-files-per-worker", 0, "max files per worker (default 3)")
 	maxEntities := fs.Int("max-entities", 0, "max entity slices per worker (default 3)")

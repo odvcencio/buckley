@@ -7,6 +7,7 @@ const (
 	ModeShared  = "shared"
 	ModeOverlay = "overlay"
 	ModeCell    = "cell"
+	ModeVM      = "vm"
 )
 
 type BackendKind string

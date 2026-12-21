@@ -205,14 +205,14 @@ func validateSwarmEnvelopeBase(envelope map[string]any) (map[string]any, error) 
 	if v, present := envelope["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", \"overlay\", or \"cell\"")
+			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", \"overlay\", \"cell\", or \"vm\"")
 		}
 		trimmed := strings.TrimSpace(s)
 		switch trimmed {
-		case "none", "shared", "overlay", "cell":
+		case "none", "shared", "overlay", "cell", "vm":
 			params["isolation"] = trimmed
 		default:
-			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", \"overlay\", or \"cell\"")
+			return nil, fmt.Errorf("parse swarm request isolation: isolation must be one of \"none\", \"shared\", \"overlay\", \"cell\", or \"vm\"")
 		}
 	}
 	if v, present := envelope["execution_mode"]; present {
@@ -701,8 +701,8 @@ func runAgentSwarm(args []string) error {
 			isolationSet = true
 			i++
 			isolation = strings.TrimSpace(args[i])
-			if isolation != "none" && isolation != "shared" && isolation != "overlay" && isolation != "cell" {
-				return fmt.Errorf("invalid --isolation %q: must be none, shared, overlay, or cell", args[i])
+			if isolation != "none" && isolation != "shared" && isolation != "overlay" && isolation != "cell" && isolation != "vm" {
+				return fmt.Errorf("invalid --isolation %q: must be none, shared, overlay, cell, or vm", args[i])
 			}
 		case strings.HasPrefix(args[i], "--isolation="):
 			if isolationSet {
@@ -710,8 +710,8 @@ func runAgentSwarm(args []string) error {
 			}
 			isolationSet = true
 			isolation = strings.TrimSpace(strings.TrimPrefix(args[i], "--isolation="))
-			if isolation != "none" && isolation != "shared" && isolation != "overlay" && isolation != "cell" {
-				return fmt.Errorf("invalid --isolation %q: must be none, shared, overlay, or cell", isolation)
+			if isolation != "none" && isolation != "shared" && isolation != "overlay" && isolation != "cell" && isolation != "vm" {
+				return fmt.Errorf("invalid --isolation %q: must be none, shared, overlay, cell, or vm", isolation)
 			}
 		case args[i] == "--execution-mode":
 			if executionModeSet {
@@ -1028,7 +1028,7 @@ func runAgentSwarm(args []string) error {
 			fmt.Println("--hydrate enables hydration for swarm workers, or set hydrate to true, false, or \"auto\" in the swarm request.")
 			fmt.Println("--no-hydrate disables hydration for swarm workers.")
 			fmt.Println("Workers may set id and depends_on (or `after`) to declare dependencies on other workers.")
-			fmt.Println("--isolation MODE selects worker isolation: none, shared, overlay, or cell. Use --isolation=MODE or --isolation MODE.")
+			fmt.Println("--isolation MODE selects worker isolation: none, shared, overlay, cell, or vm. Use --isolation=MODE or --isolation MODE.")
 			fmt.Println("--execution-mode MODE selects worker runtime: auto (default in-process goroutines when safe), inproc, or process. Use --execution-mode=MODE or --execution-mode MODE.")
 			fmt.Println("--verification-wrapper WRAPPER selects the verification wrapper (for example local-heavy). Use --verification-wrapper=WRAPPER or --verification-wrapper WRAPPER.")
 			fmt.Println("--overlay, --no-overlay, --isolation, and --verification-wrapper cannot be combined with --recover-swarm or --entities, and --overlay cannot be combined with --no-overlay.")

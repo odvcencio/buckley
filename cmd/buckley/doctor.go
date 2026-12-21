@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/odvcencio/cells"
 	"m31labs.dev/buckley/pkg/chatcheck"
+	"m31labs.dev/buckley/pkg/overlay"
 )
 
 const envBuckleyChatCheckModel = "BUCKLEY_CHAT_CHECK_MODEL"
@@ -159,6 +162,8 @@ func runDoctorCommand(args []string) error {
 	switch subCmd {
 	case "", "check", "config":
 		return runConfigCommand([]string{"check"})
+	case "isolation", "sandbox":
+		return runDoctorIsolationCommand(args[1:])
 	case "chat":
 		if len(args) > 1 {
 			switch strings.TrimSpace(args[1]) {
@@ -170,8 +175,68 @@ func runDoctorCommand(args []string) error {
 		}
 		return runDoctorChatCommand(args[1:])
 	default:
-		return fmt.Errorf("unknown doctor command: %s (use check or chat)", subCmd)
+		return fmt.Errorf("unknown doctor command: %s (use check, isolation, or chat)", subCmd)
 	}
+}
+
+func runDoctorIsolationCommand(args []string) error {
+	workDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("doctor isolation: getwd: %w", err)
+	}
+	return runDoctorIsolationCommandWithIO(context.Background(), args, workDir, os.Stdout, os.Stderr)
+}
+
+func runDoctorIsolationCommandWithIO(ctx context.Context, args []string, workDir string, stdout, stderr io.Writer) error {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	fs := flag.NewFlagSet("doctor isolation", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	jsonOut := fs.Bool("json", false, "print machine-readable JSON capabilities")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("doctor isolation: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	caps, err := overlay.ProbeCellCapabilities(ctx, workDir)
+	if err != nil {
+		return fmt.Errorf("doctor isolation: %w", err)
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(caps)
+	}
+
+	fmt.Fprintf(stdout, "Backend:                 %s\n", caps.Backend)
+	fmt.Fprintf(stdout, "Max tier:                %d\n", caps.MaxTier)
+	fmt.Fprintf(stdout, "Trust boundary:          %s\n", caps.TrustBoundary)
+	fmt.Fprintf(stdout, "Multi-tenant safe:       %t\n", caps.MultiTenantSafe)
+	fmt.Fprintf(stdout, "KVM:                     %t\n", caps.KVM)
+	fmt.Fprintf(stdout, "VirtualizationFramework: %t\n", caps.VirtualizationFramework)
+	fmt.Fprintf(stdout, "Landlock:                %t (ABI %d)\n", caps.Landlock, caps.LandlockABI)
+	fmt.Fprintf(stdout, "OverlayFS:               %t\n", caps.OverlayFS)
+	if caps.Hypervisor != "" {
+		fmt.Fprintf(stdout, "Hypervisor:              %s\n", caps.Hypervisor)
+	}
+	if caps.UnavailableReason != "" {
+		fmt.Fprintf(stdout, "Unavailable reason:      %s\n", caps.UnavailableReason)
+	}
+	if caps.MaxTier < uint8(cells.TierDedicatedVM) {
+		fmt.Fprintln(stdout, "\nTier-2 hardware VM setup hints:")
+		fmt.Fprintln(stdout, "  Linux (KVM):    CELLS_VM_HYPERVISOR=firecracker|cloud-hypervisor CELLS_VM_KERNEL=... CELLS_VM_ROOTFS=...")
+		fmt.Fprintln(stdout, "  macOS (VZ):     CELLS_VZ_HELPER=vfkit|cells-vz-helper CELLS_VZ_KERNEL=... CELLS_VZ_ROOTFS=...")
+	}
+	return nil
 }
 
 func runEvalCommand(args []string) error {

@@ -19,6 +19,9 @@ import (
 	"syscall"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
+	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/evidence"
 	"m31labs.dev/buckley/pkg/mcp"
 )
@@ -28,6 +31,9 @@ const (
 
 Subcommands:
   serve    Start Buckley's read-only MCP server (stdio or Streamable HTTP)
+  list     List configured MCP stdio tool servers
+  add      Add or update an MCP stdio tool server in config.yaml
+  remove   Remove an MCP stdio tool server from config.yaml
   help     Show this help text
 
 Run 'buckley mcp serve --help' for serve flags.
@@ -85,6 +91,24 @@ func runMCPCommandWithIO(ctx context.Context, args []string, stdout, stderr io.W
 			return 0
 		}
 		if err := executeMCPServe(ctx, opts, stderr, onHTTPReady); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "list":
+		if err := runMCPList(args[1:], stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "add":
+		if err := runMCPAdd(args[1:], stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+		return 0
+	case "remove", "rm":
+		if err := runMCPRemove(args[1:], stdout, stderr); err != nil {
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
@@ -796,4 +820,335 @@ func (r *sqliteEvidenceReader) ReadEvidence(ctx context.Context, digest string) 
 	}
 
 	return &blob, nil
+}
+
+type mcpEnvFlag []string
+
+func (f *mcpEnvFlag) String() string { return strings.Join(*f, ",") }
+func (f *mcpEnvFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+func resolveMCPConfigPath(project bool) (string, os.FileMode, error) {
+	if project {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", 0, fmt.Errorf("resolve project config: %w", err)
+		}
+		return filepath.Join(wd, ".buckley", "config.yaml"), 0o644, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", 0, fmt.Errorf("resolve user config: %w", err)
+	}
+	return filepath.Join(home, ".buckley", "config.yaml"), 0o600, nil
+}
+
+func readMCPYAMLMap(path string) (map[string]any, error) {
+	root := map[string]any{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return root, nil
+		}
+		return nil, fmt.Errorf("read config %s: %w", path, err)
+	}
+	if strings.TrimSpace(string(data)) == "" {
+		return root, nil
+	}
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return nil, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	if root == nil {
+		root = map[string]any{}
+	}
+	return root, nil
+}
+
+func decodeMCPConfigFromMap(root map[string]any) (config.MCPConfig, error) {
+	var cfg config.MCPConfig
+	raw, ok := root["mcp"]
+	if !ok || raw == nil {
+		return cfg, nil
+	}
+	b, err := yaml.Marshal(raw)
+	if err != nil {
+		return cfg, fmt.Errorf("encode mcp section: %w", err)
+	}
+	if err := yaml.Unmarshal(b, &cfg); err != nil {
+		return cfg, fmt.Errorf("decode mcp section: %w", err)
+	}
+	return cfg, nil
+}
+
+func writeYAMLAtomic(path string, root map[string]any, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	data, err := yaml.Marshal(root)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".config-*.yaml.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		cleanup()
+		return fmt.Errorf("replace config %s: %w", path, err)
+	}
+	return nil
+}
+
+func runMCPList(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("mcp list", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.Bool("project", false, "read ./.buckley/config.yaml instead of ~/.buckley/config.yaml")
+	jsonOut := fs.Bool("json", false, "print machine-readable JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	path, _, err := resolveMCPConfigPath(*project)
+	if err != nil {
+		return err
+	}
+	root, err := readMCPYAMLMap(path)
+	if err != nil {
+		return err
+	}
+	mcpCfg, err := decodeMCPConfigFromMap(root)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		payload := struct {
+			ConfigPath string                   `json:"config_path"`
+			Enabled    bool                     `json:"enabled"`
+			Servers    []config.MCPServerConfig `json:"servers"`
+		}{
+			ConfigPath: path,
+			Enabled:    mcpCfg.Enabled,
+			Servers:    mcpCfg.Servers,
+		}
+		if payload.Servers == nil {
+			payload.Servers = []config.MCPServerConfig{}
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payload)
+	}
+	if len(mcpCfg.Servers) == 0 {
+		fmt.Fprintf(stdout, "No MCP servers configured in %s\n", path)
+		return nil
+	}
+	fmt.Fprintf(stdout, "MCP servers (%s, enabled=%t):\n", path, mcpCfg.Enabled)
+	for _, s := range mcpCfg.Servers {
+		fmt.Fprintf(stdout, "  %s  enabled=%t  command=%s", s.Name, s.Enabled, s.Command)
+		if len(s.Args) > 0 {
+			fmt.Fprintf(stdout, " %s", strings.Join(s.Args, " "))
+		}
+		fmt.Fprintln(stdout)
+	}
+	return nil
+}
+
+func runMCPAdd(args []string, stdout, stderr io.Writer) error {
+	var beforeDash, cmdArgs []string
+	dashIdx := -1
+	for i, a := range args {
+		if a == "--" {
+			dashIdx = i
+			break
+		}
+	}
+	if dashIdx < 0 {
+		return fmt.Errorf("usage: buckley mcp add <name> [--project] [--env K=V]... [--timeout 30s] [--disabled] -- <command> [args...]")
+	}
+	beforeDash = args[:dashIdx]
+	cmdArgs = args[dashIdx+1:]
+	if len(cmdArgs) == 0 || strings.TrimSpace(cmdArgs[0]) == "" {
+		return fmt.Errorf("missing server command after '--'")
+	}
+
+	// Allow `<name>` before flags (e.g. `buckley mcp add fs --project -- npx ...`).
+	var serverName string
+	flagArgs := beforeDash
+	if len(beforeDash) > 0 && !strings.HasPrefix(beforeDash[0], "-") {
+		serverName = strings.TrimSpace(beforeDash[0])
+		flagArgs = beforeDash[1:]
+	}
+
+	fs := flag.NewFlagSet("mcp add", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.Bool("project", false, "write ./.buckley/config.yaml instead of ~/.buckley/config.yaml")
+	timeoutStr := fs.String("timeout", "", "optional request timeout (e.g. 30s)")
+	disabled := fs.Bool("disabled", false, "add server with enabled=false")
+	var envs mcpEnvFlag
+	fs.Var(&envs, "env", "environment variable K=V (repeatable)")
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if serverName == "" {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: buckley mcp add <name> [--project] [--env K=V]... [--timeout 30s] [--disabled] -- <command> [args...]")
+		}
+		serverName = strings.TrimSpace(fs.Arg(0))
+	} else if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if serverName == "" {
+		return fmt.Errorf("server name is required")
+	}
+
+	var timeout time.Duration
+	if strings.TrimSpace(*timeoutStr) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(*timeoutStr))
+		if err != nil {
+			return fmt.Errorf("invalid --timeout %q: %w", *timeoutStr, err)
+		}
+		timeout = d
+	}
+
+	envMap := map[string]string{}
+	for _, kv := range envs {
+		k, v, ok := strings.Cut(kv, "=")
+		k = strings.TrimSpace(k)
+		if !ok || k == "" {
+			return fmt.Errorf("invalid --env %q: expected KEY=VALUE", kv)
+		}
+		envMap[k] = v
+	}
+
+	path, perm, err := resolveMCPConfigPath(*project)
+	if err != nil {
+		return err
+	}
+	root, err := readMCPYAMLMap(path)
+	if err != nil {
+		return err
+	}
+	mcpCfg, err := decodeMCPConfigFromMap(root)
+	if err != nil {
+		return err
+	}
+
+	entry := config.MCPServerConfig{
+		Name:    serverName,
+		Command: cmdArgs[0],
+		Args:    cmdArgs[1:],
+		Timeout: timeout,
+		Enabled: !*disabled,
+	}
+	if len(envMap) > 0 {
+		entry.Env = envMap
+	}
+
+	mcpCfg.Enabled = true
+	replaced := false
+	for i := range mcpCfg.Servers {
+		if strings.TrimSpace(mcpCfg.Servers[i].Name) == serverName {
+			mcpCfg.Servers[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		mcpCfg.Servers = append(mcpCfg.Servers, entry)
+	}
+	if err := mcpCfg.Validate(); err != nil {
+		return fmt.Errorf("invalid mcp config: %w", err)
+	}
+
+	root["mcp"] = mcpCfg
+	if err := writeYAMLAtomic(path, root, perm); err != nil {
+		return err
+	}
+	verb := "Added"
+	if replaced {
+		verb = "Updated"
+	}
+	fmt.Fprintf(stdout, "%s MCP server %q in %s\n", verb, serverName, path)
+	return nil
+}
+
+func runMCPRemove(args []string, stdout, stderr io.Writer) error {
+	var serverName string
+	flagArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		serverName = strings.TrimSpace(args[0])
+		flagArgs = args[1:]
+	}
+	fs := flag.NewFlagSet("mcp remove", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	project := fs.Bool("project", false, "edit ./.buckley/config.yaml instead of ~/.buckley/config.yaml")
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if serverName == "" {
+		if fs.NArg() != 1 {
+			return fmt.Errorf("usage: buckley mcp remove <name> [--project]")
+		}
+		serverName = strings.TrimSpace(fs.Arg(0))
+	} else if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	path, perm, err := resolveMCPConfigPath(*project)
+	if err != nil {
+		return err
+	}
+	root, err := readMCPYAMLMap(path)
+	if err != nil {
+		return err
+	}
+	mcpCfg, err := decodeMCPConfigFromMap(root)
+	if err != nil {
+		return err
+	}
+	idx := -1
+	for i := range mcpCfg.Servers {
+		if strings.TrimSpace(mcpCfg.Servers[i].Name) == serverName {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return fmt.Errorf("MCP server %q not found in %s", serverName, path)
+	}
+	mcpCfg.Servers = append(mcpCfg.Servers[:idx], mcpCfg.Servers[idx+1:]...)
+	root["mcp"] = mcpCfg
+	if err := writeYAMLAtomic(path, root, perm); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Removed MCP server %q from %s\n", serverName, path)
+	return nil
 }

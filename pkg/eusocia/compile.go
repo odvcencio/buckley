@@ -132,7 +132,7 @@ func ExplainSweetSpotAdvisories(ir *eusocia.IR, params map[string]eusocia.Value,
 	if (profile == "recon" || isolation == "none") && workerCount >= 8 && hasMaxConcur && maxConcur <= 4 {
 		out = append(out, "sweet-spot advisory: read-only/recon swarm with >=8 workers caps max_concurrency <= 4; raise max_concurrency to 32..64 with elastic = true and min_free_mem_mb = 1536")
 	}
-	isOverlay := isolation == "overlay" || isolation == "cell"
+	isOverlay := isolation == "overlay" || isolation == "cell" || isolation == "vm"
 	if isOverlay && workerCount >= 4 && (minFreeMem <= 0 || maxVerifyConcur > 4 || execMode != "inproc") {
 		out = append(out, "sweet-spot advisory: overlay write swarm should set execution_mode = \"inproc\", max_concurrency = 8..16, max_verify_concurrency = 3, verify_mode = \"standard\", verification_command = \"auto\", and min_free_mem_mb = 1536")
 	}

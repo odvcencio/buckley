@@ -22,6 +22,8 @@ const cellLifecycleTimeout = 30 * time.Second
 type CellSessionOptions struct {
 	GatewaySocket string
 	Allowlist     []string
+	MinimumTier   cells.Tier
+	Backend       string
 }
 
 type pooledCellRuntime struct {
@@ -35,8 +37,9 @@ var (
 	cellPool   = make(map[string]*pooledCellRuntime)
 )
 
-func acquirePooledCellRuntime(absRoot, cacheDir, stateDir string) (*cells.Runtime, func(), error) {
-	key := absRoot + "\x00" + cacheDir
+func acquirePooledCellRuntime(absRoot, cacheDir, stateDir, backend string) (*cells.Runtime, func(), error) {
+	backend = strings.TrimSpace(backend)
+	key := absRoot + "\x00" + cacheDir + "\x00" + backend
 	cellPoolMu.Lock()
 	if entry, ok := cellPool[key]; ok && !entry.closed {
 		entry.refs++
@@ -46,12 +49,18 @@ func acquirePooledCellRuntime(absRoot, cacheDir, stateDir string) (*cells.Runtim
 	}
 	cellPoolMu.Unlock()
 
-	rt, err := cells.New(
+	opts := []cells.Option{
 		cells.WithWorkDir(absRoot),
 		cells.WithStateDir(stateDir),
 		cells.WithCacheDir(cacheDir),
 		cells.WithZygoteWarmup(1),
-	)
+		cells.WithVMConfig(cells.ResolveVMConfig(cells.VMConfig{})),
+		cells.WithVZConfig(cells.ResolveVZConfig(cells.VZConfig{})),
+	}
+	if backend != "" {
+		opts = append(opts, cells.WithBackend(backend))
+	}
+	rt, err := cells.New(opts...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -92,6 +101,37 @@ func PrepareCellSessionWithSeed(workDir string, claims []string, seed []FileChan
 	return PrepareCellSessionWithOptions(workDir, claims, seed, CellSessionOptions{})
 }
 
+// ProbeCellCapabilities probes host isolation capabilities using the same VM/VZ
+// environment configuration as PrepareCellSessionWithOptions.
+func ProbeCellCapabilities(ctx context.Context, workDir string) (cells.Capabilities, error) {
+	absRoot, err := filepath.Abs(strings.TrimSpace(workDir))
+	if err != nil {
+		return cells.Capabilities{}, fmt.Errorf("overlay: resolve workdir for cells probe: %w", err)
+	}
+	cellCache, err := defaultCellCacheDir()
+	if err != nil {
+		return cells.Capabilities{}, fmt.Errorf("overlay: prepare cells cache for probe: %w", err)
+	}
+	stateDir := filepath.Join(filepath.Dir(cellCache), "cells-state")
+	rt, err := cells.New(
+		cells.WithWorkDir(absRoot),
+		cells.WithStateDir(stateDir),
+		cells.WithCacheDir(cellCache),
+		cells.WithZygoteWarmup(0),
+		cells.WithVMConfig(cells.ResolveVMConfig(cells.VMConfig{})),
+		cells.WithVZConfig(cells.ResolveVZConfig(cells.VZConfig{})),
+	)
+	if err != nil {
+		return cells.Capabilities{}, fmt.Errorf("overlay: init cells runtime for probe: %w", err)
+	}
+	defer func() { _ = rt.Close() }()
+	caps, err := rt.Probe(ctx)
+	if err != nil {
+		return cells.Capabilities{}, fmt.Errorf("overlay: probe cells runtime: %w", err)
+	}
+	return caps, nil
+}
+
 // PrepareCellSessionWithOptions creates an isolated Cells CoW session with optional gateway egress.
 func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileChange, opts CellSessionOptions) (*Session, error) {
 	s, err := initBaseSession(workDir, claims, seed)
@@ -108,7 +148,7 @@ func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileC
 		return fail(fmt.Errorf("overlay: prepare cells cache: %w", err))
 	}
 	stateDir := filepath.Join(filepath.Dir(cellCache), "cells-state")
-	rt, releaseRT, err := acquirePooledCellRuntime(s.absRoot, cellCache, stateDir)
+	rt, releaseRT, err := acquirePooledCellRuntime(s.absRoot, cellCache, stateDir, opts.Backend)
 	if err != nil {
 		return fail(fmt.Errorf("overlay: init cells runtime: %w", err))
 	}
@@ -119,9 +159,19 @@ func PrepareCellSessionWithOptions(workDir string, claims []string, seed []FileC
 		releaseRT()
 		return fail(fmt.Errorf("overlay: probe cells runtime: %w", err))
 	}
-	tier := cells.TierWorkspace
-	if caps.MaxTier >= uint8(cells.TierHardened) {
-		tier = cells.TierHardened
+	tier := opts.MinimumTier
+	if tier == 0 {
+		tier = cells.TierWorkspace
+		if caps.MaxTier >= uint8(cells.TierHardened) {
+			tier = cells.TierHardened
+		}
+	} else if tier >= cells.TierDedicatedVM && caps.MaxTier < uint8(cells.TierDedicatedVM) {
+		releaseRT()
+		reason := strings.TrimSpace(caps.UnavailableReason)
+		if reason != "" {
+			reason = " (" + reason + ")"
+		}
+		return fail(fmt.Errorf("overlay: Tier-2 hardware VM isolation is unavailable on backend %q (max_tier=%d, trust_boundary=%q)%s; configure CELLS_VM_HYPERVISOR/CELLS_VM_KERNEL/CELLS_VM_ROOTFS on Linux or CELLS_VZ_HELPER/CELLS_VZ_KERNEL/CELLS_VZ_ROOTFS on macOS", caps.Backend, caps.MaxTier, caps.TrustBoundary, reason))
 	}
 	netPolicy := cells.NetworkPolicy{Mode: "none"}
 	if strings.TrimSpace(opts.GatewaySocket) != "" {

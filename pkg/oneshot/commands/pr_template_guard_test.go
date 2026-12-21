@@ -50,16 +50,16 @@ func TestUnusableRangesAreRejected(t *testing.T) {
 	if !strings.Contains(body, "> - [ ] A") || !hasWarning(ws, `"A" is ticked in the template, cleared`, false) {
 		t.Errorf("body =\n%s\nwarnings %v", body, ws)
 	}
-	// A block quote at the start of a document gets no source ranges from the
-	// parser: the reading is refused, with a problem, not trusted.
-	if d := readMarkdown("> - [X] A"); len(d.Problems) == 0 || len(d.Tasks) != 0 {
+	// On mdpp v0.6.3, a block quote at the start of a document carries valid
+	// source ranges, so the ticked task is parsed cleanly without a problem.
+	if d := readMarkdown("> - [X] A"); len(d.Problems) != 0 || len(d.Tasks) != 1 || !d.Tasks[0].Checked || d.Tasks[0].Item != "A" {
 		t.Errorf("problems %v, tasks %v", d.Problems, d.Tasks)
 	}
-	// Notes with an alert: the parser shifts the ranges after it; nothing of the
-	// notes is lost, with a template, without one and with --template=false.
+	// Notes with an alert: mdpp v0.6.3 keeps exact ranges, so Evidence is
+	// carried cleanly under its heading with nothing lost.
 	notes := "> [!NOTE]\nx\n\n## Evidence\nObserved.\n"
 	body, ws = shapeBody(t, "## Summary\n<!-- describe -->\n", notes, PRResult{Sections: map[string]string{"summary": "Change"}})
-	if !strings.Contains(body, "Observed.") || !hasWarning(ws, "carried as written", false) {
+	if !strings.Contains(body, "### Evidence\n\nObserved.") || len(ws) != 0 {
 		t.Errorf("template: body =\n%s\nwarnings %v", body, ws)
 	}
 	note, _, _ := NewPRNote(RawPRNote{Path: "n.md", Text: notes})

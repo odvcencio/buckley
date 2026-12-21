@@ -428,6 +428,32 @@ func TestCompileSwarmRejectsWorkerOnlyAttributesAtSwarmLevel(t *testing.T) {
 	}
 }
 
+func TestCompileSwarmAcceptsVMIsolation(t *testing.T) {
+	src := `swarm "vm_iso" {
+  isolation = "vm"
+  execution_mode = "inproc"
+  worker "w1" {
+    initial_task = "run isolated"
+    isolation = "vm"
+  }
+}`
+	res, err := CompileSwarm("vm.eus", []byte(src), CompileOptions{})
+	if err != nil {
+		t.Fatalf("expected isolation=vm to compile, got %v", err)
+	}
+	if res.Params["isolation"] != "vm" {
+		t.Fatalf("params isolation = %v, want vm", res.Params["isolation"])
+	}
+	workers, ok := res.Params["workers"].([]any)
+	if !ok || len(workers) != 1 {
+		t.Fatalf("worker isolation = %#v, want 1 vm worker", res.Params["workers"])
+	}
+	w, ok := workers[0].(map[string]any)
+	if !ok || w["isolation"] != "vm" {
+		t.Fatalf("worker isolation = %#v, want vm", workers[0])
+	}
+}
+
 func TestCompileSwarmVerifyTimeoutAndPromoteIncremental(t *testing.T) {
 	src := `
 swarm "attributes" {

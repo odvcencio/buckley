@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/odvcencio/cells"
 	eusocia "github.com/odvcencio/eusocia"
 
 	"m31labs.dev/buckley/pkg/agentcoord"
@@ -634,13 +635,13 @@ func parseSwarmWorker(raw any, index, groupTimeout int, defaults swarmDefaults) 
 	if v, present := m["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, or cell", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, cell, or vm", index)
 		}
 		switch strings.TrimSpace(s) {
-		case "", overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell:
+		case "", overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell, overlay.ModeVM:
 			w.isolation = strings.TrimSpace(s)
 		default:
-			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, or cell", index)
+			return swarmWorker{}, fmt.Errorf("workers[%d].isolation must be none, shared, overlay, cell, or vm", index)
 		}
 	}
 	w.strategy = defaults.strategy
@@ -1678,13 +1679,13 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if v, present := params["isolation"]; present {
 		s, ok := v.(string)
 		if !ok {
-			return swarmResult(nil, "isolation must be none, shared, overlay, or cell"), nil
+			return swarmResult(nil, "isolation must be none, shared, overlay, cell, or vm"), nil
 		}
 		switch strings.TrimSpace(s) {
-		case overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell:
+		case overlay.ModeNone, overlay.ModeShared, overlay.ModeOverlay, overlay.ModeCell, overlay.ModeVM:
 			topIsolation = strings.TrimSpace(s)
 		default:
-			return swarmResult(nil, "isolation must be none, shared, overlay, or cell"), nil
+			return swarmResult(nil, "isolation must be none, shared, overlay, cell, or vm"), nil
 		}
 	}
 	overlayExplicitTrue := false
@@ -1708,7 +1709,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 	if overlayExplicitTrue && (topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared) {
 		return swarmResult(nil, fmt.Sprintf("overlay: true conflicts with isolation: %s", topIsolation)), nil
 	}
-	if overlayExplicitFalse && (topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell) {
+	if overlayExplicitFalse && (topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell || topIsolation == overlay.ModeVM) {
 		return swarmResult(nil, fmt.Sprintf("overlay: false conflicts with isolation: %s", topIsolation)), nil
 	}
 	economy := false
@@ -2106,7 +2107,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 	var overlayEnabled bool
-	if overlayExplicitTrue || topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell {
+	if overlayExplicitTrue || topIsolation == overlay.ModeOverlay || topIsolation == overlay.ModeCell || topIsolation == overlay.ModeVM {
 		overlayEnabled = !economy && send == nil
 	} else if overlayExplicitFalse || topIsolation == overlay.ModeNone || topIsolation == overlay.ModeShared {
 		overlayEnabled = false
@@ -2236,10 +2237,14 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			batch.gatewayAllowlist = gatewayAllowlist
 		}
 		batch.verifyTrain = newSwarmVerifyTrain(workDir, verificationWrapper, verifySem, batch.verifyChildGOMAXPROCS)
-		batch.verifyTrain.SetCellIsolation(topIsolation == overlay.ModeCell, overlay.CellSessionOptions{
+		cellOpts := overlay.CellSessionOptions{
 			GatewaySocket: batch.gatewaySocket,
 			Allowlist:     batch.gatewayAllowlist,
-		})
+		}
+		if topIsolation == overlay.ModeVM {
+			cellOpts.MinimumTier = cells.TierDedicatedVM
+		}
+		batch.verifyTrain.SetCellIsolation(topIsolation == overlay.ModeCell || topIsolation == overlay.ModeVM, cellOpts)
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {

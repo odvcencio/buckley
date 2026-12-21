@@ -1,3 +1,5 @@
+//go:build !buckley_slim
+
 package builtin
 
 import (

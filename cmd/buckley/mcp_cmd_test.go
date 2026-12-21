@@ -513,3 +513,94 @@ func TestMCPCommand_HTTPServerGracefulDegradationWhenStoresMissing(t *testing.T)
 		t.Fatalf("expected missing DB file not to be created, stat err = %v", err)
 	}
 }
+
+func TestMCPManage_RoundTripAndValidation(t *testing.T) {
+	home := t.TempDir()
+	work := t.TempDir()
+	t.Setenv("HOME", home)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(work); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	// Seed an unrelated top-level key and verify it is preserved.
+	cfgDir := filepath.Join(home, ".buckley")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("custom_key: keep_me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	// Invalid command fails validation.
+	if code := runMCPCommandWithIO(context.Background(), []string{"add", "bad", "--", "buckley-nonexistent-cmd-xyz"}, &out, &errBuf, nil); code == 0 {
+		t.Fatalf("expected validation error for missing command")
+	}
+
+	// Add -> list -> list --json -> remove (user scope).
+	out.Reset()
+	errBuf.Reset()
+	if code := runMCPCommandWithIO(context.Background(), []string{"add", "echo", "--env", "FOO=bar", "--timeout", "15s", "--", "/bin/echo", "hi"}, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("add failed (code=%d stderr=%s)", code, errBuf.String())
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "custom_key: keep_me") {
+		t.Fatalf("expected unrelated key preserved:\n%s", string(raw))
+	}
+
+	out.Reset()
+	if code := runMCPCommandWithIO(context.Background(), []string{"list"}, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("list failed: %s", errBuf.String())
+	}
+	if !strings.Contains(out.String(), "echo") || !strings.Contains(out.String(), "/bin/echo hi") {
+		t.Fatalf("unexpected list output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := runMCPCommandWithIO(context.Background(), []string{"list", "--json"}, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("list --json failed: %s", errBuf.String())
+	}
+	var listed struct {
+		Enabled bool `json:"enabled"`
+		Servers []struct {
+			Name    string            `json:"name"`
+			Command string            `json:"command"`
+			Args    []string          `json:"args"`
+			Env     map[string]string `json:"env"`
+			Enabled bool              `json:"enabled"`
+		} `json:"servers"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil {
+		t.Fatalf("decode list json: %v\n%s", err, out.String())
+	}
+	if !listed.Enabled || len(listed.Servers) != 1 || listed.Servers[0].Name != "echo" || listed.Servers[0].Env["FOO"] != "bar" {
+		t.Fatalf("unexpected json list: %+v", listed)
+	}
+
+	out.Reset()
+	if code := runMCPCommandWithIO(context.Background(), []string{"remove", "echo"}, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("remove failed: %s", errBuf.String())
+	}
+	if code := runMCPCommandWithIO(context.Background(), []string{"remove", "echo"}, &out, &errBuf, nil); code == 0 {
+		t.Fatalf("expected error removing missing server")
+	}
+
+	// Project scope round-trip.
+	out.Reset()
+	errBuf.Reset()
+	if code := runMCPCommandWithIO(context.Background(), []string{"add", "proj", "--project", "--disabled", "--", "missing-tool"}, &out, &errBuf, nil); code != 0 {
+		t.Fatalf("project add failed (code=%d stderr=%s)", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(work, ".buckley", "config.yaml")); err != nil {
+		t.Fatalf("expected project config created: %v", err)
+	}
+}

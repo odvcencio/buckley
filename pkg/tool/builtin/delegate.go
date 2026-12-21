@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/odvcencio/cells"
 	"m31labs.dev/buckley/internal/commandoutput"
 	"m31labs.dev/buckley/pkg/agentcoord"
 	"m31labs.dev/buckley/pkg/agentloop"
@@ -683,7 +684,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 				Description: "Give each worker one request, no tools, and minimal effort unless overridden. Conflicting caps or tools are rejected.",
 			},
 			"verification_command": {Type: "string", Description: "Verification command or \"auto\" (recommended for Go overlays: Canopy derives ::decl:-targeted tests and coalesces concurrent runs on the verification train)."},
-			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, overlay, or cell.", Enum: []string{"none", "shared", "overlay", "cell"}},
+			"isolation":            {Type: "string", Description: "Workspace isolation mode: none, shared, overlay, cell, or vm.", Enum: []string{"none", "shared", "overlay", "cell", "vm"}},
 			"overlay":              {Type: "boolean", Description: "Run writable swarm workers inside copy-on-write filesystem overlays and reconcile changes atomically."},
 			"hydrate":              {Type: "boolean", Description: "Auto-hydrate worker prompts with Canopy structural outlines and claimed declarations."},
 			"verification_wrapper": {Type: "string", Description: "Optional wrapper prepended to worker run_verification commands (for example, local-heavy)."},
@@ -740,7 +741,7 @@ func (t *SubagentTool) Parameters() ParameterSchema {
 						"id":                   {Type: "string"},
 						"depends_on":           {Type: "array", Items: &PropertySchema{Type: "string"}},
 						"hydrate":              {Type: "boolean"},
-						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay", "cell"}},
+						"isolation":            {Type: "string", Enum: []string{"none", "shared", "overlay", "cell", "vm"}},
 						"role":                 {Type: "string", Enum: []string{"worker", "scout", "review", "reviewer", "repair", "repairer", "implementer", "entity_editor", "verifier"}},
 						"gate":                 {Type: "boolean"},
 						"handoff":              {Type: "boolean"},
@@ -1092,8 +1093,8 @@ func (t *SubagentTool) spawnAdmitted(ctx context.Context, coordinator agentcoord
 		return &Result{Success: false, Error: "max_cost_usd " + err.Error()}, nil
 	}
 	iso := delegateStringParam(params, "isolation")
-	if iso != "" && iso != "none" && iso != "shared" && iso != "overlay" && iso != "cell" {
-		return &Result{Success: false, Error: fmt.Sprintf("invalid isolation %q (must be none, shared, overlay, or cell)", iso)}, nil
+	if iso != "" && iso != "none" && iso != "shared" && iso != "overlay" && iso != "cell" && iso != "vm" {
+		return &Result{Success: false, Error: fmt.Sprintf("invalid isolation %q (must be none, shared, overlay, cell, or vm)", iso)}, nil
 	}
 	if vw := delegateStringParam(params, "verification_wrapper"); vw != "" {
 		if err := ValidateVerificationWrapper(vw); err != nil {
@@ -1675,15 +1676,18 @@ func (r *buckleySubagentRunner) runCaptured(ctx context.Context, request subagen
 	}
 	resolved.GraftResources = request.WorkspaceClaims
 	isoMode := strings.ToLower(strings.TrimSpace(request.Isolation))
-	useCell := isoMode == overlay.ModeCell && strings.TrimSpace(workDir) != ""
+	useCell := (isoMode == overlay.ModeCell || isoMode == overlay.ModeVM) && strings.TrimSpace(workDir) != ""
 	if useCell && !useInProc {
-		return subagent.CapturedOutput{}, fmt.Errorf("isolation %q requires inproc execution mode so model calls stay outside the isolated cell", overlay.ModeCell)
+		return subagent.CapturedOutput{}, fmt.Errorf("isolation %q requires inproc execution mode so model calls stay outside the isolated cell", isoMode)
 	}
 	useOverlay := isoMode == overlay.ModeOverlay && strings.TrimSpace(workDir) != ""
 	var sess *overlay.Session
 	var snapshotWorker *graft.Worker
 	if useCell {
 		var cellOpts overlay.CellSessionOptions
+		if isoMode == overlay.ModeVM {
+			cellOpts.MinimumTier = cells.TierDedicatedVM
+		}
 		if batch != nil && strings.TrimSpace(batch.gatewaySocket) != "" {
 			cellOpts.GatewaySocket = strings.TrimSpace(batch.gatewaySocket)
 			cellOpts.Allowlist = append([]string(nil), batch.gatewayAllowlist...)

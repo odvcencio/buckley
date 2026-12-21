@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/odvcencio/cells"
 	"m31labs.dev/buckley/pkg/chatcheck"
 	"m31labs.dev/buckley/pkg/config"
 	"m31labs.dev/buckley/pkg/model"
@@ -23,6 +25,32 @@ func TestRunDoctorCommandUnknown(t *testing.T) {
 	err := runDoctorCommand([]string{"bogus"})
 	if err == nil || !strings.Contains(err.Error(), "unknown doctor command") {
 		t.Fatalf("err=%v want unknown doctor command", err)
+	}
+}
+
+func TestDoctorIsolation_TextAndJSON(t *testing.T) {
+	work := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if err := runDoctorIsolationCommandWithIO(context.Background(), nil, work, &out, &errBuf); err != nil {
+		t.Fatalf("doctor isolation text: %v", err)
+	}
+	text := out.String()
+	for _, want := range []string{"Backend:", "Max tier:", "Trust boundary:", "Multi-tenant safe:", "Landlock:", "OverlayFS:"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("text output missing %q:\n%s", want, text)
+		}
+	}
+
+	out.Reset()
+	if err := runDoctorIsolationCommandWithIO(context.Background(), []string{"--json"}, work, &out, &errBuf); err != nil {
+		t.Fatalf("doctor isolation json: %v", err)
+	}
+	var caps cells.Capabilities
+	if err := json.Unmarshal(out.Bytes(), &caps); err != nil {
+		t.Fatalf("unmarshal json: %v\n%s", err, out.String())
+	}
+	if strings.TrimSpace(caps.Backend) == "" {
+		t.Fatalf("expected non-empty backend, got %+v", caps)
 	}
 }
 

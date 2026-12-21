@@ -10,7 +10,7 @@ import (
 )
 
 const swarmCommandUsage = `Usage: /swarm <command>
-  /swarm plan [--model id] [--isolation overlay|cell|none] [--file-slices] <targets...> -- <goal>
+  /swarm plan [--model id] [--isolation overlay|cell|vm|none] [--file-slices] <targets...> -- <goal>
   /swarm check <path|@template>
   /swarm run <path|@template> [--param k=v ...]
   /swarm status <id> | runs [status] | pause <id> [reason] | resume <id> | stop <id> [reason]
@@ -42,7 +42,7 @@ func parseSwarmCommand(args []string) (parsedSwarmCommand, error) {
 				if i+1 >= separator { return usageErr() }
 				key, value := strings.TrimPrefix(args[i], "--"), args[i+1]
 				if strings.TrimSpace(value) == "" { return usageErr() }
-				if key == "isolation" && value != "overlay" && value != "cell" && value != "none" { return usageErr() }
+				if key == "isolation" && value != "overlay" && value != "cell" && value != "vm" && value != "none" { return usageErr() }
 				params[key] = value
 				i++
 			case "--file-slices":

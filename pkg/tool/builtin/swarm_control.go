@@ -2271,7 +2271,7 @@ func (c *swarmController) canLaunchLocked(idx int) bool {
 			return false
 		}
 	}
-	if c.overlayEnabled && (c.workers[idx].isolation == overlay.ModeOverlay || c.workers[idx].isolation == overlay.ModeCell) {
+	if c.overlayEnabled && (c.workers[idx].isolation == overlay.ModeOverlay || c.workers[idx].isolation == overlay.ModeCell || c.workers[idx].isolation == overlay.ModeVM) {
 		return true
 	}
 	for _, pkg := range c.workerPkgs[idx] {

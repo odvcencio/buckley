@@ -1,3 +1,5 @@
+//go:build !buckley_slim
+
 // Package dapr adapts the durability ports to the Dapr workflow runtime
 // through the durabletask-go SDK (spec.durable-execution-dapr, Phase 1).
 // Workflow code in this package is deterministic orchestration only:
