@@ -30,64 +30,9 @@ import (
 
 const maxSwarmRequestSize = 1 << 20
 
-func swarmEnvelopeInt(v any) (int, bool) {
-	switch tv := v.(type) {
-	case int:
-		return tv, true
-	case int64:
-		return int(tv), true
-	case float64:
-		if tv != float64(int(tv)) {
-			return 0, false
-		}
-		return int(tv), true
-	default:
-		return 0, false
-	}
-}
-
-func swarmEnvelopeNumber(v any) (float64, bool) {
-	switch tv := v.(type) {
-	case int:
-		return float64(tv), true
-	case int64:
-		return float64(tv), true
-	case float64:
-		return tv, true
-	default:
-		return 0, false
-	}
-}
-
-func swarmEnvelopeStringSlice(v any, field string) ([]string, error) {
-	switch arr := v.(type) {
-	case []string:
-		out := make([]string, 0, len(arr))
-		for _, item := range arr {
-			if strings.TrimSpace(item) == "" {
-				return nil, fmt.Errorf("parse swarm request %s: entries must be nonempty strings", field)
-			}
-			out = append(out, strings.TrimSpace(item))
-		}
-		return out, nil
-	case []any:
-		out := make([]string, 0, len(arr))
-		for _, item := range arr {
-			s, ok := item.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return nil, fmt.Errorf("parse swarm request %s: entries must be nonempty strings", field)
-			}
-			out = append(out, strings.TrimSpace(s))
-		}
-		return out, nil
-	default:
-		return nil, fmt.Errorf("parse swarm request %s: %s must be an array of strings", field, field)
-	}
-}
-
 // validateSwarmEnvelope validates the top-level swarm envelope keys and types;
 // the swarm core validates per-worker fields.
-func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
+func validateSwarmEnvelopeBase(envelope map[string]any) (map[string]any, error) {
 	if envelope == nil {
 		return nil, fmt.Errorf("swarm request is empty")
 	}
@@ -96,7 +41,7 @@ func validateSwarmEnvelope(envelope map[string]any) (map[string]any, error) {
 		case "action", "workers", "timeout_seconds", "verify_timeout_seconds", "max_concurrency", "economy", "model", "effort", "profile", "verification_command", "overlay", "hydrate", "isolation", "execution_mode", "verification_wrapper",
 			"swarm_id", "scratch_dir", "scratch_namespace", "handoff", "max_retries", "fallback_model", "auto_repair", "repair_model", "max_repair_attempts", "commit_policy", "pause_after", "progress", "auto_commit", "commit_push",
 			"worker_defaults", "dry_run", "scratch", "max_verify_concurrency", "model_pool", "promote_by_initiative", "promote_incremental", "auto_context",
-			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn",
+			"quality_gates", "bisect_on_verify_failure", "allow_self_spawn", "auto_continue_partials", "max_continuations",
 			"strategy", "tournament_n", "tournament_models", "verify_mode", "turn_window", "context_fold_tool_calls", "fold_tool_calls", "on_scope_fault", "min_concurrency", "min_free_mem_mb", "elastic",
 			"egress", "gateway_rules", "network_allowlist", "image", "secrets":
 		default:
@@ -614,6 +559,10 @@ func runAgentSwarm(args []string) error {
 	noHandoffSet := false
 	autoCommitTrue := false
 	autoCommitFalse := false
+	autoContinuePartialsTrue := false
+	autoContinuePartialsFalse := false
+	maxContinuations := 0
+	maxContinuationsSet := false
 	commitPushSet := false
 	dryRunSet := false
 	noScratchSet := false
@@ -873,6 +822,31 @@ func runAgentSwarm(args []string) error {
 				return fmt.Errorf("invalid --commit-policy %q: must be all or completed", commitPolicy)
 			}
 			commitPolicySet = true
+		case args[i] == "--max-continuations":
+			if maxContinuationsSet {
+				return fmt.Errorf("duplicate --max-continuations flag")
+			}
+			if i+1 >= len(args) {
+				return fmt.Errorf("usage: buckley agent swarm --max-continuations N")
+			}
+			i++
+			n, perr := strconv.Atoi(strings.TrimSpace(args[i]))
+			if perr != nil || n < 0 || n > 3 {
+				return fmt.Errorf("invalid --max-continuations %q: must be 0..3", args[i])
+			}
+			maxContinuations = n
+			maxContinuationsSet = true
+		case strings.HasPrefix(args[i], "--max-continuations="):
+			if maxContinuationsSet {
+				return fmt.Errorf("duplicate --max-continuations flag")
+			}
+			raw := strings.TrimSpace(strings.TrimPrefix(args[i], "--max-continuations="))
+			n, perr := strconv.Atoi(raw)
+			if perr != nil || n < 0 || n > 3 {
+				return fmt.Errorf("invalid --max-continuations %q: must be 0..3", raw)
+			}
+			maxContinuations = n
+			maxContinuationsSet = true
 		case args[i] == "--max-retries":
 			if i+1 >= len(args) {
 				return fmt.Errorf("usage: buckley agent swarm --max-retries N")
@@ -911,6 +885,10 @@ func runAgentSwarm(args []string) error {
 			autoCommitTrue = true
 		case args[i] == "--no-auto-commit":
 			autoCommitFalse = true
+		case args[i] == "--auto-continue-partials":
+			autoContinuePartialsTrue = true
+		case args[i] == "--no-auto-continue-partials":
+			autoContinuePartialsFalse = true
 		case args[i] == "--commit-push":
 			commitPushSet = true
 		case args[i] == "--dry-run":
@@ -1093,6 +1071,9 @@ func runAgentSwarm(args []string) error {
 	if autoCommitTrue && autoCommitFalse {
 		return fmt.Errorf("--auto-commit and --no-auto-commit cannot be combined")
 	}
+	if autoContinuePartialsTrue && autoContinuePartialsFalse {
+		return fmt.Errorf("--auto-continue-partials and --no-auto-continue-partials cannot be combined")
+	}
 	if detachSet && detachedChild {
 		return fmt.Errorf("--detach and --detached-child cannot be combined")
 	}
@@ -1102,12 +1083,12 @@ func runAgentSwarm(args []string) error {
 	if resumeSet && (fileSet || entitiesSet || recoverSet || len(tailnetPeers) > 0 || receiveSet || recordSet) {
 		return fmt.Errorf("--resume cannot be combined with --file, --entities, --recover-swarm, --tailnet, --receive-writes, or --record-swarm")
 	}
-	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset) {
+	if entitiesSet && (swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || autoContinuePartialsTrue || autoContinuePartialsFalse || maxContinuationsSet || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset) {
 		return fmt.Errorf("--entities cannot be combined with swarm execution control flags")
 	}
 	if recoverSet {
 		if compact || entitiesSet || overlaySet || noOverlaySet || isolationSet || executionModeSet || verificationWrapperSet || hydrateTrue || hydrateFalse || len(tailnetPeers) > 0 || tailnetWrite || tailnetBalance || tailnetReceipts || receiveSet || fileSet || recordSet ||
-			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset {
+			swarmIDSet || profileSet || detachSet || detachedChild || resumeSet || progressSet || autoRepairSet || repairModelSet || commitPolicySet || maxRetriesSet || fallbackModelSet || noHandoffSet || autoCommitTrue || autoCommitFalse || autoContinuePartialsTrue || autoContinuePartialsFalse || maxContinuationsSet || commitPushSet || dryRunSet || noScratchSet || maxConcurrencySet || minConcurrencySet || (elasticTrue || elasticFalse || elasticAuto) || maxVerifyConcurrencySet || promoteByInitiativeSet || verifyTimeoutSecondsSet || promoteIncrementalSet || len(rawParams) > 0 || allowSunset {
 			return fmt.Errorf("--recover-swarm cannot be combined with other swarm execution flags")
 		}
 		return recoverSwarmJournal(recoverSwarm)
@@ -1232,6 +1213,14 @@ func runAgentSwarm(args []string) error {
 		} else if autoCommitFalse {
 			overrides["auto_commit"] = false
 		}
+		if autoContinuePartialsTrue {
+			overrides["auto_continue_partials"] = true
+		} else if autoContinuePartialsFalse {
+			overrides["auto_continue_partials"] = false
+		}
+		if maxContinuationsSet {
+			overrides["max_continuations"] = maxContinuations
+		}
 		if commitPushSet {
 			overrides["commit_push"] = true
 		}
@@ -1341,6 +1330,14 @@ func runAgentSwarm(args []string) error {
 			params["auto_commit"] = true
 		} else if autoCommitFalse {
 			params["auto_commit"] = false
+		}
+		if autoContinuePartialsTrue {
+			params["auto_continue_partials"] = true
+		} else if autoContinuePartialsFalse {
+			params["auto_continue_partials"] = false
+		}
+		if maxContinuationsSet {
+			params["max_continuations"] = maxContinuations
 		}
 		if commitPushSet {
 			params["commit_push"] = true

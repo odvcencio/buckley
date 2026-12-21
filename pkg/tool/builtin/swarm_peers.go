@@ -32,6 +32,69 @@ type peerRecord struct {
 	Index *int `json:"index"`
 }
 
+// PeerCapability describes a peer's availability and worker capabilities.
+type PeerCapability struct {
+	Address        string   `json:"address"`
+	LocalFree      bool     `json:"local_free,omitempty"`
+	AvgLatencyMS   int64    `json:"avg_latency_ms,omitempty"`
+	ErrorRate      float64  `json:"error_rate,omitempty"`
+	MaxConcurrency int      `json:"max_concurrency,omitempty"`
+	Active         int      `json:"active,omitempty"`
+	Models         []string `json:"models,omitempty"`
+}
+
+// RankPeersForWorker filters unavailable peers and ranks the rest for a worker.
+func RankPeersForWorker(peers []PeerCapability, workerModel string, isReadOnly bool) []PeerCapability {
+	preferLocal := isReadOnly || strings.HasPrefix(strings.ToLower(workerModel), "ollama/") ||
+		strings.HasPrefix(strings.ToLower(workerModel), "openai_compatible/")
+
+	ranked := make([]PeerCapability, 0, len(peers))
+	for _, peer := range peers {
+		if strings.TrimSpace(peer.Address) == "" || peer.ErrorRate >= 0.5 ||
+			(peer.MaxConcurrency > 0 && peer.Active >= peer.MaxConcurrency) {
+			continue
+		}
+		if workerModel != "" && len(peer.Models) > 0 {
+			matched := false
+			for _, model := range peer.Models {
+				if strings.EqualFold(model, workerModel) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		ranked = append(ranked, peer)
+	}
+
+	utilization := func(peer PeerCapability) float64 {
+		if peer.MaxConcurrency <= 0 {
+			return 0
+		}
+		return float64(peer.Active) / float64(peer.MaxConcurrency)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		left, right := ranked[i], ranked[j]
+		if preferLocal && left.LocalFree != right.LocalFree {
+			return left.LocalFree
+		}
+		leftUtil, rightUtil := utilization(left), utilization(right)
+		if leftUtil != rightUtil {
+			return leftUtil < rightUtil
+		}
+		if left.AvgLatencyMS != right.AvgLatencyMS {
+			return left.AvgLatencyMS < right.AvgLatencyMS
+		}
+		if left.ErrorRate != right.ErrorRate {
+			return left.ErrorRate < right.ErrorRate
+		}
+		return left.Address < right.Address
+	})
+	return ranked
+}
+
 func dispatchPeerWorkers(ctx context.Context, params map[string]any, workers []swarmWorker, concurrency int, peers []string, send func(context.Context, string, []byte) ([]byte, error), allowWrites bool) *Result {
 	if len(peers) == 0 {
 		return swarmResult(nil, "at least one peer is required")

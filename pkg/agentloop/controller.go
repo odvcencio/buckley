@@ -345,6 +345,7 @@ const (
 	// or tool-call ceiling, an exact/outcome repeat, or a short cycle).
 	// Result.GuardDecision carries the underlying Decision.
 	FinishReasonLoopGuard = "loop_guard"
+	FinishReasonStop      = "stop"
 	// FinishReasonStepCap means ControllerConfig.StepCap (a persona-derived
 	// iteration budget) stopped the turn before the Governor's own ceiling
 	// would have.
@@ -832,6 +833,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
 				return result, err
 			}
+			if contractEnabled && contract.PromoteVerifiedStop && contract.evaluate(result.Progress) == nil {
+				return c.finalizeVerifiedStop(ctx, result, result.Rounds)
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 		if c.cfg.FinalizeOnStop && c.effectiveMaxModelRequests() > 0 && c.cfg.Governor.ToolCalls() > 0 && result.ModelRequests+1 >= c.effectiveMaxModelRequests() {
@@ -1185,6 +1189,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds, &progress); err != nil {
 				return result, err
 			}
+			if contractEnabled && contract.PromoteVerifiedStop && contract.evaluate(result.Progress) == nil {
+				return c.finalizeVerifiedStop(ctx, result, result.Rounds)
+			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
 		if c.cfg.History != nil {
@@ -1262,6 +1269,9 @@ func (c *Controller) Run(ctx context.Context) (result *Result, runErr error) {
 			c.recordDecision(ctx, stopDecision.Kind, stopDecision.Reason)
 			if err := c.maybeRunAutoVerification(ctx, result, result.Rounds+1, &progress); err != nil {
 				return result, err
+			}
+			if contractEnabled && contract.PromoteVerifiedStop && contract.evaluate(result.Progress) == nil {
+				return c.finalizeVerifiedStop(ctx, result, result.Rounds)
 			}
 			return c.finalizeStoppedTurn(ctx, result, result.Rounds)
 		}
@@ -1434,6 +1444,32 @@ func (c *Controller) executeModelRound(ctx context.Context, result *Result, roun
 // harness has stopped actions. The completed transcript remains the source of
 // truth; finalization can summarize it but can neither dispatch nor invent a
 // new tool result.
+func (c *Controller) finalizeVerifiedStop(ctx context.Context, result *Result, round int) (*Result, error) {
+	result.CompletionStatus = CompletionConclusive
+	result.FinishReason = FinishReasonStop
+	result.GuardDecision = Decision{}
+	result.Termination = Termination{}
+	if strings.TrimSpace(result.Content) == "" {
+		result.Content = "The requested changes were verified successfully."
+	}
+	c.recordDecision(ctx, "verified_stop_promoted", "auto-verification passed at loop stop")
+
+	finalized, err := c.finalizeStoppedTurn(ctx, result, round)
+	if err != nil {
+		return finalized, err
+	}
+	if finalized != nil {
+		finalized.CompletionStatus = CompletionConclusive
+		finalized.FinishReason = FinishReasonStop
+		finalized.GuardDecision = Decision{}
+		finalized.Termination = Termination{}
+		if strings.TrimSpace(finalized.Content) == "" {
+			finalized.Content = "The requested changes were verified successfully."
+		}
+	}
+	return finalized, nil
+}
+
 func (c *Controller) finalizeStoppedTurn(ctx context.Context, result *Result, round int) (*Result, error) {
 	if c == nil || result == nil || !c.cfg.FinalizeOnStop {
 		return result, nil

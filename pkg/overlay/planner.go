@@ -14,15 +14,27 @@ import (
 	"m31labs.dev/canopy/pkg/model"
 )
 
+type CalibrationHint struct {
+	RecommendedMaxLOC       int     `json:"recommended_max_loc,omitempty"`
+	RecommendedMaxToolCalls int     `json:"recommended_max_tool_calls,omitempty"`
+	PassRate                float64 `json:"pass_rate,omitempty"`
+	SampleCount             int     `json:"sample_count,omitempty"`
+	RecommendTournament     bool    `json:"recommend_tournament,omitempty"`
+	FallbackModel           string  `json:"fallback_model,omitempty"`
+}
+
 type PlanOptions struct {
-	Model                string
-	Effort               string
-	Profile              string
-	Isolation            string
-	MaxConcurrency       int
-	MaxFilesPerWorker    int
-	MaxEntitiesPerWorker int
-	AutoVerify           bool
+	Model                  string
+	Effort                 string
+	Profile                string
+	Isolation              string
+	MaxConcurrency         int
+	MaxFilesPerWorker      int
+	MaxEntitiesPerWorker   int
+	AutoVerify             bool
+	Calibration            *CalibrationHint
+	PromoteIncremental     bool
+	VerifyTimeoutSeconds   float64
 }
 
 type planCompUnit struct {
@@ -46,6 +58,9 @@ type PlannedWorker struct {
 	InitialTask         string   `json:"initial_task"`
 	VerificationCommand string   `json:"verification_command,omitempty"`
 	Hydrate             bool     `json:"hydrate"`
+	MaxToolCalls        int      `json:"max_tool_calls,omitempty"`
+	Strategy            string   `json:"strategy,omitempty"`
+	TournamentN         int      `json:"tournament_n,omitempty"`
 }
 
 type SwarmPlan struct {
@@ -61,6 +76,8 @@ type SwarmPlan struct {
 	MaxVerifyConcurrency int             `json:"max_verify_concurrency,omitempty"`
 	Elastic              bool            `json:"elastic,omitempty"`
 	MinFreeMemMB         int             `json:"min_free_mem_mb,omitempty"`
+	PromoteIncremental   bool            `json:"promote_incremental,omitempty"`
+	VerifyTimeoutSeconds float64         `json:"verify_timeout_seconds,omitempty"`
 	Overlay              bool            `json:"overlay"`
 	Hydrate              bool            `json:"hydrate"`
 	Workers              []PlannedWorker `json:"workers"`
@@ -365,6 +382,32 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 		shardSize = 3
 	}
 	workersByUnit := make([][]string, len(topo.units))
+	fileLOC := map[string]int{}
+	resourceFileLOC := func(resource string) (string, int) {
+		rel := resource
+		if decl := strings.Index(rel, "::decl:"); decl >= 0 {
+			rel = rel[:decl]
+		}
+		if lines, ok := fileLOC[rel]; ok {
+			return rel, lines
+		}
+		lines := 0
+		if data, err := os.ReadFile(filepath.Join(topo.absRoot, filepath.FromSlash(rel))); err == nil && len(data) > 0 {
+			lines = strings.Count(string(data), "\n")
+			if data[len(data)-1] != '\n' {
+				lines++
+			}
+		}
+		if lines == 0 {
+			if summary, ok := topo.sumByPath[rel]; ok {
+				for _, symbol := range summary.Symbols {
+					lines = max(lines, symbol.EndLine)
+				}
+			}
+		}
+		fileLOC[rel] = lines
+		return rel, lines
+	}
 	var workers []PlannedWorker
 	var waveWorkerIDs [][]string
 	usedIDs := map[string]bool{}
@@ -388,12 +431,31 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 				depIDs = append(depIDs, workersByUnit[du]...)
 			}
 			slug := sanitizePlanSlug(unit.dirs[0])
-			for start := 0; start < len(resources); start += shardSize {
-				end := start + shardSize
-				if end > len(resources) {
-					end = len(resources)
+			for start := 0; start < len(resources); {
+				end := start
+				shardLOC := 0
+				shardFiles := map[string]bool{}
+				for end < len(resources) && end-start < shardSize {
+					rel, lines := resourceFileLOC(resources[end])
+					additionalLOC := 0
+					if !shardFiles[rel] {
+						additionalLOC = lines
+					}
+					if limit := 0; topo.opts.Calibration != nil {
+						limit = topo.opts.Calibration.RecommendedMaxLOC
+						if limit > 0 && end > start && shardLOC+additionalLOC > limit {
+							break
+						}
+					}
+					shardFiles[rel] = true
+					shardLOC += additionalLOC
+					end++
+				}
+				if end == start {
+					end++
 				}
 				shard := slices.Clone(resources[start:end])
+				start = end
 				shardSeq++
 				id := fmt.Sprintf("w%d_%d_%s", waveIdx+1, shardSeq, slug)
 				if len(id) > 64 {
@@ -440,6 +502,26 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 				if topo.opts.AutoVerify {
 					pw.VerificationCommand = SuggestVerificationCommand(topo.absRoot, shard, nil)
 				}
+				if topo.opts.Calibration != nil {
+					if maxToolCalls := topo.opts.Calibration.RecommendedMaxToolCalls; maxToolCalls > 0 {
+						pw.MaxToolCalls = maxToolCalls
+					}
+					if topo.opts.Calibration.RecommendTournament && topo.opts.Calibration.RecommendedMaxLOC > 0 {
+						workerLOC := 0
+						seenFiles := map[string]bool{}
+						for _, resource := range shard {
+							rel, lines := resourceFileLOC(resource)
+							if !seenFiles[rel] {
+								workerLOC += lines
+								seenFiles[rel] = true
+							}
+						}
+						if workerLOC > topo.opts.Calibration.RecommendedMaxLOC {
+							pw.Strategy = "tournament"
+							pw.TournamentN = 2
+						}
+					}
+				}
 				workers = append(workers, pw)
 				workersByUnit[u] = append(workersByUnit[u], id)
 				wIDs = append(wIDs, id)
@@ -479,6 +561,8 @@ func buildSwarmPlanFromSlices(topo planTopology, goal string, unitResources func
 		MaxVerifyConcurrency: maxVerifyConcurrency,
 		Elastic:              elastic,
 		MinFreeMemMB:         1536,
+		PromoteIncremental:   topo.opts.PromoteIncremental,
+		VerifyTimeoutSeconds: topo.opts.VerifyTimeoutSeconds,
 		Overlay:              overlayEnabled,
 		Hydrate:              true,
 		Workers:              workers,

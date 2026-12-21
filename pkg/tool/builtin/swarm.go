@@ -287,103 +287,6 @@ var swarmWorkerFields = map[string]bool{
 
 var swarmWorkerIDRegexp = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
 
-func swarmIntParam(value any, name string) (int, bool, error) {
-	if value == nil {
-		return 0, false, nil
-	}
-	f, ok := value.(float64)
-	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
-		return 0, true, fmt.Errorf("%s must be an integer", name)
-	}
-	if f < 0 || f >= float64(math.MaxInt) {
-		return 0, true, fmt.Errorf("%s must be a non-negative integer", name)
-	}
-	return int(f), true, nil
-}
-
-func swarmIntValue(value any, name string) (int, bool, error) {
-	switch v := value.(type) {
-	case int:
-		return v, true, nil
-	case int64:
-		return int(v), true, nil
-	case float64:
-		return swarmIntParam(v, name)
-	default:
-		return 0, value != nil, fmt.Errorf("%s must be an integer", name)
-	}
-}
-
-func swarmFloatValue(value any, name string) (float64, error) {
-	var f float64
-	switch v := value.(type) {
-	case int:
-		f = float64(v)
-	case int64:
-		f = float64(v)
-	case float64:
-		f = v
-	default:
-		return 0, fmt.Errorf("%s must be a finite non-negative number", name)
-	}
-	if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
-		return 0, fmt.Errorf("%s must be a finite non-negative number", name)
-	}
-	return f, nil
-}
-
-// commitVerifyTimeout returns the budget for final or incremental overlay verification.
-func commitVerifyTimeout(verifyTimeoutSeconds float64, stagedCount int) time.Duration {
-	if verifyTimeoutSeconds > 0 && !math.IsNaN(verifyTimeoutSeconds) && !math.IsInf(verifyTimeoutSeconds, 0) {
-		return time.Duration(verifyTimeoutSeconds * float64(time.Second))
-	}
-	d := time.Duration(max(stagedCount, 0)) * 30 * time.Second
-	if d < 3*time.Minute {
-		return 3 * time.Minute
-	}
-	if d > 10*time.Minute {
-		return 10 * time.Minute
-	}
-	return d
-}
-
-func swarmStringSlice(value any, name string) ([]string, error) {
-	if value == nil {
-		return nil, nil
-	}
-	if strs, ok := value.([]string); ok {
-		return slices.Clone(strs), nil
-	}
-	arr, ok := value.([]any)
-	if !ok {
-		return nil, fmt.Errorf("%s must be an array of strings", name)
-	}
-	out := make([]string, 0, len(arr))
-	for _, item := range arr {
-		s, ok := item.(string)
-		if !ok {
-			return nil, fmt.Errorf("%s must be an array of strings", name)
-		}
-		out = append(out, s)
-	}
-	return out, nil
-}
-
-type swarmDefaults struct {
-	model                string
-	effort               string
-	profile              string
-	verificationCommand  string
-	strategy             string
-	tournamentN          int
-	tournamentModels     []string
-	verifyMode           string
-	turnWindow           int
-	contextFoldToolCalls *int
-	onScopeFault         string
-	autoContext          *bool
-}
-
 // parseSwarmElasticParams parses min_concurrency / elastic swarm params.
 // min_concurrency must be in [1, concurrency] when present. elastic may be
 // a bool or "auto"; "auto" (and the absent default) enables scaling when
@@ -1997,6 +1900,26 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		verifyTimeoutSeconds = f
 	}
+	autoContinuePartials := false
+	autoContinuePartialsSet := false
+	if v, present := params["auto_continue_partials"]; present {
+		b, ok := v.(bool)
+		if !ok {
+			return swarmResult(nil, "auto_continue_partials must be a bool"), nil
+		}
+		autoContinuePartials = b
+		autoContinuePartialsSet = true
+	}
+	maxContinuations := 0
+	maxContinuationsSet := false
+	if v, present := params["max_continuations"]; present {
+		n, _, ierr := swarmIntValue(v, "max_continuations")
+		if ierr != nil || n < 0 || n > 3 {
+			return swarmResult(nil, "max_continuations must be between 0 and 3"), nil
+		}
+		maxContinuations = n
+		maxContinuationsSet = true
+	}
 	maxVerifyConcurrency := 0
 	maxVerifyConcurrencyExplicit := false
 	if v, present := params["max_verify_concurrency"]; present {
@@ -2196,6 +2119,12 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 		overlayEnabled = !economy && send == nil && overlayCapable && overlay.DetectBwrap() && ((concurrency > 1 && writableClaimed >= 2) || (hasDAG && writableClaimed >= 1))
 	}
+	if !autoContinuePartialsSet {
+		autoContinuePartials = overlayEnabled
+	}
+	if !maxContinuationsSet && autoContinuePartials {
+		maxContinuations = 1
+	}
 	if topIsolation != "" {
 		for i := range workers {
 			if workers[i].isolation == "" && workerIsWritable(workers[i], economy) {
@@ -2307,6 +2236,10 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 			batch.gatewayAllowlist = gatewayAllowlist
 		}
 		batch.verifyTrain = newSwarmVerifyTrain(workDir, verificationWrapper, verifySem, batch.verifyChildGOMAXPROCS)
+		batch.verifyTrain.SetCellIsolation(topIsolation == overlay.ModeCell, overlay.CellSessionOptions{
+			GatewaySocket: batch.gatewaySocket,
+			Allowlist:     batch.gatewayAllowlist,
+		})
 		if (overlayEnabled || autoRepair) && strings.TrimSpace(workDir) != "" {
 			rec, err := overlay.NewReconciler(workDir)
 			if err != nil {
@@ -2759,6 +2692,7 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 		}
 	}
 
+	continuationsByWorker := make(map[int]int)
 	for {
 		ctrl.mu.Lock()
 		skipped := ctrl.cascadeSkippedLocked()
@@ -3101,6 +3035,49 @@ func (t *SubagentTool) runSwarm(ctx context.Context, coordinator agentcoord.Coor
 				}
 				ctrl.emitEvent("worker.retrying", label, c.index, prevRunID, fmt.Sprintf("retrying after failure (attempt %d/%d)", attempt, maxRetries), nil)
 				ctrl.notifyScalerChange(scaleChanged, scaleDirection, scaleNewLimit, scaleReason, c.index, c.run.ID)
+				continue
+			}
+			canContinue := !runOK && !canRetry && !ctrl.recalled[c.index] && !ctrl.aborted && waitCtx.Err() == nil &&
+				overlayEnabled && autoContinuePartials && len(capturedPartial) > 0 &&
+				isAutoContinueEligibleError(ctrl.records[c.index].Error) &&
+				continuationsByWorker[c.index] < maxContinuations
+			if canContinue {
+				continuationsByWorker[c.index]++
+				contAttempt := continuationsByWorker[c.index]
+				var attemptUsage *agentcoord.WorkerUsage
+				if c.run.Result.Usage != nil {
+					attemptUsage = c.run.Result.Usage.Clone()
+				}
+				ctrl.records[c.index].RetryHistory = append(ctrl.records[c.index].RetryHistory, swarmAttemptRecord{
+					Attempt:    attempt,
+					RunID:      ctrl.records[c.index].RunID,
+					Model:      ctrl.workers[c.index].model,
+					State:      ctrl.records[c.index].State,
+					Error:      ctrl.records[c.index].Error,
+					DurationMS: durMS,
+					Usage:      attemptUsage,
+				})
+				prevRunID := ctrl.records[c.index].RunID
+				ctrl.retryFeedback[c.index] = formatPartialContinuationFeedback(contAttempt, maxContinuations, ctrl.records[c.index].Error, ctrl.records[c.index].PartialFiles)
+				ctrl.launched[c.index] = false
+				ctrl.done[c.index] = false
+				ctrl.failed[c.index] = false
+				ctrl.records[c.index].Error = ""
+				ctrl.records[c.index].CommitError = ""
+				ctrl.records[c.index].State = "continuing"
+				ctrl.pending = append(ctrl.pending, c.index)
+				label := ctrl.workerIDOrIndex(c.index)
+				snap, writeSnap := ctrl.maybeSnapshotLocked(ctrl.paused || ctrl.aborted)
+				ctrl.mu.Unlock()
+
+				if batch != nil && batch.reconciler != nil && prevRunID != "" {
+					batch.reconciler.DiscardWorker(prevRunID)
+				}
+				releaseCoordinatorClaims(waitCtx, coordinator, prevRunID, "continuing partial worker")
+				if writeSnap {
+					ctrl.writeSnapshot(snap)
+				}
+				ctrl.emitEvent("worker.continuing", label, c.index, prevRunID, fmt.Sprintf("continuing from partial overlay (%d/%d)", contAttempt, maxContinuations), map[string]any{"partial_files": overlayChangePaths(capturedPartial)})
 				continue
 			}
 

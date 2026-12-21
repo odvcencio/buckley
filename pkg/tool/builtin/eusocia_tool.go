@@ -3,6 +3,7 @@ package builtin
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -132,6 +133,20 @@ func (t *EusociaTool) Parameters() ParameterSchema {
 				Type:        "boolean",
 				Description: "Automatically include verification work in the plan.",
 				Default:     true,
+			},
+			"calibrate": {
+				Type:        "boolean",
+				Description: "Calibrate the plan from Corkscrew history.",
+				Default:     true,
+			},
+			"promote_incremental": {
+				Type:        "boolean",
+				Description: "Promote successful incremental work automatically.",
+				Default:     true,
+			},
+			"verify_timeout_seconds": {
+				Type:        "number",
+				Description: "Optional verification timeout in seconds; must be non-negative.",
 			},
 			"write_to": {
 				Type:        "string",
@@ -270,13 +285,54 @@ func (t *EusociaTool) executePlan(workDir string, params map[string]any) (*Resul
 	if raw, ok := params["auto_verify"]; ok {
 		autoVerify = parseBoolParam(raw, true)
 	}
+	calibrate := parseBoolParam(params["calibrate"], true)
+	promoteIncremental := parseBoolParam(params["promote_incremental"], true)
+	verifyTimeoutSeconds := float64(0)
+	if raw, ok := params["verify_timeout_seconds"]; ok {
+		switch value := raw.(type) {
+		case float64:
+			verifyTimeoutSeconds = value
+		case float32:
+			verifyTimeoutSeconds = float64(value)
+		case int:
+			verifyTimeoutSeconds = float64(value)
+		case int8:
+			verifyTimeoutSeconds = float64(value)
+		case int16:
+			verifyTimeoutSeconds = float64(value)
+		case int32:
+			verifyTimeoutSeconds = float64(value)
+		case int64:
+			verifyTimeoutSeconds = float64(value)
+		case uint:
+			verifyTimeoutSeconds = float64(value)
+		case uint8:
+			verifyTimeoutSeconds = float64(value)
+		case uint16:
+			verifyTimeoutSeconds = float64(value)
+		case uint32:
+			verifyTimeoutSeconds = float64(value)
+		case uint64:
+			verifyTimeoutSeconds = float64(value)
+		default:
+			return &Result{Success: false, Error: "verify_timeout_seconds must be a non-negative number"}, nil
+		}
+		if verifyTimeoutSeconds < 0 || math.IsNaN(verifyTimeoutSeconds) || math.IsInf(verifyTimeoutSeconds, 0) {
+			return &Result{Success: false, Error: "verify_timeout_seconds must be a non-negative number"}, nil
+		}
+	}
 	fileSlices := parseBoolParam(params["file_slices"], false)
 	opts := overlay.PlanOptions{
 		Model:          delegateStringParam(params, "model"),
 		Effort:         delegateStringParam(params, "effort"),
 		Isolation:      delegateStringParam(params, "isolation"),
-		MaxConcurrency: parseInt(params["max_concurrency"], 0),
-		AutoVerify:     autoVerify,
+		MaxConcurrency:       parseInt(params["max_concurrency"], 0),
+		AutoVerify:           autoVerify,
+		PromoteIncremental:   promoteIncremental,
+		VerifyTimeoutSeconds: verifyTimeoutSeconds,
+	}
+	if calibrate {
+		opts.Calibration = pkgeusocia.CalibratePlanFromHistory(workDir, "", "", opts.Model)
 	}
 	var (
 		plan overlay.SwarmPlan
@@ -309,9 +365,13 @@ func (t *EusociaTool) executePlan(workDir string, params map[string]any) (*Resul
 	}
 
 	data := map[string]any{
-		"eus":     string(eusBytes),
-		"workers": len(plan.Workers),
-		"waves":   plan.Waves,
+		"eus":        string(eusBytes),
+		"workers":    len(plan.Workers),
+		"waves":      plan.Waves,
+		"calibrated": opts.Calibration != nil,
+	}
+	if opts.Calibration != nil {
+		data["calibration"] = opts.Calibration
 	}
 	writeTo := strings.TrimSpace(getStringParam(params, "write_to"))
 	if writeTo != "" {

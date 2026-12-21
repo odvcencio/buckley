@@ -474,6 +474,40 @@ func TestAgentSwarm_HydrateFlagConflicts(t *testing.T) {
 	}
 }
 
+func TestValidateSwarmEnvelope_AutoContinuation(t *testing.T) {
+	base := func() map[string]any { return map[string]any{"workers": []any{}} }
+	for _, value := range []bool{true, false} {
+		env := base()
+		env["auto_continue_partials"] = value
+		params, err := validateSwarmEnvelope(env)
+		if err != nil || params["auto_continue_partials"] != value {
+			t.Fatalf("auto_continue_partials=%v: params=%v err=%v", value, params, err)
+		}
+	}
+	for _, value := range []any{"true", 1, nil} {
+		env := base()
+		env["auto_continue_partials"] = value
+		if _, err := validateSwarmEnvelope(env); err == nil {
+			t.Fatalf("expected auto_continue_partials=%v to be rejected", value)
+		}
+	}
+	for _, value := range []int{0, 1, 3} {
+		env := base()
+		env["max_continuations"] = value
+		params, err := validateSwarmEnvelope(env)
+		if err != nil || params["max_continuations"] != value {
+			t.Fatalf("max_continuations=%d: params=%v err=%v", value, params, err)
+		}
+	}
+	for _, value := range []any{-1, 4, 1.5, "1"} {
+		env := base()
+		env["max_continuations"] = value
+		if _, err := validateSwarmEnvelope(env); err == nil {
+			t.Fatalf("expected max_continuations=%v to be rejected", value)
+		}
+	}
+}
+
 func TestValidateSwarmEnvelope_MinConcurrencyAndElastic(t *testing.T) {
 	base := func() map[string]any { return map[string]any{"workers": []any{}} }
 	for name, tc := range map[string]struct {

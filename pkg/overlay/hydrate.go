@@ -27,6 +27,7 @@ type HydrateOptions struct {
 	IncludeImports     *bool  // default true
 	IncludeCallers     *bool  // default true
 	MaxImportedSymbols int    // default 30
+	MaxImportedBodyLines int   // default 24
 	MaxCallerEntries   int    // default 15
 	TaskHint           string // optional task description used to prioritize referenced symbols
 	OutlineOnly        bool   // when true, emit only target file outlines/declarations and skip sibling/import/caller scans
@@ -54,6 +55,9 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 	}
 	if opts.MaxImportedSymbols <= 0 {
 		opts.MaxImportedSymbols = 30
+	}
+	if opts.MaxImportedBodyLines <= 0 {
+		opts.MaxImportedBodyLines = 24
 	}
 	if opts.MaxCallerEntries <= 0 {
 		opts.MaxCallerEntries = 15
@@ -273,13 +277,43 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 	if !opts.OutlineOnly {
 		// Same-package sibling symbols.
 		refSet := map[string]bool{}
+		importedRefSet := map[string]bool{}
 		for _, rel := range targetFiles {
 			if sum, ok := summaryByPath[rel]; ok {
 				for _, ref := range sum.References {
 					if ref.Name != "" {
 						refSet[ref.Name] = true
+						importedRefSet[ref.Name] = true
+						if dot := strings.LastIndexByte(ref.Name, '.'); dot >= 0 && dot+1 < len(ref.Name) {
+							importedRefSet[ref.Name[dot+1:]] = true
+						}
 					}
 				}
+			}
+			// Canopy References omits some qualified Go type references (params, var decls);
+			// scan identifier tokens from the target file so referenced imported types hydrate.
+			var targetSrc []byte
+			if sc, ok := seedByRel[rel]; ok && !sc.Deleted {
+				targetSrc = sc.After
+			} else if targetHost := joinRel(absRoot, rel); ensureConfinedHostTarget(absRoot, targetHost) == nil {
+				if info, serr := os.Stat(targetHost); serr == nil && info.Mode().IsRegular() && info.Size() <= 1<<20 {
+					targetSrc, _ = os.ReadFile(targetHost)
+				}
+			}
+			for i := 0; i < len(targetSrc); {
+				c := targetSrc[i]
+				if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' {
+					j := i + 1
+					for j < len(targetSrc) && ((targetSrc[j] >= 'A' && targetSrc[j] <= 'Z') || (targetSrc[j] >= 'a' && targetSrc[j] <= 'z') || (targetSrc[j] >= '0' && targetSrc[j] <= '9') || targetSrc[j] == '_') {
+						j++
+					}
+					if j-i >= 2 {
+						importedRefSet[string(targetSrc[i:j])] = true
+					}
+					i = j
+					continue
+				}
+				i++
 			}
 		}
 		targetParentDirs := map[string]bool{}
@@ -455,9 +489,52 @@ func HydrateContext(workDir string, resources []string, seedChanges []FileChange
 							if shown > opts.MaxImportedSymbols {
 								shown = opts.MaxImportedSymbols
 							}
+							bodyLinesEmitted := 0
 							for i := 0; i < shown; i++ {
 								e := impOrdered[i]
 								fmt.Fprintf(&b, "  * %s (%s): %s %s [L%d-L%d] %s\n", e.pkgDir, e.file, e.sym.Kind, hydrateDisplayName(e.sym), e.sym.StartLine, e.sym.EndLine, e.sym.Signature)
+								kind := strings.ToLower(e.sym.Kind)
+								if !importedRefSet[e.sym.Name] || (kind != "struct" && kind != "interface" && kind != "type" && kind != "type_definition") || e.sym.StartLine <= 0 || e.sym.EndLine < e.sym.StartLine || bodyLinesEmitted >= 120 {
+									continue
+								}
+								hostTarget := joinRel(absRoot, e.file)
+								if err := ensureConfinedHostTarget(absRoot, hostTarget); err != nil {
+									continue
+								}
+								info, err := os.Stat(hostTarget)
+								if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+									continue
+								}
+								data, err := os.ReadFile(hostTarget)
+								if err != nil || len(data) > 1<<20 || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
+									continue
+								}
+								lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
+								start := e.sym.StartLine - 1
+								end := e.sym.EndLine
+								if start >= len(lines) {
+									continue
+								}
+								if end > len(lines) {
+								end = len(lines)
+								}
+								body := lines[start:end]
+								limit := opts.MaxImportedBodyLines
+								if remaining := 120 - bodyLinesEmitted; limit > remaining {
+									limit = remaining
+								}
+								shownBody := len(body)
+								if shownBody > limit {
+									shownBody = limit
+								}
+								for _, line := range body[:shownBody] {
+									b.WriteString("    " + line + "\n")
+								}
+								bodyLinesEmitted += shownBody
+								if len(body) > opts.MaxImportedBodyLines && bodyLinesEmitted < 120 {
+									b.WriteString("    // ...\n")
+									bodyLinesEmitted++
+								}
 							}
 						}
 					}

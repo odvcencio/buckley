@@ -230,6 +230,7 @@ func truncateIncompleteNoticeText(value string, limit int) string {
 type CompletionContract struct {
 	RequirePostChangeVerification bool
 	AllowGraceVerification        bool
+	PromoteVerifiedStop           bool
 	AutoVerificationCall          *model.ToolCall
 	RequireObservableChange       bool
 	MaxRepairAttempts             int

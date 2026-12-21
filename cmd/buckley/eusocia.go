@@ -60,6 +60,8 @@ func runEusociaCLI(args []string, stdout, stderr io.Writer) error {
 		return runEusociaSunset(args[1:], stdout)
 	case "run":
 		return runEusociaExec(args[1:], stdout, stderr)
+	case "conduct":
+		return runEusociaConduct(args[1:], stdout, stderr)
 	case "runs":
 		return runEusociaRuns(args[1:], stdout)
 	case "status":
@@ -101,6 +103,7 @@ Subcommands:
   cache gc [--dir DIR] [--max-age DUR]
   sunset [--dir DIR] [--backend corkscrew|json] [--pipeline NAME] --reason TEXT [--replaced-by PATH] [--archive-source hash|compressed|full] [--prune-source] <file.eus>
   run [--dir DIR] [--runs-dir DIR] [--history-dir DIR] [--backend corkscrew|json] [--cache-dir DIR] [--cache-digest sha256|stat|merkle] [--workspace-digest auto|git|stat|full|none] [--zero-copy-artifacts] [--no-cache] [--refresh-cache] [--lockfile FILE] [--pipeline NAME] [--param K=V]... [--allow-sunset] [--format text|json] <file.eus|@template>
+  conduct [--dir DIR] [--max-waves N] [--escalation-model MODEL] [--tournament-on-retry] [--verify-timeout-seconds N] [--dry-run] [--format text|json] <file.eus|@template>
   runs [--dir DIR] [--runs-dir DIR] [--status waiting|running|ok|failed] [--pipeline NAME] [--format text|json]
   status [--dir DIR] [--runs-dir DIR] [--events] [--format text|json] <run-or-swarm-id>
   pause [--dir DIR] [--runs-dir DIR] [--reason TEXT] [--format text|json] <run-or-swarm-id>
@@ -1806,6 +1809,181 @@ func recordSwarmEusociaJournal(runsDir, workDir, pipelineID, sourcePath string, 
 	if err := runLog.RecordRunCompleted(runStatus, totalCostMicros); err != nil {
 		return fmt.Errorf("record journal completion: %w", err)
 	}
+	return nil
+}
+
+func runEusociaConduct(args []string, stdout, stderr io.Writer) error {
+	pf, err := parseEusFlags(args, []eusFlagSpec{
+		{name: "dir", hasValue: true},
+		{name: "max-waves", aliases: []string{"max_waves"}, hasValue: true},
+		{name: "escalation-model", aliases: []string{"escalation_model"}, hasValue: true},
+		{name: "tournament-on-retry", aliases: []string{"tournament_on_retry"}, hasValue: false},
+		{name: "verify-timeout-seconds", aliases: []string{"verify_timeout_seconds"}, hasValue: true},
+		{name: "dry-run", aliases: []string{"dry_run"}, hasValue: false},
+		{name: "format", hasValue: true},
+	})
+	if err != nil {
+		return err
+	}
+	if len(pf.positionals) != 1 {
+		return fmt.Errorf("usage: buckley eusocia conduct [--dir DIR] [--max-waves N] [--escalation-model MODEL] [--tournament-on-retry] [--verify-timeout-seconds N] [--dry-run] [--format text|json] <file.eus|@template>")
+	}
+	format := pf.get("format")
+	if format == "" {
+		format = "text"
+	}
+	if format != "text" && format != "json" {
+		return fmt.Errorf("invalid --format %q: want text or json", format)
+	}
+	maxWaves := 2
+	if raw := strings.TrimSpace(pf.get("max-waves")); raw != "" {
+		n, convErr := strconv.Atoi(raw)
+		if convErr != nil || n < 1 || n > 5 {
+			return fmt.Errorf("invalid --max-waves %q: want integer between 1 and 5", raw)
+		}
+		maxWaves = n
+	}
+	verifyTimeoutSeconds := 0.0
+	if raw := strings.TrimSpace(pf.get("verify-timeout-seconds")); raw != "" {
+		f, convErr := strconv.ParseFloat(raw, 64)
+		if convErr != nil || f < 0 {
+			return fmt.Errorf("invalid --verify-timeout-seconds %q: want non-negative number", raw)
+		}
+		verifyTimeoutSeconds = f
+	}
+	cfg := pkgeusocia.ConductorConfig{
+		MaxWaves:             maxWaves,
+		EscalationModel:      strings.TrimSpace(pf.get("escalation-model")),
+		TournamentOnRetry:    pf.bools["tournament-on-retry"],
+		VerifyTimeoutSeconds: verifyTimeoutSeconds,
+	}
+	srcName, srcBytes, _, err := readEusSource(pf.positionals[0])
+	if err != nil {
+		return err
+	}
+	compiled, err := pkgeusocia.CompileSwarm(srcName, srcBytes, pkgeusocia.CompileOptions{CheckClaims: true})
+	if err != nil {
+		return err
+	}
+	workDir := strings.TrimSpace(pf.get("dir"))
+	if workDir == "" {
+		workDir = "."
+	}
+	initialWorkers := 0
+	if ws, ok := compiled.Params["workers"].([]any); ok {
+		initialWorkers = len(ws)
+	}
+	if pf.bools["dry-run"] {
+		payload := map[string]any{
+			"dry_run":                true,
+			"source":                 srcName,
+			"work_dir":               workDir,
+			"max_waves":              cfg.MaxWaves,
+			"escalation_model":       cfg.EscalationModel,
+			"tournament_on_retry":    cfg.TournamentOnRetry,
+			"verify_timeout_seconds": cfg.VerifyTimeoutSeconds,
+			"initial_workers":        initialWorkers,
+		}
+		if format == "json" {
+			data, merr := json.MarshalIndent(payload, "", "  ")
+			if merr != nil {
+				return merr
+			}
+			_, werr := stdout.Write(append(data, '\n'))
+			return werr
+		}
+		_, werr := fmt.Fprintf(stdout, "Conduct dry-run: %s\n  max_waves=%d initial_workers=%d tournament_on_retry=%t verify_timeout_seconds=%.0f escalation_model=%s\n",
+			srcName, cfg.MaxWaves, initialWorkers, cfg.TournamentOnRetry, cfg.VerifyTimeoutSeconds, cfg.EscalationModel)
+		return werr
+	}
+
+	currentEUS := srcBytes
+	totalCost := 0.0
+	type waveSummary struct {
+		Wave             int      `json:"wave"`
+		CostUSD          float64  `json:"cost_usd"`
+		Succeeded        int      `json:"succeeded"`
+		Failed           int      `json:"failed"`
+		RecoveredWorkers []string `json:"recovered_workers,omitempty"`
+	}
+	var waves []waveSummary
+	for wave := 1; wave <= cfg.MaxWaves; wave++ {
+		c, cerr := pkgeusocia.CompileSwarm(fmt.Sprintf("wave-%d.eus", wave), currentEUS, pkgeusocia.CompileOptions{})
+		if cerr != nil {
+			return cerr
+		}
+		res, execErr := eusociaSwarmRunner(context.Background(), workDir, c.Params)
+		if res == nil && execErr != nil {
+			return execErr
+		}
+		var outcomes []pkgeusocia.WaveWorkerOutcome
+		waveCost := 0.0
+		succCount, failCount := 0, 0
+		if res != nil && res.Data != nil {
+			var decoded struct {
+				Usage struct {
+					CostUSD float64 `json:"cost_usd"`
+				} `json:"usage"`
+				Workers []struct {
+					ID           string   `json:"id"`
+					State        string   `json:"state"`
+					Error        string   `json:"error"`
+					Model        string   `json:"model"`
+					PartialFiles []string `json:"partial_files"`
+				} `json:"workers"`
+			}
+			if raw, merr := json.Marshal(res.Data); merr == nil {
+				if uerr := json.Unmarshal(raw, &decoded); uerr == nil {
+					waveCost = decoded.Usage.CostUSD
+					totalCost += waveCost
+					for _, rw := range decoded.Workers {
+						okW := strings.EqualFold(rw.State, "completed")
+						if okW {
+							succCount++
+						} else {
+							failCount++
+						}
+						outcomes = append(outcomes, pkgeusocia.WaveWorkerOutcome{
+							WorkerID:     rw.ID,
+							Succeeded:    okW,
+							Error:        rw.Error,
+							PartialFiles: rw.PartialFiles,
+							Model:        rw.Model,
+						})
+					}
+				}
+			}
+		}
+		ws := waveSummary{Wave: wave, CostUSD: waveCost, Succeeded: succCount, Failed: failCount}
+		waves = append(waves, ws)
+		if failCount == 0 || wave == cfg.MaxWaves {
+			break
+		}
+		nextEUS, recSum, rerr := pkgeusocia.BuildRecoveryWaveEUS(currentEUS, outcomes, cfg)
+		if rerr != nil {
+			return rerr
+		}
+		if len(recSum.RecoveredWorkers) == 0 {
+			break
+		}
+		waves[len(waves)-1].RecoveredWorkers = recSum.RecoveredWorkers
+		currentEUS = nextEUS
+	}
+	if format == "json" {
+		data, merr := json.MarshalIndent(map[string]any{
+			"waves":          waves,
+			"total_cost_usd": totalCost,
+		}, "", "  ")
+		if merr != nil {
+			return merr
+		}
+		_, werr := stdout.Write(append(data, '\n'))
+		return werr
+	}
+	for _, ws := range waves {
+		fmt.Fprintf(stdout, "Wave %d: succeeded=%d failed=%d cost=$%.4f\n", ws.Wave, ws.Succeeded, ws.Failed, ws.CostUSD)
+	}
+	fmt.Fprintf(stdout, "Total cost: $%.4f\n", totalCost)
 	return nil
 }
 

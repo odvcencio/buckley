@@ -1388,21 +1388,7 @@ func (r *buckleySubagentRunner) runInProcess(
 
 	var completionContract *agentloop.CompletionContract
 	if tools["run_verification"] != nil && !isReadOnlyProfile && !strings.EqualFold(strings.TrimSpace(workerEnv["BUCKLEY_VERIFY_MODE"]), "batch") {
-		cc := &agentloop.CompletionContract{
-			RequirePostChangeVerification: true,
-			AllowGraceVerification:        true,
-			MaxRepairAttempts:             1,
-			TaskIntent:                    agentloop.MutationIntent,
-		}
-		if vc := strings.TrimSpace(request.VerificationCommand); vc != "" {
-			if argsJSON, mErr := json.Marshal(map[string]any{"command": vc}); mErr == nil {
-				cc.AutoVerificationCall = &model.ToolCall{
-					ID:       "auto-verify",
-					Type:     "function",
-					Function: model.FunctionCall{Name: "run_verification", Arguments: string(argsJSON)},
-				}
-			}
-		}
+		cc := newInProcCompletionContract(strings.TrimSpace(request.VerificationCommand))
 		completionContract = cc
 	}
 
@@ -1630,6 +1616,26 @@ func (r *buckleySubagentRunner) runInProcess(
 		return capture, stallTracker.checkWrites()
 	}
 	return capture, nil
+}
+
+func newInProcCompletionContract(verificationCommand string) *agentloop.CompletionContract {
+	cc := &agentloop.CompletionContract{
+		RequirePostChangeVerification: true,
+		AllowGraceVerification:        true,
+		PromoteVerifiedStop:           true,
+		MaxRepairAttempts:             1,
+		TaskIntent:                    agentloop.MutationIntent,
+	}
+	if verificationCommand != "" {
+		if argsJSON, err := json.Marshal(map[string]any{"command": verificationCommand}); err == nil {
+			cc.AutoVerificationCall = &model.ToolCall{
+				ID:       "auto-verify",
+				Type:     "function",
+				Function: model.FunctionCall{Name: "run_verification", Arguments: string(argsJSON)},
+			}
+		}
+	}
+	return cc
 }
 
 func inProcAbnormalStopError(res *agentloop.Result) error {

@@ -77,6 +77,8 @@ func BuckleyDialect() eusocia.Dialect {
 		"timeout_seconds":          spec(decimalType),
 		"verify_timeout_seconds":   spec(decimalType),
 		"promote_incremental":      spec(boolType),
+		"auto_continue_partials":   spec(boolType),
+		"max_continuations":        spec(intType),
 		"max_concurrency":          spec(intType),
 		"min_concurrency":          spec(intType),
 		"min_free_mem_mb":          spec(intType),

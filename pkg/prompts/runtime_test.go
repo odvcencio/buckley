@@ -54,6 +54,7 @@ func TestDefaultToolUseSystemPromptOutcomeFirst(t *testing.T) {
 		"cheapest relevant verification after the final change",
 		"Never claim",
 		"blocked or incomplete",
+		"eusocia",
 	} {
 		if !strings.Contains(DefaultToolUseSystemPrompt, want) {
 			t.Fatalf("default tool-use prompt missing %q:\n%s", want, DefaultToolUseSystemPrompt)
@@ -62,6 +63,19 @@ func TestDefaultToolUseSystemPromptOutcomeFirst(t *testing.T) {
 	for _, old := range []string{"Always take action with tools", "MUST use tools"} {
 		if strings.Contains(DefaultToolUseSystemPrompt, old) {
 			t.Fatalf("default tool-use prompt retained old pressure %q:\n%s", old, DefaultToolUseSystemPrompt)
+		}
+	}
+}
+
+func TestSwarmConductorSystemPrompt(t *testing.T) {
+	t.Parallel()
+
+	if strings.TrimSpace(SwarmConductorSystemPrompt) == "" {
+		t.Fatal("swarm conductor prompt must not be empty")
+	}
+	for _, want := range []string{"eusocia", "promote_incremental"} {
+		if !strings.Contains(SwarmConductorSystemPrompt, want) {
+			t.Errorf("swarm conductor prompt missing %q:\n%s", want, SwarmConductorSystemPrompt)
 		}
 	}
 }

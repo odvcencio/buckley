@@ -53,6 +53,8 @@ type swarmVerifyTrain struct {
 	verificationWrapper   string
 	verifySem             chan struct{}
 	verifyChildGOMAXPROCS int
+	useCells              bool
+	cellOpts              overlay.CellSessionOptions
 	window                time.Duration
 	execCombined          func(ctx context.Context, cmdStr string, changes []overlay.FileChange) (string, int, error)
 
@@ -92,6 +94,17 @@ func newSwarmVerifyTrain(workDir, verificationWrapper string, verifySem chan str
 		verifyChildGOMAXPROCS: verifyChildGOMAXPROCS,
 		window:                defaultVerifyTrainWindow,
 	}
+}
+
+func (t *swarmVerifyTrain) SetCellIsolation(enabled bool, opts overlay.CellSessionOptions) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.useCells = enabled
+	opts.Allowlist = slices.Clone(opts.Allowlist)
+	t.cellOpts = opts
+	t.mu.Unlock()
 }
 
 // Submit enqueues an eligible `go test` verification call from a worker overlay
@@ -376,6 +389,42 @@ func (t *swarmVerifyTrain) runCombined(ctx context.Context, cmdStr string, chang
 	if !ok || len(tokens) == 0 {
 		return "", -1, fmt.Errorf("verify train: invalid command %q", cmdStr)
 	}
+	t.mu.Lock()
+	useCells := t.useCells
+	cellOpts := t.cellOpts
+	cellOpts.Allowlist = slices.Clone(cellOpts.Allowlist)
+	t.mu.Unlock()
+	if useCells {
+		claimSet := make(map[string]struct{}, len(changes))
+		for _, change := range changes {
+			claimSet[change.RelPath] = struct{}{}
+		}
+		claimPaths := make([]string, 0, len(claimSet))
+		for path := range claimSet {
+			claimPaths = append(claimPaths, path)
+		}
+		sort.Strings(claimPaths)
+
+		combined, cellErr := overlay.PrepareCellSessionWithOptions(t.workDir, claimPaths, changes, cellOpts)
+		if cellErr == nil {
+			defer func() { _ = combined.Close() }()
+			if t.verificationWrapper != "" && !wrapperTokensAlreadyApplied(t.verificationWrapper, cmdStr) {
+				tokens = append(strings.Fields(t.verificationWrapper), tokens...)
+			}
+			env := os.Environ()
+			if t.verifyChildGOMAXPROCS > 0 {
+				env = replaceEnvironmentValue(env, "GOMAXPROCS", strconv.Itoa(t.verifyChildGOMAXPROCS))
+			}
+			capture := commandoutput.NewCapture(combinedVerificationOutputLimit)
+			cellCommand := quoteCellTrainCommand(tokens)
+			exitCode, runErr := combined.ExecCommand(ctx, cellCommand, t.workDir, env, capture, capture)
+			output, _ := capture.Finish()
+			if runErr != nil && ctx.Err() != nil {
+				runErr = errors.Join(ctx.Err(), runErr)
+			}
+			return output, exitCode, runErr
+		}
+	}
 	combined, err := overlay.PrepareCombinedSession(t.workDir, changes)
 	if err != nil {
 		return "", -1, fmt.Errorf("verify train: prepare combined overlay: %w", err)
@@ -400,6 +449,14 @@ func (t *swarmVerifyTrain) runCombined(ctx context.Context, cmdStr string, chang
 	cmd.Env = env
 
 	return runCombinedVerification(ctx, cmd)
+}
+
+func quoteCellTrainCommand(tokens []string) string {
+	quoted := make([]string, len(tokens))
+	for i, token := range tokens {
+		quoted[i] = "'" + strings.ReplaceAll(token, "'", "'\\''") + "'"
+	}
+	return strings.Join(quoted, " ")
 }
 
 const combinedVerificationOutputLimit = 64 << 10

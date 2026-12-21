@@ -344,6 +344,48 @@ func TestEusociaTool_Plan(t *testing.T) {
 		}
 	})
 
+	t.Run("plan controls", func(t *testing.T) {
+		params := map[string]any{}
+		for key, value := range planParams {
+			params[key] = value
+		}
+		params["calibrate"] = false
+		params["promote_incremental"] = true
+		params["verify_timeout_seconds"] = 37.5
+		res, err := tool.Execute(params)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.Success {
+			t.Fatalf("plan failed: %s", res.Error)
+		}
+		eus, _ := res.Data["eus"].(string)
+		if !strings.Contains(eus, "promote_incremental = true") {
+			t.Fatalf("generated plan does not enable incremental promotion:\\n%s", eus)
+		}
+		if !strings.Contains(eus, "verify_timeout_seconds = 37.5") {
+			t.Fatalf("generated plan does not include verification timeout:\\n%s", eus)
+		}
+		if calibrated, ok := res.Data["calibrated"].(bool); !ok || calibrated {
+			t.Fatalf("calibrated = %v, want false", res.Data["calibrated"])
+		}
+	})
+
+	t.Run("reject negative verification timeout", func(t *testing.T) {
+		params := map[string]any{}
+		for key, value := range planParams {
+			params[key] = value
+		}
+		params["verify_timeout_seconds"] = -1
+		res, err := tool.Execute(params)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.Success || !strings.Contains(res.Error, "verify_timeout_seconds") {
+			t.Fatalf("expected invalid timeout failure, got %#v", res)
+		}
+	})
+
 	t.Run("write_to", func(t *testing.T) {
 		params := map[string]any{}
 		for key, value := range planParams {

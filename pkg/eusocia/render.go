@@ -66,6 +66,8 @@ var swarmAttrPreferredOrder = []string{
 	"verify_timeout_seconds",
 	"economy",
 	"promote_incremental",
+	"auto_continue_partials",
+	"max_continuations",
 	"verification_command",
 	"verification_wrapper",
 }
@@ -169,6 +171,16 @@ func RenderPlanEUS(plan overlay.SwarmPlan) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if plan.PromoteIncremental {
+		if err := writeEUSAttr(&b, 1, "promote_incremental", true); err != nil {
+			return nil, err
+		}
+	}
+	if plan.VerifyTimeoutSeconds > 0 {
+		if err := writeEUSAttr(&b, 1, "verify_timeout_seconds", plan.VerifyTimeoutSeconds); err != nil {
+			return nil, err
+		}
+	}
 	if err := writeEUSAttr(&b, 1, "overlay", plan.Overlay); err != nil {
 		return nil, err
 	}
@@ -202,6 +214,15 @@ func RenderPlanEUS(plan overlay.SwarmPlan) ([]byte, error) {
 			}
 			if vc := strings.TrimSpace(w.VerificationCommand); vc != "" {
 				workerMap["verification_command"] = vc
+			}
+			if w.MaxToolCalls > 0 {
+				workerMap["max_tool_calls"] = w.MaxToolCalls
+			}
+			if strategy := strings.TrimSpace(w.Strategy); strategy != "" {
+				workerMap["strategy"] = strategy
+			}
+			if w.TournamentN != 0 {
+				workerMap["tournament_n"] = w.TournamentN
 			}
 			b.WriteByte('\n')
 			if err := writeEUSWorkerMap(&b, 1, workerMap, knownIDs); err != nil {
