@@ -13,6 +13,7 @@ import (
 	"m31labs.dev/buckley/pkg/ipc/gosxui"
 	"m31labs.dev/buckley/pkg/mcp"
 	"m31labs.dev/buckley/pkg/reviewstate"
+	"m31labs.dev/buckley/pkg/rules"
 	"m31labs.dev/buckley/pkg/storage"
 )
 
@@ -99,6 +100,15 @@ func attachServeIntegrations(server any, store *storage.Store, appCfg *config.Co
 			return cleanup, fmt.Errorf("initialize review history store: %w", err)
 		}
 		reviewTarget.SetReviewHistoryProvider(newReviewHistoryAdapter(reviewStore))
+	}
+
+	if auditPath := defaultArbiterAuditPath(); auditPath != "" {
+		rules.EnableAuditLog(auditPath)
+	}
+	if portholeTarget, ok := server.(interface {
+		SetSystemTelemetryProvider(ipc.SystemTelemetryProvider)
+	}); ok {
+		portholeTarget.SetSystemTelemetryProvider(newSystemTelemetryAdapter(appCfg, ""))
 	}
 
 	if mcpTarget, ok := server.(interface {

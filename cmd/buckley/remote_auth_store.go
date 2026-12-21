@@ -130,6 +130,21 @@ func authStorePath() (string, error) {
 	return filepath.Join(home, ".buckley", "remote-auth.json"), nil
 }
 
+func (s *remoteAuthStore) HostKeys() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	keys := make([]string, 0, len(s.entries))
+	for k := range s.entries {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			keys = append(keys, trimmed)
+		}
+	}
+	return keys
+}
+
 func hostKey(u *url.URL) string {
 	if u == nil {
 		return ""

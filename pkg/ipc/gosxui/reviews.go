@@ -57,38 +57,54 @@ func cloneDecisionCalibrationView(v DecisionCalibrationView) DecisionCalibration
 	return out
 }
 
-func isReviewsView(data PageData) bool {
-	return strings.EqualFold(strings.TrimSpace(data.ActiveView), ViewReviews)
-}
-
 func renderTopNav(data PageData) gosx.Node {
-	reviewsActive := isReviewsView(data)
+	active := parseActiveView(data.ActiveView)
 
 	sessionsHref := "/"
-	if data.Current != nil && strings.TrimSpace(data.Current.ID) != "" && reviewsActive {
+	if data.Current != nil && strings.TrimSpace(data.Current.ID) != "" && active != ViewSessions {
 		sessionsHref = "/?session=" + url.QueryEscape(data.Current.ID)
 	}
-	sessionsAttrs := []any{gosx.Attr("class", navTabClass(!reviewsActive))}
-	if !reviewsActive {
-		sessionsAttrs = append(sessionsAttrs, gosx.Attr("aria-current", "page"))
+
+	tab := func(href, label string, isActive bool, count int) gosx.Node {
+		attrs := []any{gosx.Attr("class", navTabClass(isActive))}
+		if isActive {
+			attrs = append(attrs, gosx.Attr("aria-current", "page"))
+		}
+		children := []any{gosx.Attrs(attrs...), gosx.Text(label)}
+		if count > 0 {
+			children = append(children, gosx.El("span", cls("nav-count tabular"), gosx.Text(formatNavBadge(count))))
+		}
+		return server.Link(href, children...)
 	}
 
-	reviewsAttrs := []any{gosx.Attr("class", navTabClass(reviewsActive))}
-	if reviewsActive {
-		reviewsAttrs = append(reviewsAttrs, gosx.Attr("aria-current", "page"))
+	swarmCount := data.SystemPulse.ActiveSwarms
+	if swarmCount == 0 && len(data.Swarms) > 0 {
+		swarmCount = len(data.Swarms)
+	}
+	pipelineCount := data.SystemPulse.PipelineCount
+	if pipelineCount == 0 && len(data.EusociaPipelines) > 0 {
+		pipelineCount = len(data.EusociaPipelines)
+	}
+	agentCount := countActiveAgentViews(data.AllAgentRuns)
+	if agentCount == 0 {
+		agentCount = len(flattenAgentViews(data.AllAgentRuns))
+	}
+	arbiterCount := data.SystemPulse.ArbiterFired
+	if arbiterCount == 0 && len(data.ArbiterEvents) > 0 {
+		arbiterCount = len(data.ArbiterEvents)
 	}
 	reviewCount := data.ReviewStats.TotalReviews
 	if reviewCount == 0 {
 		reviewCount = len(data.Reviews)
 	}
-	reviewsChildren := []any{gosx.Attrs(reviewsAttrs...), gosx.Text("Reviews & Decisions")}
-	if reviewCount > 0 {
-		reviewsChildren = append(reviewsChildren, gosx.El("span", cls("nav-count mono"), gosx.Text(strconv.Itoa(reviewCount))))
-	}
 
 	return gosx.El("nav", gosx.Attrs(gosx.Attr("class", "topbar-nav"), gosx.Attr("aria-label", "Mission Control views")),
-		server.Link(sessionsHref, gosx.Attrs(sessionsAttrs...), gosx.Text("Sessions")),
-		server.Link("/?view=reviews", reviewsChildren...),
+		tab(sessionsHref, "Sessions", active == ViewSessions, 0),
+		tab("/?view=swarms", "Swarms", active == ViewSwarms, swarmCount),
+		tab("/?view=eusocia", ".eus", active == ViewEusocia, pipelineCount),
+		tab("/?view=agents", "Agents", active == ViewAgents, agentCount),
+		tab("/?view=arbiter", "Arbiter", active == ViewArbiter, arbiterCount),
+		tab("/?view=reviews", "Reviews & Decisions", active == ViewReviews, reviewCount),
 	)
 }
 

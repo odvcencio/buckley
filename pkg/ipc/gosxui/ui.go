@@ -58,10 +58,43 @@ func partialETag(data PageData, uri string) (string, error) {
 	// CSRF token, selection and refresh state in the validator.
 	data.Sessions, data.AgentSpecs, data.Models = nil, nil, nil
 	data.ProjectRoot = ""
-	if isReviewsView(data) {
+	switch parseActiveView(data.ActiveView) {
+	case ViewReviews:
 		data.Messages, data.Todos = nil, nil
-	} else {
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
+		data.AllAgentRuns = nil
+		data.ArbiterDomains, data.ArbiterEvents, data.ArbiterEval, data.Waterfall = nil, nil, nil, nil
+	case ViewSwarms:
+		data.Messages, data.Todos = nil, nil
 		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
+		data.AllAgentRuns = nil
+		data.ArbiterDomains, data.ArbiterEvents, data.ArbiterEval, data.Waterfall = nil, nil, nil, nil
+	case ViewEusocia:
+		data.Messages, data.Todos = nil, nil
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.AllAgentRuns = nil
+		data.ArbiterDomains, data.ArbiterEvents, data.ArbiterEval, data.Waterfall = nil, nil, nil, nil
+	case ViewAgents:
+		data.Messages, data.Todos = nil, nil
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.EusociaHistory, data.EusociaCheck = nil, nil
+		data.ArbiterDomains, data.ArbiterEval, data.Waterfall = nil, nil, nil
+	case ViewArbiter:
+		data.Messages, data.Todos = nil, nil
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
+		data.AllAgentRuns = nil
+	default:
+		data.Reviews, data.ReviewStats, data.Decisions = nil, ReviewStatsView{}, DecisionCalibrationView{}
+		data.Swarms, data.SelectedSwarm = nil, nil
+		data.EusociaPipelines, data.SelectedPipeline, data.EusociaHistory, data.EusociaCheck = nil, nil, nil, nil
+		data.AllAgentRuns = nil
+		data.ArbiterDomains, data.ArbiterEvents, data.ArbiterEval, data.Waterfall = nil, nil, nil, nil
 	}
 	b, err := json.Marshal(struct {
 		Data PageData `json:"data"`
@@ -137,10 +170,25 @@ type PageData struct {
 	AgentSpecs    []AgentSpecView
 	AgentRuns     []AgentView
 	Models        []ModelView
-	Reviews       []ReviewView
-	ReviewStats   ReviewStatsView
-	Decisions     DecisionCalibrationView
-	Refresh       bool
+	Reviews             []ReviewView
+	ReviewStats         ReviewStatsView
+	Decisions           DecisionCalibrationView
+	Swarms              []SwarmSummaryView
+	SelectedSwarm       *SwarmDetailView
+	EusociaPipelines    []EusociaPipelineView
+	SelectedPipeline    *EusociaPipelineView
+	EusociaHistory      []EusociaHistoryRunView
+	EusociaCheck        *EusociaCheckResultView
+	AllAgentRuns        []AgentView
+	AgentFilter         string
+	ArbiterDomains      []ArbiterDomainView
+	ArbiterEvents       []ArbiterEventView
+	ArbiterDomainFilter string
+	ArbiterEval         *ArbiterEvalResultView
+	Waterfall           []WaterfallSpanView
+	SystemPulse         SystemPulseView
+	Notice              string
+	Refresh             bool
 }
 
 type SessionView struct {
@@ -295,8 +343,8 @@ func NewHandler(backend Backend) http.Handler {
 			if raw := strings.TrimSpace(ctx.Request.URL.Query().Get("error")); raw == safeActionFailure && data.Error == "" {
 				data.Error = safeActionFailure
 			}
-			if strings.EqualFold(strings.TrimSpace(ctx.Request.URL.Query().Get("view")), ViewReviews) {
-				data.ActiveView = ViewReviews
+			if rawView := strings.TrimSpace(ctx.Request.URL.Query().Get("view")); rawView != "" {
+				data.ActiveView = parseActiveView(rawView)
 			}
 		}
 		ctx.SetMetadata(server.Metadata{Title: server.Title{Absolute: "Buckley · Mission Control"}})
@@ -355,13 +403,84 @@ func NewHandler(backend Backend) http.Handler {
 		}
 		return "/", nil
 	}))
+	app.Mount(swarmControlActionPath, actionHandler(guard, func(ctx context.Context, r *http.Request, _ http.ResponseWriter, values url.Values) (string, error) {
+		ctrl, ok := backend.(SwarmController)
+		if !ok {
+			return "", fmt.Errorf("swarm control unavailable")
+		}
+		swarmID := strings.TrimSpace(values.Get("swarm_id"))
+		msg, err := ctrl.ControlSwarm(ctx, r, SwarmControlRequest{
+			SwarmID: swarmID,
+			Action:  strings.TrimSpace(values.Get("action")),
+			Reason:  strings.TrimSpace(values.Get("reason")),
+		})
+		if err != nil {
+			return "", err
+		}
+		dest := "/?view=swarms"
+		if swarmID != "" {
+			dest += "&swarm=" + url.QueryEscape(swarmID)
+		}
+		if msg != "" {
+			dest += "&notice=" + url.QueryEscape(msg)
+		}
+		return dest, nil
+	}))
+	var builtHandler http.Handler
+	app.Mount(eusociaCheckActionPath, inlineActionHandler(guard, func(ctx context.Context, r *http.Request, values url.Values) (http.Handler, *http.Request, error) {
+		data, err := backend.Load(ctx, r)
+		if err != nil {
+			data.Error = safeLoadFailure
+		}
+		data.ActiveView = ViewEusocia
+		if checker, ok := backend.(EusociaChecker); ok {
+			res, cerr := checker.CheckEusocia(ctx, r, values.Get("source"))
+			if cerr != nil {
+				data.EusociaCheck = &EusociaCheckResultView{Source: values.Get("source"), Error: safeActionFailure}
+			} else {
+				data.EusociaCheck = &res
+			}
+		} else {
+			data.EusociaCheck = &EusociaCheckResultView{Source: values.Get("source"), Error: "eusocia checker unavailable"}
+		}
+		clone := r.Clone(context.WithValue(ctx, pageDataKey{}, loadedPageData{data: data}))
+		clone.Method = http.MethodGet
+		clone.URL.Path = "/"
+		clone.URL.RawQuery = "view=eusocia"
+		return builtHandler, clone, nil
+	}))
+	app.Mount(arbiterEvalActionPath, inlineActionHandler(guard, func(ctx context.Context, r *http.Request, values url.Values) (http.Handler, *http.Request, error) {
+		data, err := backend.Load(ctx, r)
+		if err != nil {
+			data.Error = safeLoadFailure
+		}
+		data.ActiveView = ViewArbiter
+		domain := strings.TrimSpace(values.Get("domain"))
+		facts := values.Get("facts")
+		if evaler, ok := backend.(ArbiterEvaluator); ok {
+			res, eerr := evaler.EvalArbiter(ctx, r, domain, facts)
+			if eerr != nil {
+				data.ArbiterEval = &ArbiterEvalResultView{Domain: domain, FactsJSON: facts, Error: safeActionFailure}
+			} else {
+				data.ArbiterEval = &res
+			}
+		} else {
+			data.ArbiterEval = &ArbiterEvalResultView{Domain: domain, FactsJSON: facts, Error: "arbiter evaluator unavailable"}
+		}
+		clone := r.Clone(context.WithValue(ctx, pageDataKey{}, loadedPageData{data: data}))
+		clone.Method = http.MethodGet
+		clone.URL.Path = "/"
+		clone.URL.RawQuery = "view=arbiter"
+		return builtHandler, clone, nil
+	}))
 	handler := app.Build()
+	builtHandler = handler
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		if IsPartialRequest(r) {
 			data, err := backend.Load(r.Context(), r)
-			if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), ViewReviews) {
-				data.ActiveView = ViewReviews
+			if rawView := strings.TrimSpace(r.URL.Query().Get("view")); rawView != "" {
+				data.ActiveView = parseActiveView(rawView)
 			}
 			if err == nil && data.Error == "" {
 				uri := r.RequestURI
@@ -422,6 +541,37 @@ func actionHandler(guard MutationGuard, fn func(context.Context, *http.Request, 
 	})
 }
 
+func inlineActionHandler(guard MutationGuard, fn func(context.Context, *http.Request, url.Values) (http.Handler, *http.Request, error)) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxActionFormSize)
+		if err := r.ParseForm(); err != nil {
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				http.Error(w, "form too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "invalid form", http.StatusBadRequest)
+			return
+		}
+		csrfValues := r.PostForm[csrfFieldName]
+		if guard == nil || len(csrfValues) != 1 || len(r.Form[csrfFieldName]) != 1 || guard.ValidateMutation(r.Context(), r, csrfValues[0]) != nil {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next, req, err := fn(r.Context(), r, r.PostForm)
+		if err != nil || next == nil || req == nil {
+			http.Error(w, safeActionFailure, http.StatusInternalServerError)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
 func embeddedAsset(name, contentType string) http.Handler {
 	data, err := styles.ReadFile(name)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -479,19 +629,40 @@ func renderLogin(data PageData) gosx.Node {
 }
 
 func renderMissionControl(data PageData) gosx.Node {
+	fleetSummary, hasFleet := renderTopbarFleetPill(data.SystemPulse)
+	metaChildren := []gosx.Node{}
+	if hasFleet {
+		metaChildren = append(metaChildren, fleetSummary)
+	}
+	metaChildren = append(metaChildren,
+		gosx.El("button", gosx.Attrs(
+			gosx.Attr("type", "button"),
+			gosx.Attr("class", "button button-quiet theme-toggle"),
+			gosx.Attr("data-theme-toggle", "1"),
+			gosx.Attr("aria-label", "Switch color theme"),
+		), gosx.Text("Avionics Dark")),
+		gosx.El("span", cls("scope-pill"), gosx.Text(strings.ToUpper(data.Scope))),
+		gosx.El("span", cls("principal"), gosx.Text(data.PrincipalName)),
+		server.Form(gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", logoutActionPath)), csrfInput(data.CSRFToken), gosx.El("button", cls("button button-quiet"), gosx.Attr("type", "submit"), gosx.Text("Sign out"))),
+	)
 	root := []gosx.Node{
 		gosx.El("header", cls("topbar"),
-			gosx.El("div", cls("brand"), gosx.El("span", cls("brand-mark"), gosx.Text("B")), gosx.El("span", gosx.Text("Buckley")), gosx.El("span", cls("brand-divider"), gosx.Text("/")), gosx.El("span", cls("muted"), gosx.Text("Mission Control"))),
-			renderTopNav(data),
-			gosx.El("div", cls("topbar-meta"),
-				gosx.El("span", cls("scope-pill"), gosx.Text(strings.ToUpper(data.Scope))),
-				gosx.El("span", cls("principal"), gosx.Text(data.PrincipalName)),
-				server.Form(gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", logoutActionPath)), csrfInput(data.CSRFToken), gosx.El("button", cls("button button-quiet"), gosx.Attr("type", "submit"), gosx.Text("Sign out"))),
+			gosx.El("div", cls("brand"),
+				gosx.El("span", cls("brand-wordmark"),
+					gosx.El("span", cls("brand-name"), gosx.Text("Buckley")),
+					gosx.El("span", gosx.Attrs(gosx.Attr("class", "brand-dot"), gosx.Attr("aria-hidden", "true")), gosx.Text("")),
+				),
+				gosx.El("span", cls("brand-sub"), gosx.Text("Mission Control")),
 			),
+			renderTopNav(data),
+			el("div", cls("topbar-meta"), metaChildren...),
 		),
 	}
 	if data.Error != "" {
 		root = append(root, gosx.El("div", cls("notice notice-error shell-notice"), gosx.Text(data.Error)))
+	}
+	if data.Notice != "" {
+		root = append(root, gosx.El("div", cls("notice notice-ok shell-notice"), gosx.Text(data.Notice)))
 	}
 	root = append(root, gosx.El("div", cls("app-grid"), renderSidebar(data), renderDetail(data)))
 	shellAttrs := gosx.Attrs(
@@ -507,19 +678,33 @@ func renderLiveRegions(data PageData) gosx.Node {
 	regions := []gosx.Node{
 		gosx.El("div", gosx.Attrs(gosx.Attr("id", "mc-sidebar-workspaces")), renderWorkspaces(data.Workspaces, data.Current)),
 		gosx.El("div", gosx.Attrs(gosx.Attr("id", "mc-sidebar-agents")), agents),
+		gosx.El("div", gosx.Attrs(gosx.Attr("id", "mc-sidebar-system")), renderSystemPulse(data.SystemPulse)),
 	}
-	if isReviewsView(data) {
+	switch parseActiveView(data.ActiveView) {
+	case ViewReviews:
 		regions = append(regions, renderReviewsView(data))
-	} else if data.Current != nil {
-		regions = append(regions, renderTranscript(data), renderEvidence(data))
+	case ViewSwarms:
+		regions = append(regions, renderSwarmsView(data))
+	case ViewEusocia:
+		regions = append(regions, renderEusociaView(data))
+	case ViewAgents:
+		regions = append(regions, renderAgentsView(data))
+	case ViewArbiter:
+		regions = append(regions, renderArbiterView(data))
+	default:
+		if data.Current != nil {
+			regions = append(regions, renderTranscript(data), renderEvidence(data))
+		}
 	}
 	return el("main", gosx.Attrs(gosx.Attr("class", "app-shell"), gosx.Attr("data-live-refresh", strconv.FormatBool(data.Refresh))), regions...)
 }
 
 func renderSidebar(data PageData) gosx.Node {
 	agents, count := renderAgentRuns(data.AgentRuns)
+	dirsExpanded := parseActiveView(data.ActiveView) == ViewSessions
 	sections := []gosx.Node{
-		renderSideSection("directories", "Directories", len(data.Workspaces), true, "mc-sidebar-workspaces", renderWorkspaces(data.Workspaces, data.Current)),
+		renderSideSection("system-pulse", "System pulse", data.SystemPulse.ArbiterDomains, false, "mc-sidebar-system", renderSystemPulse(data.SystemPulse)),
+		renderSideSection("directories", "Directories", len(data.Workspaces), dirsExpanded, "mc-sidebar-workspaces", renderWorkspaces(data.Workspaces, data.Current)),
 	}
 	sections = append(sections,
 		renderSideSection("agent-catalog", "Agent catalog", len(data.AgentSpecs), false, "", renderAgentSpecs(data.AgentSpecs)),
@@ -650,8 +835,17 @@ func renderAgentRun(agent AgentView) (gosx.Node, int) {
 }
 
 func renderDetail(data PageData) gosx.Node {
-	if isReviewsView(data) {
+	switch parseActiveView(data.ActiveView) {
+	case ViewReviews:
 		return renderReviewsView(data)
+	case ViewSwarms:
+		return renderSwarmsView(data)
+	case ViewEusocia:
+		return renderEusociaView(data)
+	case ViewAgents:
+		return renderAgentsView(data)
+	case ViewArbiter:
+		return renderArbiterView(data)
 	}
 	if data.Current == nil {
 		return gosx.El("section", cls("detail empty-detail"),
@@ -702,7 +896,7 @@ func renderControls(data PageData) gosx.Node {
 	}
 	return gosx.El("section", cls("panel controls-panel"),
 		gosx.El("div", cls("panel-head"), gosx.El("div", gosx.El("span", cls("eyebrow"), gosx.Text("STEERING")), gosx.El("h2", gosx.Text("Send an instruction"))), gosx.El("span", cls("scope-pill"), gosx.Text(firstNonEmpty(data.Current.Model, "config model")))),
-		server.Form(gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", commandActionPath), gosx.Attr("class", "command-form")), csrfInput(data.CSRFToken), gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "session_id"), gosx.Attr("value", data.Current.ID))), gosx.El("select", gosx.Attrs(gosx.Attr("name", "type")), gosx.El("option", gosx.Attr("value", "input"), gosx.Text("message")), gosx.El("option", gosx.Attr("value", "steer"), gosx.Text("steer / interrupt")), gosx.El("option", gosx.Attr("value", "queue"), gosx.Text("queue")), gosx.El("option", gosx.Attr("value", "slash"), gosx.Text("slash command"))), completionSelect(), gosx.El("textarea", gosx.Attrs(gosx.Attr("name", "content"), gosx.Attr("rows", "3"), gosx.Attr("placeholder", "Ask Buckley to continue, inspect, or change direction…"))), gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Dispatch"))),
+		server.Form(gosx.Attrs(gosx.Attr("method", http.MethodPost), gosx.Attr("action", commandActionPath), gosx.Attr("class", "command-form")), csrfInput(data.CSRFToken), gosx.El("input", gosx.Attrs(gosx.Attr("type", "hidden"), gosx.Attr("name", "session_id"), gosx.Attr("value", data.Current.ID))), selectField("Action", "type", gosx.El("option", gosx.Attr("value", "input"), gosx.Text("message")), gosx.El("option", gosx.Attr("value", "steer"), gosx.Text("steer / interrupt")), gosx.El("option", gosx.Attr("value", "queue"), gosx.Text("queue")), gosx.El("option", gosx.Attr("value", "slash"), gosx.Text("slash command"))), completionSelect(), gosx.El("textarea", gosx.Attrs(gosx.Attr("name", "content"), gosx.Attr("rows", "3"), gosx.Attr("placeholder", "Ask Buckley to continue, inspect, or change direction…"))), gosx.El("button", cls("button button-primary"), gosx.Attr("type", "submit"), gosx.Text("Dispatch"))),
 	)
 }
 

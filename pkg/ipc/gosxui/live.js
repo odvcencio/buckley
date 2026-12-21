@@ -5,8 +5,13 @@
     "mc-transcript",
     "mc-evidence",
     "mc-reviews",
+    "mc-swarms",
+    "mc-eusocia",
+    "mc-agents",
+    "mc-arbiter",
     "mc-sidebar-workspaces",
     "mc-sidebar-agents",
+    "mc-sidebar-system",
   ];
 
   function hasActiveSelection() {
@@ -161,9 +166,56 @@
     schedule();
   }
 
+  var THEME_KEY = "buckley-mc-theme";
+
+  function preferredTheme() {
+    try {
+      var saved = window.localStorage && window.localStorage.getItem(THEME_KEY);
+      if (saved === "light" || saved === "dark") {
+        return saved;
+      }
+    } catch (_e) {}
+    return "light";
+  }
+
+  function applyTheme(theme) {
+    var next = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", next);
+    var btns = document.querySelectorAll("[data-theme-toggle]");
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].textContent = next === "dark" ? "Braun Light" : "Avionics Dark";
+      btns[i].setAttribute("aria-pressed", next === "dark" ? "true" : "false");
+    }
+  }
+
+  function initThemeToggle() {
+    applyTheme(preferredTheme());
+    document.addEventListener("click", function (ev) {
+      var target = ev.target && ev.target.closest ? ev.target.closest("[data-theme-toggle]") : null;
+      if (!target) {
+        return;
+      }
+      var cur = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+      var next = cur === "dark" ? "light" : "dark";
+      applyTheme(next);
+      try {
+        if (window.localStorage) {
+          window.localStorage.setItem(THEME_KEY, next);
+        }
+      } catch (_e) {}
+    });
+  }
+
+  // Apply saved theme immediately before DOMContentLoaded to avoid flash.
+  applyTheme(preferredTheme());
+
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", startLiveRefresh);
+    document.addEventListener("DOMContentLoaded", function () {
+      initThemeToggle();
+      startLiveRefresh();
+    });
   } else {
+    initThemeToggle();
     startLiveRefresh();
   }
 })();

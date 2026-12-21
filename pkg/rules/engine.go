@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/strategy"
@@ -102,37 +103,101 @@ func (e *Engine) getProgram(domain string) (*arbiter.Program, error) {
 
 // Eval evaluates rule-based domains against a typed struct.
 func Eval[T any](e *Engine, domain string, facts T) ([]vm.MatchedRule, error) {
+	start := time.Now()
 	prog, err := e.getProgram(domain)
 	if err != nil {
 		slog.Warn("arbiter rule evaluation failed", "domain", domain, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "rule",
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return nil, err
 	}
 	matched, err := arbiter.EvalTyped(prog, facts)
 	if err != nil {
 		slog.Warn("arbiter rule evaluation failed", "domain", domain, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "rule",
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return nil, err
 	}
+	ev := PolicyAuditEvent{
+		Domain:     domain,
+		Kind:       "rule",
+		MatchCount: len(matched),
+		DurationUS: time.Since(start).Microseconds(),
+	}
+	if len(matched) > 0 {
+		ev.Rule = matched[0].Name
+		ev.Action = matched[0].Action
+		ev.Priority = matched[0].Priority
+		ev.Fallback = matched[0].Fallback
+	}
+	recordAuditEvent(ev)
 	return matched, nil
 }
 
 // EvalStrategy evaluates strategy-based domains with composed facts.
 func (e *Engine) EvalStrategy(domain, name string, facts map[string]any) (strategy.Result, error) {
+	start := time.Now()
 	prog, err := e.getProgram(domain)
 	if err != nil {
 		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "strategy",
+			Strategy:   name,
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return strategy.Result{}, err
 	}
 	if prog.Strategies == nil {
 		err := fmt.Errorf("nil compiled strategies")
 		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "strategy",
+			Strategy:   name,
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return strategy.Result{}, err
 	}
 	result, err := prog.Strategies.Evaluate(name, facts)
 	if err != nil {
 		slog.Warn("arbiter strategy evaluation failed", "domain", domain, "strategy", name, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "strategy",
+			Strategy:   name,
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return strategy.Result{}, err
 	}
+	recordAuditEvent(PolicyAuditEvent{
+		Domain:     domain,
+		Kind:       "strategy",
+		Strategy:   firstNonEmptyString(result.Strategy, name),
+		Outcome:    result.Outcome,
+		Selected:   result.Selected,
+		MatchCount: 1,
+		DurationUS: time.Since(start).Microseconds(),
+	})
 	return result, nil
+}
+
+func firstNonEmptyString(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }
 
 // Reload recompiles a single domain from disk.
@@ -165,16 +230,42 @@ func (e *Engine) Domains() []string {
 // EvalMap evaluates a rule-based domain against a flat map of facts.
 // It is intended for CLI tooling where facts come from JSON rather than typed structs.
 func EvalMap(e *Engine, domain string, facts map[string]any) ([]vm.MatchedRule, error) {
+	start := time.Now()
 	prog, err := e.getProgram(domain)
 	if err != nil {
 		slog.Warn("arbiter map rule evaluation failed", "domain", domain, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "rule",
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return nil, err
 	}
 	dc := arbiter.DataFromMap(facts, prog)
 	matched, err := arbiter.Eval(prog, dc)
 	if err != nil {
 		slog.Warn("arbiter map rule evaluation failed", "domain", domain, "error", err)
+		recordAuditEvent(PolicyAuditEvent{
+			Domain:     domain,
+			Kind:       "rule",
+			DurationUS: time.Since(start).Microseconds(),
+			Error:      err.Error(),
+		})
 		return nil, err
 	}
+	ev := PolicyAuditEvent{
+		Domain:     domain,
+		Kind:       "rule",
+		MatchCount: len(matched),
+		DurationUS: time.Since(start).Microseconds(),
+	}
+	if len(matched) > 0 {
+		ev.Rule = matched[0].Name
+		ev.Action = matched[0].Action
+		ev.Priority = matched[0].Priority
+		ev.Fallback = matched[0].Fallback
+	}
+	recordAuditEvent(ev)
 	return matched, nil
 }

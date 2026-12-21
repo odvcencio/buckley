@@ -138,8 +138,19 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 	}
 	partial := gosxui.IsPartialRequest(r)
 	activeView := gosxui.ViewSessions
-	if r != nil && r.URL != nil && strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), gosxui.ViewReviews) {
-		activeView = gosxui.ViewReviews
+	if r != nil && r.URL != nil {
+		switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("view"))) {
+		case gosxui.ViewReviews:
+			activeView = gosxui.ViewReviews
+		case gosxui.ViewSwarms:
+			activeView = gosxui.ViewSwarms
+		case gosxui.ViewEusocia:
+			activeView = gosxui.ViewEusocia
+		case gosxui.ViewAgents:
+			activeView = gosxui.ViewAgents
+		case gosxui.ViewArbiter:
+			activeView = gosxui.ViewArbiter
+		}
 	}
 	data := gosxui.PageData{
 		Authenticated: true,
@@ -151,6 +162,11 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		ProjectRoot:   s.projectRoot,
 		ActiveView:    activeView,
 		CSRFToken:     s.browserCSRFTokenForRequest(r),
+	}
+	if r != nil && r.URL != nil {
+		data.AgentFilter = strings.ToLower(strings.TrimSpace(r.URL.Query().Get("status")))
+		data.ArbiterDomainFilter = strings.TrimSpace(r.URL.Query().Get("domain"))
+		data.Notice = strings.TrimSpace(r.URL.Query().Get("notice"))
 	}
 	if s.store == nil {
 		return data, fmt.Errorf("storage unavailable")
@@ -230,15 +246,28 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 		data.Refresh = isLiveSession(data.Current.Status) || len(data.Approvals) > 0
 	}
 
-	if partial {
-		if activeView == gosxui.ViewReviews {
-			b.populateReviewsAndDecisions(ctx, &data)
-		}
-		return data, nil
-	}
 	project := s.projectRoot
 	if data.Current != nil && data.Current.Project != "" {
 		project = data.Current.Project
+	}
+	if partial {
+		switch activeView {
+		case gosxui.ViewReviews:
+			b.populateReviewsAndDecisions(ctx, &data)
+		case gosxui.ViewSwarms:
+			b.populateSwarms(ctx, r, &data)
+		case gosxui.ViewEusocia:
+			b.populateEusocia(ctx, r, project, &data)
+		case gosxui.ViewAgents:
+			b.populateAllAgentRuns(ctx, principal, &data)
+			b.populateAgentsRailTelemetry(ctx, project, &data)
+		case gosxui.ViewArbiter:
+			b.populateArbiter(ctx, &data)
+			b.populateAllAgentRuns(ctx, principal, &data)
+			b.populateWaterfall(ctx, &data)
+		}
+		b.populateSystemPulse(ctx, project, &data)
+		return data, nil
 	}
 	if project != "" {
 		if discovery, discoveryErr := agentspec.DiscoverProjectSpecs(project); discoveryErr == nil {
@@ -247,7 +276,298 @@ func (b gosxBackend) Load(ctx context.Context, r *http.Request) (gosxui.PageData
 	}
 	data.Models = modelViews(s.models)
 	b.populateReviewsAndDecisions(ctx, &data)
+	b.populateSystemPulse(ctx, project, &data)
+	switch activeView {
+	case gosxui.ViewSwarms:
+		b.populateSwarms(ctx, r, &data)
+		for _, sw := range data.Swarms {
+			if sw.State == "running" || sw.State == "starting" || sw.State == "paused" {
+				data.Refresh = true
+				break
+			}
+		}
+	case gosxui.ViewEusocia:
+		b.populateEusocia(ctx, r, project, &data)
+	case gosxui.ViewAgents:
+		b.populateAllAgentRuns(ctx, principal, &data)
+		b.populateAgentsRailTelemetry(ctx, project, &data)
+		for _, ar := range data.AllAgentRuns {
+			if isCurrentAgentRun(ar.Status) {
+				data.Refresh = true
+				break
+			}
+		}
+	case gosxui.ViewArbiter:
+		b.populateArbiter(ctx, &data)
+		b.populateAllAgentRuns(ctx, principal, &data)
+		b.populateWaterfall(ctx, &data)
+		data.Refresh = true
+	}
 	return data, nil
+}
+
+func (b gosxBackend) populateSystemPulse(ctx context.Context, project string, data *gosxui.PageData) {
+	if data == nil {
+		return
+	}
+	if provider := b.server.systemTelemetryProvider(); provider != nil {
+		data.SystemPulse = provider.SystemPulse(ctx, project)
+	}
+	if b.server != nil && b.server.appConfig != nil {
+		servers := make([]gosxui.MCPServerView, 0, len(b.server.appConfig.MCP.Servers))
+		for _, srv := range b.server.appConfig.MCP.Servers {
+			servers = append(servers, gosxui.MCPServerView{
+				Name:    srv.Name,
+				Command: srv.Command,
+				Enabled: srv.Enabled,
+			})
+		}
+		data.SystemPulse.MCPServers = servers
+	}
+}
+
+func (b gosxBackend) populateSwarms(ctx context.Context, r *http.Request, data *gosxui.PageData) {
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil || data == nil {
+		return
+	}
+	swarms, err := provider.ListSwarms(ctx, 40)
+	if err == nil {
+		data.Swarms = swarms
+	}
+	selected := ""
+	if r != nil && r.URL != nil {
+		selected = strings.TrimSpace(r.URL.Query().Get("swarm"))
+	}
+	if selected == "" && len(data.Swarms) > 0 {
+		selected = data.Swarms[0].SwarmID
+	}
+	if selected != "" {
+		if detail, derr := provider.InspectSwarm(ctx, selected); derr == nil {
+			data.SelectedSwarm = detail
+		}
+	}
+}
+
+func (b gosxBackend) populateEusocia(ctx context.Context, r *http.Request, project string, data *gosxui.PageData) {
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil || data == nil {
+		return
+	}
+	pipelines, histRuns, err := provider.ListEusociaPipelines(ctx, project)
+	if err == nil {
+		data.EusociaPipelines = pipelines
+		data.EusociaHistory = histRuns
+	}
+	selected := ""
+	if r != nil && r.URL != nil {
+		selected = strings.TrimSpace(r.URL.Query().Get("pipeline"))
+	}
+	if selected == "" && len(data.EusociaPipelines) > 0 {
+		selected = data.EusociaPipelines[0].Name
+	}
+	for i := range data.EusociaPipelines {
+		if data.EusociaPipelines[i].Name == selected {
+			p := data.EusociaPipelines[i]
+			data.SelectedPipeline = &p
+			break
+		}
+	}
+}
+
+func (b gosxBackend) populateArbiter(ctx context.Context, data *gosxui.PageData) {
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil || data == nil {
+		return
+	}
+	domains, events, err := provider.ListArbiter(ctx, data.ArbiterDomainFilter, 100)
+	if err == nil {
+		data.ArbiterDomains = domains
+		data.ArbiterEvents = events
+	}
+}
+
+func (b gosxBackend) populateAgentsRailTelemetry(ctx context.Context, project string, data *gosxui.PageData) {
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil || data == nil {
+		return
+	}
+	if pipelines, _, err := provider.ListEusociaPipelines(ctx, project); err == nil {
+		data.EusociaPipelines = pipelines
+		if len(pipelines) > 0 {
+			p := pipelines[0]
+			data.SelectedPipeline = &p
+		}
+	}
+	if _, events, err := provider.ListArbiter(ctx, "", 5); err == nil {
+		data.ArbiterEvents = events
+	}
+}
+
+func (b gosxBackend) populateWaterfall(ctx context.Context, data *gosxui.PageData) {
+	if data == nil {
+		return
+	}
+	var swarm *gosxui.SwarmDetailView
+	if len(data.AllAgentRuns) == 0 {
+		if provider := b.server.systemTelemetryProvider(); provider != nil {
+			if list, err := provider.ListSwarms(ctx, 1); err == nil && len(list) > 0 {
+				if detail, derr := provider.InspectSwarm(ctx, list[0].SwarmID); derr == nil {
+					swarm = detail
+				}
+			}
+		}
+	}
+	data.Waterfall = buildWaterfallSpans(data.AllAgentRuns, swarm)
+}
+
+func buildWaterfallSpans(agents []gosxui.AgentView, swarm *gosxui.SwarmDetailView) []gosxui.WaterfallSpanView {
+	const maxSpans = 8
+	var spans []gosxui.WaterfallSpanView
+	if len(agents) > 0 {
+		var walk func(nodes []gosxui.AgentView, depth int)
+		walk = func(nodes []gosxui.AgentView, depth int) {
+			for _, a := range nodes {
+				if len(spans) >= maxSpans {
+					return
+				}
+				label := strings.TrimSpace(a.Persona)
+				if label == "" {
+					label = strings.TrimSpace(a.Agent)
+				}
+				if label == "" {
+					label = a.ID
+				}
+				start := (len(spans) * 9) % 45
+				width := 48
+				if depth > 0 {
+					width = 34
+					start = min(start+depth*8, 60)
+				}
+				spans = append(spans, gosxui.WaterfallSpanView{
+					Label:    label,
+					Depth:    min(depth, 3),
+					Status:   a.Status,
+					StartPct: start,
+					WidthPct: min(width, 100-start),
+					Duration: strings.ToLower(strings.TrimSpace(a.Status)),
+				})
+				walk(a.Children, depth+1)
+			}
+		}
+		walk(agents, 0)
+		return spans
+	}
+	if swarm == nil || len(swarm.Workers) == 0 {
+		return nil
+	}
+	maxActivity := 1
+	for _, w := range swarm.Workers {
+		if total := w.ModelRequests + w.ToolCalls; total > maxActivity {
+			maxActivity = total
+		}
+	}
+	spans = append(spans, gosxui.WaterfallSpanView{
+		Label:    swarm.SwarmID,
+		Depth:    0,
+		Status:   swarm.State,
+		StartPct: 0,
+		WidthPct: 100,
+		Duration: fmt.Sprintf("%d req · %d tools", swarm.ModelRequests, swarm.ToolCalls),
+	})
+	for i, w := range swarm.Workers {
+		if len(spans) >= maxSpans {
+			break
+		}
+		activity := w.ModelRequests + w.ToolCalls
+		width := 16
+		if activity > 0 {
+			width = max(14, (activity*76)/maxActivity)
+		}
+		start := min(i*8, 100-width)
+		label := w.ID
+		if label == "" {
+			label = fmt.Sprintf("worker-%d", w.Index)
+		}
+		dur := fmt.Sprintf("%d req / %d tools", w.ModelRequests, w.ToolCalls)
+		if activity == 0 {
+			dur = w.State
+		}
+		spans = append(spans, gosxui.WaterfallSpanView{
+			Label:    label,
+			Depth:    1,
+			Status:   w.State,
+			StartPct: start,
+			WidthPct: width,
+			Duration: dur,
+		})
+	}
+	return spans
+}
+
+func (b gosxBackend) populateAllAgentRuns(ctx context.Context, principal *requestPrincipal, data *gosxui.PageData) {
+	if b.server == nil || data == nil {
+		return
+	}
+	allowed := make(map[string]struct{}, len(data.Sessions))
+	for _, s := range data.Sessions {
+		allowed[s.ID] = struct{}{}
+	}
+	var allDurable []viewmodel.AgentRun
+	if ledger := b.server.getDurableLedger(); ledger != nil {
+		if runs, err := ledger.ListRuns(ctx, runledger.RunQuery{Limit: gosxAgentRunLimit, Order: runledger.RunOrderNewestFirst}); err == nil {
+			for _, run := range runs {
+				if run.SessionID != "" && len(allowed) > 0 {
+					if _, ok := allowed[run.SessionID]; !ok {
+						continue
+					}
+				}
+				allDurable = append(allDurable, durableAgentRunView(run))
+			}
+		}
+	}
+	var allLive []viewmodel.AgentRun
+	if b.server.runtimeTracker != nil {
+		for _, s := range data.Sessions {
+			allLive = append(allLive, b.server.runtimeTracker.GetAgentRuns(s.ID)...)
+		}
+	}
+	merged := viewmodel.MergeAgentRuns(allDurable, allLive)
+	_ = principal
+	data.AllAgentRuns = agentViews(boundAgentRuns(merged, gosxAgentRunLimit), b.server.hudTaskMarkerKey)
+}
+
+func (b gosxBackend) ControlSwarm(ctx context.Context, r *http.Request, req gosxui.SwarmControlRequest) (string, error) {
+	if _, err := b.member(r); err != nil {
+		return "", err
+	}
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil {
+		return "", fmt.Errorf("swarm telemetry unavailable")
+	}
+	return provider.ControlSwarm(ctx, req.SwarmID, req.Action, req.Reason)
+}
+
+func (b gosxBackend) CheckEusocia(ctx context.Context, r *http.Request, source string) (gosxui.EusociaCheckResultView, error) {
+	if principalFromContext(r.Context()) == nil {
+		return gosxui.EusociaCheckResultView{}, fmt.Errorf("unauthorized")
+	}
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil {
+		return gosxui.EusociaCheckResultView{}, fmt.Errorf("eusocia checker unavailable")
+	}
+	return provider.CheckEusocia(ctx, b.server.projectRoot, source)
+}
+
+func (b gosxBackend) EvalArbiter(ctx context.Context, r *http.Request, domain, factsJSON string) (gosxui.ArbiterEvalResultView, error) {
+	if principalFromContext(r.Context()) == nil {
+		return gosxui.ArbiterEvalResultView{}, fmt.Errorf("unauthorized")
+	}
+	provider := b.server.systemTelemetryProvider()
+	if provider == nil {
+		return gosxui.ArbiterEvalResultView{}, fmt.Errorf("arbiter evaluator unavailable")
+	}
+	return provider.EvalArbiter(ctx, domain, factsJSON)
 }
 
 func (b gosxBackend) resolveReviewHistoryProvider() ReviewHistoryProvider {
