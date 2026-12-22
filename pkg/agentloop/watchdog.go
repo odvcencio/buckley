@@ -2,6 +2,7 @@ package agentloop
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -42,6 +43,26 @@ func (w *LoopWatchdog) RecordCompaction() {
 	w.mu.Unlock()
 }
 
+// readKey identifies the lines a read_file call asks for. Calls for other lines
+// of the same file differ, because read_file returns a long file in pages.
+// It returns "" when the call names no path.
+func readKey(arguments string) string {
+	var args struct {
+		Path      string `json:"path"`
+		StartLine any    `json:"start_line"`
+		EndLine   any    `json:"end_line"`
+		Anchor    string `json:"anchor"`
+	}
+	if err := json.Unmarshal([]byte(arguments), &args); err != nil {
+		return ""
+	}
+	path := strings.TrimSpace(args.Path)
+	if path == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s\x00%v\x00%v\x00%s", path, args.StartLine, args.EndLine, args.Anchor)
+}
+
 // ObserveRound records tool calls for one round and returns the watchdog decision.
 func (w *LoopWatchdog) ObserveRound(rules types.RuleEvaluator, calls []model.ToolCall, hasDiff bool, toolCalls int) WatchdogDecision {
 	if w == nil {
@@ -56,25 +77,9 @@ func (w *LoopWatchdog) ObserveRound(rules types.RuleEvaluator, calls []model.Too
 		name := strings.ToLower(strings.TrimSpace(call.Function.Name))
 		switch name {
 		case "read_file":
-			var args struct {
-				Path string `json:"Path"`
-			}
-			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err == nil {
-				key := strings.TrimSpace(args.Path)
-				if key == "" {
-					var lower struct {
-						Path string `json:"path"`
-					}
-					if json.Unmarshal([]byte(call.Function.Arguments), &lower) == nil {
-						key = strings.TrimSpace(lower.Path)
-					}
-				}
-				if key != "" {
-					w.readCounts[key]++
-					if w.readCounts[key] > w.maxReads {
-						w.maxReads = w.readCounts[key]
-					}
-				}
+			if key := readKey(call.Function.Arguments); key != "" {
+				w.readCounts[key]++
+				w.maxReads = max(w.maxReads, w.readCounts[key])
 			}
 		case "edit_file", "write_file", "apply_patch", "structural_edit", "edit_decl":
 			madeEdit = true
@@ -124,7 +129,7 @@ func (w *LoopWatchdog) ObserveRound(rules types.RuleEvaluator, calls []model.Too
 		case repReads >= 3 && zeroRounds >= 2:
 			dec = WatchdogDecision{
 				Action:  "nudge",
-				Message: "Watchdog reminder: you have re-read the same file multiple times without making an edit. Apply your smallest concrete change now or report the blocker.",
+				Message: "Watchdog reminder: you have read the same lines of a file several times without making an edit. Apply your smallest concrete change, give your answer from what you have read, or report the blocker.",
 			}
 		}
 	}

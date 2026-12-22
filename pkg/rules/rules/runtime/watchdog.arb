@@ -26,7 +26,7 @@ strategy on_round returns WatchdogAction {
         and watchdog.zero_diff_rounds >= 2
     } then NudgeApplyEdit {
         action: "nudge",
-        message: "Watchdog reminder: you have re-read the same file multiple times without making an edit. Apply your smallest concrete change now or report the blocker.",
+        message: "Watchdog reminder: you have read the same lines of a file several times without making an edit. Apply your smallest concrete change, give your answer from what you have read, or report the blocker.",
     }
 
     else Allow {
