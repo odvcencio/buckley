@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -40,6 +41,14 @@ func (r *VerificationReport) checkStatus(kind string) VerificationState {
 			return VerificationFail
 		}
 	}
+	covered, gaps := r.checkCoverage(kind)
+	if covered == 0 || len(gaps) > 0 {
+		return VerificationUnavailable
+	}
+	return VerificationPass
+}
+
+func (r VerificationReport) checkCoverage(kind string) (passed int, gaps []string) {
 	covered := make(map[string]bool)
 	for _, item := range r.Covered {
 		for _, path := range item.Paths {
@@ -56,13 +65,13 @@ func (r *VerificationReport) checkStatus(kind string) VerificationState {
 	for _, path := range r.Unverified {
 		covered[path] = false
 	}
-	if len(covered) == 0 {
-		return VerificationUnavailable
-	}
-	for _, pass := range covered {
-		if !pass {
-			return VerificationUnavailable
+	for path, pass := range covered {
+		if pass {
+			passed++
+		} else {
+			gaps = append(gaps, path)
 		}
 	}
-	return VerificationPass
+	sort.Strings(gaps)
+	return passed, gaps
 }

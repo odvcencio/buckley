@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"m31labs.dev/buckley/pkg/oneshot"
@@ -106,6 +107,108 @@ func TestSuppliedEvidence_OpaqueCIChecksDoNotProvePhases(t *testing.T) {
 			parsed.BuildVerification, parsed.TestVerification = VerificationUnavailable, VerificationUnavailable
 			if err := validateReviewSuppliedEvidence(&ReviewAgentResult{Parsed: parsed}, &report); err != nil {
 				t.Fatalf("aggregate CI evidence lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestSuppliedEvidence_TaggedGoReceiptsRequireObservedTestPass(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		observed bool
+		want     VerificationState
+	}{
+		{"tagged test passed", []string{"-tags", "cgo treesitter_c_parity", "-v", "-run", "^TestParity$"}, true, VerificationPass},
+		{"tagged test skipped", []string{"-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$"}, false, VerificationUnavailable},
+		{"focused test skipped", []string{"-v", "-run", "^TestParity$"}, false, VerificationUnavailable},
+		{"empty tags", []string{"-tags=", "-v", "-run", "^TestParity$"}, true, VerificationUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receipt("ev_tagged", verifyreceipt.StatusPass, 0, "harness/parity_test.go")
+			r.Argv = append([]string{"go", "-C", "harness", "test", "."}, tc.args...)
+			r.GoTestPassObserved = tc.observed
+			report := EvaluateVerification(VerificationInput{Mode: VerifyReceipt, Files: []string{"harness/parity_test.go"}, Receipts: []verifyreceipt.Receipt{r}})
+			if got := report.checkStatus(reviewEvidenceTest); got != tc.want {
+				t.Fatalf("test status = %s, want %s", got, tc.want)
+			}
+			if got := report.checkStatus(reviewEvidenceBuild); got != VerificationUnavailable {
+				t.Fatalf("build status = %s, want UNAVAILABLE", got)
+			}
+		})
+	}
+}
+
+func TestVerificationReport_PartialTypedCoverageWithExactHeadCI(t *testing.T) {
+	build := receipt("ev_build", verifyreceipt.StatusPass, 0, "parser.go")
+	build.Argv = []string{"go", "build", "."}
+	tests := receipt("ev_tests", verifyreceipt.StatusPass, 0, "harness/parity_test.go")
+	tests.Argv = []string{"go", "-C", "harness", "test", "-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$", "."}
+	tests.GoTestPassObserved = true
+	report := EvaluateVerification(VerificationInput{
+		Mode: VerifyReceiptOrCI, Files: []string{"parser.go", "fixtures/table.json", "harness/parity_test.go", "README.md"},
+		Receipts: []verifyreceipt.Receipt{build, tests}, ChecksOnHead: true,
+		Checks: []CICheck{{Name: "build", State: CICheckPass}, {Name: "focused_tests", State: CICheckPass}},
+	})
+	if got := report.Qualifier(); got != "verified" {
+		t.Fatalf("overall evidence = %s", got)
+	}
+	markdown := report.Markdown()
+	for _, line := range []string{
+		"Build **UNAVAILABLE**; Tests **UNAVAILABLE**",
+		"Passing build evidence covers 1/3 required paths. Missing build evidence: fixtures/table.json, harness/parity_test.go.",
+		"Passing test evidence covers 1/3 required paths. Missing test evidence: fixtures/table.json, parser.go.",
+	} {
+		if !strings.Contains(markdown, line) {
+			t.Errorf("missing %q in report:\n%s", line, markdown)
+		}
+	}
+}
+
+func TestSuppliedEvidence_RecordedGoCompileCoversOnlyItsPackage(t *testing.T) {
+	files := []string{"harness/clean_c_test.go", "harness/clean_chunks_test.go"}
+	compile := []string{"-c", "-tags", "cgo treesitter_c_parity", "-o", "/tmp/harness.test", "."}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		files    []string
+		observed bool
+		status   verifyreceipt.Status
+		want     VerificationState
+	}{
+		{"compile only", compile, files, true, verifyreceipt.StatusPass, VerificationPass},
+		{"compile failed", compile, files, false, verifyreceipt.StatusFail, VerificationFail},
+		{"no eligible tests or complete log", compile, files, false, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"wrong package", compile, []string{"other/check_test.go"}, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"uncompiled asset", compile, []string{"harness/fixture.json"}, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"compile output omitted", []string{"-c", "-tags=cgo,treesitter_c_parity", "."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"test filter is separate evidence", []string{"-c", "-run", "^TestOne$", "-o", "/tmp/harness.test", "."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+		{"recursive targets rejected", []string{"-c", "-o", "/tmp/output", "./..."}, files, true, verifyreceipt.StatusPass, VerificationUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := receipt("ev_compile", tc.status, 0, tc.files...)
+			if tc.status == verifyreceipt.StatusFail {
+				r.ExitCode = 1
+			}
+			r.Argv = append([]string{"go", "-C", "harness", "test"}, tc.args...)
+			r.GoTestCompileObserved = tc.observed
+			input := VerificationInput{Mode: VerifyReceipt, Files: tc.files, Receipts: []verifyreceipt.Receipt{r}}
+			report := EvaluateVerification(input)
+			if got := report.checkStatus(reviewEvidenceBuild); got != tc.want {
+				t.Fatalf("compile status = %s, want %s", got, tc.want)
+			}
+			if got := report.checkStatus(reviewEvidenceTest); got != VerificationUnavailable {
+				t.Fatalf("compile-only receipt gave test status %s", got)
+			}
+			if tc.want == VerificationPass {
+				tested := receipt("ev_tagged_tests", verifyreceipt.StatusPass, 0, files...)
+				tested.Argv = []string{"go", "-C", "harness", "test", "-tags=cgo,treesitter_c_parity", "-v", "-run", "^TestParity$", "."}
+				tested.GoTestPassObserved = true
+				input.Receipts = append(input.Receipts, tested)
+				paired := EvaluateVerification(input)
+				if paired.checkStatus(reviewEvidenceBuild) != VerificationPass || paired.checkStatus(reviewEvidenceTest) != VerificationPass {
+					t.Fatalf("separate compile and test receipts did not prove both statuses: %s", paired.Markdown())
+				}
 			}
 		})
 	}
