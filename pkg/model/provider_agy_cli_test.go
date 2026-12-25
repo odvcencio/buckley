@@ -37,7 +37,7 @@ func TestAgyCLIProvider_ChatCompletionFlagsAndUsage(t *testing.T) {
 			sandbox:  config.SandboxConfig{Mode: "workspace"},
 			approval: config.ApprovalConfig{Mode: "safe"},
 			req: ChatRequest{
-				Model:     "agy/gemini-4-neon-high",
+				Model:     "agy/gemini-4-neon",
 				Reasoning: &ReasoningConfig{Effort: "xhigh"},
 				ResponseFormat: map[string]any{
 					"type": "json_schema",
@@ -53,7 +53,7 @@ func TestAgyCLIProvider_ChatCompletionFlagsAndUsage(t *testing.T) {
 			},
 			wantSubseq: [][]string{
 				{"--output-format", "stream-json"},
-				{"--model", "gemini-4-neon-high"},
+				{"--model", "gemini-4-neon"},
 				{"--effort", "xhigh"},
 				{"--mode", "accept-edits"},
 			},
@@ -1019,4 +1019,134 @@ func TestAgyReadOnlyPermissions_CommandEvaluation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAgyModelInfoHasExplicitZeroPricing(t *testing.T) {
+	info := newAgyModelInfo("agy/gemini-helium-high", "Gemini Helium (High)")
+	if !info.PricingKnown {
+		t.Fatalf("newAgyModelInfo(%q).PricingKnown = false, want true", info.ID)
+	}
+	if info.Pricing.Prompt != 0 || info.Pricing.Completion != 0 {
+		t.Fatalf("newAgyModelInfo(%q).Pricing = %+v, want zero pricing", info.ID, info.Pricing)
+	}
+	catalog := agyFallbackCatalog(nil)
+	want := []string{
+		"agy/gemini-helium-high",
+		"agy/gemini-helium-medium",
+		"agy/gemini-helium-xhigh",
+	}
+	for _, id := range want {
+		found := false
+		for _, entry := range catalog {
+			if entry.ID == id {
+				found = true
+				if !entry.PricingKnown {
+					t.Fatalf("agyFallbackCatalog entry %q PricingKnown = false, want true", id)
+				}
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("agyFallbackCatalog missing %q", id)
+		}
+	}
+}
+
+func TestAgyEffortArgsOmitsFlagWhenModelEmbedsEffort(t *testing.T) {
+	p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "safe"})
+	for _, tc := range []struct {
+		name      string
+		model     string
+		effort    string
+		wantFlags []string
+		noEffort  bool
+	}{
+		{name: "helium_high_skips_low", model: "agy/gemini-helium-high", effort: "low", noEffort: true},
+		{name: "neon_xhigh_skips_medium", model: "agy/gemini-4-neon-xhigh", effort: "medium", noEffort: true},
+		{name: "default_emits_low", model: "agy/default", effort: "low", wantFlags: []string{"--effort", "low"}},
+		{name: "custom_emits_high", model: "agy/custom-model", effort: "high", wantFlags: []string{"--effort", "high"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := ChatRequest{
+				Model:     tc.model,
+				Reasoning: &ReasoningConfig{Effort: tc.effort},
+			}
+			args := agyExecArgsForTest(p, req, "hi", "")
+			if tc.noEffort {
+				if containsArgs(args, "--effort") {
+					t.Fatalf("args %v unexpectedly included --effort for model %q", args, tc.model)
+				}
+				return
+			}
+			if !containsSubsequence(args, tc.wantFlags) {
+				t.Fatalf("args %v missing expected flags %v", args, tc.wantFlags)
+			}
+		})
+	}
+}
+
+func TestAgyReadOnlyPromptWarnsAndRetriesOnceOnAutoDeniedCommand(t *testing.T) {
+	t.Run("retries_once_and_succeeds", func(t *testing.T) {
+		p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "safe"})
+		var prompts []string
+		p.runner = func(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+			prompt := argAfter(cmd.Args, "--print")
+			if prompt == "" {
+				prompt = cmd.Stdin
+			}
+			prompts = append(prompts, prompt)
+			if len(prompts) == 1 {
+				return AgyCLICommandResult{
+					Stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}` + "\n"),
+					Stderr: []byte("agy: no output produced — a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.\n"),
+				}, nil
+			}
+			return AgyCLICommandResult{
+				Stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"REVIEW_OK"}}` + "\n"),
+			}, nil
+		}
+		resp, err := p.ChatCompletion(context.Background(), ChatRequest{
+			Model:    "agy/gemini-helium-high",
+			Messages: []Message{{Role: "user", Content: "Review this diff."}},
+			Metadata: map[string]string{RequestMetadataReadOnly: "true"},
+		})
+		if err != nil {
+			t.Fatalf("ChatCompletion error = %v, want nil after retry", err)
+		}
+		if len(prompts) != 2 {
+			t.Fatalf("attempts = %d, want 2", len(prompts))
+		}
+		if !strings.Contains(prompts[0], "git diff") || !strings.Contains(prompts[0], "read_file") {
+			t.Fatalf("first read-only prompt missing headless constraint: %q", prompts[0])
+		}
+		if !strings.Contains(strings.ToLower(prompts[1]), "without calling any shell command") {
+			t.Fatalf("retry prompt missing no-shell-command instruction: %q", prompts[1])
+		}
+		if got := resp.Choices[0].Message.Content; got != "REVIEW_OK" {
+			t.Fatalf("content = %q, want REVIEW_OK", got)
+		}
+	})
+
+	t.Run("stops_after_single_retry_when_denied_twice", func(t *testing.T) {
+		p := NewAgyCLIProvider(config.AgyConfig{Command: "agy"}, config.SandboxConfig{}, config.ApprovalConfig{Mode: "safe"})
+		attempts := 0
+		p.runner = func(ctx context.Context, cmd AgyCLICommand) (AgyCLICommandResult, error) {
+			attempts++
+			return AgyCLICommandResult{
+				Stdout: []byte(`{"event":"result","result":{"status":"SUCCESS","response":"","denied_actions":[{"action":"command"}]}}` + "\n"),
+				Stderr: []byte("agy: no output produced — a tool required the \"command\" permission that headless mode cannot prompt for, so it was auto-denied.\n"),
+			}, nil
+		}
+		_, err := p.ChatCompletion(context.Background(), ChatRequest{
+			Model:    "agy/gemini-helium-high",
+			Messages: []Message{{Role: "user", Content: "Review this diff."}},
+			Metadata: map[string]string{RequestMetadataReadOnly: "true"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "auto-denied") {
+			t.Fatalf("err = %v, want auto-denied error", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2 (no infinite loop)", attempts)
+		}
+	})
 }

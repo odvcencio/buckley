@@ -466,7 +466,7 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 		p.setSessionThread(req.SessionID, convID)
 	}
 
-	runOnce := func(resumeThread string) (AgyCLICommandResult, *agyTurnState, error) {
+	runOnce := func(resumeThread, extraInstruction string) (AgyCLICommandResult, *agyTurnState, error) {
 		var prompt string
 		if resumeThread == "" {
 			prompt = buildAgyChatPrompt(req.Messages)
@@ -475,6 +475,12 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 		}
 		if req.ReviewSnapshot != nil {
 			prompt = rewriteCodexReviewPromptRoot(prompt, req.ReviewSnapshot.RepositoryRoot(), execDir, reviewWorkingDirectory)
+		}
+		if requestRequiresReadOnly(req) {
+			prompt += agyReadOnlyPromptConstraint
+		}
+		if extraInstruction != "" {
+			prompt += extraInstruction
 		}
 		args, stdin := p.buildExecArgsWithStdin(req, prompt, resumeThread, execDir)
 		state := &agyTurnState{}
@@ -498,11 +504,14 @@ func (p *AgyCLIProvider) executeTurn(ctx context.Context, req ChatRequest, emitC
 		return res, state, err
 	}
 
-	result, state, err := runOnce(threadID)
+	result, state, err := runOnce(threadID, "")
 	if (err != nil || state.isFailedStatus()) && threadID != "" && !state.streamedAnyText && agyResumeUnavailable(result, state) {
 		p.clearSessionThread(req.SessionID, threadID)
 		threadID = ""
-		result, state, err = runOnce("")
+		result, state, err = runOnce("", "")
+	}
+	if err == nil && !state.isFailedStatus() && requestRequiresReadOnly(req) && selectAgyContent(req, state, result.Stdout) == "" && !state.streamedAnyText && agyDeniedError(state, result) != nil {
+		result, state, err = runOnce("", agyReadOnlyNoShellRetryInstruction)
 	}
 	if state.streamAborted && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -579,10 +588,11 @@ func (p *AgyCLIProvider) buildExecArgsWithStdin(req ChatRequest, prompt, resumeT
 	} else {
 		args = []string{"--print", prompt, "--output-format", "stream-json"}
 	}
-	if modelArg := agyCLIModelArg(req.Model); modelArg != "" {
+	modelArg := agyCLIModelArg(req.Model)
+	if modelArg != "" {
 		args = append(args, "--model", modelArg)
 	}
-	args = append(args, agyEffortArgs(req.Reasoning)...)
+	args = append(args, agyEffortArgs(modelArg, req.Reasoning)...)
 
 	readOnly := requestRequiresReadOnly(req)
 	mode := p.resolveMode(readOnly)
@@ -806,6 +816,9 @@ func mergeAgyCatalogModels(discovered []ModelInfo, configured []string) []ModelI
 func agyFallbackCatalog(configured []string) []ModelInfo {
 	defaults := []ModelInfo{
 		newAgyModelInfo("agy/default", "Default"),
+		newAgyModelInfo("agy/gemini-helium-high", "Gemini Helium (High)"),
+		newAgyModelInfo("agy/gemini-helium-medium", "Gemini Helium (Medium)"),
+		newAgyModelInfo("agy/gemini-helium-xhigh", "Gemini Helium (Extra High)"),
 		newAgyModelInfo("agy/gemini-4-neon-high", "Gemini 4 Neon (High)"),
 		newAgyModelInfo("agy/gemini-4-neon-xhigh", "Gemini 4 Neon (Extra High)"),
 		newAgyModelInfo("agy/gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
@@ -822,6 +835,8 @@ func newAgyModelInfo(id, name string) ModelInfo {
 		Name:          name,
 		ContextLength: 200000,
 		Architecture:  Architecture{Modality: "text"},
+		Pricing:       ModelPricing{Prompt: 0, Completion: 0},
+		PricingKnown:  true,
 		SupportedParameters: []string{
 			"reasoning",
 		},
@@ -893,7 +908,25 @@ func normalizeAgyMode(mode string) string {
 	}
 }
 
-func agyEffortArgs(reasoning *ReasoningConfig) []string {
+const (
+	agyReadOnlyPromptConstraint        = "\n\nHeadless read-only constraint: ONLY read_file and the shell commands ls, rg, grep, git grep, and git ls-files are permitted. Any other shell command (such as git diff, git show, git status, git log, go test, or node) is auto-denied and aborts this turn. Answer using only the supplied diff/prompt and those permitted read tools."
+	agyReadOnlyNoShellRetryInstruction = "\n\nIMPORTANT: Your previous attempt was aborted because headless mode auto-denied a shell command. Answer the request directly from the supplied diff/prompt right now without calling any shell command at all."
+)
+
+func agyModelHasEmbeddedEffort(modelArg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelArg))
+	for _, suffix := range []string{"-low", "-medium", "-high", "-xhigh", "-max"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func agyEffortArgs(modelArg string, reasoning *ReasoningConfig) []string {
+	if agyModelHasEmbeddedEffort(modelArg) {
+		return nil
+	}
 	if reasoning == nil {
 		return nil
 	}
