@@ -87,6 +87,7 @@ Brief non-blocking evidence or None.
 
 ## Verdict
 - **Recommendation**: APPROVE|REQUEST CHANGES|NEEDS DISCUSSION
+On the recommendation line, write exactly one of these three values after the label. Put the explanation in Remarks.
 - **Blockers**: finding IDs or NONE
 - **Suggestions**: finding IDs or NONE
 

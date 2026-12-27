@@ -801,11 +801,31 @@ func parseCoverageLedger(section string) ([]CoverageEntry, FeedbackDisposition, 
 	var disposition FeedbackDisposition
 	var dispositionDetails string
 	var feedbackEntries []FeedbackEntry
+	pendingFileIndent := -1
 
 	for _, rawLine := range strings.Split(section, "\n") {
 		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
 		normalized := strings.TrimSpace(strings.TrimPrefix(line, "-"))
 		lower := strings.ToLower(normalized)
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		if pendingFileIndent >= 0 {
+			// A bare file bullet can carry evidence in a direct child bullet.
+			switch {
+			case indent < pendingFileIndent+2 || reviewFenceMarker(line) != "":
+				pendingFileIndent = -1
+			case indent == pendingFileIndent+2 && strings.HasPrefix(line, "- "):
+				label, value, _ := strings.Cut(normalized, ":")
+				if strings.EqualFold(label, "Evidence") || strings.EqualFold(label, "**Evidence**") {
+					if evidence := trimCoverageSeparator(value); evidence != "" {
+						entries[len(entries)-1].Evidence = evidence
+						pendingFileIndent = -1
+					}
+				}
+			}
+		}
 		const filePrefix = "**file**:"
 		const feedbackPrefix = "**feedback disposition**:"
 		const feedbackEntryPrefix = "**feedback**:"
@@ -813,17 +833,16 @@ func parseCoverageLedger(section string) ([]CoverageEntry, FeedbackDisposition, 
 		switch {
 		case strings.HasPrefix(lower, filePrefix):
 			rest := strings.TrimSpace(normalized[len(filePrefix):])
-			if !strings.HasPrefix(rest, "`") {
+			rawPath, tail, ok := parseBacktickToken(rest)
+			if !ok {
 				continue
 			}
-			closing := strings.Index(rest[1:], "`")
-			if closing < 0 {
-				continue
-			}
-			closing++
-			rawPath := rest[1:closing]
-			evidence := trimCoverageSeparator(rest[closing+1:])
+			evidence := trimCoverageSeparator(tail)
 			entries = append(entries, CoverageEntry{Path: rawPath, Evidence: evidence})
+			pendingFileIndent = -1
+			if evidence == "" && strings.HasPrefix(line, "- ") {
+				pendingFileIndent = indent
+			}
 
 		case strings.HasPrefix(lower, feedbackPrefix):
 			rest := strings.TrimSpace(normalized[len(feedbackPrefix):])
