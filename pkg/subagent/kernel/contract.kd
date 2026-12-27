@@ -1,0 +1,683 @@
+pkg kernel
+
+// The caller supplies the payload buffer. Strings are unescaped in place,
+// so all retained offsets stay valid until Decode returns.
+struct Parser {
+    pos: usize,
+    first: usize,
+    last: usize,
+    version: i64,
+    count: i64,
+    run: bool,
+    session: bool,
+    agent: bool,
+    resources: bool,
+    exact: bool,
+    scope_key: bool,
+    scope: bool,
+    constrained: bool,
+    tools: bool,
+    coord: bool,
+    other: bool,
+}
+
+func space(d: []u8, i: usize) -> usize {
+    let c = d[i]
+    if c == 32u8 || (c >= 9u8 && c <= 13u8) { return 1 }
+    if i + 1 >= d.len { return 0 }
+    let b = d[i+1]
+    if c == 194u8 && (b == 133u8 || b == 160u8) { return 2 }
+    if i + 2 >= d.len { return 0 }
+    let t = d[i+2]
+    if c == 225u8 && b == 154u8 && t == 128u8 { return 3 }
+    if c == 226u8 && b == 128u8 && ((t >= 128u8 && t <= 138u8) || t == 168u8 || t == 169u8 || t == 175u8) { return 3 }
+    if c == 226u8 && b == 129u8 && t == 159u8 { return 3 }
+    if c == 227u8 && b == 128u8 && t == 128u8 { return 3 }
+    return 0
+}
+
+func trim(d: []u8, p: &mut Parser) {
+    var i = p.first
+    let end = p.last
+    p.first = end
+    while i < end {
+        let n = space(d, i)
+        if n == 0 {
+            if p.first == end { p.first = i }
+            p.last = i + 1
+            i = i + 1
+        } else {
+            i = i + n
+        }
+    }
+}
+
+func sextet(c: u8) -> u32 {
+    if c >= 65u8 && c <= 90u8 { return (c - 65u8) as u32 }
+    if c >= 97u8 && c <= 122u8 { return (c - 71u8) as u32 }
+    if c >= 48u8 && c <= 57u8 { return (c + 4u8) as u32 }
+    if c == 45u8 { return 62u32 }
+    if c == 95u8 { return 63u32 }
+    return 64u32
+}
+
+func unpack(src: []u8, mut buf: []mut u8) -> usize {
+    if src.len > 87382 || src.len % 4 == 1 { return 0 }
+    var bits: u32 = 0
+    var acc: u32 = 0
+    var n: usize = 0
+    for i in 0..src.len {
+        let v = sextet(src[i])
+        if v > 63u32 { return 0 }
+        acc = acc * 64u32 + v
+        bits = bits + 6u32
+        if bits >= 8u32 {
+            bits = bits - 8u32
+            if n >= buf.len { return 0 }
+            buf[n] = (acc >> bits) as u8
+            n = n + 1
+            acc = acc & ((1u32 << bits) - 1u32)
+        }
+    }
+    if acc != 0u32 { return 0 }
+    return n
+}
+
+func peek(d: []u8, p: &mut Parser) -> u8 {
+    if p.pos >= d.len { return 0u8 }
+    return d[p.pos]
+}
+
+func ws(d: []u8, p: &mut Parser) {
+    while p.pos < d.len {
+        let c = d[p.pos]
+        if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { return }
+        p.pos = p.pos + 1
+    }
+}
+
+func take(d: []u8, p: &mut Parser, c: u8) -> bool {
+    ws(d, p)
+    if peek(d, p) != c { return false }
+    p.pos = p.pos + 1
+    return true
+}
+
+func same(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    return true
+}
+
+func literal(d: []u8, p: &mut Parser, word: []u8) -> bool {
+    let end = p.pos + word.len
+    if end > d.len { return false }
+    if !same(d[p.pos..end], word) { return false }
+    p.pos = end
+    return true
+}
+
+func hex4(d: []u8, p: &mut Parser) -> u32 {
+    var x: u32 = 0
+    for i in 0..4 {
+        let c = peek(d, p)
+        x = x * 16u32
+        if c >= 48u8 && c <= 57u8 {
+            x = x + ((c - 48u8) as u32)
+        } else if c >= 65u8 && c <= 70u8 {
+            x = x + ((c - 55u8) as u32)
+        } else if c >= 97u8 && c <= 102u8 {
+            x = x + ((c - 87u8) as u32)
+        } else { return 65536u32 }
+        p.pos = p.pos + 1
+    }
+    return x
+}
+
+func escape(d: []u8, p: &mut Parser) -> u32 {
+    let c = peek(d, p)
+    p.pos = p.pos + 1
+    if c == 34u8 || c == 47u8 || c == 92u8 { return c as u32 }
+    if c == 98u8 { return 8u32 }
+    if c == 102u8 { return 12u32 }
+    if c == 110u8 { return 10u32 }
+    if c == 114u8 { return 13u32 }
+    if c == 116u8 { return 9u32 }
+    if c != 117u8 { return 1114112u32 }
+    let x = hex4(d, p)
+    if x > 65535u32 { return 1114112u32 }
+    if x < 55296u32 || x > 57343u32 { return x }
+    if x > 56319u32 || !literal(d, p, b"\\u") { return 1114112u32 }
+    let y = hex4(d, p)
+    if y < 56320u32 || y > 57343u32 { return 1114112u32 }
+    return 65536u32 + (x - 55296u32) * 1024u32 + y - 56320u32
+}
+
+func utf8len(d: []u8, i: usize) -> usize {
+    let c = d[i]
+    if c < 128u8 { return 1 }
+    if c < 194u8 || c > 244u8 { return 0 }
+    var n: usize = 2
+    if c >= 224u8 { n = 3 }
+    if c >= 240u8 { n = 4 }
+    if i + n > d.len { return 0 }
+    let b = d[i+1]
+    if (c == 224u8 && b < 160u8) || (c == 237u8 && b >= 160u8) { return 0 }
+    if (c == 240u8 && b < 144u8) || (c == 244u8 && b >= 144u8) { return 0 }
+    for j in 1..n {
+        if (d[i+j] & 192u8) != 128u8 { return 0 }
+    }
+    return n
+}
+
+func emitRune(mut d: []mut u8, i: usize, x: u32) -> usize {
+    if x < 128u32 {
+        d[i] = x as u8
+        return i + 1
+    }
+    var j = i
+    if x >= 65536u32 {
+        d[j] = (240u32 + (x >> 18)) as u8
+        j = j + 1
+        d[j] = (128u32 + ((x >> 12) & 63u32)) as u8
+        j = j + 1
+    } else if x >= 2048u32 {
+        d[j] = (224u32 + (x >> 12)) as u8
+        j = j + 1
+    }
+    if x >= 2048u32 {
+        d[j] = (128u32 + ((x >> 6) & 63u32)) as u8
+    } else {
+        d[j] = (192u32 + (x >> 6)) as u8
+    }
+    d[j+1] = (128u32 + (x & 63u32)) as u8
+    return j + 2
+}
+
+func quoted(mut d: []mut u8, p: &mut Parser) -> bool {
+    if !take(d, p, 34u8) { return false }
+    p.first = p.pos
+    var w = p.pos
+    while p.pos < d.len {
+        let c = d[p.pos]
+        if c < 32u8 { return false }
+        if c == 34u8 {
+            p.pos = p.pos + 1
+            p.last = w
+            return true
+        }
+        if c == 92u8 {
+            p.pos = p.pos + 1
+            let x = escape(d, p)
+            if x > 1114111u32 { return false }
+            w = emitRune(d, w, x)
+        } else {
+            let n = utf8len(d, p.pos)
+            if n == 0 { return false }
+            for j in 0..n { d[w+j] = d[p.pos+j] }
+            w = w + n
+            p.pos = p.pos + n
+        }
+    }
+    return false
+}
+
+func digit(c: u8) -> bool { return c >= 48u8 && c <= 57u8 }
+
+// Only nonnegative signed 64-bit values (including -0) are admissible.
+func integer(d: []u8, p: &mut Parser) -> i64 {
+    let neg = peek(d, p) == 45u8
+    if neg { p.pos = p.pos + 1 }
+    if !digit(peek(d, p)) { return -1 }
+    if peek(d, p) == 48u8 {
+        p.pos = p.pos + 1
+        return 0
+    }
+    if neg { return -1 }
+    var x: i64 = 0
+    while digit(peek(d, p)) {
+        let v = (d[p.pos] - 48u8) as i64
+        if x > 922337203685477580 || (x == 922337203685477580 && v > 7) { return -1 }
+        x = x * 10 + v
+        p.pos = p.pos + 1
+    }
+    return x
+}
+
+// Compare normalized significant digits, padding either side with zeros.
+func compareDigits(d: []u8, start: usize, end: usize, limit: []u8) -> i32 {
+    var j: usize = 0
+    for i in start..end {
+        if d[i] != 46u8 {
+            var c: u8 = 48u8
+            if j < limit.len { c = limit[j] }
+            if d[i] > c { return 1 }
+            if d[i] < c { return -1 }
+            j = j + 1
+        }
+    }
+    if j < limit.len { return -1 }
+    return 0
+}
+
+// Compare against the exact binary64 rounding boundaries for infinity
+// (2^1024 - 2^970) and signed zero (2^-1075). No floating conversion.
+func number(d: []u8, p: &mut Parser, cost: bool) -> bool {
+    let neg = peek(d, p) == 45u8
+    if neg { p.pos = p.pos + 1 }
+    let start = p.pos
+    if !digit(peek(d, p)) { return false }
+    if d[start] == 48u8 {
+        p.pos = p.pos + 1
+    } else {
+        while digit(peek(d, p)) { p.pos = p.pos + 1 }
+    }
+    let point = p.pos
+    if peek(d, p) == 46u8 {
+        p.pos = p.pos + 1
+        if !digit(peek(d, p)) { return false }
+        while digit(peek(d, p)) { p.pos = p.pos + 1 }
+    }
+    let end = p.pos
+    var exp: i64 = 0
+    if peek(d, p) == 69u8 || peek(d, p) == 101u8 {
+        p.pos = p.pos + 1
+        let minus = peek(d, p) == 45u8
+        if minus || peek(d, p) == 43u8 { p.pos = p.pos + 1 }
+        if !digit(peek(d, p)) { return false }
+        while digit(peek(d, p)) {
+            if exp < 100000 { exp = exp * 10 + ((d[p.pos] - 48u8) as i64) }
+            p.pos = p.pos + 1
+        }
+        if minus { exp = 0 - exp }
+    }
+    if !cost { return true }
+    var i = start
+    while i < end && (d[i] == 48u8 || d[i] == 46u8) { i = i + 1 }
+    if i == end { return true }
+    exp = exp + (point as i64) - (i as i64)
+    if i < point { exp = exp - 1 }
+    if neg {
+        if exp != -324 { return exp < -324 }
+        return compareDigits(d, i, end, b"24703282292062327208828439643411068618252990130716238221279284125033775363510437593264991818081799618989828234772285886546332835517796989819938739800539093906315035659515570226392290858392449105184435931802849936536152500319370457678249219365623669863658480757001585769269903706311928279558551332927834338409351978015531246597263579574622766465272827220056374006485499977096599470454020828166226237857393450736339007967761930577506740176324673600968951340535537458516661134223766678604162159680461914467291840300530057530849048765391711386591646239524912623653881879636239373280423891018672348497668235089863388587925628302755995657524455507255189313690836254779186948667994968324049705821028513185451396213837722826145437693412532098591327667236328125") <= 0
+    }
+    if exp != 308 { return exp < 308 }
+    return compareDigits(d, i, end, b"179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792") < 0
+}
+
+// Unknown outer and budget fields follow encoding/json. Validate their
+// entire value iteratively, with the same 10,000-container depth limit.
+func skip(mut d: []mut u8, p: &mut Parser, depth: usize) -> bool {
+    var stack: [10000]u8
+    var top = depth
+    while p.pos < d.len {
+        ws(d, p)
+        let c = peek(d, p)
+        if c == 123u8 || c == 91u8 {
+            if top >= 10000 { return false }
+            p.pos = p.pos + 1
+            let close = c + 2u8
+            if !take(d, p, close) {
+                stack[top] = close
+                top = top + 1
+                if c == 123u8 {
+                    if !quoted(d, p) || !take(d, p, 58u8) { return false }
+                }
+                continue
+            }
+        } else if c == 34u8 {
+            if !quoted(d, p) { return false }
+        } else if c == 110u8 {
+            if !literal(d, p, b"null") { return false }
+        } else if c == 116u8 {
+            if !literal(d, p, b"true") { return false }
+        } else if c == 102u8 {
+            if !literal(d, p, b"false") { return false }
+        } else if !number(d, p, false) { return false }
+        while top > depth && take(d, p, stack[top-1]) { top = top - 1 }
+        if top == depth { return true }
+        if !take(d, p, 44u8) { return false }
+        if stack[top-1] == 125u8 {
+            if !quoted(d, p) || !take(d, p, 58u8) { return false }
+        }
+    }
+    return false
+}
+
+// Normalize segments in place for duplicate checks. A parent segment
+// must pop an existing component; an empty result denotes the workspace.
+func clean(mut d: []mut u8, p: &mut Parser) -> bool {
+    let a = p.first
+    let b = p.last
+    trim(d, p)
+    if a != p.first || b != p.last || a == b { return false }
+    if d[a] == 47u8 || d[b-1] == 47u8 { return false }
+    let lower = d[a] | 32u8
+    if b-a >= 2 && d[a+1] == 58u8 && lower >= 97u8 && lower <= 122u8 { return false }
+    var w = a
+    var i = a
+    while i < b {
+        let start = i
+        while i < b && d[i] != 47u8 {
+            if d[i] == 0u8 || d[i] == 92u8 { return false }
+            i = i + 1
+        }
+        if same(d[start..i], b"..") {
+            if w == a { return false }
+            while w > a && d[w-1] != 47u8 { w = w - 1 }
+            if w > a { w = w - 1 }
+        } else if i > start && !same(d[start..i], b".") {
+            if w > a {
+                d[w] = 47u8
+                w = w + 1
+            }
+            for j in start..i {
+                d[w] = d[j]
+                w = w + 1
+            }
+        }
+        i = i + 1
+    }
+    p.last = w
+    return w > a
+}
+
+// Go matches ASCII tags case-insensitively. Long s and Kelvin sign are
+// the two extra Unicode folds into ASCII. Preserve exact key spelling
+// for the raw source_scope null check.
+func key(mut d: []mut u8, p: &mut Parser) -> bool {
+    if !quoted(d, p) || !take(d, p, 58u8) { return false }
+    ws(d, p)
+    p.exact = true
+    var i = p.first
+    var w = i
+    while i < p.last {
+        let c = d[i]
+        if c >= 65u8 && c <= 90u8 {
+            d[w] = c + 32u8
+            p.exact = false
+        } else if c == 197u8 && i+1 < p.last && d[i+1] == 191u8 {
+            d[w] = 115u8
+            p.exact = false
+            i = i + 1
+        } else if c == 226u8 && i+2 < p.last && d[i+1] == 132u8 && d[i+2] == 170u8 {
+            d[w] = 107u8
+            p.exact = false
+            i = i + 2
+        } else { d[w] = c }
+        i = i + 1
+        w = w + 1
+    }
+    p.last = w
+    return true
+}
+
+func fileEntry(mut d: []mut u8, p: &mut Parser) -> bool {
+    if !take(d, p, 123u8) { return false }
+    var a: usize = 0
+    var b: usize = 0
+    var start: i64 = 0
+    var end: i64 = 0
+    var seen: u32 = 0
+    while p.pos < d.len {
+        if !key(d, p) { return false }
+        let k = d[p.first..p.last]
+        if same(k, b"path") {
+            if a != 0 || !quoted(d, p) || !clean(d, p) { return false }
+            a = p.first
+            b = p.last
+        } else if same(k, b"start_line") {
+            if (seen & 1u32) != 0u32 { return false }
+            seen = seen | 1u32
+            start = integer(d, p)
+            if start < 0 { return false }
+        } else if same(k, b"end_line") {
+            if (seen & 2u32) != 0u32 { return false }
+            seen = seen | 2u32
+            end = integer(d, p)
+            if end < 0 { return false }
+        } else { return false }
+        if take(d, p, 125u8) {
+            p.first = a
+            p.last = b
+            return a != 0 && start <= end && (start > 0 || end == 0)
+        }
+        if !take(d, p, 44u8) { return false }
+    }
+    return false
+}
+
+func files(mut d: []mut u8, p: &mut Parser) -> bool {
+    if literal(d, p, b"null") { return true }
+    if !take(d, p, 91u8) { return false }
+    if take(d, p, 93u8) { return true }
+    var starts: [32]usize
+    var ends: [32]usize
+    var n: usize = 0
+    while n < 32 {
+        if !fileEntry(d, p) { return false }
+        for i in 0..n {
+            if same(d[starts[i]..ends[i]], d[p.first..p.last]) { return false }
+        }
+        starts[n] = p.first
+        ends[n] = p.last
+        n = n + 1
+        if take(d, p, 93u8) { return true }
+        if !take(d, p, 44u8) { return false }
+    }
+    return false
+}
+
+func source(mut d: []mut u8, p: &mut Parser) -> bool {
+    if !take(d, p, 123u8) { return false }
+    if take(d, p, 125u8) { return true }
+    if !key(d, p) || !same(d[p.first..p.last], b"files") { return false }
+    return files(d, p) && take(d, p, 125u8)
+}
+
+func budget(mut d: []mut u8, p: &mut Parser) -> bool {
+    if !take(d, p, 123u8) { return false }
+    if take(d, p, 125u8) { return true }
+    var seen: u32 = 0
+    while p.pos < d.len {
+        if !key(d, p) { return false }
+        let k = d[p.first..p.last]
+        var bit: u32 = 0
+        if same(k, b"max_tool_calls") { bit = 1u32 }
+        if same(k, b"max_model_requests") { bit = 2u32 }
+        if same(k, b"max_elapsed_seconds") { bit = 4u32 }
+        if same(k, b"max_cost_usd") { bit = 8u32 }
+        if (seen & bit) != 0u32 { return false }
+        seen = seen | bit
+        if bit == 0u32 {
+            if !skip(d, p, 2) { return false }
+        } else if !literal(d, p, b"null") {
+            if bit == 8u32 {
+                if !number(d, p, true) { return false }
+            } else if integer(d, p) < 0 { return false }
+        }
+        if take(d, p, 125u8) { return true }
+        if !take(d, p, 44u8) { return false }
+    }
+    return false
+}
+
+func toolAllowed(t: []u8) -> bool {
+    return same(t, b"read_file") || same(t, b"search_text") || same(t, b"find_files") ||
+        same(t, b"list_directory") || same(t, b"code_outline") || same(t, b"find_symbol") ||
+        same(t, b"run_verification") || same(t, b"edit_file")
+}
+
+// Count unique trimmed names like copyStrings. Each slot packs two
+// 16-bit offsets. A nonempty quoted element costs at least four bytes,
+// so the 16,384-slot table always has a free slot.
+func remember(d: []u8, p: &mut Parser, mut table: []mut u32) {
+    var h: usize = 0
+    for i in p.first..p.last { h = (h * 131 + (d[i] as usize)) % 16384 }
+    while table[h] != 0u32 {
+        let a = (table[h] >> 16) as usize
+        let b = (table[h] & 65535u32) as usize
+        if same(d[a..b], d[p.first..p.last]) { return }
+        h = (h + 1) % 16384
+    }
+    table[h] = ((p.first as u32) << 16) | (p.last as u32)
+    p.count = p.count + 1
+}
+
+func names(mut d: []mut u8, p: &mut Parser, mut table: []mut u32, tools: bool) -> bool {
+    if !take(d, p, 91u8) { return false }
+    if tools {
+        p.tools = true
+        if table.len < 16384 { return false }
+        for i in 0..16384 { table[i] = 0u32 }
+    }
+    if take(d, p, 93u8) { return true }
+    while p.pos < d.len {
+        ws(d, p)
+        if literal(d, p, b"null") {
+            if !tools { return false }
+            p.other = true
+        } else {
+            if !quoted(d, p) { return false }
+            trim(d, p)
+            if tools {
+                let t = d[p.first..p.last]
+                if same(t, b"graft_coord") { p.coord = true }
+                else if !toolAllowed(t) { p.other = true }
+                if t.len > 0 { remember(d, p, table) }
+            } else {
+                if p.first == p.last { return false }
+                p.resources = true
+            }
+        }
+        if take(d, p, 93u8) { return true }
+        if !take(d, p, 44u8) { return false }
+    }
+    return false
+}
+
+func field(k: []u8) -> u32 {
+    if same(k, b"schema_version") { return 1u32 }
+    if same(k, b"run_id") { return 2u32 }
+    if same(k, b"parent_session_id") { return 3u32 }
+    if same(k, b"graft_agent_id") { return 4u32 }
+    if same(k, b"output_schema") { return 5u32 }
+    if same(k, b"verification_command") { return 6u32 }
+    if same(k, b"allowed_tools") { return 7u32 }
+    if same(k, b"graft_resources") { return 8u32 }
+    if same(k, b"source_scope") { return 9u32 }
+    if same(k, b"budget") { return 10u32 }
+    if same(k, b"tools_constrained") { return 11u32 }
+    if same(k, b"step_cap") { return 12u32 }
+    if same(k, b"timeout_seconds") { return 13u32 }
+    if same(k, b"parent_run_id") { return 14u32 }
+    if same(k, b"task_id") { return 15u32 }
+    if same(k, b"model") { return 16u32 }
+    if same(k, b"tier") { return 17u32 }
+    if same(k, b"effort") { return 18u32 }
+    if same(k, b"system_prompt") { return 19u32 }
+    if same(k, b"approval_posture") { return 20u32 }
+    return 0u32
+}
+
+func value(mut d: []mut u8, p: &mut Parser, mut table: []mut u32, id: u32) -> bool {
+    if id == 0u32 { return skip(d, p, 1) }
+    if id == 9u32 { p.scope_key = p.exact }
+    if literal(d, p, b"null") { return true }
+    if id == 7u32 || id == 8u32 { return names(d, p, table, id == 7u32) }
+    if id == 9u32 {
+        p.scope = true
+        return source(d, p)
+    }
+    if id == 10u32 { return budget(d, p) }
+    if id == 11u32 {
+        p.constrained = literal(d, p, b"true")
+        return p.constrained || literal(d, p, b"false")
+    }
+    if id == 12u32 || id == 13u32 { return integer(d, p) >= 0 }
+    if !quoted(d, p) { return false }
+    if id == 1u32 {
+        let v = d[p.first..p.last]
+        if same(v, b"buckley.subagent-contract/v1") { p.version = 1 }
+        if same(v, b"buckley.subagent-contract/v2") { p.version = 2 }
+        if same(v, b"buckley.subagent-contract/v3") { p.version = 3 }
+        if same(v, b"buckley.subagent-contract/v4") { p.version = 4 }
+        return true
+    }
+    trim(d, p)
+    let n = p.last - p.first
+    if id == 2u32 { p.run = n > 0 }
+    if id == 3u32 { p.session = n > 0 }
+    if id == 4u32 { p.agent = n > 0 }
+    if id == 5u32 && n > 256 { return false }
+    if id == 6u32 && n > 1024 { return false }
+    return true
+}
+
+func contract(mut d: []mut u8, p: &mut Parser, mut table: []mut u32) -> bool {
+    if !take(d, p, 123u8) { return false }
+    var seen: u32 = 0
+    if !take(d, p, 125u8) {
+        while p.pos < d.len {
+            if !key(d, p) { return false }
+            let id = field(d[p.first..p.last])
+            if id != 0u32 {
+                let bit = 1u32 << id
+                if (seen & bit) != 0u32 { return false }
+                seen = seen | bit
+            }
+            if !value(d, p, table, id) { return false }
+            if take(d, p, 125u8) {
+                ws(d, p)
+                return p.pos == d.len
+            }
+            if !take(d, p, 44u8) { return false }
+        }
+        return false
+    }
+    ws(d, p)
+    return p.pos == d.len
+}
+
+func valid(p: &mut Parser) -> bool {
+    if !p.agent && (p.resources || p.coord) { return false }
+    if p.version == 1 { return !p.scope_key && !p.scope && !p.agent }
+    if p.version == 2 { return p.scope && !p.agent }
+    if !p.agent || !p.run || !p.session { return false }
+    if p.version == 3 { return !p.scope && p.constrained && p.coord && !p.other }
+    return !p.coord
+}
+
+// Zero means absent. Negative codes mean present with invalid encoding,
+// invalid payload, unsupported version, or invalid version-specific fields.
+// Success packs presence, normalized tools presence, constraint, version,
+// scope presence and the normalized tool count (bits 7 and above).
+@assert_fact(allocates == none)
+@export("Decode")
+func Decode(src: []u8, mut buf: []mut u8, mut table: []mut u32) -> i64 {
+    var p: Parser
+    p.last = src.len
+    trim(src, &mut p)
+    if p.first == p.last { return 0 }
+    let n = unpack(src[p.first..p.last], buf)
+    if n == 0 { return -1 }
+    if !contract(buf[0..n], &mut p, table) { return -2 }
+    if p.version == 0 { return -3 }
+    if !valid(&mut p) { return -4 }
+    var result: i64 = 1 + p.version * 8 + p.count * 128
+    if p.tools || p.constrained { result = result + 2 }
+    if p.constrained { result = result + 4 }
+    if p.scope { result = result + 64 }
+    return result
+}
+
+// Exercise the decoder when building a standalone C23 executable.
+func main() -> i32 {
+    var buf: [128]u8
+    var table: [16384]u32
+    let result = Decode(b"eyJzY2hlbWFfdmVyc2lvbiI6ImJ1Y2tsZXkuc3ViYWdlbnQtY29udHJhY3QvdjEiLCJhbGxvd2VkX3Rvb2xzIjpbInJlYWRfZmlsZSJdfQ", buf[0..128], table[0..16384])
+    if result != 139 { return 1 }
+    return 0
+}
