@@ -267,6 +267,16 @@ func (d squashMsgCommitDefinition) BuildPrompt(ctx *oneshot.Context) string {
 	return b.String()
 }
 
+// A generated body can be rewritten on retry. A branch name supplied by
+// Git cannot, so describe its role when it repeats a removed identifier.
+// The resulting header and body still go through every normal check.
+func mergeBranchLabel(name, role, diff string) string {
+	if commitmsg.RemovedOnlyHits(name, diff) > 0 {
+		return role
+	}
+	return name
+}
+
 // mergeMsgSourceName returns the friendliest available name for the
 // incoming ref: the branch/ref name git resolved (name-rev), falling back
 // to a short SHA when the merge head is detached or unresolvable.
@@ -412,6 +422,10 @@ func runCompleteMerge(opts commitCommandOptions, state repoOpState) error {
 	if err != nil {
 		return fmt.Errorf("read staged merge for validation: %w", err)
 	}
+	// Select the labels once so generation, policy checks, retries and the
+	// committed header all describe the same merge.
+	source = mergeBranchLabel(source, "the incoming branch", diff)
+	target = mergeBranchLabel(target, "the current branch", diff)
 	def := mergeCommitDefinition{source: source, target: target, subjects: subjects, resolutions: resolutions,
 		validationDiff: diff, noConflicts: conflictsKnown && len(conflictFiles) == 0}
 

@@ -81,6 +81,48 @@ func TestMergeCommitDefinition_ValidatesFullLocalDiff(t *testing.T) {
 	}
 }
 
+func TestMergeBranchLabel_ValidatesTheHeaderItWrites(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const diff = "-NimbusLegacy\n-QuasarRelay\n+QuasarRelay\n+NewRouter\n"
+	for _, tc := range []struct{ source, target, want string }{
+		{"QuasarRelay", "main", "Merge QuasarRelay into main"},
+		{"NimbusLegacy", "main", "Merge the incoming branch into main"},
+		{"topic", "feat/NimbusLegacy", "Merge topic into the current branch"},
+		{"NimbusLegacy", "feat/NimbusLegacy", "Merge the incoming branch into the current branch"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			def := mergeCommitDefinition{
+				source:         mergeBranchLabel(tc.source, "the incoming branch", diff),
+				target:         mergeBranchLabel(tc.target, "the current branch", diff),
+				validationDiff: diff,
+			}
+			ctx := &oneshot.Context{}
+			raw := json.RawMessage(naturalMergeAnswer)
+			if err := def.ValidateWithContext(ctx, raw); err != nil {
+				t.Fatal(err)
+			}
+			var checked commands.CommitResult
+			if err := json.Unmarshal(def.forLeakChecks(raw), &checked); err != nil {
+				t.Fatal(err)
+			}
+			inner := &fakeCommitRunner{result: &commitRunResult{Commit: &commands.CommitResult{}}}
+			runner := mergeHeaderRunner{commitRunner: inner, source: def.source, target: def.target}
+			got, err := runner.Run(context.Background())
+			if err != nil || got.Commit.Subject != tc.want || checked.Subject != tc.want {
+				t.Fatalf("checked %q, wrote %q, want %q, err %v", checked.Subject, got.Commit.Subject, tc.want, err)
+			}
+			bad := json.RawMessage(strings.Replace(naturalMergeAnswer, "upstream", "NimbusLegacy", 1))
+			if err := def.ValidateWithContext(ctx, bad); err == nil {
+				t.Fatal("removed name in body passed validation")
+			}
+			facts, err := def.PolicyFacts(ctx, bad)
+			if err != nil || facts.Facts["removed_echo"] != 1 {
+				t.Fatalf("policy facts = %v, err = %v", facts, err)
+			}
+		})
+	}
+}
+
 // A merge commit failed with a validation error about the subject, and the
 // same command passed on the next try. The subject the model writes for a
 // merge never reaches the commit (completeMergeWithRunner replaces it), so
