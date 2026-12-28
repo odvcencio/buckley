@@ -138,6 +138,7 @@ type mergeCommitDefinition struct {
 	source, target string
 	subjects       []string
 	resolutions    []string
+	validationDiff string // Full local patch, never included in the model prompt.
 	// noConflicts is true only when git's MERGE_MSG was read and lists no
 	// conflicts. When the file is missing the prompt says nothing about conflicts.
 	noConflicts bool
@@ -224,12 +225,26 @@ func (d mergeCommitDefinition) Repair(raw json.RawMessage) (json.RawMessage, []s
 	return d.CommitDefinition.Repair(d.forChecks(raw))
 }
 
+// A prompt can contain the deletion half of a move and omit the addition.
+// Check the final header and body against both halves without changing the
+// prompt, the original file counts, or the generated-file policy.
+func (d mergeCommitDefinition) validationContext(ctx *oneshot.Context) *oneshot.Context {
+	if d.validationDiff == "" {
+		return ctx
+	}
+	local := &oneshot.Context{Sources: map[string]string{"git_diff:staged": d.validationDiff}}
+	if ctx != nil {
+		local.Diff = ctx.Diff
+	}
+	return local
+}
+
 func (d mergeCommitDefinition) ValidateWithContext(ctx *oneshot.Context, raw json.RawMessage) error {
-	return d.CommitDefinition.ValidateWithContext(ctx, d.forLeakChecks(raw))
+	return d.CommitDefinition.ValidateWithContext(d.validationContext(ctx), d.forLeakChecks(raw))
 }
 
 func (d mergeCommitDefinition) PolicyFacts(ctx *oneshot.Context, raw json.RawMessage) (*oneshot.PolicyRequest, error) {
-	return d.CommitDefinition.PolicyFacts(ctx, d.forLeakChecks(raw))
+	return d.CommitDefinition.PolicyFacts(d.validationContext(ctx), d.forLeakChecks(raw))
 }
 
 // squashMsgCommitDefinition wraps commands.CommitDefinition, adding the
@@ -393,8 +408,12 @@ func runCompleteMerge(opts commitCommandOptions, state repoOpState) error {
 	conflictFiles, conflictsKnown := mergeConflictFilesKnown(state.GitDir)
 	resolutions := analyzeConflictResolutions(conflictFiles, "HEAD", state.MergeHead)
 
+	diff, err := gitOutputRaw("diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color")
+	if err != nil {
+		return fmt.Errorf("read staged merge for validation: %w", err)
+	}
 	def := mergeCommitDefinition{source: source, target: target, subjects: subjects, resolutions: resolutions,
-		noConflicts: conflictsKnown && len(conflictFiles) == 0}
+		validationDiff: diff, noConflicts: conflictsKnown && len(conflictFiles) == 0}
 
 	runtime, cleanup, err := newCommitCommandRuntime(opts, def)
 	defer cleanup()

@@ -40,6 +40,47 @@ const naturalMergeAnswer = `{"action":"merge","scope":"cgo_harness",
 	"subject":"Merge remotes/origin/main into codex/compact-correctness-qualification-20261027",
 	"body":["Bring in the upstream harness changes","f.txt: kept the incoming version"]}`
 
+func TestMergeCommitDefinition_ValidatesFullLocalDiff(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const excerpt = "-QuasarRelay\n... (truncated)"
+	const full = "-QuasarRelay\n+QuasarRelay\n-NimbusLegacy\n+OtherHandler\n"
+	ctx := &oneshot.Context{
+		Sources: map[string]string{"git_diff:staged": excerpt},
+		Diff:    oneshot.DiffStats{Files: 4, LowSignal: 1},
+	}
+	for _, tc := range []struct {
+		name, branch, body string
+		reject             bool
+	}{
+		{"moved name in automatic header", "QuasarRelay", "Keep routing requests", false},
+		{"moved name in body", "topic", "Keep QuasarRelay available", false},
+		{"removed name in automatic header", "NimbusLegacy", "Keep routing requests", true},
+		{"removed name in body", "topic", "Drop NimbusLegacy support", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := mergeCommitDefinition{source: tc.branch, target: "main", validationDiff: full}
+			args, err := json.Marshal(commands.CommitResult{Action: "merge", Subject: "update routing", Body: []string{tc.body}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = def.ValidateWithContext(ctx, args)
+			if (err != nil) != tc.reject {
+				t.Fatalf("validation error = %v, want rejection %t", err, tc.reject)
+			}
+			req, err := def.PolicyFacts(ctx, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (req.Facts["removed_echo"].(int) > 0) != tc.reject || req.Facts["diff_files"] != 4 {
+				t.Fatalf("policy facts = %v", req.Facts)
+			}
+			if ctx.Sources["git_diff:staged"] != excerpt || strings.Contains(def.BuildPrompt(ctx), "OtherHandler") {
+				t.Fatal("full local diff reached the prompt")
+			}
+		})
+	}
+}
+
 // A merge commit failed with a validation error about the subject, and the
 // same command passed on the next try. The subject the model writes for a
 // merge never reaches the commit (completeMergeWithRunner replaces it), so
